@@ -121,6 +121,9 @@ pub struct IssueSnapshot {
     pub issue: IssueSummary,
     pub description: String,
     pub comments: Vec<IssueComment>,
+    // The issue's pull requests, by URL, as the tracker lists them beside it.
+    #[serde(default)]
+    pub pull_requests: Vec<String>,
 }
 
 impl IssueSnapshot {
@@ -140,6 +143,16 @@ impl IssueSnapshot {
         }
         if let Some(project) = &self.issue.project {
             prompt.push_str(&format!("Project: {project}\n"));
+        }
+        // Said so the agent carries on the pull request rather than opening a second
+        // one, and knows altitude is already watching it.
+        if !self.pull_requests.is_empty() {
+            prompt.push_str(
+                "Pull requests already on this issue, linked to this task and watched by altitude:\n",
+            );
+            for url in &self.pull_requests {
+                prompt.push_str(&format!("- {url}\n"));
+            }
         }
 
         prompt.push_str("\nDescription:\n");

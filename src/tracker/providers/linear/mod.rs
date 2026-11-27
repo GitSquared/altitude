@@ -33,8 +33,8 @@ mod url;
 pub(crate) use self::url::looks_like_issue;
 
 use self::issue::{
-    fetch_issue, issue_description, issue_list, issue_url, object_list, read_account,
-    read_comments, string_field, summary_of,
+    fetch_issue, issue_description, issue_list, issue_url, object_list, pull_requests_of,
+    read_account, read_comments, string_field, summary_of,
 };
 use self::session::Session;
 use self::status::choose_state;
@@ -323,6 +323,7 @@ impl Linear {
             issue: summary_of(&issue)?,
             description: issue_description(&issue),
             comments,
+            pull_requests: pull_requests_of(&issue),
         })
     }
 

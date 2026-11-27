@@ -9,6 +9,7 @@ use crate::{
     isolation::IsolationEngine,
     project::Project,
     tracker::{self, IssueSnapshot, TrackerError, TrackerKind, TrackerProvider, TrackerStatus},
+    vcs::contribution_from_url,
 };
 
 use crate::task::{
@@ -128,6 +129,7 @@ where
         // The issue is what the work is called. A list that names a linked task by
         // its id is a list of file names, and the operator asked for the issue.
         let was_delegated = delegation.is_some();
+        let pull_requests = issue.pull_requests.clone();
         let mut arrival = vec![TaskHistoryEvent::TrackerIssueBound { issue, delegation }];
         if !title.is_empty() {
             arrival.push(TaskHistoryEvent::TaskTitleSet { title });
@@ -149,6 +151,25 @@ where
         // one thing the tracker still needs to know.
         if !was_delegated {
             self.assign_linked_issue(&task).await;
+        }
+        // The issue's pull requests are this task's from the start, so a review it asks
+        // for waits on them like any other. Linking is idempotent, and a link that fails
+        // costs the watch and not the task, so it is said and not raised.
+        let mut task = task;
+        for url in &pull_requests {
+            let Some(contribution) = contribution_from_url(url) else {
+                continue;
+            };
+            match self
+                .store
+                .link_code_contribution(&task.id, &contribution)
+                .await
+            {
+                Ok((linked, _)) => task = linked,
+                Err(error) => {
+                    tracing::warn!(task = %task.id, %url, %error, "could not link a pull request the issue already has")
+                }
+            }
         }
         Ok(task)
     }

@@ -8,7 +8,7 @@ pub(super) const VIEWER_QUERY: &str = "query Viewer { viewer { id app organizati
 
 pub(super) const ISSUE_QUERY: &str = "query Issue($id: String!) { issue(id: $id) { \
     id identifier title description url project { name } \
-    team { id key name organization { id } } } }";
+    team { id key name organization { id } } attachments { nodes { url metadata } } } }";
 
 pub(super) const ISSUE_COMMENTS_QUERY: &str = "query IssueComments($id: String!, $after: String) { \
     issue(id: $id) { comments(first: 100, after: $after, orderBy: createdAt) { \
