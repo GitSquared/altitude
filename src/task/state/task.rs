@@ -18,6 +18,98 @@ pub struct Task {
     pub facts: TaskFacts,
 }
 
+impl Task {
+    // Whether a linked pull request is still somewhere the agent's work can land. One
+    // never looked at counts: a pull request pushed in the turn that just ended is
+    // exactly the one whose checks have not been read yet.
+    pub fn has_open_contributions(&self) -> bool {
+        has_open_contributions(
+            &self.code_contributions,
+            &self.code_contribution_observations,
+        )
+    }
+}
+
+fn has_open_contributions(
+    contributions: &[CodeContribution],
+    observations: &[ContributionObservation],
+) -> bool {
+    contributions.iter().any(|contribution| {
+        !observations.iter().any(|observation| {
+            observation.contribution_id == contribution.id
+                && matches!(
+                    observation.state.standing,
+                    MergeStanding::Merged | MergeStanding::Closed
+                )
+        })
+    })
+}
+
+#[cfg(test)]
+mod open_contribution_tests {
+    use super::*;
+    use crate::vcs::{ContributionState, VcsProviderKind};
+
+    fn pull_request(number: &str) -> CodeContribution {
+        CodeContribution {
+            id: format!("https://github.com/o/r/pull/{number}"),
+            provider: VcsProviderKind::GitHub,
+            host: "github.com".to_owned(),
+            repository: "o/r".to_owned(),
+            reference: number.to_owned(),
+            url: format!("https://github.com/o/r/pull/{number}"),
+        }
+    }
+
+    fn seen(contribution: &CodeContribution, standing: MergeStanding) -> ContributionObservation {
+        ContributionObservation {
+            contribution_id: contribution.id.clone(),
+            summary: String::new(),
+            state: ContributionState {
+                head_sha: "abc".to_owned(),
+                checks_passing: 0,
+                checks_failing: 0,
+                checks_pending: 0,
+                standing,
+                checks_settle_by_ms: 0,
+                failing_checks: Vec::new(),
+                pending_checks: Vec::new(),
+                latest_review: None,
+                comment_count: 0,
+                latest_comment: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_pull_request_never_looked_at_is_open() {
+        assert!(has_open_contributions(&[pull_request("1")], &[]));
+    }
+
+    #[test]
+    fn a_task_without_pull_requests_has_none_open() {
+        assert!(!has_open_contributions(&[], &[]));
+    }
+
+    #[test]
+    fn merged_and_closed_pull_requests_are_not_open() {
+        let (merged, closed, open) = (pull_request("1"), pull_request("2"), pull_request("3"));
+        let mut observations = vec![
+            seen(&merged, MergeStanding::Merged),
+            seen(&closed, MergeStanding::Closed),
+        ];
+        assert!(!has_open_contributions(
+            &[merged.clone(), closed.clone()],
+            &observations
+        ));
+        observations.push(seen(&open, MergeStanding::AwaitingReview));
+        assert!(has_open_contributions(
+            &[merged, closed, open],
+            &observations
+        ));
+    }
+}
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct TaskFacts {
     pub accepted: bool,

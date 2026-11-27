@@ -100,9 +100,9 @@ where
         task: &Task,
         observations: &[ContributionObservation],
     ) {
-        let Some(deferred) = task.facts.deferred_review.clone() else {
-            return;
-        };
+        // What the pass was asked to decide for: a review held for these pull requests,
+        // or a turn that ended on them with nothing held.
+        let held = task.facts.deferred_review.clone();
         let mine: Vec<ContributionObservation> = observations
             .iter()
             .filter(|observation| {
@@ -126,12 +126,89 @@ where
             .deferred_review
             .as_ref()
             .map(|hold| &hold.signal.id)
-            != Some(&deferred.signal.id)
+            != held.as_ref().map(|hold| &hold.signal.id)
         {
             return;
         }
         self.review_waits.looked(&task.id, moved).await;
-        self.resolve_held_review(&task, &deferred, &mine).await;
+        match held {
+            Some(deferred) => self.resolve_held_review(&task, &deferred, &mine).await,
+            None => self.resolve_checks_wait(&task, &mine).await,
+        }
+    }
+
+    // A turn that ended on its pull requests asked nobody anything, so whatever they
+    // say next is the agent's to hear, a settled review included: putting work in
+    // front of the operator is the agent's call, made through an ask, not the
+    // machine's.
+    pub(super) async fn resolve_checks_wait(
+        &self,
+        task: &Task,
+        observations: &[ContributionObservation],
+    ) {
+        // A message from the operator can wake the task between the read and here, and
+        // that turn sees the pull requests for itself.
+        if task.facts.execution_status != TaskExecutionStatus::Paused
+            || task.facts.execution_pause_reason
+                != Some(TaskExecutionPauseReason::AwaitingReviewChecks)
+        {
+            return;
+        }
+        let outlook = ContributionOutlook::of(observations, now_ms());
+        let prompt = match outlook.readiness {
+            ContributionReadiness::Pending => return,
+            ContributionReadiness::NeedsAction => wake_prompt(&news(&outlook.needing_action)),
+            ContributionReadiness::Ready => settled_prompt(&news(observations)),
+        };
+        // The agent was woken with these very words and stopped again without asking
+        // for anything. Saying them a second time is the loop this wait exists to
+        // break, so the task stops where the operator sees it instead.
+        let history = match self.service.events(&task.id).await {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(task_id = %task.id, %error, "could not read what a waiting task was last told");
+                return;
+            }
+        };
+        if last_wake(history.iter().map(|(_, event)| event)) == Some(prompt.as_str()) {
+            tracing::info!(
+                task_id = %task.id,
+                "the agent stopped on news it was already given; handing the task to the operator"
+            );
+            self.stop_gone_quiet(task).await;
+            return;
+        }
+        let events = [TaskHistoryEvent::ExecutionQueued {
+            execution_status: TaskExecutionStatus::Pending,
+            wake: Some(prompt),
+        }];
+        match self.service.record(&task.id, &events).await {
+            // The task is queued; admission decides whether the host has room.
+            Ok(_) => {
+                tracing::info!(task_id = %task.id, "woke a task because its pull requests said something");
+                self.admit();
+            }
+            Err(error) => {
+                tracing::warn!(task_id = %task.id, %error, "could not wake a task for its pull requests")
+            }
+        }
+    }
+
+    async fn stop_gone_quiet(&self, task: &Task) {
+        let events = [TaskHistoryEvent::ExecutionPaused {
+            execution_status: TaskExecutionStatus::Paused,
+            sandbox_available: task.facts.sandbox_available,
+            snapshot_available: task.facts.snapshot_available,
+            execution_pause_reason: TaskExecutionPauseReason::AgentWentQuiet,
+            snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
+        }];
+        let result = self.service.record(&task.id, &events).await;
+        if let Err(error) = &result {
+            tracing::warn!(task_id = %task.id, %error, "could not stop a task that went quiet");
+        }
+        let _ = self
+            .events
+            .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
     }
 
     pub(super) async fn resolve_held_review(
@@ -196,6 +273,39 @@ where
         );
         self.deliver_review(task, unreadable(&deferred.signal, reason), None)
             .await;
+    }
+
+    // Only the operator can sign a provider in again, so a task waiting on pull
+    // requests nobody can read is waiting on them.
+    pub(super) async fn abandon_checks_wait(&self, task: &Task, reason: &str) {
+        tracing::warn!(
+            task_id = %task.id,
+            attempts = OBSERVATION_ATTEMPTS,
+            %reason,
+            "giving up on a task's pull requests"
+        );
+        let mut events = notice_event(
+            task,
+            &format!(
+                "altitude could not read this task's pull requests after \
+                 {OBSERVATION_ATTEMPTS} attempts, so it has stopped waiting on them. What the \
+                 provider said: {reason}"
+            ),
+        );
+        events.push(TaskHistoryEvent::ExecutionPaused {
+            execution_status: TaskExecutionStatus::Paused,
+            sandbox_available: task.facts.sandbox_available,
+            snapshot_available: task.facts.snapshot_available,
+            execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
+            snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
+        });
+        let result = self.service.record(&task.id, &events).await;
+        if let Err(error) = &result {
+            tracing::warn!(task_id = %task.id, %error, "could not hand a task's unreadable pull requests to the operator");
+        }
+        let _ = self
+            .events
+            .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
     }
 
     pub(super) async fn deliver_review(
@@ -302,6 +412,27 @@ fn wake_prompt(news: &str) -> String {
     format!("altitude checked the pull requests linked to this task:\n\n{news}")
 }
 
+// Nothing in these needs fixing, which is news too: the agent stopped to wait for
+// them, and only it knows whether the work is finished or has a next step.
+fn settled_prompt(news: &str) -> String {
+    format!(
+        "The pull requests linked to this task have settled and need nothing from you:\n\n{news}"
+    )
+}
+
+// What the machine last woke the task with, whoever queued it. A wake from the
+// operator in between is something new, so it is compared against too.
+fn last_wake<'a>(
+    history: impl DoubleEndedIterator<Item = &'a TaskHistoryEvent>,
+) -> Option<&'a str> {
+    history.rev().find_map(|event| match event {
+        TaskHistoryEvent::ExecutionQueued {
+            wake: Some(wake), ..
+        } => Some(wake.as_str()),
+        _ => None,
+    })
+}
+
 // The operator is being asked to review work whose pull requests are not ready, and
 // the agent's words say the work is finished: what is still outstanding is the
 // machine's to say, because only it looked. It says what the provider said rather
@@ -337,5 +468,28 @@ fn who_wrote(comment: &LatestComment) -> String {
         (Some(author), false) => author.clone(),
         (None, true) => "a bot".to_owned(),
         (None, false) => "someone".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued(wake: Option<&str>) -> TaskHistoryEvent {
+        TaskHistoryEvent::ExecutionQueued {
+            execution_status: TaskExecutionStatus::Pending,
+            wake: wake.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_last_wake_is_the_newest_one_with_words() {
+        let history = [
+            queued(Some("checks failed")),
+            queued(Some("the operator replied")),
+            queued(None),
+        ];
+        assert_eq!(last_wake(history.iter()), Some("the operator replied"));
+        assert_eq!(last_wake([queued(None)].iter()), None);
     }
 }

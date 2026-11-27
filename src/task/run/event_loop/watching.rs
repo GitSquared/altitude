@@ -173,8 +173,9 @@ where
                     .await
                     .unwrap_or_else(|| "it did not say".to_owned());
                 for task in &watching {
-                    if let Some(deferred) = task.facts.deferred_review.clone() {
-                        self.abandon_review(task, &deferred, &reason).await;
+                    match task.facts.deferred_review.clone() {
+                        Some(deferred) => self.abandon_review(task, &deferred, &reason).await,
+                        None => self.abandon_checks_wait(task, &reason).await,
                     }
                 }
                 return;
@@ -382,6 +383,18 @@ where
                         .service
                         .await_operator(&task, run, TaskExecutionPauseReason::AwaitingOperator)
                         .await;
+                    let _ = self
+                        .events
+                        .send(TaskExecutionUpdate::Finished(task.id, result));
+                    return Ok(());
+                }
+                // A turn that ends with nothing asked while its pull requests are
+                // still open has nothing to start the next one from but those pull
+                // requests, so the next one waits for them to say something. Taking it
+                // now is an agent reading the same checks over and over until the
+                // count below gives up on it.
+                if task.facts.pending_inputs.is_empty() && task.has_open_contributions() {
+                    let result = self.service.hold_review_checks(&task, Some(run)).await;
                     let _ = self
                         .events
                         .send(TaskExecutionUpdate::Finished(task.id, result));
