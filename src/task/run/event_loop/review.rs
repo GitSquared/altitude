@@ -142,8 +142,7 @@ where
         match held {
             Some(_) if unread => {}
             Some(deferred) => self.resolve_held_review(&task, &deferred, &mine).await,
-            None if unread => {}
-            None => self.resolve_checks_wait(&task).await,
+            None => self.resolve_checks_wait(&task, unread).await,
         }
     }
 
@@ -151,10 +150,12 @@ where
     // say next is the agent's to hear, a settled review included: putting work in
     // front of the operator is the agent's call, made through an ask, not the
     // machine's.
-    pub(super) async fn resolve_checks_wait(&self, task: &Task) {
+    pub(super) async fn resolve_checks_wait(&self, task: &Task, unread: bool) {
         let now = now_ms();
-        self.end_checks_wait(task, |task, history| checks_wait_ends(task, history, now))
-            .await;
+        self.end_checks_wait(task, |task, history| {
+            checks_wait_ends(task, history, now, unread)
+        })
+        .await;
     }
 
     // Every ending of a wait on checks goes through the one transaction, and what it
@@ -416,6 +417,7 @@ fn checks_wait_ends(
     task: &Task,
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
+    unread: bool,
 ) -> Vec<TaskHistoryEvent> {
     let woken = unread_messages(task);
     if !woken.is_empty() {
@@ -432,7 +434,19 @@ fn checks_wait_ends(
         .cloned()
         .collect();
     let outlook = ContributionOutlook::of(&observations, now_ms);
-    let prompt = match outlook.readiness {
+    let readiness = if unread {
+        ContributionReadiness::Pending
+    } else {
+        outlook.readiness
+    };
+    let prompt = match readiness {
+        // Checks that never finish are a wait nobody else will end: one stuck expected,
+        // or held for a workflow approval only a person can give.
+        ContributionReadiness::Pending
+            if paused_since(history).is_some_and(|at| now_ms - at > CHECKS_WAIT_LIMIT_MS) =>
+        {
+            return handed_to_operator(task, CHECKS_NEVER_SETTLED);
+        }
         ContributionReadiness::Pending => return Vec::new(),
         ContributionReadiness::NeedsAction => wake_prompt(&news(&outlook.needing_action)),
         ContributionReadiness::Ready => settled_prompt(&news(&observations)),
@@ -487,6 +501,24 @@ fn settled_prompt(news: &str) -> String {
     format!(
         "The pull requests linked to this task have settled and need nothing from you:\n\n{news}"
     )
+}
+
+const CHECKS_WAIT_LIMIT_MS: i64 = 2 * 60 * 60 * 1000;
+
+const CHECKS_NEVER_SETTLED: &str = "altitude stopped waiting on this task's pull requests: \
+their checks have not settled in two hours. One may be stuck, or waiting for an approval \
+only a person can give.";
+
+// When the task stopped to wait on its pull requests: the newest such stop, because a
+// wake and another stop is a new wait with its own clock.
+fn paused_since(history: &[(i64, TaskHistoryEvent)]) -> Option<i64> {
+    history.iter().rev().find_map(|(at_ms, event)| match event {
+        TaskHistoryEvent::ExecutionPaused {
+            execution_pause_reason: TaskExecutionPauseReason::AwaitingReviewChecks,
+            ..
+        } => Some(*at_ms),
+        _ => None,
+    })
 }
 
 // How often the pull requests alone may wake the agent before the operator hears of
