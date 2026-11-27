@@ -12,6 +12,7 @@ use crate::{
 };
 
 use super::super::lifecycle::notice_event;
+use super::review::unread_messages;
 use super::{ActiveRun, TaskEventLoop, TaskExecutionUpdate};
 
 impl<E> TaskEventLoop<E>
@@ -397,7 +398,12 @@ where
                     let result = self.service.hold_review_checks(&task, Some(run)).await;
                     let _ = self
                         .events
-                        .send(TaskExecutionUpdate::Finished(task.id, result));
+                        .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
+                    // A message that landed after the ending was read is still unread,
+                    // and the wait would sit on it until the checks move: it wakes the
+                    // task now, under the same lock any other ending of the wait takes.
+                    self.end_checks_wait(&task, |task, _| unread_messages(task))
+                        .await;
                     return Ok(());
                 }
                 // A run of turns that each take one and say nothing between them
