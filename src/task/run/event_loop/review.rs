@@ -10,7 +10,8 @@ use crate::{
         TaskExecutionStatus, TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource,
     },
     vcs::{
-        ContributionObservation, ContributionOutlook, ContributionReadiness, LatestComment, now_ms,
+        ContributionObservation, ContributionOutlook, ContributionReadiness, LatestComment,
+        MergeStanding, now_ms,
     },
 };
 
@@ -131,8 +132,17 @@ where
             return;
         }
         self.review_waits.looked(&task.id, moved).await;
+        // A linked pull request this pass could not read is one nobody has seen settle:
+        // a pass that saw none of them has not seen them all pass.
+        let unread = task.code_contributions.iter().any(|contribution| {
+            !mine
+                .iter()
+                .any(|observation| observation.contribution_id == contribution.id)
+        });
         match held {
+            Some(_) if unread => {}
             Some(deferred) => self.resolve_held_review(&task, &deferred, &mine).await,
+            None if unread => {}
             None => self.resolve_checks_wait(&task, &mine).await,
         }
     }
@@ -252,6 +262,28 @@ where
                 if self.wake_review(task, deferred, &news, &prompt).await {
                     // The task is queued; admission decides whether the host has
                     // room, so a review that needs work does not jump the queue.
+                    self.admit();
+                }
+            }
+            // Pull requests that were merged or closed before this task ever saw one open
+            // are not the work it is putting up: they came with the issue. Settled is
+            // what they are, not what this work is, so the agent hears it rather than
+            // the operator being asked to review someone else's merge.
+            ContributionReadiness::Ready if !task.has_open_contributions() => {
+                let history = match self.service.events(&task.id).await {
+                    Ok(history) => history,
+                    Err(error) => {
+                        tracing::warn!(task_id = %task.id, %error, "could not read whether a held review's pull requests were ever open");
+                        return;
+                    }
+                };
+                if saw_one_open(task, &history) {
+                    self.deliver_review(task, deferred.signal.clone(), None)
+                        .await;
+                } else if self
+                    .wake_review(task, deferred, FINISHED_BEFORE, FINISHED_BEFORE)
+                    .await
+                {
                     self.admit();
                 }
             }
@@ -416,6 +448,27 @@ where
 // recorded have to be the same words for the comparison to mean anything.
 fn wake_prompt(news: &str) -> String {
     format!("altitude checked the pull requests linked to this task:\n\n{news}")
+}
+
+const FINISHED_BEFORE: &str = "Every pull request linked to this task was already merged or \
+closed before this task saw it open, so it is not where this work is. Link the pull request \
+this work is in, or ask for review again saying there is none.";
+
+// Whether this task ever observed one of its linked pull requests still open: a merge
+// it watched is the work landing, one it only ever saw merged is not its work at all.
+fn saw_one_open(task: &Task, history: &[(i64, TaskHistoryEvent)]) -> bool {
+    history.iter().any(|(_, event)| match event {
+        TaskHistoryEvent::CodeContributionObserved { observation } => {
+            task.code_contributions
+                .iter()
+                .any(|contribution| contribution.id == observation.contribution_id)
+                && !matches!(
+                    observation.state.standing,
+                    MergeStanding::Merged | MergeStanding::Closed
+                )
+        }
+        _ => false,
+    })
 }
 
 // Nothing in these needs fixing, which is news too: the agent stopped to wait for

@@ -382,8 +382,9 @@ impl TaskStore {
         // A review with pull requests to wait for is held rather than raised: the
         // host watches them and delivers it when they can answer, so the operator
         // is asked to look at work that is actually reviewable. One with nothing to
-        // watch goes out at once.
-        let event = if kind == TaskAskKind::ReadyForReview && !task.code_contributions.is_empty() {
+        // watch goes out at once, and a pull request this task has seen merged or
+        // closed is nothing to watch.
+        let event = if kind == TaskAskKind::ReadyForReview && task.has_open_contributions() {
             TaskHistoryEvent::ReviewDeferred { signal }
         } else {
             TaskHistoryEvent::OperatorSignalRaised { signal }
