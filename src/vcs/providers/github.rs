@@ -297,9 +297,9 @@ const CONTRIBUTION_FIELDS: &str = r#"    ... on PullRequest {
         }
       }
       commits(last: 1) {
-        nodes { commit { committedDate } }
+        nodes { commit { committedDate checkSuites(first: 20) { nodes { createdAt } } } }
       }
-      reviews(last: 10) {
+      reviews(last: 100) {
         nodes {
           state
           submittedAt
@@ -394,9 +394,10 @@ fn observation_of(
             checks_settle_by_ms: head_at
                 .map(|committed| committed + CHECKS_APPEAR_WITHIN_MS)
                 .unwrap_or_default(),
-            bot_reviewed_commit: view.bot_reviewed_commit(),
+            bots_behind: view.bots_behind(),
             bot_review_by_ms: head_at
-                .map(|committed| committed + BOT_REVIEW_WITHIN_MS)
+                .max(view.head_pushed_at())
+                .map(|arrived| arrived + BOT_REVIEW_WITHIN_MS)
                 .unwrap_or_default(),
             failing_checks,
             pending_checks,
@@ -445,18 +446,36 @@ impl PullRequestView {
         })
     }
 
-    fn bot_reviewed_commit(&self) -> Option<String> {
-        self.reviews
-            .as_ref()?
-            .nodes
-            .iter()
-            .filter(|review| is_bot(review.author.as_ref()))
-            .filter_map(|review| Some((review.submitted_at.as_deref()?, review)))
-            .max_by_key(|(submitted, _)| *submitted)?
-            .1
-            .commit
-            .as_ref()
-            .map(|commit| commit.oid.clone())
+    // Each robot answers for itself: one that reviewed the head says nothing about
+    // another still to come. A review that names no commit is one whose code cannot
+    // be told, and it holds nothing.
+    fn bots_behind(&self) -> Vec<String> {
+        let mut newest: HashMap<&str, (&str, Option<&str>)> = HashMap::new();
+        for review in self.reviews.iter().flat_map(|reviews| &reviews.nodes) {
+            let (Some(submitted), Some(login)) = (
+                review.submitted_at.as_deref(),
+                review
+                    .author
+                    .as_ref()
+                    .and_then(|author| author.login.as_deref()),
+            ) else {
+                continue;
+            };
+            if !is_bot(review.author.as_ref()) {
+                continue;
+            }
+            let commit = review.commit.as_ref().map(|commit| commit.oid.as_str());
+            if newest.get(login).is_none_or(|(at, _)| *at < submitted) {
+                newest.insert(login, (submitted, commit));
+            }
+        }
+        let mut behind: Vec<String> = newest
+            .into_iter()
+            .filter(|(_, (_, commit))| commit.is_some_and(|commit| commit != self.head_ref_oid))
+            .map(|(login, _)| login.to_owned())
+            .collect();
+        behind.sort();
+        behind
     }
 
     // A comment on the pull request itself rather than on a line of it. Both kinds
@@ -599,6 +618,20 @@ struct CommitNode {
 struct CommitDate {
     #[serde(rename = "committedDate", default)]
     committed_date: Option<String>,
+    #[serde(rename = "checkSuites", default)]
+    check_suites: Option<CheckSuites>,
+}
+
+#[derive(Deserialize)]
+struct CheckSuites {
+    #[serde(default)]
+    nodes: Vec<CheckSuite>,
+}
+
+#[derive(Deserialize)]
+struct CheckSuite {
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
 }
 
 impl PullRequestView {
@@ -611,6 +644,25 @@ impl PullRequestView {
             .committed_date
             .as_deref()
             .and_then(created_at_ms)
+    }
+
+    // When the head reached GitHub, as near as it says: a commit's date is its
+    // author's, which can be hours before the push or skewed by a sandbox's clock,
+    // and GitHub no longer reports a push time. Every app's check suite is made
+    // when the commit arrives, by GitHub's own clock, so the first of them is the
+    // push.
+    fn head_pushed_at(&self) -> Option<i64> {
+        self.commits
+            .as_ref()?
+            .nodes
+            .first()?
+            .commit
+            .check_suites
+            .as_ref()?
+            .nodes
+            .iter()
+            .filter_map(|suite| suite.created_at.as_deref().and_then(created_at_ms))
+            .min()
     }
 }
 
