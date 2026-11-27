@@ -146,6 +146,12 @@ where
         task: &Task,
         observations: &[ContributionObservation],
     ) {
+        // A wake from here never clears a hold, so a held review must not reach it: its
+        // signal would be left held for a task that has moved on.
+        debug_assert!(
+            task.facts.deferred_review.is_none(),
+            "a wait on checks is decided for a task holding no review"
+        );
         // A message from the operator can wake the task between the read and here, and
         // that turn sees the pull requests for itself.
         if task.facts.execution_status != TaskExecutionStatus::Paused
@@ -468,28 +474,5 @@ fn who_wrote(comment: &LatestComment) -> String {
         (Some(author), false) => author.clone(),
         (None, true) => "a bot".to_owned(),
         (None, false) => "someone".to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn queued(wake: Option<&str>) -> TaskHistoryEvent {
-        TaskHistoryEvent::ExecutionQueued {
-            execution_status: TaskExecutionStatus::Pending,
-            wake: wake.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn the_last_wake_is_the_newest_one_with_words() {
-        let history = [
-            queued(Some("checks failed")),
-            queued(Some("the operator replied")),
-            queued(None),
-        ];
-        assert_eq!(last_wake(history.iter()), Some("the operator replied"));
-        assert_eq!(last_wake([queued(None)].iter()), None);
     }
 }

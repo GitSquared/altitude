@@ -365,14 +365,22 @@ impl RemoteTracker {
             .unwrap_or_default()
             .into_iter()
             .find(|task| task.task_id == report.task_id);
-        let status = match asking.as_ref().map(|task| (task.status.clone(), task.ask)) {
-            Some((TaskExecutionStatus::Running | TaskExecutionStatus::Pending, _)) => {
+        let status = match asking
+            .as_ref()
+            .map(|task| (task.status.clone(), task.pause_reason.as_ref(), task.ask))
+        {
+            Some((TaskExecutionStatus::Running | TaskExecutionStatus::Pending, _, _)) => {
                 Some(TrackerStatus::InProgress)
             }
-            Some((TaskExecutionStatus::Paused, Some(TaskAskKind::ReadyForReview))) => {
-                Some(TrackerStatus::InReview)
-            }
-            Some((TaskExecutionStatus::Completed, _)) if !self.is_settled(&report.issue_id) => {
+            // A review thread left open is not a review being asked for while the task
+            // waits on something else: one stopped to watch its checks still has the
+            // agent's turn to come, so the issue stays where its last run put it.
+            Some((
+                TaskExecutionStatus::Paused,
+                Some(reason),
+                Some(TaskAskKind::ReadyForReview),
+            )) if waits_on_a_person(reason) => Some(TrackerStatus::InReview),
+            Some((TaskExecutionStatus::Completed, _, _)) if !self.is_settled(&report.issue_id) => {
                 Some(TrackerStatus::Done)
             }
             _ => None,
