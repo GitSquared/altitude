@@ -273,6 +273,7 @@ impl VcsProvider for GitHub {
 const CONTRIBUTION_FIELDS: &str = r#"    ... on PullRequest {
       headRefOid
       createdAt
+      updatedAt
       reviewDecision
       mergeable
       mergeStateStatus
@@ -371,12 +372,17 @@ fn observation_of(
     }
     let standing = merge_standing(view);
     let latest_review = view.latest_review();
-    // Both waits run from when the head reached GitHub, read once: the later of its
-    // commit date and its first check suite, so neither can expire before the push.
+    // Both waits run from when the head reached GitHub, read once and by GitHub's
+    // clock: a commit's own date is its author's, and can be hours early or skewed
+    // either way. Without a check suite to date the push, the pull request's last
+    // update stands in for it: a push updates it, so it is never earlier than the
+    // push, and activity since only lengthens a wait that still ends. The commit
+    // date is the last resort, for a provider that says neither.
     let head_at = view
-        .head_committed_at()
+        .head_pushed_at()
+        .or_else(|| view.updated_at.as_deref().and_then(created_at_ms))
         .or_else(|| view.created_at.as_deref().and_then(created_at_ms))
-        .max(view.head_pushed_at());
+        .or_else(|| view.head_committed_at());
     let mut summary = format!(
         "{} · {}",
         check_summary(checks_failing, checks_pending, checks_passing),
@@ -514,6 +520,8 @@ struct PullRequestView {
     head_ref_oid: String,
     #[serde(rename = "createdAt", default)]
     created_at: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
     #[serde(rename = "reviewDecision", default)]
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup", default)]
