@@ -140,7 +140,7 @@ where
                 .any(|observation| observation.contribution_id == contribution.id)
         });
         match held {
-            Some(_) if unread => {}
+            Some(deferred) if unread => self.deliver_when_overdue(&task, &deferred).await,
             Some(deferred) => self.resolve_held_review(&task, &deferred, &mine).await,
             None => self.resolve_checks_wait(&task, unread).await,
         }
@@ -248,9 +248,42 @@ where
                     .await
             }
             // Checks are still running. The wait is already recorded, and the
-            // review's own cadence decides when it is worth looking again.
-            ContributionReadiness::Pending => {}
+            // review's own cadence decides when it is worth looking again, up to the
+            // time any wait on checks gets.
+            ContributionReadiness::Pending => self.deliver_when_overdue(task, deferred).await,
         }
+    }
+
+    // A hold whose pull requests never settle is a review the operator never sees, so
+    // after the time a wait on checks gets it goes to them as it is, with what is still
+    // outstanding said beside it.
+    async fn deliver_when_overdue(&self, task: &Task, deferred: &DeferredReview) {
+        let history = match self.service.events(&task.id).await {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(task_id = %task.id, %error, "could not read how long a review has been held");
+                return;
+            }
+        };
+        if !paused_since(&history).is_some_and(|at| now_ms() - at > CHECKS_WAIT_LIMIT_MS) {
+            return;
+        }
+        let outlook = ContributionOutlook {
+            readiness: ContributionReadiness::Pending,
+            needing_action: task
+                .code_contribution_observations
+                .iter()
+                .filter(|observation| {
+                    task.code_contributions
+                        .iter()
+                        .any(|contribution| contribution.id == observation.contribution_id)
+                })
+                .cloned()
+                .collect(),
+        };
+        tracing::info!(task_id = %task.id, "a held review's pull requests never settled; handing it to the operator");
+        self.deliver_review(task, deferred.signal.clone(), Some(&outlook))
+            .await;
     }
 
     pub(super) async fn abandon_review(
@@ -579,7 +612,11 @@ fn still_outstanding(task: &Task, outlook: &ContributionOutlook) -> String {
     format!(
         "altitude put this task's review in front of the operator with its pull requests as they \
          are: {}. Nothing here is waiting on the agent.",
-        said.join("; ")
+        if said.is_empty() {
+            "never read".to_owned()
+        } else {
+            said.join("; ")
+        }
     )
 }
 
