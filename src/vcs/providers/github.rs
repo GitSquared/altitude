@@ -371,9 +371,12 @@ fn observation_of(
     }
     let standing = merge_standing(view);
     let latest_review = view.latest_review();
+    // Both waits run from when the head reached GitHub, read once: the later of its
+    // commit date and its first check suite, so neither can expire before the push.
     let head_at = view
         .head_committed_at()
-        .or_else(|| view.created_at.as_deref().and_then(created_at_ms));
+        .or_else(|| view.created_at.as_deref().and_then(created_at_ms))
+        .max(view.head_pushed_at());
     let mut summary = format!(
         "{} · {}",
         check_summary(checks_failing, checks_pending, checks_passing),
@@ -392,11 +395,10 @@ fn observation_of(
             checks_pending,
             standing,
             checks_settle_by_ms: head_at
-                .map(|committed| committed + CHECKS_APPEAR_WITHIN_MS)
+                .map(|arrived| arrived + CHECKS_APPEAR_WITHIN_MS)
                 .unwrap_or_default(),
             bots_behind: view.bots_behind(),
             bot_review_by_ms: head_at
-                .max(view.head_pushed_at())
                 .map(|arrived| arrived + BOT_REVIEW_WITHIN_MS)
                 .unwrap_or_default(),
             failing_checks,
