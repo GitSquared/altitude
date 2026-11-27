@@ -437,9 +437,9 @@ fn checks_wait_ends(
         ContributionReadiness::NeedsAction => wake_prompt(&news(&outlook.needing_action)),
         ContributionReadiness::Ready => settled_prompt(&news(&observations)),
     };
-    // The agent was woken with these very words and stopped again without asking for
-    // anything. Saying them a second time is the loop this wait exists to break.
-    if last_wake(history.iter().map(|(_, event)| event)) == Some(prompt.as_str()) {
+    // The agent keeps stopping on what its pull requests say and nobody else has spoken:
+    // waking it again is the loop this wait exists to break.
+    if waits_since_a_person(history) > WAKES_BEFORE_THE_OPERATOR {
         return vec![paused(task, TaskExecutionPauseReason::AgentWentQuiet)];
     }
     vec![queued(Some(prompt))]
@@ -489,17 +489,37 @@ fn settled_prompt(news: &str) -> String {
     )
 }
 
-// What the machine last woke the task with, whoever queued it. A wake from the
-// operator in between is something new, so it is compared against too.
-fn last_wake<'a>(
-    history: impl DoubleEndedIterator<Item = &'a TaskHistoryEvent>,
-) -> Option<&'a str> {
-    history.rev().find_map(|event| match event {
-        TaskHistoryEvent::ExecutionQueued {
-            wake: Some(wake), ..
-        } => Some(wake.as_str()),
-        _ => None,
-    })
+// How often the pull requests alone may wake the agent before the operator hears of
+// it: room for a fix, a re-run and a re-review, and an end to a bot answering every
+// push or a merge state flipping back and forth.
+const WAKES_BEFORE_THE_OPERATOR: usize = 6;
+
+// Each stop on the pull requests since a person last said anything is a turn that
+// ended waiting on them, so their count is how many wakes the pull requests alone have
+// bought. A message from a person is new direction and starts it again.
+fn waits_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
+    history
+        .iter()
+        .rev()
+        .take_while(|(_, event)| match event {
+            TaskHistoryEvent::TaskInputExpressed { input } => {
+                matches!(input.source, TaskInputSource::Notice)
+            }
+            TaskHistoryEvent::OperatorSignalMessage { author, .. } => {
+                *author != TaskAskAuthor::Operator
+            }
+            _ => true,
+        })
+        .filter(|(_, event)| {
+            matches!(
+                event,
+                TaskHistoryEvent::ExecutionPaused {
+                    execution_pause_reason: TaskExecutionPauseReason::AwaitingReviewChecks,
+                    ..
+                }
+            )
+        })
+        .count()
 }
 
 // The operator is being asked to review work whose pull requests are not ready, and
