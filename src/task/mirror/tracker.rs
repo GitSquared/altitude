@@ -113,7 +113,7 @@ where
 
     pub async fn create_from_issue_bound(
         &self,
-        issue: IssueSnapshot,
+        mut issue: IssueSnapshot,
         project: Project,
         agent: AgentKind,
         requester: Option<InstallationIdentity>,
@@ -124,6 +124,18 @@ where
         // started from the operator's own machine has no such person to name.
         let delegated_by = requester.as_ref().map(|identity| identity.label.clone());
         let operator = requester.unwrap_or_else(|| self.identity.clone());
+        // Only a pull request in this project's repository is work the agent can
+        // touch. One from another repository on the same issue would hold every
+        // review it asks for on something it can neither fix nor finish.
+        let repository = project
+            .repository
+            .as_deref()
+            .and_then(|repository| project.vcs_provider().short_repository(repository))
+            .map(|repository| repository.to_ascii_lowercase());
+        issue.pull_requests.retain(|url| {
+            contribution_from_url(url)
+                .is_some_and(|contribution| Some(&contribution.repository) == repository.as_ref())
+        });
         let intent = issue.intent(delegated_by.as_deref());
         let title = issue.issue.title.trim().to_owned();
         // The issue is what the work is called. A list that names a linked task by
