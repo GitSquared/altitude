@@ -3,7 +3,7 @@ use super::*;
 use sqlx::types::Json;
 
 use crate::task::{Task, TaskError, TaskHistoryEvent};
-use crate::vcs::{CodeContribution, ContributionObservation};
+use crate::vcs::{CodeContribution, ContributionObservation, ContributionState, MergeStanding};
 
 impl TaskStore {
     pub async fn link_code_contribution(
@@ -68,10 +68,9 @@ impl TaskStore {
             .fetch_optional(&mut *transaction)
             .await
             .map_err(TaskError::Database)?;
-            if previous
-                .as_ref()
-                .is_some_and(|previous| previous.0 == *observation)
-            {
+            if previous.as_ref().is_some_and(|previous| {
+                previous.0 == *observation || still_computing(&previous.0, observation)
+            }) {
                 continue;
             }
             moved = true;
@@ -88,4 +87,21 @@ impl TaskStore {
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok((task, moved))
     }
+}
+
+// GitHub works mergeability out lazily, and a pull request it has not finished with
+// reads as unknown for a minute before it reads as what it was. That is the provider
+// thinking, not the pull request moving: counted as news, it put a held review back
+// on its fastest look every other minute for as long as one check stayed pending. So
+// an unknown merge state over what was already known says nothing, and the last
+// known observation stands.
+fn still_computing(
+    previous: &ContributionObservation,
+    observation: &ContributionObservation,
+) -> bool {
+    observation.state.standing == MergeStanding::Unknown
+        && ContributionState {
+            standing: previous.state.standing,
+            ..observation.state.clone()
+        } == previous.state
 }
