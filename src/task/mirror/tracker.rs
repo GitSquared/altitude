@@ -12,7 +12,8 @@ use crate::{
 };
 
 use crate::task::{
-    Task, TaskError, TaskExecutionPauseReason, TaskHistoryEvent, TaskService, TaskServiceError,
+    Task, TaskAskKind, TaskError, TaskExecutionPauseReason, TaskHistoryEvent, TaskService,
+    TaskServiceError,
 };
 
 pub trait TrackerHost: Send + Sync + 'static {
@@ -324,8 +325,25 @@ fn checkpoint(events: &[(i64, TaskHistoryEvent)]) -> usize {
 
 fn latest_status(events: &[(i64, TaskHistoryEvent)]) -> Option<TrackerStatus> {
     let mut status = None;
+    // The asks raised so far and the ones since settled: the newest open one is what a
+    // pause waiting on the operator is waiting for.
+    let mut raised: Vec<(&str, TaskAskKind)> = Vec::new();
+    let mut settled: Vec<&str> = Vec::new();
     for (_, event) in events {
         match event {
+            TaskHistoryEvent::OperatorSignalRaised { signal } => {
+                raised.push((&signal.id, signal.kind));
+            }
+            TaskHistoryEvent::OperatorSignalResolved {
+                signal_id,
+                resolved,
+                ..
+            } => {
+                settled.retain(|id| id != signal_id);
+                if *resolved {
+                    settled.push(signal_id);
+                }
+            }
             TaskHistoryEvent::AgentRunStarted { .. } => {
                 if status != Some(TrackerStatus::Done) {
                     status = Some(TrackerStatus::InProgress);
@@ -335,7 +353,17 @@ fn latest_status(events: &[(i64, TaskHistoryEvent)]) -> Option<TrackerStatus> {
                 execution_pause_reason,
                 ..
             } if *execution_pause_reason == TaskExecutionPauseReason::AwaitingOperator => {
-                if status != Some(TrackerStatus::Done) {
+                // Waiting on the operator is not the same as work put to them: a
+                // question, or a wait the machine gave up on, leaves the issue as it
+                // was, and only a review in front of them reads as In Review.
+                let leading = raised
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| !settled.contains(id))
+                    .map(|(_, kind)| *kind);
+                if status != Some(TrackerStatus::Done)
+                    && leading == Some(TaskAskKind::ReadyForReview)
+                {
                     status = Some(TrackerStatus::InReview);
                 }
             }
