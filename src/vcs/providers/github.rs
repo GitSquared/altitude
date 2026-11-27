@@ -303,6 +303,7 @@ const CONTRIBUTION_FIELDS: &str = r#"    ... on PullRequest {
         nodes {
           state
           submittedAt
+          commit { oid }
           author { login __typename }
         }
       }
@@ -370,6 +371,9 @@ fn observation_of(
     }
     let standing = merge_standing(view);
     let latest_review = view.latest_review();
+    let head_at = view
+        .head_committed_at()
+        .or_else(|| view.created_at.as_deref().and_then(created_at_ms));
     let mut summary = format!(
         "{} · {}",
         check_summary(checks_failing, checks_pending, checks_passing),
@@ -387,10 +391,12 @@ fn observation_of(
             checks_failing,
             checks_pending,
             standing,
-            checks_settle_by_ms: view
-                .head_committed_at()
-                .or_else(|| view.created_at.as_deref().and_then(created_at_ms))
+            checks_settle_by_ms: head_at
                 .map(|committed| committed + CHECKS_APPEAR_WITHIN_MS)
+                .unwrap_or_default(),
+            bot_reviewed_commit: view.bot_reviewed_commit(),
+            bot_review_by_ms: head_at
+                .map(|committed| committed + BOT_REVIEW_WITHIN_MS)
                 .unwrap_or_default(),
             failing_checks,
             pending_checks,
@@ -437,6 +443,20 @@ impl PullRequestView {
                 .and_then(|author| author.login.clone()),
             is_bot: is_bot(newest.author.as_ref()),
         })
+    }
+
+    fn bot_reviewed_commit(&self) -> Option<String> {
+        self.reviews
+            .as_ref()?
+            .nodes
+            .iter()
+            .filter(|review| is_bot(review.author.as_ref()))
+            .filter_map(|review| Some((review.submitted_at.as_deref()?, review)))
+            .max_by_key(|(submitted, _)| *submitted)?
+            .1
+            .commit
+            .as_ref()
+            .map(|commit| commit.oid.clone())
     }
 
     // A comment on the pull request itself rather than on a line of it. Both kinds
@@ -528,7 +548,14 @@ struct Review {
     #[serde(rename = "submittedAt", default)]
     submitted_at: Option<String>,
     #[serde(default)]
+    commit: Option<ReviewedCommit>,
+    #[serde(default)]
     author: Option<Reviewer>,
+}
+
+#[derive(Deserialize)]
+struct ReviewedCommit {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -588,6 +615,10 @@ impl PullRequestView {
 }
 
 const CHECKS_APPEAR_WITHIN_MS: i64 = 60_000;
+
+// A review robot answers a push in minutes; half an hour is long enough to say it
+// is not coming.
+const BOT_REVIEW_WITHIN_MS: i64 = 30 * 60_000;
 
 fn created_at_ms(created_at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(created_at)

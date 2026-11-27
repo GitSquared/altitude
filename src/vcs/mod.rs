@@ -138,6 +138,18 @@ pub struct ContributionState {
     pub checks_pending: u32,
     pub standing: MergeStanding,
     pub checks_settle_by_ms: i64,
+    // The commit the newest robot review was written about. A push answers a
+    // robot's review by asking it again, and until it has looked at what is there
+    // now its last verdict is about code that is gone: neither work for the agent
+    // nor a review the operator can be asked to finish. It is the robot's review
+    // and not the newest one, because a reply in its threads is a review too.
+    #[serde(default)]
+    pub bot_reviewed_commit: Option<String>,
+    // How long that robot is given to review the head. The wait is bounded, because
+    // a robot that never comes back must not hold the review for ever: past this,
+    // the operator decides.
+    #[serde(default)]
+    pub bot_review_by_ms: i64,
     // The jobs that are not passing, by name: a count tells the agent something is
     // wrong, a name tells it where to look.
     #[serde(default)]
@@ -215,6 +227,17 @@ impl ContributionState {
             // Checks that are running, or that the provider has not had time to
             // start, are not checks that passed.
             _ if self.checks_pending > 0 || now_ms < self.checks_settle_by_ms => {
+                ContributionReadiness::Pending
+            }
+            // A robot that reviewed an earlier commit has a review of this one
+            // coming: its old feedback was answered by the push, and nothing is the
+            // operator's until it has said what it thinks of the new code.
+            _ if self
+                .bot_reviewed_commit
+                .as_ref()
+                .is_some_and(|commit| *commit != self.head_sha)
+                && now_ms < self.bot_review_by_ms =>
+            {
                 ContributionReadiness::Pending
             }
             // A robot's review or comment is feedback the agent is supposed to act
