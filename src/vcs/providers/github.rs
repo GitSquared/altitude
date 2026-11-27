@@ -240,8 +240,12 @@ impl VcsProvider for GitHub {
             .strip_prefix("https://github.com/")
             .or_else(|| repository.strip_prefix("http://github.com/"))
             .or_else(|| repository.strip_prefix("git@github.com:"))
+            .or_else(|| repository.strip_prefix("ssh://git@github.com/"))
+            .or_else(|| repository.strip_prefix("ssh://github.com/"))
             .unwrap_or(repository);
-        let short = short.trim_suffix(".git");
+        // Every spelling of one repository has to come out as the same `owner/name`:
+        // a pull request is matched to its project by it.
+        let short = short.trim_end_matches('/').trim_suffix(".git");
         (!short.trim().is_empty()).then(|| short.trim().to_owned())
     }
 
