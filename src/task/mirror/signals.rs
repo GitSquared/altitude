@@ -20,74 +20,12 @@ where
             .map_err(TaskServiceError::Task)
     }
 
-    pub async fn inputs(&self, task_id: &str) -> Result<Vec<TaskInput>, TaskServiceError> {
-        self.store
-            .inputs(task_id)
-            .await
-            .map_err(TaskServiceError::Task)
-    }
-
     pub async fn express_input(&self, task_id: &str, body: String) -> Result<(), TaskServiceError> {
-        let task = self
-            .store
-            .get(task_id)
+        self.store
+            .express_operator_input(task_id, body)
             .await
-            .map_err(TaskServiceError::Task)?
-            .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
-                "this task is no longer in play",
-            )))?;
-        if task.facts.accepted {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
-                "this task has already been accepted",
-            )));
-        }
-        if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
-                "the task is awaiting transfer confirmation",
-            )));
-        }
-        let input = TaskInput {
-            id: uuid::Uuid::new_v4().to_string(),
-            at_ms: chrono::Utc::now().timestamp_millis(),
-            author: TaskInputAuthor::Operator {
-                id: task.facts.operator_id.clone().unwrap_or_default(),
-                label: task.facts.operator_label.clone().unwrap_or_default(),
-            },
-            source: TaskInputSource::Altitude,
-            body,
-            external_id: None,
-        };
-        let awake = matches!(
-            task.facts.execution_status,
-            TaskExecutionStatus::Running | TaskExecutionStatus::Pending
-        );
-        let taken = if awake {
-            TaskHistoryEvent::Steer
-        } else {
-            TaskHistoryEvent::Wake
-        };
-        let mut events = vec![TaskHistoryEvent::TaskInputExpressed { input }, taken];
-        // A held review ends only where a turn is already guaranteed: a queued task
-        // has its wake, and a stopped task's hold is cleared with the queue that
-        // wakes it, in one write. A running task's ending reads the hold and pauses
-        // into it, so clearing it here would race that pause and leave a task stopped
-        // for a review that is no longer held, with no turn queued.
-        if task.facts.execution_status == TaskExecutionStatus::Pending {
-            events.extend(TaskHistoryEvent::held_review_cleared(
-                &task,
-                "the operator asked this task to continue while its review was held",
-            ));
-        }
-        let task = self.record(&task.id, &events).await?;
-        if awake {
-            return Ok(());
-        }
-        let intends = self.inputs(&task.id).await?;
-        let prompt = format!(
-            "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
-            render_inputs(&intends)
-        );
-        self.queue_wake(&task, prompt).await
+            .map_err(TaskServiceError::Task)?;
+        Ok(())
     }
 
     // A reaction is not an instruction: it is read by a run that is already going, and a
@@ -272,27 +210,4 @@ where
         )
         .await
     }
-}
-
-fn render_inputs(inputs: &[TaskInput]) -> String {
-    let mut text = String::new();
-    for input in inputs {
-        let source = match &input.source {
-            TaskInputSource::TaskCreated => "task created".to_owned(),
-            TaskInputSource::Altitude | TaskInputSource::Notice => "altitude".to_owned(),
-            TaskInputSource::TrackerComment { provider, .. } => {
-                format!("{} comment", provider.label())
-            }
-        };
-        text.push_str(&format!(
-            "- [{} · {source}] {}\n",
-            chrono::DateTime::from_timestamp_millis(input.at_ms)
-                .map(|at| at
-                    .with_timezone(&chrono::Local)
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-                .unwrap_or_default(),
-            input.body.trim()
-        ));
-    }
-    text
 }

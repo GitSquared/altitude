@@ -63,11 +63,24 @@ impl TaskStore {
     }
 
     pub async fn events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        let events = Self::events_in(&mut transaction, task_id).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(events)
+    }
+
+    // The same read, inside a write transaction that is deciding from it: a caller that
+    // must not read one snapshot and write against another reads the log it is about to
+    // append to.
+    pub(super) async fn events_in(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task_id: &str,
+    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT recorded_at_ms, payload FROM task_event_logs WHERE task_id = ? ORDER BY sequence",
         )
         .bind(task_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **transaction)
         .await
         .map_err(TaskError::Database)?;
         rows.into_iter()
