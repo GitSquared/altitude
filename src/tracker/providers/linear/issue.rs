@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::tracker::{
     IssueComment, IssueReference, IssueSummary, TrackerAccount, TrackerError, TrackerKind,
 };
+use crate::vcs::contribution_from_url;
 
 pub(super) async fn read_account(session: &Session) -> Result<TrackerAccount, TrackerError> {
     // `whoami` answers the person and the workspace in one call, which is what a
@@ -116,6 +117,45 @@ pub(super) fn issue_description(issue: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+// The pull requests Linear keeps beside an issue. Work that is picked up again starts
+// a new task, and the pull request the last one opened is still the work: without it
+// the new task has nothing to watch, and a review it asks for reaches the operator
+// before the checks or the review bots have said anything. The MCP server lists
+// attachments as an array and GraphQL as a connection, so both shapes are read here.
+// One that already merged or closed is not the work any more: it would read as
+// settled and let a review through that its new pull request never held back.
+pub(super) fn pull_requests_of(issue: &Value) -> Vec<String> {
+    let attachments = issue.get("attachments");
+    attachments
+        .and_then(|attachments| attachments.get("nodes"))
+        .or(attachments)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|attachment| !has_ended(attachment))
+        .filter_map(|attachment| attachment.get("url").and_then(Value::as_str))
+        .filter(|url| contribution_from_url(url).is_some())
+        .map(str::to_owned)
+        .collect()
+}
+
+// Linear's GitHub integration keeps the pull request's state in the attachment's
+// metadata. Where there is none, as in the MCP server's answer, nothing says it ended,
+// so it is linked and the watcher reads the truth from GitHub.
+fn has_ended(attachment: &Value) -> bool {
+    let Some(metadata) = attachment.get("metadata") else {
+        return false;
+    };
+    let status = metadata
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    matches!(status.as_deref(), Some("merged" | "closed"))
+        || ["mergedAt", "closedAt"]
+            .iter()
+            .any(|key| metadata.get(*key).is_some_and(|at| !at.is_null()))
 }
 
 pub(super) fn summary_of(issue: &Value) -> Result<IssueSummary, TrackerError> {

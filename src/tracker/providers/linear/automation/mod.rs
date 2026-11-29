@@ -108,6 +108,7 @@ impl LinearAutomation {
                 .unwrap_or_default()
                 .to_owned(),
             comments,
+            pull_requests: super::issue::pull_requests_of(issue),
         })
     }
 
