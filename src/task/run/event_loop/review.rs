@@ -226,6 +226,10 @@ fn held_review_ends(
         TaskExecutionStatus::Paused,
         "a held review is decided for a task that has stopped"
     );
+    let answered = unread_messages(task);
+    if !answered.is_empty() {
+        return answered;
+    }
     // A pull request this pass could not read hides nothing the others need fixing; it
     // only keeps them from all having settled.
     let outlook = ContributionOutlook::of(observations, now_ms);
@@ -412,15 +416,21 @@ fn checks_wait_ends(
 }
 
 // A message the turn ended without reading is the operator's, and it comes before
-// anything the pull requests say: the turn it wakes reads them too.
+// anything the pull requests say: the turn it wakes reads them too. One sent while the
+// turn was still running only steered it, so a review that turn asked for is still
+// held; the message answers it, so the hold ends with the wake, the way it does for a
+// message sent to a task already stopped. It is the operator moving the task, not the
+// pull requests, so it is not counted against them.
 pub(super) fn unread_messages(task: &Task) -> Vec<TaskHistoryEvent> {
-    // A held review is cleared by whatever the operator sent, which queues the task
-    // itself; only a wait with nothing held is left sitting on a message.
-    if task.facts.pending_inputs.is_empty() || task.facts.deferred_review.is_some() {
-        Vec::new()
-    } else {
-        vec![queued(None)]
+    if task.facts.pending_inputs.is_empty() {
+        return Vec::new();
     }
+    let mut events = TaskHistoryEvent::held_review_cleared(
+        task,
+        "the operator sent a message while this task's review was held",
+    );
+    events.push(queued(None));
+    events
 }
 
 // Only the operator can move a wait nobody else will: what stopped it is said first,
