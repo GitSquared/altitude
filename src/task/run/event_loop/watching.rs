@@ -12,6 +12,7 @@ use crate::{
 };
 
 use super::super::lifecycle::notice_event;
+use super::review::unread_messages;
 use super::{ActiveRun, TaskEventLoop, TaskExecutionUpdate};
 
 impl<E> TaskEventLoop<E>
@@ -173,9 +174,7 @@ where
                     .await
                     .unwrap_or_else(|| "it did not say".to_owned());
                 for task in &watching {
-                    if let Some(deferred) = task.facts.deferred_review.clone() {
-                        self.abandon_review(task, &deferred, &reason).await;
-                    }
+                    self.abandon_pull_request_wait(task, &reason).await;
                 }
                 return;
             }
@@ -374,7 +373,13 @@ where
                     let result = self.service.hold_review_checks(&task, Some(run)).await;
                     let _ = self
                         .events
-                        .send(TaskExecutionUpdate::Finished(task.id, result));
+                        .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
+                    // A message the operator sent while this turn ran only steered it,
+                    // and answers the review it asked for: the hold ends and the task
+                    // is woken now, under the same lock any ending of the wait takes,
+                    // rather than the message waiting behind the pull requests.
+                    self.end_pull_request_wait(&task, |task, _| unread_messages(task))
+                        .await;
                     return Ok(());
                 }
                 if task.facts.waits_on_operator() {
@@ -385,6 +390,23 @@ where
                     let _ = self
                         .events
                         .send(TaskExecutionUpdate::Finished(task.id, result));
+                    return Ok(());
+                }
+                // A turn that ends with nothing asked while its pull requests are
+                // still open has nothing to start the next one from but those pull
+                // requests, so the next one waits for them to say something. Taking it
+                // now is an agent reading the same checks over and over until the
+                // count below gives up on it.
+                if task.facts.pending_inputs.is_empty() && task.has_open_contributions() {
+                    let result = self.service.hold_review_checks(&task, Some(run)).await;
+                    let _ = self
+                        .events
+                        .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
+                    // A message that landed after the ending was read is still unread,
+                    // and the wait would sit on it until the checks move: it wakes the
+                    // task now, under the same lock any other ending of the wait takes.
+                    self.end_pull_request_wait(&task, |task, _| unread_messages(task))
+                        .await;
                     return Ok(());
                 }
                 // A run of turns that each take one and say nothing between them

@@ -18,6 +18,34 @@ pub struct Task {
     pub facts: TaskFacts,
 }
 
+impl Task {
+    // A task stopped on its pull requests: holding a review for them, or a turn that
+    // ended on running checks with nothing held. Either way nothing is the operator's.
+    pub fn waits_on_pull_requests(&self) -> bool {
+        self.facts.execution_status == TaskExecutionStatus::Paused
+            && self.facts.execution_pause_reason
+                == Some(TaskExecutionPauseReason::AwaitingReviewChecks)
+    }
+
+    // Whether a linked pull request is still somewhere the agent's work can land. One
+    // never looked at counts: a pull request pushed in the turn that just ended is
+    // exactly the one whose checks have not been read yet.
+    pub fn has_open_contributions(&self) -> bool {
+        self.code_contributions.iter().any(|contribution| {
+            !self
+                .code_contribution_observations
+                .iter()
+                .any(|observation| {
+                    observation.contribution_id == contribution.id
+                        && matches!(
+                            observation.state.standing,
+                            MergeStanding::Merged | MergeStanding::Closed
+                        )
+                })
+        })
+    }
+}
+
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct TaskFacts {
     pub accepted: bool,

@@ -112,6 +112,10 @@ pub enum TaskHistoryEvent {
         signal_id: String,
         reason: String,
     },
+    // altitude woke the task on what its pull requests said, with nobody asking it to.
+    // Kept so the pull requests alone cannot keep a task going: how many of these
+    // follow the last thing a person did is what bounds them.
+    WokenByPullRequests,
     ExecutionPaused {
         execution_status: TaskExecutionStatus,
         sandbox_available: bool,

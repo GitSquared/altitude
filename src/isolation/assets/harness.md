@@ -53,7 +53,10 @@ version; this file is where the detail and the worked examples live.
 
 Signals are the whole of what you say, and the kind you raise is what happens next:
 `update` and `decision` leave the task running, `blocked` and `in_review` stop it
-until the operator acts. A turn that raises neither of the last two is resumed, so an
+until the operator acts. A turn that raises neither of the last two while a linked pull
+request is still open is not resumed: altitude watches the pull request and wakes you
+with what it says once its checks settle or it needs something, so end such a turn only
+when what is left is waiting on it. Otherwise a turn that raises neither is resumed, so an
 agent that ends a turn on an update or a decision has not stopped anything — it has
 said something and will be asked to carry on, which is the one way to repeat yourself
 and the reason to raise the signal you mean the first time.

@@ -63,20 +63,39 @@ impl TaskStore {
     }
 
     pub async fn events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT recorded_at_ms, payload FROM task_event_logs WHERE task_id = ? ORDER BY sequence",
-        )
-        .bind(task_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(TaskError::Database)?;
-        rows.into_iter()
-            .map(|(recorded_at_ms, payload)| {
-                serde_json::from_str(&payload)
-                    .map(|event| (recorded_at_ms, event))
-                    .map_err(TaskError::HistoryData)
-            })
-            .collect()
+        read_history(&self.pool, task_id).await
+    }
+
+    // A wait on pull requests ends once, on what is read under the write lock: a message
+    // that lands while the provider is being asked is what the next turn opens with, and
+    // a wake, a review or a stop decided from an older read must not be written over it.
+    // `decide` sees the task and its history as they are now, and says whether it is
+    // still the wait it was asked about; nothing is written unless the task is still
+    // stopped on its pull requests.
+    pub async fn end_pull_request_wait(
+        &self,
+        task_id: &str,
+        decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+    ) -> Result<Option<Task>, TaskError> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        let events = match Self::read_task_if_kept(&mut transaction, task_id).await? {
+            Some(task) if task.waits_on_pull_requests() => {
+                decide(&task, &read_history(&mut *transaction, task_id).await?)
+            }
+            _ => Vec::new(),
+        };
+        if events.is_empty() {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Ok(None);
+        }
+        Self::write_events(&mut transaction, task_id, &events).await?;
+        let task = Self::read_task(&mut transaction, task_id).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(Some(task))
     }
 
     // Every body the log holds, as it was written. A picture is named by a body and not
@@ -136,6 +155,26 @@ impl TaskStore {
         }
         Ok(())
     }
+}
+
+async fn read_history<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+    task_id: &str,
+) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT recorded_at_ms, payload FROM task_event_logs WHERE task_id = ? ORDER BY sequence",
+    )
+    .bind(task_id)
+    .fetch_all(executor)
+    .await
+    .map_err(TaskError::Database)?;
+    rows.into_iter()
+        .map(|(recorded_at_ms, payload)| {
+            serde_json::from_str(&payload)
+                .map(|event| (recorded_at_ms, event))
+                .map_err(TaskError::HistoryData)
+        })
+        .collect()
 }
 
 // The predicate an outcome write consumes and a preflight reads: the task's newest
