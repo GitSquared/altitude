@@ -12,6 +12,42 @@ use crate::task::{
 };
 
 impl TaskStore {
+    // Only the events the wake prompt reads, in the order the log recorded them. A long
+    // task's log is mostly agent and run events the prompt never mentions, and a stopped
+    // task's message holds the writer while it is rendered: naming the three kinds it
+    // uses keeps that hold to the facts the prompt is made of.
+    async fn inputs_in(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task: &Task,
+    ) -> Result<Vec<TaskInput>, TaskError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            r#"
+            SELECT recorded_at_ms, payload
+            FROM task_event_logs
+            WHERE task_id = ?1
+              AND (
+                event_type IN ('intent_expressed', 'task_input_expressed')
+                OR (event_type = 'operator_signal_message'
+                    AND json_extract(payload, '$.data.author') = 'operator')
+              )
+            ORDER BY sequence
+            "#,
+        )
+        .bind(&task.id)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        let events = rows
+            .into_iter()
+            .map(|(recorded_at_ms, payload)| {
+                serde_json::from_str(&payload)
+                    .map(|event| (recorded_at_ms, event))
+                    .map_err(TaskError::HistoryData)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(inputs_from_events(task, &events))
+    }
+
     // The operator's message and the turn it queues are one write. Apart, a process that
     // stopped between them left the message visible on a stopped task with no
     // continuation, and no watcher looks at a task that is not already moving. Whether
@@ -74,8 +110,7 @@ impl TaskStore {
         // clearing it here would race that pause and leave a task stopped for a review
         // that is no longer held, with no turn queued.
         if !awake {
-            let existing = Self::events_in(&mut transaction, task_id).await?;
-            let mut intends = inputs_from_events(task_id, &task, &existing);
+            let mut intends = Self::inputs_in(&mut transaction, &task).await?;
             intends.push(input);
             let prompt = format!(
                 "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
@@ -496,11 +531,8 @@ impl TaskStore {
 
 // The operator's own words, in the order the log recorded them: the founding intent,
 // then every message they expressed, then what they said in a thread.
-fn inputs_from_events(
-    task_id: &str,
-    task: &Task,
-    events: &[(i64, TaskHistoryEvent)],
-) -> Vec<TaskInput> {
+fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<TaskInput> {
+    let task_id = task.id.as_str();
     let mut inputs = Vec::new();
     for (at_ms, event) in events {
         match event {
