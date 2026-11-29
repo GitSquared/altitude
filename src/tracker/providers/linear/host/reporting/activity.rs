@@ -138,8 +138,8 @@ impl RemoteTracker {
                 }
                 // What the agent says is what it has concluded, and a conclusion is
                 // the one thing in a run that is addressed to a person: as a message it
-                // is read where the operator already is, and in the tracker it lands in
-                // the session's own thread instead of being folded into the reasoning.
+                // is read where the operator already is, and in the tracker it stays in
+                // the session instead of being replaced like the reasoning is.
                 // The machine's own news is written where it does not read as a
                 // message, and it already carries the mountain.
                 ActivityKind::Altitude => {
@@ -152,34 +152,20 @@ impl RemoteTracker {
                     )
                     .await
                 }
+                // A response finishes the session's turn, and a run says several things
+                // before it stops. So what the agent says while its run is still going
+                // is a thought that stays: the session reads as working, and the run's
+                // ending writes the one response, as every pause and failure does. An
+                // ephemeral note after each message used to keep the session active
+                // instead, and Linear kept a blank slot for every one it replaced.
                 ActivityKind::Speech | ActivityKind::Remote => {
-                    let said = self
-                        .say_agent(
-                            &report,
-                            &activity_id,
-                            AgentActivityContent::Response {
-                                body: activity.text.clone(),
-                            },
-                        )
-                        .await;
-                    // A message finishes the turn it is sent in, and a run says several
-                    // things before it stops: without this the session shows "finished"
-                    // between the agent's own sentences. The note after it is the
-                    // machine saying it has not stopped, and it is replaced by the next
-                    // thing the run says either way.
-                    if said.is_ok() && task.status == TaskExecutionStatus::Running {
-                        self.say_system_ephemerally(
-                            &report,
-                            &stable_id(
-                                &report.task_id,
-                                &format!("working-{}:{published}", self.started_at_ms),
-                            ),
-                            "Working\u{2026}".to_owned(),
-                        )
-                        .await
+                    let body = activity.text.clone();
+                    let content = if task.status == TaskExecutionStatus::Running {
+                        AgentActivityContent::Thought { body }
                     } else {
-                        said
-                    }
+                        AgentActivityContent::Response { body }
+                    };
+                    self.say_agent(&report, &activity_id, content).await
                 }
             };
             if let Err(error) = published_activity {
