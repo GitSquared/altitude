@@ -312,6 +312,25 @@ impl TaskAgentTools {
                 ));
             }
         };
+        // A review is held until its linked pull requests settle, so one with no open
+        // pull request linked goes to the operator at once, before any check or
+        // reviewer has run. A pull request the agent pushed to without linking is the
+        // usual reason, and a merged one an earlier task linked hides it, so that is
+        // refused here. Work with no pull request at all declares it through
+        // the argument, which is machinery between the agent and altitude only.
+        let no_pull_request = arguments
+            .get("no_pull_request")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if kind == TaskAskKind::ReadyForReview
+            && !no_pull_request
+            && !self.task().await?.has_open_contributions()
+        {
+            return Err(AgentToolError::new(
+                "no open pull request is linked to this task: link it with vcs_link_pull_request, \
+                 or pass no_pull_request=true if this work has none",
+            ));
+        }
         let (body, pictures) = self.settle_pictures(body).await;
         let (task, signal_id) = self
             .store
@@ -630,7 +649,8 @@ impl AgentToolProvider for TaskAgentTools {
                     "properties": {
                         "action": { "enum": ["list", "read", "open", "reply", "resolve"], "description": "list all threads; read one; open a blocking question or a review of finished work; reply in one; resolve or reopen one." },
                         "signal_id": { "type": "string", "description": "The thread for read, reply, or resolve." },
-                        "kind": { "enum": ["blocking_question", "ready_for_review"], "description": "For open: blocking_question stops the task until they answer, because you cannot proceed without their word; ready_for_review puts finished work to them to review, which with linked pull requests means after altitude has watched them settle." },
+                        "kind": { "enum": ["blocking_question", "ready_for_review"], "description": "For open: blocking_question stops the task until they answer, because you cannot proceed without their word; ready_for_review puts finished work to them to review, which with linked pull requests means after altitude has watched them settle. A review needs a linked pull request unless no_pull_request is true." },
+                        "no_pull_request": { "type": "boolean", "description": "For open with ready_for_review: true when this work has no pull request at all. Defaults to false; when a pull request exists, link it with vcs_link_pull_request instead." },
                         "title": { "type": "string", "description": "For open: one line the operator reads in the list." },
                         "body": { "type": "string", "description": "For open or reply: the message itself, as the operator reads it. Markdown: headings, lists, tables, `code`, quotes and links are drawn as such. A fenced ```mermaid block is drawn as a diagram in the operator's interface and in the task's issue. A picture from your workspace goes in as ordinary markdown, `![what it shows](/absolute/path/in/your/workspace.png)`, and the operator sees the picture where you put it: use one for what only pixels can show, such as the screen you changed or the failure you are explaining. Do not prefix the body with status or a summary heading." },
                         "resolved": { "type": "boolean", "description": "For resolve: true to resolve, false to reopen. Defaults to true." },
