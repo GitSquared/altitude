@@ -1,6 +1,6 @@
 use super::*;
 
-use super::signals::render_inputs;
+use super::signals::instruction_wake;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
@@ -44,23 +44,30 @@ impl TaskStore {
             return Ok(None);
         }
         let mut events = events.to_vec();
-        // An input a run never read has no turn left to read it in, so a pause that
-        // ends the turn would record the message and leave nothing to wake the task
-        // for it. The message a run has not seen is exactly `pending_inputs`, and the
-        // one write that records the pause reads it here, under the same lock, and
-        // queues the next turn instead. A limit, a shutdown, a transfer and a
-        // deliberate stop are waits something else owns, so they keep their outcome.
+        // An instruction a run never read has no turn left to read it in, so a pause
+        // that ends the turn would record it and leave nothing to wake the task for
+        // it. The instruction a run has not seen is exactly the one in
+        // `pending_inputs`, and the one write that records the pause reads it here,
+        // under the same lock, and queues the next turn instead. A notice or a
+        // reaction is not an instruction and waits for a turn that starts for another
+        // reason. A limit, a shutdown, a transfer and a deliberate stop are waits
+        // something else owns, so they keep their outcome.
         if has_yielding_pause(&events) {
             let task = Self::read_task(&mut transaction, task_id).await?;
-            if !task.facts.pending_inputs.is_empty() {
+            if task
+                .facts
+                .pending_inputs
+                .iter()
+                .any(TaskInput::is_instruction)
+            {
                 let inputs = Self::inputs_in(&mut transaction, &task).await?;
                 events.extend(TaskHistoryEvent::held_review_cleared(
                     &task,
-                    "an input the agent had not read arrived while its review was held",
+                    "the operator asked this task to continue while its review was held",
                 ));
                 events.push(TaskHistoryEvent::ExecutionQueued {
                     execution_status: TaskExecutionStatus::Pending,
-                    wake: Some(unread_input_prompt(inputs)),
+                    wake: Some(instruction_wake(&inputs)),
                 });
             }
         }
@@ -218,15 +225,4 @@ fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
             }
         )
     })
-}
-
-// What the queued turn opens with, in the same words a message that arrived after a
-// pause would be given. The prompt names the whole expressed intent rather than only
-// the new input, because the next run's context does the same and the two must not
-// disagree about what the task has been told.
-fn unread_input_prompt(inputs: Vec<TaskInput>) -> String {
-    format!(
-        "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
-        render_inputs(&inputs)
-    )
 }

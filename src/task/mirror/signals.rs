@@ -58,7 +58,7 @@ where
                 id: task.facts.operator_id.clone().unwrap_or_default(),
                 label: task.facts.operator_label.clone().unwrap_or_default(),
             },
-            source: TaskInputSource::Altitude,
+            source: TaskInputSource::Reaction,
             body: note,
             external_id: None,
         };
