@@ -6,8 +6,8 @@ use crate::{
     isolation::IsolationEngine,
     task::mirror::review::{OBSERVATION_ATTEMPTS, REVIEW_POLL_INTERVAL, news, unreadable},
     task::{
-        DeferredReview, Task, TaskAskAuthor, TaskAskQuestion, TaskExecutionPauseReason,
-        TaskExecutionStatus, TaskHistoryEvent, TaskInputSource,
+        DeferredReview, Task, TaskAskAuthor, TaskAskQuestion, TaskExecutionMode,
+        TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskInputSource,
     },
     vcs::{
         ContributionObservation, ContributionOutlook, ContributionReadiness, LatestComment,
@@ -321,6 +321,7 @@ fn woken(held: &DeferredReview, reason: &str, prompt: &str) -> Vec<TaskHistoryEv
             by: TaskAskAuthor::Agent,
             resolving_message_id: None,
         },
+        TaskHistoryEvent::WokenByPullRequests,
         queued(Some(prompt.to_owned())),
     ]
 }
@@ -398,10 +399,10 @@ fn checks_wait_ends(
     };
     // The agent keeps stopping on what its pull requests say and nobody else has spoken:
     // waking it again is the loop this wait exists to break.
-    if waits_since_a_person(history) > WAKES_BEFORE_THE_OPERATOR {
+    if wakes_since_a_person(history) >= WAKES_BEFORE_THE_OPERATOR {
         return vec![paused(task, TaskExecutionPauseReason::AgentWentQuiet)];
     }
-    vec![queued(Some(prompt))]
+    vec![TaskHistoryEvent::WokenByPullRequests, queued(Some(prompt))]
 }
 
 // A message the turn ended without reading is the operator's, and it comes before
@@ -473,10 +474,10 @@ fn paused_since(history: &[(i64, TaskHistoryEvent)]) -> Option<i64> {
 // push or a merge state flipping back and forth.
 const WAKES_BEFORE_THE_OPERATOR: usize = 6;
 
-// Each stop on the pull requests since a person last said anything is a turn that
-// ended waiting on them, so their count is how many wakes the pull requests alone have
-// bought. A message from a person is new direction and starts it again.
-fn waits_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
+// The wakes altitude issued on its own since a person last did anything with the task.
+// Anything a person does is new direction and starts the count again: a message, a
+// thread they settled or accepted, a turn they took at the terminal or a take over.
+fn wakes_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
     history
         .iter()
         .rev()
@@ -484,20 +485,19 @@ fn waits_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
             TaskHistoryEvent::TaskInputExpressed { input } => {
                 matches!(input.source, TaskInputSource::Notice)
             }
-            TaskHistoryEvent::OperatorSignalMessage { author, .. } => {
+            TaskHistoryEvent::OperatorSignalMessage { author, .. }
+            | TaskHistoryEvent::OperatorSignalResolved { by: author, .. } => {
                 *author != TaskAskAuthor::Operator
             }
+            TaskHistoryEvent::AgentRunStarted { execution_mode, .. } => {
+                *execution_mode != TaskExecutionMode::Operator
+            }
+            TaskHistoryEvent::OperatorSignalConfirmed { .. }
+            | TaskHistoryEvent::ControlRequested { .. }
+            | TaskHistoryEvent::TaskHandedBack => false,
             _ => true,
         })
-        .filter(|(_, event)| {
-            matches!(
-                event,
-                TaskHistoryEvent::ExecutionPaused {
-                    execution_pause_reason: TaskExecutionPauseReason::AwaitingReviewChecks,
-                    ..
-                }
-            )
-        })
+        .filter(|(_, event)| matches!(event, TaskHistoryEvent::WokenByPullRequests))
         .count()
 }
 
