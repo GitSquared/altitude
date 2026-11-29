@@ -237,7 +237,11 @@ fn held_review_ends(
             // anything else about it. A hold that waits for a state which will not
             // move is a task the operator never hears about, so the review goes to
             // them now, with what is still outstanding said beside it.
-            if task.facts.last_wake_news.as_deref() == Some(news.as_str()) {
+            // So is one whose news changes every time without anybody else speaking, a
+            // bot answering each push: the pull requests alone have woken it enough.
+            if task.facts.last_wake_news.as_deref() == Some(news.as_str())
+                || wakes_since_a_person(history) >= WAKES_BEFORE_THE_OPERATOR
+            {
                 return delivered(task, held.signal.clone(), Some(&outlook));
             }
             let prompt = wake_prompt(&news);
