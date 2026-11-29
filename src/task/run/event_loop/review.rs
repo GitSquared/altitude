@@ -247,10 +247,10 @@ fn held_review_ends(
             let prompt = wake_prompt(&news);
             woken(held, &news, &prompt)
         }
-        // Pull requests that were merged or closed before this task ever saw one open
-        // are not the work it is putting up: they came with the issue. Settled is what
-        // they are, not what this work is, so the agent hears it rather than the
-        // operator being asked to review someone else's merge.
+        // Pull requests this task never saw open may have come with the issue, or been
+        // merged before the first look. Only the agent knows whether they are where
+        // this work is, so it hears that they are settled rather than the operator being
+        // asked to review a merge nobody watched.
         ContributionReadiness::Ready if !task.has_open_contributions() => {
             if saw_one_open(task, history) {
                 delivered(task, held.signal.clone(), None)
@@ -336,12 +336,13 @@ fn wake_prompt(news: &str) -> String {
     format!("altitude checked the pull requests linked to this task:\n\n{news}")
 }
 
-const FINISHED_BEFORE: &str = "Every pull request linked to this task was already merged or \
-closed before this task saw it open, so it is not where this work is. Link the pull request \
-this work is in, or ask for review again saying there is none.";
+const FINISHED_BEFORE: &str = "The pull requests linked to this task are already merged or \
+closed. If this work is in another pull request, link it; if it has none, ask for review \
+again saying so.";
 
 // Whether this task ever observed one of its linked pull requests still open: a merge
-// it watched is the work landing, one it only ever saw merged is not its work at all.
+// it watched is the work landing, and one it only ever saw merged is the agent's to
+// place.
 fn saw_one_open(task: &Task, history: &[(i64, TaskHistoryEvent)]) -> bool {
     history.iter().any(|(_, event)| match event {
         TaskHistoryEvent::CodeContributionObserved { observation } => {
