@@ -19,13 +19,12 @@ pub struct Task {
 }
 
 impl Task {
-    // A task stopped on its pull requests with no review held: the wait a turn ending on
-    // running checks leaves behind, and nothing of the operator's.
-    pub fn waits_on_checks(&self) -> bool {
+    // A task stopped on its pull requests: holding a review for them, or a turn that
+    // ended on running checks with nothing held. Either way nothing is the operator's.
+    pub fn waits_on_pull_requests(&self) -> bool {
         self.facts.execution_status == TaskExecutionStatus::Paused
             && self.facts.execution_pause_reason
                 == Some(TaskExecutionPauseReason::AwaitingReviewChecks)
-            && self.facts.deferred_review.is_none()
     }
 
     // Whether a linked pull request is still somewhere the agent's work can land. One

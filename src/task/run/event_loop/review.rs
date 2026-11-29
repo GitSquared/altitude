@@ -7,7 +7,7 @@ use crate::{
     task::mirror::review::{OBSERVATION_ATTEMPTS, REVIEW_POLL_INTERVAL, news, unreadable},
     task::{
         DeferredReview, Task, TaskAskAuthor, TaskAskQuestion, TaskExecutionPauseReason,
-        TaskExecutionStatus, TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource,
+        TaskExecutionStatus, TaskHistoryEvent, TaskInputSource,
     },
     vcs::{
         ContributionObservation, ContributionOutlook, ContributionReadiness, LatestComment,
@@ -102,8 +102,13 @@ where
         observations: &[ContributionObservation],
     ) {
         // What the pass was asked to decide for: a review held for these pull requests,
-        // or a turn that ended on them with nothing held.
-        let held = task.facts.deferred_review.clone();
+        // or a turn that ended on them with nothing held. The decision itself is taken
+        // again under the lock, and only for that same wait.
+        let held = task
+            .facts
+            .deferred_review
+            .as_ref()
+            .map(|hold| hold.signal.id.clone());
         let mine: Vec<ContributionObservation> = observations
             .iter()
             .filter(|observation| {
@@ -116,21 +121,6 @@ where
         let Some((task, moved)) = self.record_observations(task, &mine).await else {
             return;
         };
-        // The operator can take over or remove a task while a pass is in flight;
-        // acting on a hold that is gone would raise a signal nobody owns.
-        match self.service.store.is_kept(&task.id).await {
-            Ok(true) => {}
-            Ok(false) | Err(_) => return,
-        }
-        if task
-            .facts
-            .deferred_review
-            .as_ref()
-            .map(|hold| &hold.signal.id)
-            != held.as_ref().map(|hold| &hold.signal.id)
-        {
-            return;
-        }
         self.review_waits.looked(&task.id, moved).await;
         // A linked pull request this pass could not read is one nobody has seen settle:
         // a pass that saw none of them has not seen them all pass.
@@ -139,33 +129,27 @@ where
                 .iter()
                 .any(|observation| observation.contribution_id == contribution.id)
         });
-        match held {
-            Some(deferred) if unread => self.deliver_when_overdue(&task, &deferred).await,
-            Some(deferred) => self.resolve_held_review(&task, &deferred, &mine).await,
-            None => self.resolve_checks_wait(&task, unread).await,
-        }
-    }
-
-    // A turn that ended on its pull requests asked nobody anything, so whatever they
-    // say next is the agent's to hear, a settled review included: putting work in
-    // front of the operator is the agent's call, made through an ask, not the
-    // machine's.
-    pub(super) async fn resolve_checks_wait(&self, task: &Task, unread: bool) {
         let now = now_ms();
-        self.end_checks_wait(task, |task, history| {
-            checks_wait_ends(task, history, now, unread)
+        self.end_pull_request_wait(&task, |task, history| match &held {
+            Some(signal_id) => held_review_ends(task, history, now, unread, &mine, signal_id),
+            None => checks_wait_ends(task, history, now, unread),
         })
         .await;
     }
 
-    // Every ending of a wait on checks goes through the one transaction, and what it
-    // wrote is what happens next: a queued task is admission's, a stopped one is news.
-    pub(super) async fn end_checks_wait(
+    // Every ending of a wait on pull requests goes through the one transaction, and what
+    // it wrote is what happens next: a queued task is admission's, a stopped one is news.
+    pub(super) async fn end_pull_request_wait(
         &self,
         task: &Task,
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
     ) {
-        match self.service.store.end_checks_wait(&task.id, decide).await {
+        match self
+            .service
+            .store
+            .end_pull_request_wait(&task.id, decide)
+            .await
+        {
             Ok(None) => {}
             Ok(Some(ended)) => {
                 let queued = ended.facts.execution_status == TaskExecutionStatus::Pending;
@@ -183,238 +167,162 @@ where
         }
     }
 
-    pub(super) async fn resolve_held_review(
-        &self,
-        task: &Task,
-        deferred: &DeferredReview,
-        observations: &[ContributionObservation],
-    ) {
-        // A hold is only ever looked at for a task that has stopped, and that is
-        // what makes "the agent was already told this" mean "the agent is done
-        // with it": there is no turn of its own still coming.
-        debug_assert_eq!(
-            task.facts.execution_status,
-            TaskExecutionStatus::Paused,
-            "a held review is watched for a task that has stopped"
-        );
-        let outlook = ContributionOutlook::of(observations, now_ms());
-        match outlook.readiness {
-            ContributionReadiness::NeedsAction => {
-                let news = news(&outlook.needing_action);
-                let prompt = wake_prompt(&news);
-                // The machine has said this and the agent has stopped without saying
-                // anything else about it. A hold that waits for a state which will not
-                // move is a task the operator never hears about, so the review goes to
-                // them now, with what is still outstanding said beside it.
-                if task.facts.last_wake_news.as_deref() == Some(news.as_str()) {
-                    tracing::info!(
-                        task.id = %task.id,
-                        "a held review outlived the agent's answer; handing it to the operator"
-                    );
-                    self.deliver_review(task, deferred.signal.clone(), Some(&outlook))
-                        .await;
-                    return;
-                }
-                if self.wake_review(task, deferred, &news, &prompt).await {
-                    // The task is queued; admission decides whether the host has
-                    // room, so a review that needs work does not jump the queue.
-                    self.admit();
-                }
-            }
-            // Pull requests that were merged or closed before this task ever saw one open
-            // are not the work it is putting up: they came with the issue. Settled is
-            // what they are, not what this work is, so the agent hears it rather than
-            // the operator being asked to review someone else's merge.
-            ContributionReadiness::Ready if !task.has_open_contributions() => {
-                let history = match self.service.events(&task.id).await {
-                    Ok(history) => history,
-                    Err(error) => {
-                        tracing::warn!(task_id = %task.id, %error, "could not read whether a held review's pull requests were ever open");
-                        return;
-                    }
-                };
-                if saw_one_open(task, &history) {
-                    self.deliver_review(task, deferred.signal.clone(), None)
-                        .await;
-                } else if self
-                    .wake_review(task, deferred, FINISHED_BEFORE, FINISHED_BEFORE)
-                    .await
-                {
-                    self.admit();
-                }
-            }
-            ContributionReadiness::Ready => {
-                self.deliver_review(task, deferred.signal.clone(), None)
-                    .await
-            }
-            // Checks are still running. The wait is already recorded, and the
-            // review's own cadence decides when it is worth looking again, up to the
-            // time any wait on checks gets.
-            ContributionReadiness::Pending => self.deliver_when_overdue(task, deferred).await,
-        }
-    }
-
-    // A hold whose pull requests never settle is a review the operator never sees, so
-    // after the time a wait on checks gets it goes to them as it is, with what is still
-    // outstanding said beside it.
-    async fn deliver_when_overdue(&self, task: &Task, deferred: &DeferredReview) {
-        let history = match self.service.events(&task.id).await {
-            Ok(history) => history,
-            Err(error) => {
-                tracing::warn!(task_id = %task.id, %error, "could not read how long a review has been held");
-                return;
-            }
-        };
-        if !paused_since(&history).is_some_and(|at| now_ms() - at > CHECKS_WAIT_LIMIT_MS) {
-            return;
-        }
-        let outlook = ContributionOutlook {
-            readiness: ContributionReadiness::Pending,
-            needing_action: task
-                .code_contribution_observations
-                .iter()
-                .filter(|observation| {
-                    task.code_contributions
-                        .iter()
-                        .any(|contribution| contribution.id == observation.contribution_id)
-                })
-                .cloned()
-                .collect(),
-        };
-        tracing::info!(task_id = %task.id, "a held review's pull requests never settled; handing it to the operator");
-        self.deliver_review(task, deferred.signal.clone(), Some(&outlook))
-            .await;
-    }
-
-    pub(super) async fn abandon_review(
-        &self,
-        task: &Task,
-        deferred: &DeferredReview,
-        reason: &str,
-    ) {
-        tracing::warn!(
-            task_id = %task.id,
-            attempts = OBSERVATION_ATTEMPTS,
-            %reason,
-            "giving up on linked contributions"
-        );
-        self.deliver_review(task, unreadable(&deferred.signal, reason), None)
-            .await;
-    }
-
-    // Only the operator can sign a provider in again, so a task waiting on pull
-    // requests nobody can read is waiting on them.
-    pub(super) async fn abandon_checks_wait(&self, task: &Task, reason: &str) {
+    // Only the operator can sign a provider in again, so a wait on pull requests nobody
+    // can read becomes theirs: a held review is delivered saying so, and a wait with
+    // nothing held stops for them with a notice.
+    pub(super) async fn abandon_pull_request_wait(&self, task: &Task, reason: &str) {
         tracing::warn!(
             task_id = %task.id,
             attempts = OBSERVATION_ATTEMPTS,
             %reason,
             "giving up on a task's pull requests"
         );
+        let held = task
+            .facts
+            .deferred_review
+            .as_ref()
+            .map(|hold| hold.signal.id.clone());
         let notice = format!(
             "altitude could not read this task's pull requests after {OBSERVATION_ATTEMPTS} \
              attempts, so it has stopped waiting on them. What the provider said: {reason}"
         );
-        self.end_checks_wait(task, |task, _| handed_to_operator(task, &notice))
-            .await;
+        self.end_pull_request_wait(task, |task, _| {
+            match (&held, task.facts.deferred_review.as_ref()) {
+                (Some(signal_id), Some(hold)) if hold.signal.id == *signal_id => {
+                    delivered(task, unreadable(&hold.signal, reason), None)
+                }
+                (None, None) => handed_to_operator(task, &notice),
+                _ => Vec::new(),
+            }
+        })
+        .await;
     }
+}
 
-    pub(super) async fn deliver_review(
-        &self,
-        task: &Task,
-        signal: TaskAskQuestion,
-        outstanding: Option<&ContributionOutlook>,
-    ) {
-        let mut events = vec![TaskHistoryEvent::OperatorSignalRaised { signal }];
-        if let Some(outlook) = outstanding {
-            events.extend(notice_event(task, &still_outstanding(task, outlook)));
+// What a held review's wait ends with, decided from the task and its history as the
+// write lock reads them, and only while the same review is still held. Nothing is the
+// wait going on.
+fn held_review_ends(
+    task: &Task,
+    history: &[(i64, TaskHistoryEvent)],
+    now_ms: i64,
+    unread: bool,
+    observations: &[ContributionObservation],
+    signal_id: &str,
+) -> Vec<TaskHistoryEvent> {
+    let Some(held) = task
+        .facts
+        .deferred_review
+        .as_ref()
+        .filter(|hold| hold.signal.id == signal_id)
+    else {
+        return Vec::new();
+    };
+    // A hold is only ever decided for a task that has stopped, and that is what makes
+    // "the agent was already told this" mean "the agent is done with it": there is no
+    // turn of its own still coming.
+    debug_assert_eq!(
+        task.facts.execution_status,
+        TaskExecutionStatus::Paused,
+        "a held review is decided for a task that has stopped"
+    );
+    if unread {
+        return overdue_review(task, held, history, now_ms);
+    }
+    let outlook = ContributionOutlook::of(observations, now_ms);
+    match outlook.readiness {
+        ContributionReadiness::NeedsAction => {
+            let news = news(&outlook.needing_action);
+            // The machine has said this and the agent has stopped without saying
+            // anything else about it. A hold that waits for a state which will not
+            // move is a task the operator never hears about, so the review goes to
+            // them now, with what is still outstanding said beside it.
+            if task.facts.last_wake_news.as_deref() == Some(news.as_str()) {
+                return delivered(task, held.signal.clone(), Some(&outlook));
+            }
+            let prompt = wake_prompt(&news);
+            woken(held, &news, &prompt)
         }
-        events.push(TaskHistoryEvent::ExecutionPaused {
-            execution_status: TaskExecutionStatus::Paused,
-            // Read rather than assumed: a hold that could not release its capsule still
-            // has the sandbox, and saying it is gone would forget the work in it until
-            // the task was removed.
-            sandbox_available: task.facts.sandbox_available,
-            snapshot_available: task.facts.snapshot_available,
-            execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
-            snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
-        });
-        let result = self.service.record(&task.id, &events).await;
-        match &result {
-            Ok(_) => tracing::info!(task_id = %task.id, "delivered a held review request"),
-            Err(error) => {
-                tracing::warn!(task_id = %task.id, %error, "could not deliver a held review request")
+        // Pull requests that were merged or closed before this task ever saw one open
+        // are not the work it is putting up: they came with the issue. Settled is what
+        // they are, not what this work is, so the agent hears it rather than the
+        // operator being asked to review someone else's merge.
+        ContributionReadiness::Ready if !task.has_open_contributions() => {
+            if saw_one_open(task, history) {
+                delivered(task, held.signal.clone(), None)
+            } else {
+                woken(held, FINISHED_BEFORE, FINISHED_BEFORE)
             }
         }
-        let _ = self
-            .events
-            .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
+        ContributionReadiness::Ready => delivered(task, held.signal.clone(), None),
+        // Checks are still running. The wait is already recorded, and the review's own
+        // cadence decides when it is worth looking again, up to the time any wait on
+        // checks gets.
+        ContributionReadiness::Pending => overdue_review(task, held, history, now_ms),
     }
+}
 
-    pub(super) async fn wake_review(
-        &self,
-        task: &Task,
-        deferred: &DeferredReview,
-        reason: &str,
-        prompt: &str,
-    ) -> bool {
-        // A turn that is already running does not need waking, and stopping it would
-        // lose the work in flight to say what it is about to be told anyway: the news
-        // is left where the next turn reads it, the way an operator's message is.
-        let is_running = task.facts.execution_status == TaskExecutionStatus::Running;
-        let mut events = vec![
-            TaskHistoryEvent::ReviewDeferralCleared {
-                signal_id: deferred.signal.id.clone(),
-                reason: reason.to_owned(),
-            },
-            // The review never reached the operator, and the agent is being given
-            // the work it was asking about. Whatever thread the hold was continuing
-            // ends here; the next request opens a new one.
-            TaskHistoryEvent::OperatorSignalResolved {
-                signal_id: deferred.signal.id.clone(),
-                resolved: true,
-                by: TaskAskAuthor::Agent,
-                resolving_message_id: None,
-            },
-        ];
-        if is_running {
-            events.push(TaskHistoryEvent::TaskInputExpressed {
-                input: TaskInput {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    at_ms: now_ms(),
-                    author: TaskInputAuthor::Operator {
-                        id: task.facts.operator_id.clone().unwrap_or_default(),
-                        label: task.facts.operator_label.clone().unwrap_or_default(),
-                    },
-                    source: TaskInputSource::Notice,
-                    body: reason.to_owned(),
-                    external_id: None,
-                },
-            });
-        } else {
-            events.push(TaskHistoryEvent::ExecutionQueued {
-                execution_status: TaskExecutionStatus::Pending,
-                wake: Some(prompt.to_owned()),
-            });
-        }
-        match self.service.record(&task.id, &events).await {
-            Ok(_) if is_running => {
-                tracing::info!(
-                    task_id = %task.id,
-                    "a linked pull request needs attention while the agent is working; its next turn reads it"
-                );
-                false
-            }
-            Ok(_) => {
-                tracing::info!(task_id = %task.id, "woke a task because a linked pull request needs attention");
-                true
-            }
-            Err(error) => {
-                tracing::warn!(task_id = %task.id, %error, "could not clear a held review request");
-                false
-            }
-        }
+// A hold whose pull requests never settle is a review the operator never sees, so after
+// the time a wait on checks gets it goes to them as it is, with what is still
+// outstanding said beside it.
+fn overdue_review(
+    task: &Task,
+    held: &DeferredReview,
+    history: &[(i64, TaskHistoryEvent)],
+    now_ms: i64,
+) -> Vec<TaskHistoryEvent> {
+    if !paused_since(history).is_some_and(|at| now_ms - at > CHECKS_WAIT_LIMIT_MS) {
+        return Vec::new();
     }
+    let outlook = ContributionOutlook {
+        readiness: ContributionReadiness::Pending,
+        needing_action: task
+            .code_contribution_observations
+            .iter()
+            .filter(|observation| {
+                task.code_contributions
+                    .iter()
+                    .any(|contribution| contribution.id == observation.contribution_id)
+            })
+            .cloned()
+            .collect(),
+    };
+    delivered(task, held.signal.clone(), Some(&outlook))
+}
+
+fn delivered(
+    task: &Task,
+    signal: TaskAskQuestion,
+    outstanding: Option<&ContributionOutlook>,
+) -> Vec<TaskHistoryEvent> {
+    let mut events = vec![TaskHistoryEvent::OperatorSignalRaised { signal }];
+    if let Some(outlook) = outstanding {
+        events.extend(notice_event(task, &still_outstanding(task, outlook)));
+    }
+    // Read rather than assumed: a hold that could not release its capsule still has
+    // the sandbox, and saying it is gone would forget the work in it until the task was
+    // removed.
+    events.push(paused(task, TaskExecutionPauseReason::AwaitingOperator));
+    events
+}
+
+// The review never reached the operator, and the agent is being given the work it was
+// asking about. Whatever thread the hold was continuing ends here; the next request
+// opens a new one.
+fn woken(held: &DeferredReview, reason: &str, prompt: &str) -> Vec<TaskHistoryEvent> {
+    vec![
+        TaskHistoryEvent::ReviewDeferralCleared {
+            signal_id: held.signal.id.clone(),
+            reason: reason.to_owned(),
+        },
+        TaskHistoryEvent::OperatorSignalResolved {
+            signal_id: held.signal.id.clone(),
+            resolved: true,
+            by: TaskAskAuthor::Agent,
+            resolving_message_id: None,
+        },
+        queued(Some(prompt.to_owned())),
+    ]
 }
 
 // Framed once, because the wake this pass would record and the wake the last pass
@@ -452,6 +360,10 @@ fn checks_wait_ends(
     now_ms: i64,
     unread: bool,
 ) -> Vec<TaskHistoryEvent> {
+    // A review held since this pass began is that hold's to decide.
+    if task.facts.deferred_review.is_some() {
+        return Vec::new();
+    }
     let woken = unread_messages(task);
     if !woken.is_empty() {
         return woken;
@@ -495,7 +407,9 @@ fn checks_wait_ends(
 // A message the turn ended without reading is the operator's, and it comes before
 // anything the pull requests say: the turn it wakes reads them too.
 pub(super) fn unread_messages(task: &Task) -> Vec<TaskHistoryEvent> {
-    if task.facts.pending_inputs.is_empty() {
+    // A held review is cleared by whatever the operator sent, which queues the task
+    // itself; only a wait with nothing held is left sitting on a message.
+    if task.facts.pending_inputs.is_empty() || task.facts.deferred_review.is_some() {
         Vec::new()
     } else {
         vec![queued(None)]

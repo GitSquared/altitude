@@ -66,12 +66,13 @@ impl TaskStore {
         read_history(&self.pool, task_id).await
     }
 
-    // A wait on checks ends once, on what is read under the write lock: a message that
-    // lands while the provider is being asked is what the next turn opens with, and a
-    // wake or a stop decided from an older read must not be written over it. `decide`
-    // sees the task and its history as they are now; nothing it returns is written
-    // unless the task is still waiting on its checks.
-    pub async fn end_checks_wait(
+    // A wait on pull requests ends once, on what is read under the write lock: a message
+    // that lands while the provider is being asked is what the next turn opens with, and
+    // a wake, a review or a stop decided from an older read must not be written over it.
+    // `decide` sees the task and its history as they are now, and says whether it is
+    // still the wait it was asked about; nothing is written unless the task is still
+    // stopped on its pull requests.
+    pub async fn end_pull_request_wait(
         &self,
         task_id: &str,
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
@@ -82,7 +83,7 @@ impl TaskStore {
             .await
             .map_err(TaskError::Database)?;
         let events = match Self::read_task_if_kept(&mut transaction, task_id).await? {
-            Some(task) if task.waits_on_checks() => {
+            Some(task) if task.waits_on_pull_requests() => {
                 decide(&task, &read_history(&mut *transaction, task_id).await?)
             }
             _ => Vec::new(),

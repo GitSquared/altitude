@@ -174,10 +174,7 @@ where
                     .await
                     .unwrap_or_else(|| "it did not say".to_owned());
                 for task in &watching {
-                    match task.facts.deferred_review.clone() {
-                        Some(deferred) => self.abandon_review(task, &deferred, &reason).await,
-                        None => self.abandon_checks_wait(task, &reason).await,
-                    }
+                    self.abandon_pull_request_wait(task, &reason).await;
                 }
                 return;
             }
@@ -402,7 +399,7 @@ where
                     // A message that landed after the ending was read is still unread,
                     // and the wait would sit on it until the checks move: it wakes the
                     // task now, under the same lock any other ending of the wait takes.
-                    self.end_checks_wait(&task, |task, _| unread_messages(task))
+                    self.end_pull_request_wait(&task, |task, _| unread_messages(task))
                         .await;
                     return Ok(());
                 }
