@@ -132,7 +132,7 @@ where
         let now = now_ms();
         self.end_pull_request_wait(&task, |task, history| match &held {
             Some(signal_id) => held_review_ends(task, history, now, unread, &mine, signal_id),
-            None => checks_wait_ends(task, history, now, unread),
+            None => checks_wait_ends(task, history, now, unread, &mine),
         })
         .await;
     }
@@ -226,11 +226,11 @@ fn held_review_ends(
         TaskExecutionStatus::Paused,
         "a held review is decided for a task that has stopped"
     );
-    if unread {
-        return overdue_review(task, held, history, now_ms);
-    }
+    // A pull request this pass could not read hides nothing the others need fixing; it
+    // only keeps them from all having settled.
     let outlook = ContributionOutlook::of(observations, now_ms);
     match outlook.readiness {
+        ContributionReadiness::Ready if unread => overdue_review(task, held, history, now_ms),
         ContributionReadiness::NeedsAction => {
             let news = news(&outlook.needing_action);
             // The machine has said this and the agent has stopped without saying
@@ -360,6 +360,7 @@ fn checks_wait_ends(
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
     unread: bool,
+    read: &[ContributionObservation],
 ) -> Vec<TaskHistoryEvent> {
     // A review held since this pass began is that hold's to decide.
     if task.facts.deferred_review.is_some() {
@@ -369,21 +370,21 @@ fn checks_wait_ends(
     if !woken.is_empty() {
         return woken;
     }
+    // What the pull requests this pass read say, as recorded. One it could not read
+    // hides nothing the others need fixing; it only keeps them from all having settled.
     let observations: Vec<ContributionObservation> = task
         .code_contribution_observations
         .iter()
         .filter(|observation| {
-            task.code_contributions
-                .iter()
-                .any(|contribution| contribution.id == observation.contribution_id)
+            read.iter()
+                .any(|seen| seen.contribution_id == observation.contribution_id)
         })
         .cloned()
         .collect();
     let outlook = ContributionOutlook::of(&observations, now_ms);
-    let readiness = if unread {
-        ContributionReadiness::Pending
-    } else {
-        outlook.readiness
+    let readiness = match outlook.readiness {
+        ContributionReadiness::Ready if unread => ContributionReadiness::Pending,
+        readiness => readiness,
     };
     let prompt = match readiness {
         // Checks that never finish are a wait nobody else will end: one stuck expected,
