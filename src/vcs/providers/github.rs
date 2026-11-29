@@ -277,6 +277,7 @@ impl VcsProvider for GitHub {
 const CONTRIBUTION_FIELDS: &str = r#"    ... on PullRequest {
       headRefOid
       createdAt
+      updatedAt
       reviewDecision
       mergeable
       mergeStateStatus
@@ -301,12 +302,13 @@ const CONTRIBUTION_FIELDS: &str = r#"    ... on PullRequest {
         }
       }
       commits(last: 1) {
-        nodes { commit { committedDate } }
+        nodes { commit { committedDate checkSuites(first: 20) { nodes { createdAt } } } }
       }
-      reviews(last: 10) {
+      reviews(last: 100) {
         nodes {
           state
           submittedAt
+          commit { oid }
           author { login __typename }
         }
       }
@@ -374,6 +376,17 @@ fn observation_of(
     }
     let standing = merge_standing(view);
     let latest_review = view.latest_review();
+    // Both waits run from when the head reached GitHub, read once and by GitHub's
+    // clock: a commit's own date is its author's, and can be hours early or skewed
+    // either way. Without a check suite to date the push, the pull request's last
+    // update stands in for it: a push updates it, so it is never earlier than the
+    // push, and activity since only lengthens a wait that still ends. The commit
+    // date is the last resort, for a provider that says neither.
+    let head_at = view
+        .head_pushed_at()
+        .or_else(|| view.updated_at.as_deref().and_then(created_at_ms))
+        .or_else(|| view.created_at.as_deref().and_then(created_at_ms))
+        .or_else(|| view.head_committed_at());
     let mut summary = format!(
         "{} · {}",
         check_summary(checks_failing, checks_pending, checks_passing),
@@ -391,10 +404,12 @@ fn observation_of(
             checks_failing,
             checks_pending,
             standing,
-            checks_settle_by_ms: view
-                .head_committed_at()
-                .or_else(|| view.created_at.as_deref().and_then(created_at_ms))
-                .map(|committed| committed + CHECKS_APPEAR_WITHIN_MS)
+            checks_settle_by_ms: head_at
+                .map(|arrived| arrived + CHECKS_APPEAR_WITHIN_MS)
+                .unwrap_or_default(),
+            bots_behind: view.bots_behind(),
+            bot_review_by_ms: head_at
+                .map(|arrived| arrived + BOT_REVIEW_WITHIN_MS)
                 .unwrap_or_default(),
             failing_checks,
             pending_checks,
@@ -443,6 +458,38 @@ impl PullRequestView {
         })
     }
 
+    // Each robot answers for itself: one that reviewed the head says nothing about
+    // another still to come. A review that names no commit is one whose code cannot
+    // be told, and it holds nothing.
+    fn bots_behind(&self) -> Vec<String> {
+        let mut newest: HashMap<&str, (&str, Option<&str>)> = HashMap::new();
+        for review in self.reviews.iter().flat_map(|reviews| &reviews.nodes) {
+            let (Some(submitted), Some(login)) = (
+                review.submitted_at.as_deref(),
+                review
+                    .author
+                    .as_ref()
+                    .and_then(|author| author.login.as_deref()),
+            ) else {
+                continue;
+            };
+            if !is_bot(review.author.as_ref()) {
+                continue;
+            }
+            let commit = review.commit.as_ref().map(|commit| commit.oid.as_str());
+            if newest.get(login).is_none_or(|(at, _)| *at < submitted) {
+                newest.insert(login, (submitted, commit));
+            }
+        }
+        let mut behind: Vec<String> = newest
+            .into_iter()
+            .filter(|(_, (_, commit))| commit.is_some_and(|commit| commit != self.head_ref_oid))
+            .map(|(login, _)| login.to_owned())
+            .collect();
+        behind.sort();
+        behind
+    }
+
     // A comment on the pull request itself rather than on a line of it. Both kinds
     // land here: what a reviewer wrote inline is a review, what anyone wrote in the
     // conversation is a comment.
@@ -477,6 +524,8 @@ struct PullRequestView {
     head_ref_oid: String,
     #[serde(rename = "createdAt", default)]
     created_at: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
     #[serde(rename = "reviewDecision", default)]
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup", default)]
@@ -532,7 +581,14 @@ struct Review {
     #[serde(rename = "submittedAt", default)]
     submitted_at: Option<String>,
     #[serde(default)]
+    commit: Option<ReviewedCommit>,
+    #[serde(default)]
     author: Option<Reviewer>,
+}
+
+#[derive(Deserialize)]
+struct ReviewedCommit {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -576,6 +632,20 @@ struct CommitNode {
 struct CommitDate {
     #[serde(rename = "committedDate", default)]
     committed_date: Option<String>,
+    #[serde(rename = "checkSuites", default)]
+    check_suites: Option<CheckSuites>,
+}
+
+#[derive(Deserialize)]
+struct CheckSuites {
+    #[serde(default)]
+    nodes: Vec<CheckSuite>,
+}
+
+#[derive(Deserialize)]
+struct CheckSuite {
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
 }
 
 impl PullRequestView {
@@ -589,9 +659,32 @@ impl PullRequestView {
             .as_deref()
             .and_then(created_at_ms)
     }
+
+    // When the head reached GitHub, as near as it says: a commit's date is its
+    // author's, which can be hours before the push or skewed by a sandbox's clock,
+    // and GitHub no longer reports a push time. Every app's check suite is made
+    // when the commit arrives, by GitHub's own clock, so the first of them is the
+    // push.
+    fn head_pushed_at(&self) -> Option<i64> {
+        self.commits
+            .as_ref()?
+            .nodes
+            .first()?
+            .commit
+            .check_suites
+            .as_ref()?
+            .nodes
+            .iter()
+            .filter_map(|suite| suite.created_at.as_deref().and_then(created_at_ms))
+            .min()
+    }
 }
 
 const CHECKS_APPEAR_WITHIN_MS: i64 = 60_000;
+
+// A review robot answers a push in minutes; half an hour is long enough to say it
+// is not coming.
+const BOT_REVIEW_WITHIN_MS: i64 = 30 * 60_000;
 
 fn created_at_ms(created_at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(created_at)
