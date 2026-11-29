@@ -16,7 +16,7 @@ impl TaskStore {
     // task's log is mostly agent and run events the prompt never mentions, and a stopped
     // task's message holds the writer while it is rendered: naming the three kinds it
     // uses keeps that hold to the facts the prompt is made of.
-    async fn inputs_in(
+    pub(super) async fn inputs_in(
         transaction: &mut Transaction<'_, Sqlite>,
         task: &Task,
     ) -> Result<Vec<TaskInput>, TaskError> {
@@ -578,7 +578,7 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
     inputs
 }
 
-fn render_inputs(inputs: &[TaskInput]) -> String {
+pub(super) fn render_inputs(inputs: &[TaskInput]) -> String {
     let mut text = String::new();
     for input in inputs {
         let source = match &input.source {

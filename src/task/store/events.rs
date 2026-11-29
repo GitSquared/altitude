@@ -1,9 +1,10 @@
 use super::*;
 
+use super::signals::render_inputs;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
-use crate::task::{Task, TaskError, TaskHistoryEvent};
+use crate::task::{Task, TaskError, TaskHistoryEvent, TaskInput};
 
 impl TaskStore {
     pub async fn append_events(
@@ -42,7 +43,28 @@ impl TaskStore {
             transaction.rollback().await.map_err(TaskError::Database)?;
             return Ok(None);
         }
-        Self::write_events(&mut transaction, task_id, events).await?;
+        let mut events = events.to_vec();
+        // An input a run never read has no turn left to read it in, so a pause that
+        // ends the turn would record the message and leave nothing to wake the task
+        // for it. The message a run has not seen is exactly `pending_inputs`, and the
+        // one write that records the pause reads it here, under the same lock, and
+        // queues the next turn instead. A limit, a shutdown, a transfer and a
+        // deliberate stop are waits something else owns, so they keep their outcome.
+        if has_yielding_pause(&events) {
+            let task = Self::read_task(&mut transaction, task_id).await?;
+            if !task.facts.pending_inputs.is_empty() {
+                let inputs = Self::inputs_in(&mut transaction, &task).await?;
+                events.extend(TaskHistoryEvent::held_review_cleared(
+                    &task,
+                    "an input the agent had not read arrived while its review was held",
+                ));
+                events.push(TaskHistoryEvent::ExecutionQueued {
+                    execution_status: TaskExecutionStatus::Pending,
+                    wake: Some(unread_input_prompt(inputs)),
+                });
+            }
+        }
+        Self::write_events(&mut transaction, task_id, &events).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(Some(task))
@@ -178,4 +200,33 @@ async fn run_can_settle(
     .await
     .map_err(TaskError::Database)?;
     Ok(already_ended.is_none())
+}
+
+// The endings an operator's message already wakes after the fact: an unanswered
+// question, an agent that went quiet, and a review the machine is holding. They are
+// the pauses that stop the task on something the operator can act on, so an input
+// that reached the task mid-turn takes the place of that second action.
+fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            TaskHistoryEvent::ExecutionPaused {
+                execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator
+                    | TaskExecutionPauseReason::AgentWentQuiet
+                    | TaskExecutionPauseReason::AwaitingReviewChecks,
+                ..
+            }
+        )
+    })
+}
+
+// What the queued turn opens with, in the same words a message that arrived after a
+// pause would be given. The prompt names the whole expressed intent rather than only
+// the new input, because the next run's context does the same and the two must not
+// disagree about what the task has been told.
+fn unread_input_prompt(inputs: Vec<TaskInput>) -> String {
+    format!(
+        "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
+        render_inputs(&inputs)
+    )
 }
