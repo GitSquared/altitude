@@ -17,8 +17,8 @@ use crate::{
     agent::AgentWindow,
     task::{
         IsolationError, Task, TaskAgentRun, TaskAgentRunOutcome, TaskAskAuthor, TaskAskKind,
-        TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
-        TaskHistoryEvent, TaskService, TaskServiceError, run_ended,
+        TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent, TaskService,
+        TaskServiceError, run_ended,
     },
 };
 
@@ -198,14 +198,20 @@ where
         let task = self.observe_code_contributions(task).await;
         let engine = self.engine(&task)?;
         let conversation_id = self.agent_conversation(&task, true).await?;
-        let command = engine.autopilot_command(
-            &conversation_id,
-            prompt,
-            &self.turn_context(&task, TaskExecutionMode::Autopilot),
-            true,
-        );
-        self.launch(task, command, TaskExecutionMode::Autopilot, answering)
-            .await
+        self.launch(
+            task,
+            |snapshot| {
+                engine.autopilot_command(
+                    &conversation_id,
+                    prompt,
+                    &self.turn_context(snapshot, TaskExecutionMode::Autopilot),
+                    true,
+                )
+            },
+            TaskExecutionMode::Autopilot,
+            answering,
+        )
+        .await
     }
     pub async fn start_operator(
         &self,
@@ -290,7 +296,7 @@ where
             None => command,
         };
         let launched = self
-            .launch(task, command, TaskExecutionMode::Operator, None)
+            .launch(task, move |_| command, TaskExecutionMode::Operator, None)
             .await;
         if launched.is_err()
             && let Some(sandbox_id) = bound
@@ -302,7 +308,7 @@ where
     pub(crate) async fn launch(
         &self,
         task: Task,
-        command: String,
+        command: impl FnOnce(&Task) -> String,
         mode: TaskExecutionMode,
         answering_signal_id: Option<String>,
     ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
@@ -311,39 +317,44 @@ where
                 "this task has already been accepted",
             )));
         }
-        let sandbox_id = task
-            .facts
-            .sandbox_id
-            .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
         let agent_run = TaskAgentRun {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
             answering_signal_id,
         };
-        let events = vec![TaskHistoryEvent::AgentRunStarted {
-            execution_status: TaskExecutionStatus::Running,
-            agent_run_id: agent_run.id.clone(),
-            sandbox_id: sandbox_id.clone(),
-            execution_mode: mode,
-            answering_signal_id: agent_run.answering_signal_id.clone(),
-        }];
-        let task = self.record(&task.id, &events).await?;
+        let run_start = self
+            .store
+            .record_run_start(
+                &task.id,
+                &agent_run.id,
+                mode,
+                agent_run.answering_signal_id.clone(),
+            )
+            .await
+            .map_err(TaskServiceError::Task)?;
+        let sandbox_id = run_start
+            .before
+            .facts
+            .sandbox_id
+            .clone()
+            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
+        // The command is rendered from the snapshot the run start was written with.
+        let command = command(&run_start.before);
         let launching = Instant::now();
         match self.isolation.run_command(sandbox_id, command).await {
             Ok(session) => {
                 tracing::info!(
-                    task = %task.id,
+                    task = %run_start.after.id,
                     run = %agent_run.id,
                     elapsed_ms = launching.elapsed().as_millis() as u64,
                     mode = ?mode,
                     "the agent is running"
                 );
-                Ok((task, agent_run, session))
+                Ok((run_start.after, agent_run, session))
             }
             Err(error) => {
                 self.finish(
-                    &task,
+                    &run_start.after,
                     &agent_run,
                     CommandEvent::Failed(error.to_string()),
                     None,

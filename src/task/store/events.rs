@@ -4,7 +4,17 @@ use super::signals::instruction_wake;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
-use crate::task::{Task, TaskError, TaskHistoryEvent, TaskInput};
+use crate::task::{
+    Task, TaskError, TaskExecutionMode, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
+};
+
+// A run's start, and the task as it was read under the lock that wrote it: `before`
+// is the snapshot the turn's command is rendered from, `after` the task once
+// AgentRunStarted is recorded.
+pub struct RunStart {
+    pub before: Task,
+    pub after: Task,
+}
 
 impl TaskStore {
     pub async fn append_events(
@@ -21,6 +31,45 @@ impl TaskStore {
         let task = Self::read_task(&mut transaction, task_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
+    }
+
+    // The read that decides what the turn is given happens under the same lock that
+    // commits AgentRunStarted: an input cannot fall between the turn it arrived for
+    // and the next turn's pending inputs. The command is rendered from `before` after
+    // the lock is gone.
+    pub async fn record_run_start(
+        &self,
+        task_id: &str,
+        agent_run_id: &str,
+        execution_mode: TaskExecutionMode,
+        answering_signal_id: Option<String>,
+    ) -> Result<RunStart, TaskError> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        let before = Self::read_task(&mut transaction, task_id).await?;
+        let sandbox_id = before
+            .facts
+            .sandbox_id
+            .clone()
+            .ok_or(TaskError::MissingSandbox)?;
+        Self::write_events(
+            &mut transaction,
+            task_id,
+            &[TaskHistoryEvent::AgentRunStarted {
+                execution_status: TaskExecutionStatus::Running,
+                agent_run_id: agent_run_id.to_owned(),
+                sandbox_id,
+                execution_mode,
+                answering_signal_id,
+            }],
+        )
+        .await?;
+        let after = Self::read_task(&mut transaction, task_id).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(RunStart { before, after })
     }
 
     // A run's ending is a fact about one attempt. It is accepted only while the run
