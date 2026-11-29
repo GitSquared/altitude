@@ -317,6 +317,11 @@ where
                 "this task has already been accepted",
             )));
         }
+        let sandbox_id = task
+            .facts
+            .sandbox_id
+            .clone()
+            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
         let agent_run = TaskAgentRun {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
@@ -327,17 +332,12 @@ where
             .record_run_start(
                 &task.id,
                 &agent_run.id,
+                &sandbox_id,
                 mode,
                 agent_run.answering_signal_id.clone(),
             )
             .await
             .map_err(TaskServiceError::Task)?;
-        let sandbox_id = run_start
-            .before
-            .facts
-            .sandbox_id
-            .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
         // The command is rendered from the snapshot the run start was written with.
         let command = command(&run_start.before);
         let launching = Instant::now();

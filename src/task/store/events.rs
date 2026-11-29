@@ -35,12 +35,16 @@ impl TaskStore {
 
     // The read that decides what the turn is given happens under the same lock that
     // commits AgentRunStarted: an input cannot fall between the turn it arrived for
-    // and the next turn's pending inputs. The command is rendered from `before` after
-    // the lock is gone.
+    // and the next turn's pending inputs. The run starts only on the task the command
+    // was prepared for -- still in play and on the same sandbox the caller prepared --
+    // and the command is rendered from `before` after the lock is gone. An accepted
+    // task cannot reach here: `confirm_operator_signal` requires the task to be
+    // stopped, and `start_operator` resolves its review threads before provisioning.
     pub async fn record_run_start(
         &self,
         task_id: &str,
         agent_run_id: &str,
+        sandbox_id: &str,
         execution_mode: TaskExecutionMode,
         answering_signal_id: Option<String>,
     ) -> Result<RunStart, TaskError> {
@@ -49,19 +53,25 @@ impl TaskStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(TaskError::Database)?;
-        let before = Self::read_task(&mut transaction, task_id).await?;
-        let sandbox_id = before
-            .facts
-            .sandbox_id
-            .clone()
-            .ok_or(TaskError::MissingSandbox)?;
+        let Some(before) = Self::read_task_if_kept(&mut transaction, task_id).await? else {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Err(TaskError::OperationRejected(
+                "this task is no longer in play",
+            ));
+        };
+        if before.facts.sandbox_id.as_deref() != Some(sandbox_id) {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Err(TaskError::OperationRejected(
+                "the task's sandbox changed while its run was being prepared",
+            ));
+        }
         Self::write_events(
             &mut transaction,
             task_id,
             &[TaskHistoryEvent::AgentRunStarted {
                 execution_status: TaskExecutionStatus::Running,
                 agent_run_id: agent_run_id.to_owned(),
-                sandbox_id,
+                sandbox_id: sandbox_id.to_owned(),
                 execution_mode,
                 answering_signal_id,
             }],
