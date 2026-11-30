@@ -95,7 +95,7 @@ pub trait TaskHost: Send + Sync + 'static {
 }
 
 pub struct TaskFeed {
-    pub snapshot: Vec<TaskSummary>,
+    pub tasks: Vec<TaskSummary>,
     pub changes: UnboundedReceiver<WatchEvent>,
 }
 

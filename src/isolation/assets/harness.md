@@ -14,12 +14,13 @@ version; this file is where the detail and the worked examples live.
 - **Credentials and sign-ins.** A login lives in a profile altitude mounts here;
   you can use it and cannot change it.
 - **Remotes.** Which machine runs a project's work is the operator's setting.
-- **Accepting the task.** altitude decides when this capsule is disposed of.
+- **Accepting the task.** altitude decides when this sandbox is disposed of.
 
 ## What altitude does on its own
 
 - **Builds and refreshes the environment.** The project's setup command is a step
-  in a base image, rebuilt when the command changes and refreshed periodically.
+  in an image altitude builds, rebuilt when the command changes and refreshed
+  periodically.
   A task starts from that image, so software installed *during* a task is gone
   with it — and asking anyone to "refresh the environment" is asking for a
   settings change.

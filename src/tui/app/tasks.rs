@@ -127,7 +127,7 @@ impl App {
         E: IsolationEngine + Clone + 'static,
     {
         match reply.result {
-            Ok(snapshot) => {
+            Ok(issue_copy) => {
                 let submission = {
                     let Foreground::NewTask(question) = &mut self.foreground else {
                         return;
@@ -142,7 +142,7 @@ impl App {
                     Ok(Some(address)) => {
                         self.begin_delegation(
                             &address,
-                            TaskOrigin::Issue(Box::new(snapshot)),
+                            TaskOrigin::Issue(Box::new(issue_copy)),
                             &submission.project.id,
                             submission.agent,
                             delegations,
@@ -151,12 +151,12 @@ impl App {
                     }
                     Ok(None) => {
                         self.pending_tasks.push(PendingTask {
-                            label: first_line(&snapshot.issue.title),
+                            label: first_line(&issue_copy.issue.title),
                             address: None,
                             started: Instant::now(),
                         });
                         event_loop.create_from_issue(
-                            snapshot,
+                            issue_copy,
                             submission.project,
                             submission.agent,
                         );

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::isolation::{
-    Command, CommandEvent, SandboxOptions, SandboxPurpose, TaskSnapshot, VsockRoute,
+    Command, CommandEvent, SandboxKind, SandboxOptions, TaskCapsule, VsockRoute,
 };
 use crate::project::Project;
 
@@ -40,7 +40,7 @@ pub(crate) enum WorkerCall {
     // name the credentials to mount; the host rebuilds their recipes itself.
     Provision {
         id: String,
-        snapshot: Option<TaskSnapshot>,
+        capsule: Option<TaskCapsule>,
         project: Project,
         agent_profile: String,
         vcs_profile: String,
@@ -49,7 +49,7 @@ pub(crate) enum WorkerCall {
     Create {
         id: String,
         options: SandboxOptions,
-        purpose: SandboxPurpose,
+        kind: SandboxKind,
     },
     RunCommand {
         id: String,
@@ -80,7 +80,7 @@ pub(crate) enum WorkerCall {
     // The whole workspace comes back as a stream. The host knows which tree is the
     // project checkout, because it was provisioned with the project. `Restore` is the
     // same bytes going the other way, onto a host that has just been provisioned.
-    Snapshot {
+    Capture {
         id: String,
     },
     Restore {
@@ -90,7 +90,7 @@ pub(crate) enum WorkerCall {
     // rebuilds the recipes from the pushed profiles, as `Provision` does.
     CredentialShell {
         id: String,
-        snapshot: Option<String>,
+        layer_image: Option<String>,
         vsock: Vec<VsockRoute>,
         profile: String,
     },

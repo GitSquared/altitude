@@ -92,9 +92,9 @@ pub struct TaskFacts {
     pub execution_pause_reason: Option<TaskExecutionPauseReason>,
     pub execution_mode: TaskExecutionMode,
     pub sandbox_id: Option<String>,
-    pub sandbox_available: bool,
-    pub snapshot_path: Option<String>,
-    pub snapshot_available: bool,
+    pub has_sandbox: bool,
+    pub capsule_path: Option<String>,
+    pub has_capsule: bool,
     // When the account's limit clears, and which of its windows ran out. Read as a
     // time and not a switch: a task is held only while a pause says it is waiting on
     // one, because a value left behind by a later pause would otherwise hold work

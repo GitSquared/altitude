@@ -343,7 +343,7 @@ impl RemoteTracker {
 
         // A different session on an issue that already has work is a
         // redelegation: every task still bound to the issue stops before the new
-        // one starts, so two capsules never own the same issue — and so the work
+        // one starts, so two tasks never own the same issue — and so the work
         // that starts is the new delegation rather than one an older task quietly
         // inherited, because a task leaves the issue to whoever founds it next only
         // once it is out of play.
@@ -353,9 +353,9 @@ impl RemoteTracker {
             .into_iter()
             .collect();
         let redelegation = !replaced.is_empty();
-        // A task that could not be put away keeps the issue: a second capsule on it is
-        // two tasks doing the same work, and the machine has no copy of what the first
-        // one still holds. The delivery is retried, which finds that task still in play
+        // A task that could not be put away keeps the issue: a second task on it would
+        // do the same work, and the machine has no copy of what the first one still
+        // holds. The delivery is retried, which finds that task still in play
         // and tries it again rather than reporting a replacement that did not happen.
         let mut unpaused = None;
         for task in &replaced {
@@ -440,7 +440,7 @@ impl RemoteTracker {
             .parse()
             .map_err(|_| "the remote's key could not be read".to_owned())?;
 
-        // Say the work is starting before the issue is fetched and a capsule is
+        // Say the work is starting before the issue is fetched and a sandbox is
         // provisioned. The id is stable, so a redelivery is one thought.
         self.create_system_activity(
             session_id,
@@ -452,7 +452,7 @@ impl RemoteTracker {
         .await
         .map_err(|error| error.to_string())?;
 
-        let snapshot = self
+        let issue_copy = self
             .config
             .automation
             .read(&self.issue_reference(issue_id))
@@ -461,7 +461,7 @@ impl RemoteTracker {
         let task_id = match host
             .start_issue(
                 peer,
-                snapshot,
+                issue_copy,
                 label.to_owned(),
                 Some(session_id.to_owned()),
             )

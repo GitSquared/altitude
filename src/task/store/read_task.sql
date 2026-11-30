@@ -64,21 +64,21 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      WHERE task_id = tasks.id
        AND json_type(payload, '$.data.sandbox_id') IS NOT NULL
      ORDER BY sequence DESC LIMIT 1) AS sandbox_id,
-    (SELECT payload ->> '$.data.sandbox_available'
+    (SELECT payload ->> '$.data.has_sandbox'
      FROM task_event_logs
      WHERE task_id = tasks.id
-       AND json_type(payload, '$.data.sandbox_available') IS NOT NULL
-     ORDER BY sequence DESC LIMIT 1) AS sandbox_available,
-    (SELECT payload ->> '$.data.snapshot_path'
+       AND json_type(payload, '$.data.has_sandbox') IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1) AS has_sandbox,
+    (SELECT payload ->> '$.data.capsule_path'
      FROM task_event_logs
      WHERE task_id = tasks.id
-       AND json_type(payload, '$.data.snapshot_path') IS NOT NULL
-     ORDER BY sequence DESC LIMIT 1) AS snapshot_path,
-    (SELECT payload ->> '$.data.snapshot_available'
+       AND json_type(payload, '$.data.capsule_path') IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1) AS capsule_path,
+    (SELECT payload ->> '$.data.has_capsule'
      FROM task_event_logs
      WHERE task_id = tasks.id
-       AND json_type(payload, '$.data.snapshot_available') IS NOT NULL
-     ORDER BY sequence DESC LIMIT 1) AS snapshot_available,
+       AND json_type(payload, '$.data.has_capsule') IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1) AS has_capsule,
     (SELECT payload ->> '$.data.clears_at_ms'
      FROM task_event_logs
      WHERE task_id = tasks.id

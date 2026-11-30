@@ -552,9 +552,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     }
     // Suspension comes before the links close: every task's disk is flushed to
     // this host first, so a link that refuses to shut down cleanly is a smaller
-    // loss than work that never reached a snapshot. The budget is what keeps the
+    // loss than work that never reached a capsule. The budget is what keeps the
     // wind-down ours: a host that is going away gives a guest a minute, and being
-    // cut off inside a snapshot is worse than a task that starts again afterwards.
+    // cut off inside a suspend is worse than a task that starts again afterwards.
     let suspended = match timeout(STOP_BUDGET, host.tasks.suspend_all()).await {
         Ok(suspended) => suspended,
         Err(_) => {

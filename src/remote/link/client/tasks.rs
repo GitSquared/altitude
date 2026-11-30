@@ -13,7 +13,7 @@ impl LinkClient {
         loop {
             let answer: LinkResponse = read_frame(&mut recv).await?;
             let event = match answer {
-                LinkResponse::Tasks { summaries } => WatchEvent::Snapshot(summaries),
+                LinkResponse::Tasks { summaries } => WatchEvent::Tasks(summaries),
                 LinkResponse::TaskChanged { summary } => WatchEvent::Changed(summary),
                 LinkResponse::TaskRemoved { id } => WatchEvent::Removed(id),
                 LinkResponse::Ready => WatchEvent::Ready,

@@ -5,7 +5,7 @@ use std::fmt;
 use crate::agent::{AgentKind, AgentUsage, AgentWindow, TaskUsage, UsageLimits};
 use crate::id;
 use crate::project::Project;
-use crate::tracker::{IssueReference, IssueSnapshot, TrackerKind, TrackerStatus};
+use crate::tracker::{IssueCopy, IssueReference, TrackerKind, TrackerStatus};
 use crate::vcs::{CodeContribution, ContributionObservation, MergeState};
 
 mod ask;

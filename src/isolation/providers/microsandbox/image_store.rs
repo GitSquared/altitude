@@ -8,15 +8,15 @@ use std::{
 
 use microsandbox::snapshot::Snapshot;
 
-use crate::isolation::{BaseSandboxRecipe, BaseSandboxSnapshot, IsolationError};
+use crate::isolation::{BaseSandboxRecipe, IsolationError, LayerImage};
 
-pub(super) struct BaseSandboxSnapshotStore {
-    snapshots_dir: PathBuf,
+pub(super) struct LayerImageStore {
+    images_dir: PathBuf,
     refresh_after: Duration,
 }
 
-pub(super) fn build_namespace(snapshots_dir: &Path) -> String {
-    blake3::hash(snapshots_dir.to_string_lossy().as_bytes()).to_hex()[..12].to_owned()
+pub(super) fn build_namespace(images_dir: &Path) -> String {
+    blake3::hash(images_dir.to_string_lossy().as_bytes()).to_hex()[..12].to_owned()
 }
 
 pub(super) fn artifact_name(name: &str) -> String {
@@ -52,20 +52,20 @@ pub(super) fn now_ms() -> i64 {
         .expect("millisecond timestamp does not fit in i64")
 }
 
-impl BaseSandboxSnapshotStore {
+impl LayerImageStore {
     pub(super) fn new(recipe: &BaseSandboxRecipe) -> Self {
-        Self::at(recipe.snapshots_dir.clone(), recipe.refresh_after)
+        Self::at(recipe.images_dir.clone(), recipe.refresh_after)
     }
 
-    pub(super) fn at(snapshots_dir: PathBuf, refresh_after: Duration) -> Self {
+    pub(super) fn at(images_dir: PathBuf, refresh_after: Duration) -> Self {
         Self {
-            snapshots_dir,
+            images_dir,
             refresh_after,
         }
     }
 
-    pub(super) fn current(&self) -> Result<Option<BaseSandboxSnapshot>, IsolationError> {
-        let manifest = match fs::read_to_string(self.snapshots_dir.join("current")) {
+    pub(super) fn current(&self) -> Result<Option<LayerImage>, IsolationError> {
+        let manifest = match fs::read_to_string(self.images_dir.join("current")) {
             Ok(manifest) => manifest,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(IsolationError::new(error.to_string())),
@@ -75,25 +75,25 @@ impl BaseSandboxSnapshotStore {
         let mut fields = manifest.splitn(5, '\n');
         let Some(relative_path) = fields.next().filter(|path| !path.is_empty()) else {
             return Err(IsolationError::new(
-                "base snapshot manifest has no snapshot path",
+                "layer image manifest has no image path",
             ));
         };
         let Some(created_at_ms) = fields.next() else {
             return Err(IsolationError::new(
-                "base snapshot manifest has no creation time",
+                "layer image manifest has no creation time",
             ));
         };
         let created_at_ms = created_at_ms.parse().map_err(|_| {
-            IsolationError::new("base snapshot manifest has an invalid creation time")
+            IsolationError::new("layer image manifest has an invalid creation time")
         })?;
-        let path = self.snapshots_dir.join(relative_path);
+        let path = self.images_dir.join(relative_path);
         if !path.exists() {
             return Err(IsolationError::new(format!(
-                "base snapshot is missing: {}",
+                "layer image is missing: {}",
                 path.display()
             )));
         }
-        Ok(Some(BaseSandboxSnapshot {
+        Ok(Some(LayerImage {
             path,
             created_at_ms,
             os_release: fields.next().unwrap_or_default().to_owned(),
@@ -102,11 +102,7 @@ impl BaseSandboxSnapshotStore {
         }))
     }
 
-    pub(super) fn needs_refresh(
-        &self,
-        current: Option<&BaseSandboxSnapshot>,
-        setup_command: &str,
-    ) -> bool {
+    pub(super) fn needs_refresh(&self, current: Option<&LayerImage>, setup_command: &str) -> bool {
         let Some(current) = current else {
             return true;
         };
@@ -119,26 +115,23 @@ impl BaseSandboxSnapshotStore {
                     .unwrap_or(i64::MAX)
     }
 
-    pub(super) fn publish(&self, snapshot: &BaseSandboxSnapshot) -> Result<(), IsolationError> {
-        fs::create_dir_all(&self.snapshots_dir)
+    pub(super) fn publish(&self, image: &LayerImage) -> Result<(), IsolationError> {
+        fs::create_dir_all(&self.images_dir)
             .map_err(|error| IsolationError::new(error.to_string()))?;
-        let relative_path = snapshot
+        let relative_path = image
             .path
-            .strip_prefix(&self.snapshots_dir)
-            .map_err(|_| IsolationError::new("base snapshot is outside its environment store"))?
+            .strip_prefix(&self.images_dir)
+            .map_err(|_| IsolationError::new("layer image is outside its environment store"))?
             .to_string_lossy();
-        let manifest_path = self.snapshots_dir.join("current");
+        let manifest_path = self.images_dir.join("current");
         let temporary_path = self
-            .snapshots_dir
+            .images_dir
             .join(format!("current-{}.tmp", process::id()));
         fs::write(
             &temporary_path,
             format!(
                 "{relative_path}\n{}\n{}\n{}\n{}",
-                snapshot.created_at_ms,
-                snapshot.os_release,
-                snapshot.packages,
-                snapshot.setup_command
+                image.created_at_ms, image.os_release, image.packages, image.setup_command
             ),
         )
         .map_err(|error| IsolationError::new(error.to_string()))?;
@@ -146,14 +139,14 @@ impl BaseSandboxSnapshotStore {
             .map_err(|error| IsolationError::new(error.to_string()))
     }
 
-    pub(super) async fn stale_snapshots(&self) -> Result<Vec<PathBuf>, IsolationError> {
-        let current = self.current()?.map(|snapshot| snapshot.path);
-        let snapshots = Snapshot::list_dir(&self.snapshots_dir)
+    pub(super) async fn stale_images(&self) -> Result<Vec<PathBuf>, IsolationError> {
+        let current = self.current()?.map(|image| image.path);
+        let images = Snapshot::list_dir(&self.images_dir)
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let mut stale = Vec::new();
-        for snapshot in snapshots {
-            let path = snapshot
+        for image in images {
+            let path = image
                 .path()
                 .map_err(|error| IsolationError::new(error.to_string()))?;
             if Some(path) != current.as_deref() {
@@ -183,12 +176,12 @@ pub(super) async fn forget_abandoned_stores(roots: &[PathBuf], older_than: Durat
                 continue;
             }
             tracing::debug!(store = %path.display(), "forgetting an environment nothing composes");
-            for snapshot in Snapshot::list_dir(&path).await.unwrap_or_default() {
-                let Ok(snapshot) = snapshot.path() else {
+            for image in Snapshot::list_dir(&path).await.unwrap_or_default() {
+                let Ok(image) = image.path() else {
                     continue;
                 };
-                if let Err(error) = Snapshot::remove(&snapshot.to_string_lossy(), true).await {
-                    tracing::warn!(snapshot = %snapshot.display(), %error, "could not remove an abandoned environment snapshot");
+                if let Err(error) = Snapshot::remove(&image.to_string_lossy(), true).await {
+                    tracing::warn!(image = %image.display(), %error, "could not remove an abandoned layer image");
                 }
             }
             // Whatever the runtime left behind — the manifest, an empty directory — so

@@ -15,11 +15,10 @@ use tokio::{sync::watch, time};
 use crate::{
     config::Config,
     isolation::{
-        BaseSandboxRecipe, BaseSandboxSnapshot, CommandSession, CredentialSandbox,
-        EnvironmentDescription, EnvironmentProgress, EnvironmentProgressSink, FileTally,
-        FileTransferSink, IsolationEngine, IsolationError, IsolationStatus, LayerView, Pressure,
-        ProfileRecipe, SandboxCeiling, SandboxOptions, SandboxPurpose, SandboxRoom, TaskSnapshot,
-        VsockRoute,
+        BaseSandboxRecipe, CommandSession, CredentialSandbox, EnvironmentDescription,
+        EnvironmentProgress, EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine,
+        IsolationError, IsolationStatus, LayerImage, LayerView, Pressure, ProfileRecipe,
+        SandboxCeiling, SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
         worker_protocol::{WorkerCall, WorkerProfile, WorkerReply, WorkerRequest},
     },
     project::Project,
@@ -199,13 +198,13 @@ impl WorkersIsolation {
     }
 
     // The archive a parked task left on the master, put back on its new host.
-    async fn restore_workspace(&self, id: &str, snapshot: &str) -> Result<(), IsolationError> {
+    async fn restore_workspace(&self, id: &str, capsule: &str) -> Result<(), IsolationError> {
         let phase =
             |error: String| IsolationError::new(format!("restoring the parked workspace: {error}"));
         let peer = self.peer_for(id)?;
-        let file = AsyncFile::open(snapshot)
+        let file = AsyncFile::open(capsule)
             .await
-            .map_err(|error| phase(format!("{snapshot}: {error}")))?;
+            .map_err(|error| phase(format!("{capsule}: {error}")))?;
         let request = WorkerRequest {
             token: self.fleet.token().to_owned(),
             call: WorkerCall::Restore { id: id.to_owned() },
@@ -365,7 +364,7 @@ impl IsolationEngine for WorkersIsolation {
     async fn provision(
         &self,
         id: String,
-        task_snapshot: Option<TaskSnapshot>,
+        capsule: Option<TaskCapsule>,
         project: Project,
         recipes: Vec<ProfileRecipe>,
         vsock: Vec<VsockRoute>,
@@ -398,7 +397,7 @@ impl IsolationEngine for WorkersIsolation {
             id: id.clone(),
             // The archive is delivered after the sandbox exists, so the host is only told
             // that this is a resume.
-            snapshot: task_snapshot.as_ref().map(|_| TaskSnapshot::Awaited),
+            capsule: capsule.as_ref().map(|_| TaskCapsule::Awaited),
             project,
             agent_profile,
             vcs_profile,
@@ -431,8 +430,8 @@ impl IsolationEngine for WorkersIsolation {
             total: 0,
         });
         // A task that was parked gets its workspace back on the new host.
-        if let Some(TaskSnapshot::File(snapshot)) = task_snapshot
-            && let Err(error) = self.restore_workspace(&id, &snapshot).await
+        if let Some(TaskCapsule::File(path)) = capsule
+            && let Err(error) = self.restore_workspace(&id, &path).await
         {
             self.deprovision_host(&id).await;
             return Err(error);
@@ -461,7 +460,7 @@ impl IsolationEngine for WorkersIsolation {
         let worker = self.provision_host(&sandbox.id).await?;
         let call = WorkerCall::CredentialShell {
             id: sandbox.id.clone(),
-            snapshot: sandbox.snapshot,
+            layer_image: sandbox.layer_image,
             vsock: sandbox.vsock,
             profile: profile.to_owned(),
         };
@@ -535,28 +534,28 @@ impl IsolationEngine for WorkersIsolation {
         &self,
         id: String,
         options: SandboxOptions,
-        purpose: SandboxPurpose,
+        kind: SandboxKind,
     ) -> Result<(), IsolationError> {
-        // The snapshot is a file on this machine, which the host cannot open: it is
+        // The capsule is a file on this machine, which the host cannot open: it is
         // delivered once the sandbox exists, as a resume through `provision` does.
         let mut options = options;
         // Only a task has a workspace to get back. A command sandbox (a credential
         // renewal, a sign-in shell) is built from the installs layer alone, and a host
         // that has no layer file reports an empty path there, not an archive.
-        let snapshot = options
-            .snapshot_path
+        let capsule = options
+            .restore_from
             .take()
-            .filter(|path| !path.is_empty() && purpose == SandboxPurpose::Capsule);
+            .filter(|path| !path.is_empty() && kind == SandboxKind::Task);
         let worker = self.provision_host(&id).await?;
 
         let call = WorkerCall::Create {
             id: id.clone(),
             options,
-            purpose,
+            kind,
         };
         let created = match self.call_on(&worker, call).await.and_then(expect_ok) {
-            Ok(()) => match snapshot {
-                Some(snapshot) => self.restore_workspace(&id, &snapshot).await,
+            Ok(()) => match capsule {
+                Some(capsule) => self.restore_workspace(&id, &capsule).await,
                 None => Ok(()),
             },
             Err(error) => Err(error),
@@ -572,10 +571,10 @@ impl IsolationEngine for WorkersIsolation {
         _project: Project,
         _recipes: Vec<ProfileRecipe>,
         _progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
+    ) -> Result<LayerImage, IsolationError> {
         // Environments are not pre-built here: a host builds its sandbox in
-        // `provision`, and there is no snapshot to hand to another host.
-        Ok(BaseSandboxSnapshot {
+        // `provision`, and there is no image to hand to another host.
+        Ok(LayerImage {
             path: PathBuf::new(),
             created_at_ms: 0,
             os_release: String::new(),
@@ -589,8 +588,8 @@ impl IsolationEngine for WorkersIsolation {
         _layers: Vec<BaseSandboxRecipe>,
         _view: LayerView,
         _progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
-        Ok(BaseSandboxSnapshot {
+    ) -> Result<LayerImage, IsolationError> {
+        Ok(LayerImage {
             path: PathBuf::new(),
             created_at_ms: 0,
             os_release: String::new(),
@@ -631,7 +630,11 @@ impl IsolationEngine for WorkersIsolation {
             .and_then(expect_ok)
     }
 
-    fn project_snapshot(&self, _project: Project, _recipes: Vec<ProfileRecipe>) -> Option<String> {
+    fn project_layer_image(
+        &self,
+        _project: Project,
+        _recipes: Vec<ProfileRecipe>,
+    ) -> Option<String> {
         None
     }
 
@@ -653,17 +656,17 @@ impl IsolationEngine for WorkersIsolation {
     async fn suspend(
         &self,
         id: String,
-        snapshot_name: String,
-        snapshots_dir: PathBuf,
+        capsule_name: String,
+        capsules_dir: PathBuf,
     ) -> Result<PathBuf, IsolationError> {
-        let destination = snapshots_dir.join(&snapshot_name);
+        let destination = capsules_dir.join(&capsule_name);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| IsolationError::new(error.to_string()))?;
         }
         // The archive is received beside its name and takes the name only once it is
         // whole and on this machine's disk: a transfer that stops halfway must not leave
-        // a file a resume would trust, and must not disturb a snapshot already kept.
-        let partial = NamedTempFile::new_in(&snapshots_dir)
+        // a file a resume would trust, and must not disturb a capsule already kept.
+        let partial = NamedTempFile::new_in(&capsules_dir)
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let mut sink = AsyncFile::create(partial.path())
             .await
@@ -671,10 +674,10 @@ impl IsolationEngine for WorkersIsolation {
         let peer = self.peer_for(&id)?;
         let request = WorkerRequest {
             token: self.fleet.token().to_owned(),
-            call: WorkerCall::Snapshot { id: id.clone() },
+            call: WorkerCall::Capture { id: id.clone() },
         };
         // The host is released only once the archive is whole and flushed, so a crash
-        // mid-snapshot leaves the task rebuildable rather than silent.
+        // mid-capture leaves the task rebuildable rather than silent.
         self.client
             .worker_collect(peer, &request, &mut sink)
             .await
@@ -691,11 +694,11 @@ impl IsolationEngine for WorkersIsolation {
             .map_err(|error| IsolationError::new(error.to_string()))?;
         // A name is durable only once the directory that holds it is, and the host
         // holding the only other copy of this tree is released after this.
-        if let Err(error) = sync_directory(&snapshots_dir).await {
+        if let Err(error) = sync_directory(&capsules_dir).await {
             let _ = fs::remove_file(&destination);
             return Err(error);
         }
-        // The snapshot is whole and durable, so a host that cannot hand its cache back
+        // The capsule is whole and durable, so a host that cannot hand its cache back
         // costs the next start some time and nothing else.
         if let Err(error) = self.release_host(&id).await {
             tracing::warn!(%error, sandbox = %id, "a parked task's host did not release cleanly");
@@ -703,7 +706,7 @@ impl IsolationEngine for WorkersIsolation {
         Ok(destination)
     }
 
-    async fn remove_snapshot(&self, path: PathBuf) -> Result<(), IsolationError> {
+    async fn remove_capsule(&self, path: PathBuf) -> Result<(), IsolationError> {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),

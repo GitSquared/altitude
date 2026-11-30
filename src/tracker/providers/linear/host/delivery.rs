@@ -721,12 +721,8 @@ fn pull_requests_named(references: &[String]) -> String {
 
 fn wake_notice(events: &[(i64, TaskHistoryEvent)], index: usize) -> &'static str {
     let kept = events[..index].iter().any(|(_, event)| match event {
-        TaskHistoryEvent::TaskSnapshotSaved {
-            snapshot_available, ..
-        }
-        | TaskHistoryEvent::ExecutionPaused {
-            snapshot_available, ..
-        } => *snapshot_available,
+        TaskHistoryEvent::CapsuleSaved { has_capsule, .. }
+        | TaskHistoryEvent::ExecutionPaused { has_capsule, .. } => *has_capsule,
         _ => false,
     });
     let ran = events[..index]

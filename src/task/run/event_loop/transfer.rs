@@ -31,7 +31,7 @@ where
         // first staged pause together, so the facts used to suspend come from the same
         // read the staging was decided from. A read out here could be older than a
         // start that finished between it and the transaction, and suspending a task
-        // whose sandbox was just made would miss the capsule the record now names.
+        // whose sandbox was just made would miss the sandbox the record now names.
         let (mut capture, is_staged) = match self
             .service
             .store
@@ -74,9 +74,9 @@ where
                     execution_status: TaskExecutionStatus::Paused,
                     execution_pause_reason: TaskExecutionPauseReason::Transfer,
                     execution_mode: stopped.facts.execution_mode,
-                    sandbox_available: false,
-                    snapshot_available: stopped.facts.snapshot_available,
-                    snapshot_path: stopped.facts.snapshot_path.clone(),
+                    has_sandbox: false,
+                    has_capsule: stopped.facts.has_capsule,
+                    capsule_path: stopped.facts.capsule_path.clone(),
                 }],
             )
             .await
@@ -99,10 +99,10 @@ where
             .for_operator(owner)
             .map_err(TaskServiceError::Isolation)?;
         // Files come from a sandbox the task is holding, or from one restored from its
-        // snapshot. A task with neither has no files to carry — and provisioning a
+        // capsule. A task with neither has no files to carry — and provisioning a
         // machine to copy nothing out of it is a build that ends in the same failure
         // that ended the task, while whoever asked for the handover waits for it.
-        if !task.facts.sandbox_available && !task.facts.snapshot_available {
+        if !task.facts.has_sandbox && !task.facts.has_capsule {
             tracing::info!(
                 task = %task.id,
                 "packing a task that holds no sandbox: its record is all it has"
@@ -165,9 +165,7 @@ where
             .service
             .record(
                 &task.id,
-                &[TaskHistoryEvent::SandboxRemoved {
-                    sandbox_available: false,
-                }],
+                &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
             )
             .await
         {
@@ -303,9 +301,9 @@ where
                     execution_status: TaskExecutionStatus::Paused,
                     execution_pause_reason: TaskExecutionPauseReason::Transfer,
                     execution_mode: TaskExecutionMode::Operator,
-                    sandbox_available: false,
-                    snapshot_available: false,
-                    snapshot_path: None,
+                    has_sandbox: false,
+                    has_capsule: false,
+                    capsule_path: None,
                 }],
             )
             .await?;
@@ -352,8 +350,8 @@ where
                     transfer_id: transfer_id.to_owned(),
                     execution_status: TaskExecutionStatus::Pending,
                     execution_pause_reason: None,
-                    snapshot_available: task.facts.snapshot_available,
-                    snapshot_path: task.facts.snapshot_path.clone(),
+                    has_capsule: task.facts.has_capsule,
+                    capsule_path: task.facts.capsule_path.clone(),
                 }],
             )
             .await?;
@@ -362,7 +360,7 @@ where
     }
 
     pub async fn verify_landing(&self, task: Task) -> Result<Task, TaskServiceError> {
-        let task = if task.facts.sandbox_available {
+        let task = if task.facts.has_sandbox {
             task
         } else {
             self.service.provision(task).await?

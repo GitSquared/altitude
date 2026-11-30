@@ -19,7 +19,7 @@ where
     let recipes = vec![provider.profile_recipe()];
     let project = Project::profile_build();
     if engine
-        .project_snapshot(project.clone(), recipes.clone())
+        .project_layer_image(project.clone(), recipes.clone())
         .is_none()
     {
         engine

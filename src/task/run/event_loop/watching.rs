@@ -132,18 +132,18 @@ where
     }
 
     pub(super) async fn observe_owner(&self, owner: &str, tasks: &[&Task]) {
-        // A capsule that outlived its hold is given back before observing, so
+        // A sandbox that outlived its hold is given back before observing, so
         // watching never competes with running work.
         let mut watching = Vec::with_capacity(tasks.len());
         for task in tasks {
-            if !task.facts.sandbox_available || !task.waits_on_pull_requests() {
+            if !task.facts.has_sandbox || !task.waits_on_pull_requests() {
                 watching.push((*task).clone());
                 continue;
             }
             match self.service.wait_on_pull_requests(task, None).await {
                 Ok(task) => watching.push(task),
                 Err(error) => {
-                    tracing::warn!(task_id = %task.id, %error, "could not release a task capsule while watching its pull requests");
+                    tracing::warn!(task_id = %task.id, %error, "could not release a task sandbox while watching its pull requests");
                 }
             }
         }

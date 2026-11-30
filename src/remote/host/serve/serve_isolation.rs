@@ -4,11 +4,10 @@ use tokio::sync::watch;
 
 use crate::{
     isolation::{
-        BaseSandboxRecipe, BaseSandboxSnapshot, CommandSession, CredentialSandbox,
-        EnvironmentDescription, EnvironmentProgressSink, FileTally, FileTransferSink,
-        IsolationEngine, IsolationError, IsolationStatus, LayerView, MicrosandboxIsolation,
-        Pressure, ProfileRecipe, SandboxOptions, SandboxPurpose, SandboxRoom, TaskSnapshot,
-        VsockRoute,
+        BaseSandboxRecipe, CommandSession, CredentialSandbox, EnvironmentDescription,
+        EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
+        IsolationStatus, LayerImage, LayerView, MicrosandboxIsolation, Pressure, ProfileRecipe,
+        SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
     },
     project::Project,
 };
@@ -66,7 +65,7 @@ impl IsolationEngine for ServeIsolation {
     fn provision(
         &self,
         id: String,
-        task_snapshot: Option<TaskSnapshot>,
+        capsule: Option<TaskCapsule>,
         project: Project,
         recipes: Vec<ProfileRecipe>,
         vsock: Vec<VsockRoute>,
@@ -76,12 +75,12 @@ impl IsolationEngine for ServeIsolation {
             match self {
                 Self::Microsandbox(engine) => {
                     engine
-                        .provision(id, task_snapshot, project, recipes, vsock, progress)
+                        .provision(id, capsule, project, recipes, vsock, progress)
                         .await
                 }
                 Self::Workers(engine) => {
                     engine
-                        .provision(id, task_snapshot, project, recipes, vsock, progress)
+                        .provision(id, capsule, project, recipes, vsock, progress)
                         .await
                 }
             }
@@ -149,12 +148,12 @@ impl IsolationEngine for ServeIsolation {
         &self,
         id: String,
         options: SandboxOptions,
-        purpose: SandboxPurpose,
+        kind: SandboxKind,
     ) -> impl Future<Output = Result<(), IsolationError>> + Send {
         async move {
             match self {
-                Self::Microsandbox(engine) => engine.create(id, options, purpose).await,
-                Self::Workers(engine) => engine.create(id, options, purpose).await,
+                Self::Microsandbox(engine) => engine.create(id, options, kind).await,
+                Self::Workers(engine) => engine.create(id, options, kind).await,
             }
         }
     }
@@ -164,7 +163,7 @@ impl IsolationEngine for ServeIsolation {
         project: Project,
         recipes: Vec<ProfileRecipe>,
         progress: &dyn EnvironmentProgressSink,
-    ) -> impl Future<Output = Result<BaseSandboxSnapshot, IsolationError>> + Send {
+    ) -> impl Future<Output = Result<LayerImage, IsolationError>> + Send {
         async move {
             match self {
                 Self::Microsandbox(engine) => {
@@ -180,7 +179,7 @@ impl IsolationEngine for ServeIsolation {
         layers: Vec<BaseSandboxRecipe>,
         view: LayerView,
         progress: &dyn EnvironmentProgressSink,
-    ) -> impl Future<Output = Result<BaseSandboxSnapshot, IsolationError>> + Send {
+    ) -> impl Future<Output = Result<LayerImage, IsolationError>> + Send {
         async move {
             match self {
                 Self::Microsandbox(engine) => engine.ensure_base(layers, view, progress).await,
@@ -220,10 +219,10 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
-    fn project_snapshot(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String> {
+    fn project_layer_image(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String> {
         match self {
-            Self::Microsandbox(engine) => engine.project_snapshot(project, recipes),
-            Self::Workers(engine) => engine.project_snapshot(project, recipes),
+            Self::Microsandbox(engine) => engine.project_layer_image(project, recipes),
+            Self::Workers(engine) => engine.project_layer_image(project, recipes),
         }
     }
 
@@ -257,27 +256,25 @@ impl IsolationEngine for ServeIsolation {
     fn suspend(
         &self,
         id: String,
-        snapshot_name: String,
-        snapshots_dir: PathBuf,
+        capsule_name: String,
+        capsules_dir: PathBuf,
     ) -> impl Future<Output = Result<PathBuf, IsolationError>> + Send {
         async move {
             match self {
-                Self::Microsandbox(engine) => {
-                    engine.suspend(id, snapshot_name, snapshots_dir).await
-                }
-                Self::Workers(engine) => engine.suspend(id, snapshot_name, snapshots_dir).await,
+                Self::Microsandbox(engine) => engine.suspend(id, capsule_name, capsules_dir).await,
+                Self::Workers(engine) => engine.suspend(id, capsule_name, capsules_dir).await,
             }
         }
     }
 
-    fn remove_snapshot(
+    fn remove_capsule(
         &self,
         path: PathBuf,
     ) -> impl Future<Output = Result<(), IsolationError>> + Send {
         async move {
             match self {
-                Self::Microsandbox(engine) => engine.remove_snapshot(path).await,
-                Self::Workers(engine) => engine.remove_snapshot(path).await,
+                Self::Microsandbox(engine) => engine.remove_capsule(path).await,
+                Self::Workers(engine) => engine.remove_capsule(path).await,
             }
         }
     }

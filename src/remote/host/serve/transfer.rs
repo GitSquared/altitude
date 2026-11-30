@@ -59,7 +59,7 @@ pub(super) async fn transfer_committed(
 fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
     matches!(
         event,
-        TaskHistoryEvent::TaskSnapshotSaved { .. }
+        TaskHistoryEvent::CapsuleSaved { .. }
             | TaskHistoryEvent::TrackerSynced { .. }
             | TaskHistoryEvent::ExecutionRecovered { .. }
             | TaskHistoryEvent::ExecutionPaused { .. }
@@ -70,7 +70,7 @@ fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
             | TaskHistoryEvent::TransferAbandoned { .. }
             | TaskHistoryEvent::SandboxProvisioned { .. }
             | TaskHistoryEvent::SandboxRemoved { .. }
-            | TaskHistoryEvent::SnapshotRemoved { .. }
+            | TaskHistoryEvent::CapsuleRemoved { .. }
             // Facts about the desk this copy was at, which the machine receiving the
             // task is not: the arrival describes itself with its own landing.
             | TaskHistoryEvent::TaskArrivedFrom { .. }

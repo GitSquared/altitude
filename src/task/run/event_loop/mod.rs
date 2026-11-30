@@ -169,10 +169,7 @@ where
     // machine takes them in, so the machine is where the answer comes from.
     pub fn places(&self, tasks: &[Task]) -> HashMap<String, QueuePlace> {
         let holding = self.pressure();
-        let on_machine = tasks
-            .iter()
-            .filter(|task| task.facts.sandbox_available)
-            .count();
+        let on_machine = tasks.iter().filter(|task| task.facts.has_sandbox).count();
         tasks_waiting_for_room(tasks)
             .into_iter()
             .enumerate()

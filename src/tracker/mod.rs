@@ -117,7 +117,7 @@ pub struct IssueComment {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IssueSnapshot {
+pub struct IssueCopy {
     pub issue: IssueSummary,
     pub description: String,
     pub comments: Vec<IssueComment>,
@@ -126,7 +126,7 @@ pub struct IssueSnapshot {
     pub pull_requests: Vec<String>,
 }
 
-impl IssueSnapshot {
+impl IssueCopy {
     pub fn intent(&self, delegated_by: Option<&str>) -> String {
         let mut prompt = String::new();
         prompt.push_str(&format!(
@@ -204,7 +204,7 @@ impl fmt::Display for TrackerError {
 impl Error for TrackerError {}
 
 pub trait IssueReader: Send + Sync {
-    fn read<'a>(&'a self, reference: &'a IssueReference) -> TrackerFuture<'a, IssueSnapshot>;
+    fn read<'a>(&'a self, reference: &'a IssueReference) -> TrackerFuture<'a, IssueCopy>;
 }
 
 pub trait TrackerProvider: IssueReader {

@@ -14,7 +14,7 @@ use crate::{
     credentials::Service,
     task::{TaskHistoryEvent, Thread, TrackerHost},
     tracker::{
-        self, BoundTask, DelegatedWork, DelegatedWorkFuture, IssueSnapshot, TrackerProvider,
+        self, BoundTask, DelegatedWork, DelegatedWorkFuture, IssueCopy, TrackerProvider,
         TrackerStatus,
     },
 };
@@ -35,7 +35,7 @@ impl DelegatedWork for OwnTasks {
     fn start_issue(
         &self,
         peer: EndpointId,
-        issue: IssueSnapshot,
+        issue: IssueCopy,
         label: String,
         delegation: Option<String>,
     ) -> StartFuture<'_, String> {

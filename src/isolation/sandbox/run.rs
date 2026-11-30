@@ -15,8 +15,8 @@ use crate::{
 use std::path::PathBuf;
 
 use super::{
-    BaseSandboxSnapshot, CredentialSandbox, EnvironmentProgressSink, IsolationEngine,
-    IsolationError, PORT_RELAY_GUEST_PORT,
+    CredentialSandbox, EnvironmentProgressSink, IsolationEngine, IsolationError, LayerImage,
+    PORT_RELAY_GUEST_PORT,
 };
 
 pub async fn ensure_project(
@@ -25,7 +25,7 @@ pub async fn ensure_project(
     project: Project,
     recipes: Vec<ProfileRecipe>,
     progress: &dyn EnvironmentProgressSink,
-) -> Result<BaseSandboxSnapshot, IsolationError> {
+) -> Result<LayerImage, IsolationError> {
     let mut plan = SandboxPlan::compose(config, project, recipes)?;
     plan.initialize(config)?;
     let view = plan.layer_view();
@@ -61,7 +61,7 @@ pub(crate) async fn credential_shell(
     let CredentialSandbox {
         id,
         recipes,
-        snapshot,
+        layer_image,
         vsock,
     } = sandbox;
     let command = recipes
@@ -80,7 +80,7 @@ pub(crate) async fn credential_shell(
         id,
         plan,
         SandboxKind::Shell,
-        snapshot.map(SnapshotSource::Environment),
+        layer_image.map(SandboxOrigin::LayerImage),
         progress,
     )
     .await?;
@@ -160,7 +160,7 @@ pub(crate) async fn create(
     id: String,
     mut plan: SandboxPlan,
     kind: SandboxKind,
-    snapshot: Option<SnapshotSource>,
+    origin: Option<SandboxOrigin>,
     progress: &dyn EnvironmentProgressSink,
 ) -> Result<(), IsolationError> {
     // The sandbox's own files include the mounts it will see, and one of those can be a
@@ -176,13 +176,13 @@ pub(crate) async fn create(
     .map_err(|error| IsolationError::new(error.to_string()))??;
     tracing::info!(sandbox = %id, "the sandbox's directories are prepared");
     let is_resume = matches!(
-        snapshot,
-        Some(SnapshotSource::Capsule(_) | SnapshotSource::Awaited)
+        origin,
+        Some(SandboxOrigin::Capsule(_) | SandboxOrigin::AwaitedCapsule)
     );
-    let path = match snapshot {
-        Some(SnapshotSource::Capsule(path)) => path,
-        Some(SnapshotSource::Environment(path)) => path,
-        Some(SnapshotSource::Awaited) | None => {
+    let path = match origin {
+        Some(SandboxOrigin::Capsule(path)) => path,
+        Some(SandboxOrigin::LayerImage(path)) => path,
+        Some(SandboxOrigin::AwaitedCapsule) | None => {
             let view = plan.layer_view();
             tracing::info!(sandbox = %id, "ensuring the installs layer");
             let base = engine.ensure_base(plan.layers, view, progress).await?;
@@ -195,7 +195,7 @@ pub(crate) async fn create(
         .vsock
         .iter()
         .any(|route| route.guest_port == PORT_RELAY_GUEST_PORT);
-    plan.options.snapshot_path = Some(path);
+    plan.options.restore_from = Some(path);
     // The task-local binds travel with the sandbox's options, so a provider whose
     // commands each run in a fresh mount namespace can re-apply them: the setup
     // command runs once and its mounts are gone by the agent's first command. They
@@ -215,9 +215,7 @@ pub(crate) async fn create(
         ));
     }
     tracing::info!(sandbox = %id, "opening the sandbox");
-    engine
-        .create(id.clone(), plan.options, kind.purpose())
-        .await?;
+    engine.create(id.clone(), plan.options, kind).await?;
     tracing::info!(sandbox = %id, "the sandbox is open");
     // Nobody is here to answer anything: a closed stdin ends a prompt at once instead of
     // letting it wait out the setup's patience.

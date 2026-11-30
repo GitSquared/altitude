@@ -19,8 +19,8 @@ use tokio::sync::Mutex as LayerBuild;
 use crate::{
     config::Config,
     isolation::{
-        BaseSandboxRecipe, BaseSandboxSnapshot, EnvironmentProgress, EnvironmentProgressSink,
-        HostLayers, IsolationError, LAYER_MARKER, LayerView, SetupStep, capacity::HostPressure,
+        BaseSandboxRecipe, EnvironmentProgress, EnvironmentProgressSink, HostLayers,
+        IsolationError, LAYER_MARKER, LayerImage, LayerView, SetupStep, capacity::HostPressure,
         private_directory,
     },
 };
@@ -175,8 +175,8 @@ impl TestbedIsolation {
         self.sandbox_root(id).join(guest.trim_start_matches('/'))
     }
 
-    fn host_base_snapshot(&self) -> BaseSandboxSnapshot {
-        BaseSandboxSnapshot {
+    fn host_base_image(&self) -> LayerImage {
+        LayerImage {
             path: self.sandboxes_dir().join("base"),
             created_at_ms: now_ms(),
             os_release: os_release(),
@@ -193,10 +193,10 @@ impl TestbedIsolation {
         layer: BaseSandboxRecipe,
         view: &LayerView,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
-        let marker = layer.snapshots_dir.join(LAYER_MARKER);
+    ) -> Result<LayerImage, IsolationError> {
+        let marker = layer.images_dir.join(LAYER_MARKER);
         if marker.is_file() {
-            return Ok(Self::layer_snapshot(marker, &layer));
+            return Ok(Self::layer_image(marker, &layer));
         }
         // An installs layer is the host's own software, and what it writes is a home
         // directory: every profile installs into $HOME and nowhere else. So a host
@@ -207,12 +207,12 @@ impl TestbedIsolation {
         {
             match self.restore_home(&archive).await {
                 Ok(()) => {
-                    private_directory(&layer.snapshots_dir)?;
+                    private_directory(&layer.images_dir)?;
                     fs::write(&marker, b"built\n")
                         .map_err(|error| IsolationError::new(error.to_string()))?;
                     tracing::info!(tag, "restored an installs layer another host built");
                     let _ = fs::remove_file(&archive);
-                    return Ok(Self::layer_snapshot(marker, &layer));
+                    return Ok(Self::layer_image(marker, &layer));
                 }
                 // A layer that will not unpack is not a reason to fail the task: build
                 // it, as this host would have without the store.
@@ -222,7 +222,7 @@ impl TestbedIsolation {
                 }
             }
         }
-        private_directory(&layer.snapshots_dir)?;
+        private_directory(&layer.images_dir)?;
         let steps: Vec<&SetupStep> = layer
             .steps
             .iter()
@@ -242,7 +242,7 @@ impl TestbedIsolation {
             // its own, which is what every host did before any of this existed.
             tracing::warn!(%error, tag, "could not leave this installs layer for the next host");
         }
-        Ok(Self::layer_snapshot(marker, &layer))
+        Ok(Self::layer_image(marker, &layer))
     }
 
     // A layer's steps, in a sandbox directory of their own and in the view the
@@ -296,10 +296,10 @@ impl TestbedIsolation {
         Ok(())
     }
 
-    // The machine is the base, so a layer's snapshot is the note that its steps ran:
+    // The machine is the base, so a layer's image is the note that its steps ran:
     // there is no image altitude built, only a marker in the layer's own directory.
-    fn layer_snapshot(marker: PathBuf, layer: &BaseSandboxRecipe) -> BaseSandboxSnapshot {
-        BaseSandboxSnapshot {
+    fn layer_image(marker: PathBuf, layer: &BaseSandboxRecipe) -> LayerImage {
+        LayerImage {
             path: marker,
             created_at_ms: now_ms(),
             os_release: os_release(),
@@ -312,12 +312,12 @@ impl TestbedIsolation {
     // software, the same whatever project runs. A project's own layer builds its
     // environment inside the task's checkout, which belongs to that task.
     fn installs_layer_tag(&self, layer: &BaseSandboxRecipe) -> Option<String> {
-        let machine = self.config.installs_snapshots_dir();
-        if layer.snapshots_dir.parent() != Some(machine.as_path()) {
+        let machine = self.config.installs_images_dir();
+        if layer.images_dir.parent() != Some(machine.as_path()) {
             return None;
         }
         layer
-            .snapshots_dir
+            .images_dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
     }
@@ -397,7 +397,7 @@ impl TestbedIsolation {
     }
 
     // A host that is about to be destroyed has no machine to come back to, so a
-    // snapshot is the workspace, and a resume neither clones nor runs setup. It has three
+    // capsule is the workspace, and a resume neither clones nor runs setup. It has three
     // kinds of section: `root/`, the sandbox's own tree (task-local state, the
     // transcript); `checkout/`, the project's checkout directory and nothing else of the
     // account's home, since the rest is what the installs layer restores first; and

@@ -11,18 +11,18 @@ use tokio::sync::{mpsc, watch};
 use crate::project::Project;
 
 use crate::isolation::{
-    BaseSandboxRecipe, BaseSandboxSnapshot, CREDENTIAL_PREFIX, Command, CommandEvent,
-    CommandSession, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink, FileTally,
-    FileTransferSink, ImagePull, IsolationEngine, IsolationError, IsolationStatus, LayerView,
-    OutputStream, PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, SandboxCeiling,
-    SandboxOptions, SandboxPurpose, SandboxRoom, TaskSnapshot, VsockRoute, WATCHER_PREFIX,
+    BaseSandboxRecipe, CREDENTIAL_PREFIX, Command, CommandEvent, CommandSession, CredentialSandbox,
+    EnvironmentDescription, EnvironmentProgressSink, FileTally, FileTransferSink, ImagePull,
+    IsolationEngine, IsolationError, IsolationStatus, LayerImage, LayerView, OutputStream,
+    PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, SandboxCeiling, SandboxKind,
+    SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX,
     sandbox::{self, REFRESH_AFTER, private_directory},
 };
 
 use super::base::BASE_IMAGE;
 use super::base::{PREPARATION_SANDBOX, SETUP_SUFFIX};
 use super::files::{carry_in, carry_out, io_error};
-use super::snapshot::{BaseSandboxSnapshotStore, forget_abandoned_stores};
+use super::image_store::{LayerImageStore, forget_abandoned_stores};
 use super::{MicrosandboxIsolation, connect, transfer};
 
 // The boot screen's view of the base build's installs: the status it shows is the
@@ -90,14 +90,14 @@ impl IsolationEngine for MicrosandboxIsolation {
         project: Project,
         recipes: Vec<ProfileRecipe>,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
+    ) -> Result<LayerImage, IsolationError> {
         sandbox::ensure_project(self, &self.config, project, recipes, progress).await
     }
 
     async fn provision(
         &self,
         id: String,
-        task_snapshot: Option<TaskSnapshot>,
+        capsule: Option<TaskCapsule>,
         project: Project,
         recipes: Vec<ProfileRecipe>,
         vsock: Vec<VsockRoute>,
@@ -108,7 +108,7 @@ impl IsolationEngine for MicrosandboxIsolation {
             &self.config,
             sandbox::ProvisionRequest {
                 id,
-                snapshot: task_snapshot,
+                capsule,
                 project,
                 recipes,
                 vsock,
@@ -137,13 +137,10 @@ impl IsolationEngine for MicrosandboxIsolation {
         sandbox::watcher(self, &self.config, id, project, recipes, progress).await
     }
 
-    fn project_snapshot(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String> {
+    fn project_layer_image(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String> {
         let recipe = sandbox::environment_top_layer(&self.config, project, recipes).ok()??;
-        let snapshot = BaseSandboxSnapshotStore::new(&recipe)
-            .current()
-            .ok()
-            .flatten()?;
-        Some(snapshot.path.to_string_lossy().into_owned())
+        let image = LayerImageStore::new(&recipe).current().ok().flatten()?;
+        Some(image.path.to_string_lossy().into_owned())
     }
 
     async fn remove_leftover_sandboxes(&self) {
@@ -283,11 +280,11 @@ impl IsolationEngine for MicrosandboxIsolation {
         &self,
         id: String,
         mut options: SandboxOptions,
-        purpose: SandboxPurpose,
+        kind: SandboxKind,
     ) -> Result<(), IsolationError> {
-        let ceiling = match purpose {
-            SandboxPurpose::Capsule => self.sandbox_room().offered,
-            SandboxPurpose::Command => Some(SandboxCeiling::COMMAND),
+        let ceiling = match kind {
+            SandboxKind::Task => self.sandbox_room().offered,
+            SandboxKind::Shell => Some(SandboxCeiling::COMMAND),
         };
         if let Some(route) = self.credential_shell_channel(&id) {
             options.vsock.push(route);
@@ -298,17 +295,17 @@ impl IsolationEngine for MicrosandboxIsolation {
 
     fn base_description(&self) -> Option<EnvironmentDescription> {
         // The base is what every project's build sits on, so it describes itself
-        // from there rather than from a snapshot of its own.
-        let store = BaseSandboxSnapshotStore::at(self.config.base_snapshots_dir(), REFRESH_AFTER);
-        let snapshot = store.current().ok().flatten()?;
+        // from there rather than from an image of its own.
+        let store = LayerImageStore::at(self.config.workspace_images_dir(), REFRESH_AFTER);
+        let image = store.current().ok().flatten()?;
         Some(EnvironmentDescription {
-            os_release: snapshot.os_release,
-            packages: snapshot
+            os_release: image.os_release,
+            packages: image
                 .packages
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect(),
-            built_at_ms: snapshot.created_at_ms,
+            built_at_ms: image.created_at_ms,
         })
     }
 
@@ -317,7 +314,7 @@ impl IsolationEngine for MicrosandboxIsolation {
         layers: Vec<BaseSandboxRecipe>,
         _view: LayerView,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
+    ) -> Result<LayerImage, IsolationError> {
         // A layer is built inside a guest this provider made, which is the guest a
         // task runs in, so the steps already have the view: only a provider whose
         // steps run outside the sandbox they prepare needs it handed over.
@@ -327,7 +324,7 @@ impl IsolationEngine for MicrosandboxIsolation {
         let mut built = self.ensure_workspace(None).await?;
         for layer in layers {
             built = self
-                .ensure_snapshot(layer, Some(built), Some(progress), None)
+                .ensure_image(layer, Some(built), Some(progress), None)
                 .await?;
         }
         Ok(built)
@@ -506,11 +503,11 @@ impl IsolationEngine for MicrosandboxIsolation {
     async fn suspend(
         &self,
         id: String,
-        snapshot_name: String,
-        snapshots_dir: PathBuf,
+        capsule_name: String,
+        capsules_dir: PathBuf,
     ) -> Result<PathBuf, IsolationError> {
         tracing::debug!(sandbox_id = %id, "suspending sandbox");
-        private_directory(&snapshots_dir)?;
+        private_directory(&capsules_dir)?;
         let sandbox = match Sandbox::get(&id).await {
             Ok(sandbox) => sandbox,
             Err(microsandbox::MicrosandboxError::SandboxNotFound(message)) => {
@@ -523,11 +520,11 @@ impl IsolationEngine for MicrosandboxIsolation {
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         // altitude keeps one checkpoint per capsule; each capture owns its snapshot group.
-        let capture = Snapshot::builder(&snapshot_name)
-            .group(snapshot_name)
+        let capture = Snapshot::builder(&capsule_name)
+            .group(capsule_name)
             .from_sandbox(&id)
-            .dest_dir(snapshots_dir);
-        let snapshot = capture
+            .dest_dir(capsules_dir);
+        let capsule = capture
             .create()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
@@ -537,15 +534,15 @@ impl IsolationEngine for MicrosandboxIsolation {
             .map_err(|error| IsolationError::new(error.to_string()))?;
         // A suspended guest is not using its memory any more, so its promise goes back.
         self.release_ceiling(&id);
-        let path = snapshot
+        let path = capsule
             .path()
             .map_err(|error| IsolationError::new(error.to_string()))?
             .to_owned();
-        tracing::debug!(sandbox_id = %id, snapshot = %path.display(), "sandbox suspended");
+        tracing::debug!(sandbox_id = %id, capsule = %path.display(), "sandbox suspended");
         Ok(path)
     }
 
-    async fn remove_snapshot(&self, path: PathBuf) -> Result<(), IsolationError> {
+    async fn remove_capsule(&self, path: PathBuf) -> Result<(), IsolationError> {
         // Successors contain their own disk layers; retained ancestry is not our storage policy.
         Snapshot::remove(&path.to_string_lossy(), true)
             .await

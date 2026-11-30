@@ -115,7 +115,7 @@ where
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let (recipes, snapshot) = self.credential_build(profile)?;
+        let (recipes, layer_image) = self.credential_build(profile)?;
         self.bind_channel(&id)?;
         // The relay is this sandbox's loopback on this machine's: a sign-in that
         // answers in a browser needs its callback to arrive here.
@@ -131,7 +131,7 @@ where
         let sandbox = CredentialSandbox {
             id: id.clone(),
             recipes,
-            snapshot,
+            layer_image,
             vsock,
         };
         let command = self

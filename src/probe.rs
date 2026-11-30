@@ -70,7 +70,7 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
             }
         });
     }
-    let known = first_snapshot(&mut received).await;
+    let known = first_task_list(&mut received).await;
     let project = publish(&link, &probe).await?;
     let started = Instant::now();
     // Only a task made after this moment is this probe's: the master holds tasks from
@@ -106,7 +106,7 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
             }
         };
         let summary = match event {
-            WatchEvent::Snapshot(summaries) => summaries
+            WatchEvent::Tasks(summaries) => summaries
                 .into_iter()
                 .find(|summary| Some(&summary.id) == ours.as_ref()),
             WatchEvent::Changed(summary) => {
@@ -225,10 +225,10 @@ fn describe(summary: &TaskSummary) -> String {
     parts.join(" · ")
 }
 
-async fn first_snapshot(received: &mut mpsc::UnboundedReceiver<WatchEvent>) -> HashSet<String> {
+async fn first_task_list(received: &mut mpsc::UnboundedReceiver<WatchEvent>) -> HashSet<String> {
     let mut known = HashSet::new();
     while let Ok(Some(event)) = time::timeout(Duration::from_secs(20), received.recv()).await {
-        if let WatchEvent::Snapshot(summaries) = event {
+        if let WatchEvent::Tasks(summaries) = event {
             known = summaries.into_iter().map(|summary| summary.id).collect();
             break;
         }

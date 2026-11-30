@@ -183,7 +183,7 @@ impl App {
                     };
                     let address = address.to_owned();
                     let event = match said {
-                        WatchEvent::Snapshot(summaries) => WatchedTasks::Snapshot { address, summaries },
+                        WatchEvent::Tasks(summaries) => WatchedTasks::Tasks { address, summaries },
                         WatchEvent::Changed(summary) => WatchedTasks::Changed { address, summary },
                         WatchEvent::Removed(id) => WatchedTasks::Removed { address, id },
                         WatchEvent::Ready => WatchedTasks::Phase {
@@ -204,7 +204,7 @@ impl App {
             WatchedTasks::Dialling { address }
             | WatchedTasks::Reached { address, .. }
             | WatchedTasks::Phase { address, .. }
-            | WatchedTasks::Snapshot { address, .. }
+            | WatchedTasks::Tasks { address, .. }
             | WatchedTasks::Changed { address, .. }
             | WatchedTasks::Removed { address, .. }
             | WatchedTasks::Ended { address, .. } => address.clone(),
@@ -272,7 +272,7 @@ impl App {
                 };
                 self.remote_status.insert(address, status);
             }
-            WatchedTasks::Snapshot { address, summaries } => self.holding(address, summaries),
+            WatchedTasks::Tasks { address, summaries } => self.holding(address, summaries),
             WatchedTasks::Changed { address, summary } => {
                 if let Some(activity) = summary.activity.clone() {
                     let activity = Activity::remote(activity);

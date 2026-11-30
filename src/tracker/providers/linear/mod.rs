@@ -21,8 +21,8 @@ use tokio::{
 };
 
 use crate::tracker::{
-    ACCOUNT_FILE, IssueReader, IssueReference, IssueScope, IssueSnapshot, IssueSummary,
-    ScopeSummary, TrackerError, TrackerFuture, TrackerProvider, TrackerStatus,
+    ACCOUNT_FILE, IssueCopy, IssueReader, IssueReference, IssueScope, IssueSummary, ScopeSummary,
+    TrackerError, TrackerFuture, TrackerProvider, TrackerStatus,
 };
 
 mod issue;
@@ -313,13 +313,13 @@ impl Linear {
         Ok(scopes)
     }
 
-    async fn read_impl(&self, reference: &IssueReference) -> Result<IssueSnapshot, TrackerError> {
+    async fn read_impl(&self, reference: &IssueReference) -> Result<IssueCopy, TrackerError> {
         let session = self.session_or_reconnect().await?;
         let issue = fetch_issue(&session, &reference.id).await?;
         let url = issue_url(&issue)?;
         self.ensure_workspace(reference, &url)?;
         let comments = read_comments(&session, &reference.id).await?;
-        Ok(IssueSnapshot {
+        Ok(IssueCopy {
             issue: summary_of(&issue)?,
             description: issue_description(&issue),
             comments,
@@ -369,7 +369,7 @@ impl Linear {
 }
 
 impl IssueReader for Linear {
-    fn read<'a>(&'a self, reference: &'a IssueReference) -> TrackerFuture<'a, IssueSnapshot> {
+    fn read<'a>(&'a self, reference: &'a IssueReference) -> TrackerFuture<'a, IssueCopy> {
         Box::pin(self.read_impl(reference))
     }
 }

@@ -562,7 +562,7 @@ impl TaskHost for OwnTasks {
         let watchers = Arc::clone(&self.watchers);
         let readiness = self.readiness.clone();
         Box::pin(async move {
-            // Registered before the snapshot is read, so a change made while it is
+            // Registered before the task list is read, so a change made while it is
             // being read is queued behind it rather than lost.
             let (say, changes) = watchers.subscribe(peer);
             // Read after subscribing, not before: a build that finishes in between
@@ -574,12 +574,15 @@ impl TaskHost for OwnTasks {
             let owner = peer.to_string();
             let all = tasks.list().await.map_err(|error| error.to_string())?;
             let places = tasks.places(&all);
-            let snapshot = all
+            let operator_tasks = all
                 .iter()
                 .filter(|task| task.operator_id() == Some(owner.as_str()))
                 .map(|task| super::summary_of(task, places.get(&task.id)))
                 .collect();
-            Ok(TaskFeed { snapshot, changes })
+            Ok(TaskFeed {
+                tasks: operator_tasks,
+                changes,
+            })
         })
     }
 

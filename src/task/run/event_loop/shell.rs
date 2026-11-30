@@ -106,7 +106,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             self.shells.resize(&task.id, rows, cols);
             return ShellOpening::Attached;
         }
-        if !task.facts.sandbox_available || task.facts.sandbox_id.is_none() {
+        if !task.facts.has_sandbox || task.facts.sandbox_id.is_none() {
             return ShellOpening::NoSandbox;
         }
         let event_loop = self.clone();

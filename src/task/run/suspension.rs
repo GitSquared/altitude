@@ -2,15 +2,15 @@ use crate::{
     isolation::IsolationEngine,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskService,
-        failure_events, snapshot_name,
+        capsule_name, failure_events,
     },
 };
 
 // What became of a task's sandbox when a turn stopped using it. Only `Saved` lets a
-// task claim a snapshot: a resume from a path that was never written is a task nobody
+// task claim a capsule: a resume from a path that was never written is a task nobody
 // can pick up, and a tree that could not be archived is worth more on its host than in
 // a claim that there is one.
-pub(super) enum Capsule {
+pub(super) enum Suspension {
     Saved(String),
     // Still on this host with nothing archived: the work in it is the only copy.
     Kept { sandbox: String, error: String },
@@ -18,8 +18,8 @@ pub(super) enum Capsule {
     Gone { error: String },
 }
 
-impl Capsule {
-    // The pause this capsule allows, if it allows one. A sandbox that is still there
+impl Suspension {
+    // The pause this suspension allows, if it allows one. A sandbox that is still there
     // and unarchived is not a pause — something may still be writing in it — and only
     // a failure says that honestly.
     pub(super) fn pause_event(
@@ -27,24 +27,24 @@ impl Capsule {
         task: &Task,
         reason: TaskExecutionPauseReason,
     ) -> Option<TaskHistoryEvent> {
-        let (sandbox_available, snapshot_available, snapshot_path) = match self {
+        let (has_sandbox, has_capsule, capsule_path) = match self {
             Self::Saved(path) => (false, true, path.clone()),
-            // A sandbox that is gone does not take the workspace with it: the snapshot
+            // A sandbox that is gone does not take the workspace with it: the capsule
             // an earlier pause kept is still where a resume starts, and saying it is
             // not would throw away the best copy this task has.
             Self::Gone { .. } => (
                 false,
-                task.facts.snapshot_available,
-                task.facts.snapshot_path.clone().unwrap_or_default(),
+                task.facts.has_capsule,
+                task.facts.capsule_path.clone().unwrap_or_default(),
             ),
             Self::Kept { .. } => return None,
         };
         Some(TaskHistoryEvent::ExecutionPaused {
             execution_status: TaskExecutionStatus::Paused,
-            sandbox_available,
-            snapshot_available,
+            has_sandbox,
+            has_capsule,
             execution_pause_reason: reason,
-            snapshot_path,
+            capsule_path,
         })
     }
 
@@ -61,19 +61,17 @@ impl Capsule {
     }
 
     // Where the workspace is now, for the endings that are not a pause. Only a
-    // snapshot that was just written is claimed as one; a sandbox that is still there
+    // capsule that was just written is claimed as one; a sandbox that is still there
     // goes on saying so, and one the engine no longer has says that instead.
     pub(super) fn workspace_events(&self) -> Vec<TaskHistoryEvent> {
         match self {
-            Self::Saved(path) => vec![TaskHistoryEvent::TaskSnapshotSaved {
-                sandbox_available: false,
-                snapshot_available: true,
-                snapshot_path: path.clone(),
+            Self::Saved(path) => vec![TaskHistoryEvent::CapsuleSaved {
+                has_sandbox: false,
+                has_capsule: true,
+                capsule_path: path.clone(),
             }],
             Self::Kept { .. } => Vec::new(),
-            Self::Gone { .. } => vec![TaskHistoryEvent::SandboxRemoved {
-                sandbox_available: false,
-            }],
+            Self::Gone { .. } => vec![TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
         }
     }
 
@@ -89,8 +87,8 @@ impl Capsule {
                 "{error}, so it was kept as {sandbox} rather than thrown away; replying to this \
                  task resumes the work where it is."
             ),
-            Self::Gone { error } if task.facts.snapshot_available => {
-                format!("{error}; replying to this task resumes it from the snapshot it last kept.")
+            Self::Gone { error } if task.facts.has_capsule => {
+                format!("{error}; replying to this task resumes it from the capsule it last kept.")
             }
             Self::Gone { error } => format!(
                 "{error}; replying to this task starts it again from the project's repository."
@@ -103,15 +101,15 @@ impl<E> TaskService<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub(super) async fn suspend_capsule(&self, task: &Task) -> Capsule {
+    pub(super) async fn suspend_sandbox(&self, task: &Task) -> Suspension {
         // Everything this machine holds open in the guest is closed first. An agent
         // channel or a port relay is a session the guest is still serving, and a
         // guest with something to serve does not quiesce for a graceful stop — which
-        // is what left a snapshot waiting on a shutdown that never came.
+        // is what left a suspend waiting on a shutdown that never came.
         self.release_agent_channel(&task.id);
         self.release_ports(task);
         let Some(sandbox_id) = task.facts.sandbox_id.clone() else {
-            return Capsule::Gone {
+            return Suspension::Gone {
                 error: "It has no sandbox to save".to_owned(),
             };
         };
@@ -127,7 +125,7 @@ where
             // An engine that cannot find the sandbox to stop has none to archive either:
             // this is an absence, not a failure to preserve one.
             Err(error) if error.is_missing_sandbox() => {
-                return Capsule::Gone {
+                return Suspension::Gone {
                     error: format!("Its sandbox is gone ({error})"),
                 };
             }
@@ -137,7 +135,7 @@ where
                     %error,
                     "a task's sandbox did not stop; nothing is archived and nothing is released"
                 );
-                return Capsule::Kept {
+                return Suspension::Kept {
                     sandbox: sandbox_id,
                     error: format!("Its sandbox did not stop ({error})"),
                 };
@@ -147,13 +145,13 @@ where
             .isolation
             .suspend(
                 sandbox_id.clone(),
-                snapshot_name(&task.id),
-                self.snapshots_dir.clone(),
+                capsule_name(&task.id),
+                self.capsules_dir.clone(),
             )
             .await
         {
-            Ok(path) => Capsule::Saved(path.to_string_lossy().into_owned()),
-            Err(error) if error.is_missing_sandbox() => Capsule::Gone {
+            Ok(path) => Suspension::Saved(path.to_string_lossy().into_owned()),
+            Err(error) if error.is_missing_sandbox() => Suspension::Gone {
                 error: format!("Its sandbox is gone ({error})"),
             },
             // A host that did not answer is not a tree that is gone. Reporting it as
@@ -162,11 +160,11 @@ where
             Err(error) => {
                 tracing::error!(
                     task_id = %task.id,
-                    snapshots = %self.snapshots_dir.display(),
+                    capsules = %self.capsules_dir.display(),
                     %error,
                     "a task's sandbox could not be archived; it is kept rather than released"
                 );
-                Capsule::Kept {
+                Suspension::Kept {
                     sandbox: sandbox_id,
                     error: format!("Its sandbox could not be archived ({error})"),
                 }

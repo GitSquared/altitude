@@ -68,7 +68,7 @@ pub struct TaskArrival {
 pub struct TaskService<E> {
     store: TaskStore,
     isolation: E,
-    snapshots_dir: PathBuf,
+    capsules_dir: PathBuf,
     attachments_dir: PathBuf,
     agents: AgentEngines,
     identity: InstallationIdentity,
@@ -110,7 +110,7 @@ fn failure_events(error: String) -> [TaskHistoryEvent; 1] {
     }]
 }
 
-fn snapshot_name(task_id: &str) -> String {
+fn capsule_name(task_id: &str) -> String {
     format!("task-{task_id}-{}", Uuid::new_v4())
 }
 
@@ -185,7 +185,7 @@ fn should_resume(task: &Task) -> bool {
 }
 
 fn should_suspend(task: &Task) -> bool {
-    task.facts.sandbox_available
+    task.facts.has_sandbox
         && matches!(
             task.facts.execution_status,
             TaskExecutionStatus::Running | TaskExecutionStatus::Failed
@@ -206,7 +206,7 @@ where
         let port_relays = PortRelays::new(config.agent_channel_dir());
         Self {
             store,
-            snapshots_dir: config.task_snapshots_dir(),
+            capsules_dir: config.capsules_dir(),
             attachments_dir: config.attachments_dir(),
             agent_channels: AgentChannels::new(config.agent_channel_dir()),
             port_relays: port_relays.clone(),

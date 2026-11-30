@@ -226,7 +226,7 @@ where
     let mut backdrop_moved = false;
     // The frame a full draw left, so a frame where only the field moved does not
     // lay out the interface again.
-    let mut snapshot: Option<Buffer> = None;
+    let mut drawn_frame: Option<Buffer> = None;
     // Comments on a thread come from the agent's tools, not from this
     // loop, so the service tells whoever is showing the thread instead of the
     // screen asking on a clock.
@@ -331,14 +331,15 @@ where
             && !effects.is_running()
             && leaving.is_none();
         if backdrop_moved {
-            if !redraw && can_patch && draw_backdrop(terminal, &mut snapshot, &mut app.terrain)? {
+            if !redraw && can_patch && draw_backdrop(terminal, &mut drawn_frame, &mut app.terrain)?
+            {
                 backdrop_moved = false;
             } else {
                 redraw = true;
                 backdrop_moved = false;
             }
         }
-        let keep_snapshot = can_patch;
+        let wants_drawn_frame = can_patch;
         // A copied message flashes for a moment and then stops on its own, so the
         // frame is where it ends rather than anything remembering to end it.
         app.expire_message_flash();
@@ -346,8 +347,8 @@ where
             Drawing {
                 app: &mut app,
                 scan_running: scan.is_some(),
-                keep_snapshot,
-                snapshot: &mut snapshot,
+                wants_drawn_frame,
+                drawn_frame: &mut drawn_frame,
                 modal_cells: &mut modal_cells,
                 leaving: leaving.as_ref(),
                 effects: &mut effects,

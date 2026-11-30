@@ -57,29 +57,29 @@ pub(super) fn woke_up_saying(task: &Task, interrupted: bool) -> String {
         .to_owned()
 }
 
-pub(super) fn resumed(task: &Task, snapshot_path: String) -> TaskHistoryEvent {
+pub(super) fn resumed(task: &Task, capsule_path: String) -> TaskHistoryEvent {
     if task.waits_on_pull_requests() {
         TaskHistoryEvent::ExecutionPaused {
             execution_status: TaskExecutionStatus::Paused,
-            sandbox_available: false,
-            snapshot_available: true,
+            has_sandbox: false,
+            has_capsule: true,
             execution_pause_reason: TaskExecutionPauseReason::AwaitingReviewChecks,
-            snapshot_path,
+            capsule_path,
         }
     } else if task.facts.waits_on_operator() {
         TaskHistoryEvent::ExecutionPaused {
             execution_status: TaskExecutionStatus::Paused,
-            sandbox_available: false,
-            snapshot_available: true,
+            has_sandbox: false,
+            has_capsule: true,
             execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
-            snapshot_path,
+            capsule_path,
         }
     } else {
         TaskHistoryEvent::ExecutionRecovered {
             execution_status: TaskExecutionStatus::Pending,
-            sandbox_available: false,
-            snapshot_available: true,
-            snapshot_path,
+            has_sandbox: false,
+            has_capsule: true,
+            capsule_path,
         }
     }
 }

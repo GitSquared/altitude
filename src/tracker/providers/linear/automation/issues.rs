@@ -2,8 +2,8 @@ use serde_json::{Value, json};
 
 use super::scope_of;
 use crate::tracker::{
-    IssueComment, IssueReader, IssueReference, IssueSnapshot, IssueSummary, TrackerError,
-    TrackerKind, TrackerStatus,
+    IssueComment, IssueCopy, IssueReader, IssueReference, IssueSummary, TrackerError, TrackerKind,
+    TrackerStatus,
 };
 
 use super::agent_sessions::{DelegatedIssue, IssueDelegation, WorkflowState};
@@ -285,7 +285,7 @@ fn comment_author(node: &Value) -> String {
 }
 
 impl IssueReader for LinearAutomation {
-    fn read<'a>(&'a self, reference: &'a IssueReference) -> TrackerFuture<'a, IssueSnapshot> {
+    fn read<'a>(&'a self, reference: &'a IssueReference) -> TrackerFuture<'a, IssueCopy> {
         Box::pin(LinearAutomation::read(self, reference))
     }
 }

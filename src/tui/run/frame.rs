@@ -79,12 +79,12 @@ pub(super) fn place_pictures(terminal: &mut DefaultTerminal, app: &mut App) -> i
 
 pub(super) fn draw_backdrop(
     terminal: &mut DefaultTerminal,
-    snapshot: &mut Option<Buffer>,
+    drawn_frame: &mut Option<Buffer>,
     terrain: &mut terrain::Terrain,
 ) -> io::Result<bool> {
     terminal.autoresize()?;
     let area = terminal.get_frame().area();
-    let Some(previous) = snapshot.as_ref().filter(|buffer| buffer.area == area) else {
+    let Some(previous) = drawn_frame.as_ref().filter(|buffer| buffer.area == area) else {
         return Ok(false);
     };
     let mut next = previous.clone();
@@ -99,8 +99,8 @@ pub(super) fn draw_backdrop(
 pub(super) struct Drawing<'a> {
     pub(super) app: &'a mut App,
     pub(super) scan_running: bool,
-    pub(super) keep_snapshot: bool,
-    pub(super) snapshot: &'a mut Option<Buffer>,
+    pub(super) wants_drawn_frame: bool,
+    pub(super) drawn_frame: &'a mut Option<Buffer>,
     pub(super) modal_cells: &'a mut Option<Leaving>,
     pub(super) leaving: Option<&'a Leaving>,
     pub(super) effects: &'a mut EffectManager<()>,
@@ -286,8 +286,8 @@ impl Drawing<'_> {
         // Keep what the interface looks like before the field goes in. That
         // is the frame a later field-only tick starts from, so it never has to
         // lay the interface out again just to move the contours.
-        if self.keep_snapshot {
-            *self.snapshot = Some(frame.buffer_mut().clone());
+        if self.wants_drawn_frame {
+            *self.drawn_frame = Some(frame.buffer_mut().clone());
         }
         // Paint the field into whatever every screen and modal left open.
         // Nothing has to tell it where those cells are: a widget that means to

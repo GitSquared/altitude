@@ -129,7 +129,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             );
         }
         match task {
-            Some(task) if task.facts.sandbox_available => "launching the agent".to_owned(),
+            Some(task) if task.facts.has_sandbox => "launching the agent".to_owned(),
             Some(_) => "making the sandbox".to_owned(),
             None => "a task that is no longer recorded".to_owned(),
         }
@@ -167,7 +167,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             .collect();
         // A machine busy with something that is not ours must not starve the queue, so
         // the valve only holds work back while the machine is carrying some of it.
-        let carrying = tasks.iter().any(|task| task.facts.sandbox_available) || !claimed.is_empty();
+        let carrying = tasks.iter().any(|task| task.facts.has_sandbox) || !claimed.is_empty();
         let stalled = self.service.isolation.pressure().filter(|_| carrying);
         // A start that has not booted yet is invisible in the load that would have said
         // no to it, so landings are counted rather than measured.

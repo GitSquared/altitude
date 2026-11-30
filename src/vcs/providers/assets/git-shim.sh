@@ -1,7 +1,7 @@
 #!/bin/sh
 # altitude's git: clones through this machine's shared object cache.
 #
-# A capsule is disposable, so the repository cloned into it is too, and a machine
+# A sandbox is disposable, so the repository cloned into it is too, and a machine
 # running task after task over the same few repositories was pulling each one
 # from the network again every time. This keeps one bare mirror per repository in
 # the cache the host mounts, lets the clone borrow the objects the mirror already

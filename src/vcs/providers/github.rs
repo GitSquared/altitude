@@ -188,7 +188,7 @@ impl VcsProvider for GitHub {
         // resolves a pull request from the URL that already identifies it here, so
         // the query carries the same identity the task stores.
         //
-        // `gh` resolves the token from the capsule's persistent gh config, so
+        // `gh` resolves the token from the sandbox's persistent gh config, so
         // watching costs the operator no setup beyond authenticating the CLI.
         let mut query = String::from("query {\n");
         for (index, contribution) in contributions.iter().enumerate() {

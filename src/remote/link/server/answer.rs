@@ -44,12 +44,12 @@ pub(super) async fn answer(
                     return Ok(());
                 }
             };
-            // The snapshot is written before the changes queued behind it are
+            // The task list is written before the changes queued behind it are
             // drained, so what a watch opens with is never older than what follows.
             write_frame(
                 &mut send,
                 &LinkResponse::Tasks {
-                    summaries: watching.snapshot,
+                    summaries: watching.tasks,
                 },
             )
             .await?;
@@ -59,7 +59,7 @@ pub(super) async fn answer(
                     WatchEvent::Changed(summary) => LinkResponse::TaskChanged { summary },
                     WatchEvent::Removed(id) => LinkResponse::TaskRemoved { id },
                     WatchEvent::Ready => LinkResponse::Ready,
-                    WatchEvent::Snapshot(_) => continue,
+                    WatchEvent::Tasks(_) => continue,
                 };
                 write_frame(&mut send, &response).await?;
             }

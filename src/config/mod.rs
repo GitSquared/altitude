@@ -303,7 +303,10 @@ impl Config {
         self.cache_dir.join("git")
     }
 
-    pub fn task_snapshots_dir(&self) -> PathBuf {
+    // Capsules and layer images were once called snapshots, and their directories on
+    // disk keep that name: a stored capsule path points into them, and moving them
+    // would orphan every capsule already kept.
+    pub fn capsules_dir(&self) -> PathBuf {
         self.data_dir.join("snapshots")
     }
 
@@ -360,7 +363,7 @@ impl Config {
         self.profile_dir(id).parent().map(Path::to_owned)
     }
 
-    pub fn base_snapshots_dir(&self) -> PathBuf {
+    pub fn workspace_images_dir(&self) -> PathBuf {
         self.data_dir
             .join("environments")
             .join("workspace")
@@ -370,7 +373,7 @@ impl Config {
     // What the agent and provider profiles put in a machine is the same software
     // whatever project asks for it, so it is kept once for the whole machine
     // rather than rebuilt inside every project that happens to want it.
-    pub fn installs_snapshots_dir(&self) -> PathBuf {
+    pub fn installs_images_dir(&self) -> PathBuf {
         self.data_dir
             .join("environments")
             .join("installs")
@@ -381,7 +384,7 @@ impl Config {
     // changes never composes its previous tag again, so nothing that knows the store
     // exists goes looking for it: only a walk of these roots finds it.
     pub(crate) fn environment_store_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![self.installs_snapshots_dir()];
+        let mut roots = vec![self.installs_images_dir()];
         let Ok(projects) = fs::read_dir(self.scoped_data_dir().join("projects")) else {
             return roots;
         };

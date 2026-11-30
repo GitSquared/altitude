@@ -10,7 +10,7 @@ use crate::task::{
 };
 
 // A run's start, and the task as it was read under the lock that wrote it: `before`
-// is the snapshot the turn's command is rendered from, `after` the task once
+// is the task the turn's command is rendered from, `after` the task once
 // TurnStarted is recorded.
 pub struct RunStart {
     pub before: Task,

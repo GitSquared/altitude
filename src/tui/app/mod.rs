@@ -24,7 +24,7 @@ use crate::{
         transfer, transfer::TransferUpdate,
     },
     task::{Task, TaskExecutionPauseReason, TaskServiceError, Thread},
-    tracker::{IssueSnapshot, IssueSummary, ScopeSummary, TrackerKind},
+    tracker::{IssueCopy, IssueSummary, ScopeSummary, TrackerKind},
     tui::keys::{is_dismiss, is_remove},
     tui::popups,
     tui::screens,
@@ -248,7 +248,7 @@ pub(in crate::tui) struct IssueSearchReply {
 
 pub(in crate::tui) struct IssueReadReply {
     pub token: u64,
-    pub result: Result<IssueSnapshot, String>,
+    pub result: Result<IssueCopy, String>,
 }
 
 pub(in crate::tui) struct TrackerConnectReply {
@@ -383,7 +383,7 @@ pub enum WatchedTasks {
         address: String,
         phase: Phase,
     },
-    Snapshot {
+    Tasks {
         address: String,
         summaries: Vec<TaskSummary>,
     },

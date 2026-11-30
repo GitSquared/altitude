@@ -78,7 +78,7 @@ pub struct CommandSession {
 #[derive(Clone, Debug)]
 pub struct BaseSandboxRecipe {
     pub name: String,
-    pub snapshots_dir: PathBuf,
+    pub images_dir: PathBuf,
     pub refresh_after: Duration,
     pub steps: Vec<SetupStep>,
 }
@@ -86,13 +86,13 @@ pub struct BaseSandboxRecipe {
 impl BaseSandboxRecipe {
     pub fn new(
         name: impl Into<String>,
-        snapshots_dir: PathBuf,
+        images_dir: PathBuf,
         refresh_after: Duration,
         steps: Vec<SetupStep>,
     ) -> Self {
         Self {
             name: name.into(),
-            snapshots_dir,
+            images_dir,
             refresh_after,
             steps,
         }
@@ -117,7 +117,7 @@ pub struct SetupStep {
 pub struct CredentialSandbox {
     pub id: String,
     pub recipes: Vec<ProfileRecipe>,
-    pub snapshot: Option<String>,
+    pub layer_image: Option<String>,
     pub vsock: Vec<VsockRoute>,
 }
 
@@ -170,7 +170,7 @@ impl FileTransferSink for UnwatchedFiles {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BaseSandboxSnapshot {
+pub struct LayerImage {
     pub path: PathBuf,
     pub created_at_ms: i64,
     pub os_release: String,
@@ -202,17 +202,17 @@ pub struct EnvironmentDescription {
 
 // A resume puts back the workspace the last turn left, so the host it lands on neither
 // clones the project nor runs its setup: either would write the tree the workspace is
-// about to be restored over. `File` is a snapshot the engine can restore itself;
+// about to be restored over. `File` is a capsule the engine can restore itself;
 // `Awaited` is one the caller delivers once the sandbox exists.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum TaskSnapshot {
+pub enum TaskCapsule {
     File(String),
     Awaited,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxOptions {
-    pub snapshot_path: Option<String>,
+    pub restore_from: Option<String>,
     pub network_enabled: bool,
     pub mounts: Vec<SandboxMount>,
     // Directories on the sandbox's own disk that must appear over other directories
@@ -236,9 +236,9 @@ pub struct SandboxBind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SandboxPurpose {
-    Capsule,
-    Command,
+pub enum SandboxKind {
+    Task,
+    Shell,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,9 +340,9 @@ pub(crate) fn trust_host_roots(options: &mut SandboxOptions, data_dir: &Path) ->
 }
 
 impl SandboxOptions {
-    pub fn isolated(snapshot_path: Option<String>) -> Self {
+    pub fn isolated(restore_from: Option<String>) -> Self {
         Self {
-            snapshot_path,
+            restore_from,
             network_enabled: false,
             mounts: Vec::new(),
             binds: Vec::new(),
@@ -377,7 +377,7 @@ pub struct LayerView {
 }
 
 // Where a machine that is its own base records that a layer's steps have already run
-// on it: a note rather than an image, in the layer's own snapshot directory.
+// on it: a note rather than an image, in the layer's own image directory.
 pub(crate) const LAYER_MARKER: &str = "testbed-built";
 
 // The installs layer a host built, kept somewhere the next host can find it. A host
@@ -494,7 +494,7 @@ pub trait IsolationEngine: Send + Sync {
     fn provision(
         &self,
         id: String,
-        task_snapshot: Option<TaskSnapshot>,
+        capsule: Option<TaskCapsule>,
         project: Project,
         recipes: Vec<ProfileRecipe>,
         vsock: Vec<VsockRoute>,
@@ -541,7 +541,7 @@ pub trait IsolationEngine: Send + Sync {
         &self,
         id: String,
         options: SandboxOptions,
-        purpose: SandboxPurpose,
+        kind: SandboxKind,
     ) -> impl Future<Output = Result<(), IsolationError>> + Send;
 
     fn ensure_project(
@@ -549,7 +549,7 @@ pub trait IsolationEngine: Send + Sync {
         project: Project,
         recipes: Vec<ProfileRecipe>,
         progress: &dyn EnvironmentProgressSink,
-    ) -> impl Future<Output = Result<BaseSandboxSnapshot, IsolationError>> + Send;
+    ) -> impl Future<Output = Result<LayerImage, IsolationError>> + Send;
 
     // The layers are bottom first, and each is built on the one before it: the
     // machine's own software does not have to be installed again because a project
@@ -559,7 +559,7 @@ pub trait IsolationEngine: Send + Sync {
         layers: Vec<BaseSandboxRecipe>,
         view: LayerView,
         progress: &dyn EnvironmentProgressSink,
-    ) -> impl Future<Output = Result<BaseSandboxSnapshot, IsolationError>> + Send;
+    ) -> impl Future<Output = Result<LayerImage, IsolationError>> + Send;
 
     fn base_description(&self) -> Option<EnvironmentDescription>;
 
@@ -569,7 +569,7 @@ pub trait IsolationEngine: Send + Sync {
         command: String,
     ) -> impl Future<Output = Result<CommandSession, IsolationError>> + Send;
 
-    fn project_snapshot(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String>;
+    fn project_layer_image(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String>;
 
     fn remove_leftover_sandboxes(&self) -> impl Future<Output = ()> + Send;
 
@@ -580,7 +580,7 @@ pub trait IsolationEngine: Send + Sync {
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send;
 
     // Stop everything the sandbox is running. Archiving a tree that is still being written
-    // is how a snapshot fails, and a turn's processes are not the whole of what writes: a
+    // is how a capsule fails, and a turn's processes are not the whole of what writes: a
     // package manager or a dev server keeps going after the turn that started it.
     fn stop_work(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send
     where
@@ -589,7 +589,7 @@ pub trait IsolationEngine: Send + Sync {
         async move { sandbox::stop_work(self, id).await }
     }
 
-    // A snapshot holds the whole workspace the sandbox was working in, because a resume
+    // A capsule holds the whole workspace the sandbox was working in, because a resume
     // neither clones nor runs setup: the guest's home with the project checkout, the
     // agent's edits and whatever setup installed, and the sandbox's own disk. A disk
     // snapshot (microsandbox) has all of that. A host checkpoint (testbed) archives its
@@ -597,18 +597,18 @@ pub trait IsolationEngine: Send + Sync {
     // too, since a resume lands on another machine; the rest of the home is what the
     // installs layer restores first. A microVM
     // resumes on the machine that holds its cache directories, which persist and are
-    // shared, so its snapshot leaves them (an operator who clears a cache clears it for a
+    // shared, so its capsule leaves them (an operator who clears a cache clears it for a
     // resume too). Mounts that are credentials, memory or altitude's own notes belong to
     // the machine and are never carried. A workspace that cannot be captured whole fails
     // the suspend, and the sandbox is left running.
     fn suspend(
         &self,
         id: String,
-        snapshot_name: String,
-        snapshots_dir: PathBuf,
+        capsule_name: String,
+        capsules_dir: PathBuf,
     ) -> impl Future<Output = Result<PathBuf, IsolationError>> + Send;
 
-    fn remove_snapshot(
+    fn remove_capsule(
         &self,
         path: PathBuf,
     ) -> impl Future<Output = Result<(), IsolationError>> + Send;

@@ -218,8 +218,8 @@ impl TaskStore {
                     &[TaskHistoryEvent::IntentExpressed {
                         execution_status: TaskExecutionStatus::Pending,
                         execution_mode: TaskExecutionMode::Autopilot,
-                        sandbox_available: false,
-                        snapshot_available: false,
+                        has_sandbox: false,
+                        has_capsule: false,
                         intent,
                         project,
                         identity_id,

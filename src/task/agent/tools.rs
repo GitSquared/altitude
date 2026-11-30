@@ -167,8 +167,8 @@ impl TaskAgentTools {
             .tracker_issue
             .as_ref()
             .ok_or_else(|| AgentToolError::new("this task is not linked to a tracker issue"))?;
-        let snapshot = tracker.read(reference).await.map_err(tool_failure)?;
-        serde_json::to_value(&snapshot).map_err(tool_failure)
+        let issue_copy = tracker.read(reference).await.map_err(tool_failure)?;
+        serde_json::to_value(&issue_copy).map_err(tool_failure)
     }
 
     async fn plan(&self, arguments: &Value) -> Result<Value, AgentToolError> {

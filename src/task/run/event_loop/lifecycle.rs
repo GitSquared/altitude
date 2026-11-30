@@ -10,7 +10,7 @@ use crate::{
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskServiceError,
     },
-    tracker::{IssueSnapshot, TrackerStatus},
+    tracker::{IssueCopy, TrackerStatus},
 };
 
 use super::{TaskEventLoop, TaskExecutionUpdate};
@@ -51,7 +51,7 @@ where
         });
     }
 
-    pub fn create_from_issue(&self, issue: IssueSnapshot, project: Project, agent: AgentKind) {
+    pub fn create_from_issue(&self, issue: IssueCopy, project: Project, agent: AgentKind) {
         tracing::info!(issue = %issue.issue.reference.identifier, "creating task from issue");
         let event_loop = self.clone();
         tokio::spawn(async move {
@@ -190,7 +190,7 @@ where
             }
         }
         // The scheduler owns no task, but it does own the sandboxes it observes
-        // through; they are this host's to dispose of like any capsule.
+        // through; they are this host's to dispose of like any task sandbox.
         self.watchers.shutdown().await;
         match first_error {
             Some(error) => Err(error),
@@ -265,10 +265,10 @@ where
                 &task.id,
                 &[TaskHistoryEvent::ExecutionPaused {
                     execution_status: TaskExecutionStatus::Paused,
-                    sandbox_available: task.facts.sandbox_available,
-                    snapshot_available: task.facts.snapshot_available,
+                    has_sandbox: task.facts.has_sandbox,
+                    has_capsule: task.facts.has_capsule,
                     execution_pause_reason: reason,
-                    snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
+                    capsule_path: task.facts.capsule_path.clone().unwrap_or_default(),
                 }],
             )
             .await?;
@@ -297,7 +297,7 @@ where
 
     pub async fn create_issue_for_operator(
         &self,
-        issue: IssueSnapshot,
+        issue: IssueCopy,
         project: Project,
         agent: AgentKind,
         operator: InstallationIdentity,

@@ -154,7 +154,7 @@ impl WorkerService {
 
     // The whole workspace, archived on its way to the master. An archive that is not
     // complete is not sent: the master keeps its sandbox when this fails.
-    pub(super) async fn send_snapshot(&self, mut send: SendStream, _recv: RecvStream, id: String) {
+    pub(super) async fn send_capsule(&self, mut send: SendStream, _recv: RecvStream, id: String) {
         let archived = NamedTempFile::new()
             .map_err(|error| error.to_string())
             .and_then(|tar| {
@@ -195,7 +195,7 @@ impl WorkerService {
     }
 
     // The same archive, put back on a host that has just been provisioned.
-    pub(super) async fn receive_snapshot(
+    pub(super) async fn receive_capsule(
         &self,
         mut send: SendStream,
         mut recv: RecvStream,

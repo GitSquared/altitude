@@ -3,7 +3,7 @@ use std::{fmt, sync::RwLock};
 use serde_json::{Value, json};
 
 use super::scope_of;
-use crate::tracker::{IssueReference, IssueSnapshot, TrackerError};
+use crate::tracker::{IssueCopy, IssueReference, TrackerError};
 
 mod agent_sessions;
 mod comments;
@@ -91,7 +91,7 @@ impl LinearAutomation {
         Ok(())
     }
 
-    pub async fn read(&self, reference: &IssueReference) -> Result<IssueSnapshot, TrackerError> {
+    pub async fn read(&self, reference: &IssueReference) -> Result<IssueCopy, TrackerError> {
         let data = self
             .graphql(ISSUE_QUERY, json!({ "id": reference.id }))
             .await?;
@@ -100,7 +100,7 @@ impl LinearAutomation {
             .ok_or_else(|| TrackerError::new("Linear did not return that issue"))?;
         self.ensure_workspace(issue)?;
         let comments = self.comments(&reference.id).await?;
-        Ok(IssueSnapshot {
+        Ok(IssueCopy {
             issue: summary_of(issue)?,
             description: issue
                 .get("description")

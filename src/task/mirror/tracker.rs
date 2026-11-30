@@ -8,7 +8,7 @@ use crate::{
     credentials::{Service, Slot},
     isolation::IsolationEngine,
     project::Project,
-    tracker::{self, IssueSnapshot, TrackerError, TrackerKind, TrackerProvider, TrackerStatus},
+    tracker::{self, IssueCopy, TrackerError, TrackerKind, TrackerProvider, TrackerStatus},
     vcs::contribution_from_url,
 };
 
@@ -92,7 +92,7 @@ where
 {
     pub async fn create_from_issue(
         &self,
-        issue: IssueSnapshot,
+        issue: IssueCopy,
         project: Project,
         agent: AgentKind,
     ) -> Result<Task, TaskServiceError> {
@@ -102,7 +102,7 @@ where
 
     pub async fn create_from_issue_as_operator(
         &self,
-        issue: IssueSnapshot,
+        issue: IssueCopy,
         project: Project,
         agent: AgentKind,
         requester: Option<InstallationIdentity>,
@@ -113,7 +113,7 @@ where
 
     pub async fn create_from_issue_bound(
         &self,
-        mut issue: IssueSnapshot,
+        mut issue: IssueCopy,
         project: Project,
         agent: AgentKind,
         requester: Option<InstallationIdentity>,

@@ -7,7 +7,7 @@ use crate::{
         QueuePlace, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, Thread,
         ThreadKind,
     },
-    tracker::{IssueReader, IssueReference, IssueSnapshot, TrackerStatus},
+    tracker::{IssueCopy, IssueReader, IssueReference, TrackerStatus},
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +51,7 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn start_issue(
         &self,
         peer: iroh::EndpointId,
-        issue: IssueSnapshot,
+        issue: IssueCopy,
         label: String,
         delegation: Option<String>,
     ) -> StartFuture<'_, String>;

@@ -133,7 +133,7 @@ where
         )))
     }
     async fn contribution_observations(&self, task: &Task) -> Vec<ContributionObservation> {
-        if !task.facts.sandbox_available {
+        if !task.facts.has_sandbox {
             return Vec::new();
         }
         let Some(sandbox_id) = task.facts.sandbox_id.clone() else {
@@ -183,10 +183,10 @@ where
         // replying to one.
         answering: Option<String>,
     ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
-        // The record is not the runtime: a task whose capsule went away — a host
+        // The record is not the runtime: a task whose sandbox went away — a host
         // that restarted, a sandbox that could not be saved — is built again before
         // a turn reaches for its transcript or its files. Provisioning a task that
-        // still has its capsule is one check and no work.
+        // still has its sandbox is one check and no work.
         let task = self.provision(task).await?;
         // Refresh what the contributions look like before the agent runs, so a
         // turn is planned against current external state rather than the state
@@ -196,11 +196,11 @@ where
         let conversation_id = self.agent_conversation(&task, true).await?;
         self.launch(
             task,
-            |snapshot| {
+            |recorded| {
                 engine.autopilot_command(
                     &conversation_id,
                     prompt,
-                    &self.turn_context(snapshot, TaskExecutionMode::Autopilot),
+                    &self.turn_context(recorded, TaskExecutionMode::Autopilot),
                     true,
                 )
             },
@@ -308,7 +308,7 @@ where
             )
             .await
             .map_err(TaskServiceError::Task)?;
-        // The command is rendered from the snapshot the run start was written with.
+        // The command is rendered from the task as the run start was written with it.
         let command = command(&run_start.before);
         let launching = Instant::now();
         match self.isolation.run_command(sandbox_id, command).await {
@@ -343,25 +343,23 @@ where
         if !self.run_can_settle(turn).await? {
             return Ok(task.clone());
         }
-        let capsule = self.suspend_capsule(task).await;
-        let events = match capsule.pause_event(task, reason) {
+        let suspension = self.suspend_sandbox(task).await;
+        let events = match suspension.pause_event(task, reason) {
             Some(pause) => vec![
                 run_ended(turn, TurnOutcome::AwaitingOperator, Some(0)),
                 pause,
             ],
             None => {
                 let mut events = vec![run_ended(turn, TurnOutcome::Failed, None)];
-                events.extend(capsule.unpaused_events(task, "This turn could not be paused."));
+                events.extend(suspension.unpaused_events(task, "This turn could not be paused."));
                 events
             }
         };
-        let updated = self
-            .record_run_outcome_snapshot(task, turn, &events)
-            .await?;
+        let updated = self.record_run_outcome_capsule(task, turn, &events).await?;
         Ok(updated.unwrap_or_else(|| task.clone()))
     }
 
-    // The account's limit is a wait, not a loss: the capsule is given back so the
+    // The account's limit is a wait, not a loss: the sandbox is given back so the
     // wait costs no room, and the task comes back on its own once the clock runs out.
     pub async fn hold_for_limit(
         &self,
@@ -374,8 +372,8 @@ where
         if !self.run_can_settle(turn).await? {
             return Ok(task.clone());
         }
-        let capsule = self.suspend_capsule(task).await;
-        let events = match capsule.pause_event(task, TaskExecutionPauseReason::AwaitingLimit) {
+        let suspension = self.suspend_sandbox(task).await;
+        let events = match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingLimit) {
             Some(pause) => vec![
                 run_ended(turn, TurnOutcome::Limited, exit_code),
                 pause,
@@ -386,13 +384,11 @@ where
             ],
             None => {
                 let mut events = vec![run_ended(turn, TurnOutcome::Failed, exit_code)];
-                events.extend(capsule.unpaused_events(task, "This turn could not be paused."));
+                events.extend(suspension.unpaused_events(task, "This turn could not be paused."));
                 events
             }
         };
-        let updated = self
-            .record_run_outcome_snapshot(task, turn, &events)
-            .await?;
+        let updated = self.record_run_outcome_capsule(task, turn, &events).await?;
         Ok(updated.unwrap_or_else(|| task.clone()))
     }
 
@@ -406,9 +402,9 @@ where
         {
             return Ok(task.clone());
         }
-        let capsule = self.suspend_capsule(task).await;
+        let suspension = self.suspend_sandbox(task).await;
         let mut events = Vec::new();
-        match capsule.pause_event(task, TaskExecutionPauseReason::AwaitingReviewChecks) {
+        match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingReviewChecks) {
             Some(pause) => {
                 if let Some(turn) = turn {
                     events.push(run_ended(turn, TurnOutcome::AwaitingOperator, Some(0)));
@@ -419,17 +415,15 @@ where
                 if let Some(turn) = turn {
                     events.push(run_ended(turn, TurnOutcome::Failed, None));
                 }
-                events.extend(capsule.unpaused_events(task, "This turn could not be paused."));
+                events.extend(suspension.unpaused_events(task, "This turn could not be paused."));
             }
         }
         match turn {
             Some(turn) => {
-                let updated = self
-                    .record_run_outcome_snapshot(task, turn, &events)
-                    .await?;
+                let updated = self.record_run_outcome_capsule(task, turn, &events).await?;
                 Ok(updated.unwrap_or_else(|| task.clone()))
             }
-            None => self.record_snapshot(task, &events).await,
+            None => self.record_capsule(task, &events).await,
         }
     }
 

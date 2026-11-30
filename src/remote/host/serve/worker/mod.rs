@@ -253,12 +253,12 @@ impl WorkerService {
                 self.send_tree(send, recv, id, root, excluded).await;
                 Ok(())
             }
-            WorkerCall::Snapshot { id } => {
-                self.send_snapshot(send, recv, id).await;
+            WorkerCall::Capture { id } => {
+                self.send_capsule(send, recv, id).await;
                 Ok(())
             }
             WorkerCall::Restore { id } => {
-                self.receive_snapshot(send, recv, id).await;
+                self.receive_capsule(send, recv, id).await;
                 Ok(())
             }
             call @ (WorkerCall::Provision { .. }

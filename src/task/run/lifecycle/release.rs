@@ -9,7 +9,7 @@ where
         self.release_agent_channel(&task.id);
         self.release_ports(task);
         let mut task = task.clone();
-        if task.facts.sandbox_available {
+        if task.facts.has_sandbox {
             let id = task
                 .facts
                 .sandbox_id
@@ -27,19 +27,17 @@ where
             task = self
                 .record(
                     &task.id,
-                    &[TaskHistoryEvent::SandboxRemoved {
-                        sandbox_available: false,
-                    }],
+                    &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
                 )
                 .await?;
         }
-        if task.facts.snapshot_available {
+        if task.facts.has_capsule {
             let path = task
                 .facts
-                .snapshot_path
+                .capsule_path
                 .as_ref()
-                .expect("available snapshot has a recorded path");
-            if let Err(error) = self.isolation.remove_snapshot(PathBuf::from(path)).await {
+                .expect("a kept capsule has a recorded path");
+            if let Err(error) = self.isolation.remove_capsule(PathBuf::from(path)).await {
                 if !task.facts.accepted {
                     self.fail(&task, error.to_string()).await?;
                 }
@@ -48,9 +46,7 @@ where
             task = self
                 .record(
                     &task.id,
-                    &[TaskHistoryEvent::SnapshotRemoved {
-                        snapshot_available: false,
-                    }],
+                    &[TaskHistoryEvent::CapsuleRemoved { has_capsule: false }],
                 )
                 .await?;
         }
@@ -74,7 +70,7 @@ where
         join_all(due.map(|task| {
             let service = self.clone();
             async move {
-                let event = resumed(task, task.facts.snapshot_path.clone().unwrap_or_default());
+                let event = resumed(task, task.facts.capsule_path.clone().unwrap_or_default());
                 service.record(&task.id, &[event]).await
             }
         }))
@@ -98,7 +94,7 @@ where
                     .active_start_claim()
                     .map(|claim| (claim.id.clone(), claim.owner.clone()));
                 if let Some(sandbox_id) = &task.facts.sandbox_id
-                    && task.facts.sandbox_available
+                    && task.facts.has_sandbox
                 {
                     if let Err(error) = service.isolation.stop_work(sandbox_id.clone()).await {
                         tracing::warn!(%error, "could not stop the sandbox before archiving it");
@@ -107,19 +103,19 @@ where
                         .isolation
                         .suspend(
                             sandbox_id.clone(),
-                            snapshot_name(&task.id),
-                            service.snapshots_dir.clone(),
+                            capsule_name(&task.id),
+                            service.capsules_dir.clone(),
                         )
                         .await
                     {
                         Ok(path) => {
                             service.release_agent_channel(&task.id);
                             let event = resumed(&task, path.to_string_lossy().into_owned());
-                            task = service.record_snapshot(&task, &[event]).await?;
+                            task = service.record_capsule(&task, &[event]).await?;
                         }
                         Err(error) if error.is_missing_sandbox() => {
-                            // The machine went away under this task and its capsule
-                            // with it: there is nothing to snapshot and nothing to
+                            // The machine went away under this task and its sandbox
+                            // with it: there is nothing to save and nothing to
                             // resume from. Leaving it Running is how a task ends up
                             // claiming to work with nothing running behind it, so it
                             // is queued instead, and told what happened to it.
@@ -144,20 +140,20 @@ where
                                     &task,
                                     format!(
                                         "could not recover the task sandbox from {}: {error}",
-                                        service.snapshots_dir.display()
+                                        service.capsules_dir.display()
                                     ),
                                 )
                                 .await?;
                             return Err(TaskServiceError::Isolation(error));
                         }
                     }
-                } else if task.facts.snapshot_available
+                } else if task.facts.has_capsule
                     && task.facts.execution_pause_reason
                         == Some(TaskExecutionPauseReason::ApplicationShutdown)
                 {
-                    // The shutdown had already suspended the capsule, so there is
+                    // The shutdown had already suspended the sandbox, so there is
                     // nothing to stop and no live sandbox to stop it: the task was
-                    // left holding a snapshot and nothing picked it up again. What the
+                    // left holding a capsule and nothing picked it up again. What the
                     // machine does now depends on what it cut in half: a task that was
                     // waiting is still waiting, and a task that was working has a turn
                     // to finish.
@@ -184,12 +180,12 @@ where
                     let mut events = vec![if interrupted {
                         TaskHistoryEvent::ExecutionRecovered {
                             execution_status: TaskExecutionStatus::Pending,
-                            sandbox_available: false,
-                            snapshot_available: true,
-                            snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
+                            has_sandbox: false,
+                            has_capsule: true,
+                            capsule_path: task.facts.capsule_path.clone().unwrap_or_default(),
                         }
                     } else {
-                        resumed(&task, task.facts.snapshot_path.clone().unwrap_or_default())
+                        resumed(&task, task.facts.capsule_path.clone().unwrap_or_default())
                     }];
                     events.extend(restart_events(&task, &woke_up_saying(&task, interrupted)));
                     task = service.record(&task.id, &events).await?;
@@ -246,19 +242,19 @@ where
 
     // A task stopped by something other than the end of its turn: the tracker said the
     // work is over, the operator is carrying it somewhere else, or the machine is going
-    // down. It is the same capsule work a pause does, and the same rule about what the
+    // down. It is the same suspension a pause does, and the same rule about what the
     // record may claim afterwards.
     async fn put_away(
         &self,
         task: &Task,
         reason: TaskExecutionPauseReason,
     ) -> Result<(), TaskServiceError> {
-        let capsule = self.suspend_capsule(task).await;
+        let suspension = self.suspend_sandbox(task).await;
         // A sandbox that could not be put away keeps the work in it. A machine on its
         // way down leaves the record alone for the boot that follows to read, but
         // anywhere else the failure is recorded and returned: what comes next is a
         // hand-back or a hand-over, and neither is true of a workspace still on its host.
-        let Some(pause) = capsule.pause_event(task, reason.clone()) else {
+        let Some(pause) = suspension.pause_event(task, reason.clone()) else {
             if reason == TaskExecutionPauseReason::ApplicationShutdown {
                 tracing::warn!(
                     task_id = %task.id,
@@ -268,7 +264,7 @@ where
             }
             self.record(
                 &task.id,
-                &capsule.unpaused_events(task, "This task could not be stopped."),
+                &suspension.unpaused_events(task, "This task could not be stopped."),
             )
             .await?;
             return Err(TaskServiceError::Task(TaskError::OperationRejected(
@@ -278,31 +274,31 @@ where
         // A task that failed is not a pause: what it keeps is where its work went, and
         // the failure it stopped on stays the thing the operator reads.
         let events = if task.facts.execution_status == TaskExecutionStatus::Failed {
-            capsule.workspace_events()
+            suspension.workspace_events()
         } else {
             vec![pause]
         };
         if !events.is_empty() {
-            self.record_snapshot(task, &events).await?;
+            self.record_capsule(task, &events).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn record_snapshot(
+    pub(crate) async fn record_capsule(
         &self,
         task: &Task,
         events: &[TaskHistoryEvent],
     ) -> Result<Task, TaskServiceError> {
         let updated = self.record(&task.id, events).await?;
-        self.remove_superseded_snapshot(task, &updated).await;
+        self.remove_superseded_capsule(task, &updated).await;
         Ok(updated)
     }
 
-    // The same write as `record_snapshot`, guarded by the run it ends: pausing for a
+    // The same write as `record_capsule`, guarded by the run it ends: pausing for a
     // review, a limit or the operator is a terminal outcome like any other, so it is
-    // refused once the run has ended or the task has moved past it, and no snapshot
+    // refused once the run has ended or the task has moved past it, and no capsule
     // is left behind for a pause that was not recorded.
-    pub(crate) async fn record_run_outcome_snapshot(
+    pub(crate) async fn record_run_outcome_capsule(
         &self,
         task: &Task,
         turn: &Turn,
@@ -311,20 +307,17 @@ where
         let Some(updated) = self.record_run_outcome(turn, events).await? else {
             return Ok(None);
         };
-        self.remove_superseded_snapshot(task, &updated).await;
+        self.remove_superseded_capsule(task, &updated).await;
         Ok(Some(updated))
     }
 
-    async fn remove_superseded_snapshot(&self, task: &Task, updated: &Task) {
-        if let Some(previous) = &task.facts.snapshot_path
-            && task.facts.snapshot_available
-            && updated.facts.snapshot_path.as_ref() != Some(previous)
-            && let Err(error) = self
-                .isolation
-                .remove_snapshot(PathBuf::from(previous))
-                .await
+    async fn remove_superseded_capsule(&self, task: &Task, updated: &Task) {
+        if let Some(previous) = &task.facts.capsule_path
+            && task.facts.has_capsule
+            && updated.facts.capsule_path.as_ref() != Some(previous)
+            && let Err(error) = self.isolation.remove_capsule(PathBuf::from(previous)).await
         {
-            tracing::warn!(task_id = %task.id, %error, "could not remove superseded task snapshot");
+            tracing::warn!(task_id = %task.id, %error, "could not remove a superseded capsule");
         }
     }
 

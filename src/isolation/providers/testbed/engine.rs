@@ -11,11 +11,10 @@ use tokio::{sync::watch, task::spawn_blocking, time::sleep};
 
 use crate::{
     isolation::{
-        BaseSandboxRecipe, BaseSandboxSnapshot, CommandSession, CredentialSandbox,
-        EnvironmentDescription, EnvironmentProgressSink, FileTally, FileTransferSink,
-        IsolationEngine, IsolationError, IsolationStatus, LAYER_MARKER, LayerView, Pressure,
-        ProfileRecipe, SandboxOptions, SandboxPurpose, SandboxRoom, TaskSnapshot, VsockRoute,
-        private_directory,
+        BaseSandboxRecipe, CommandSession, CredentialSandbox, EnvironmentDescription,
+        EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
+        IsolationStatus, LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, SandboxKind,
+        SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, private_directory,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -75,7 +74,7 @@ impl IsolationEngine for TestbedIsolation {
         &self,
         id: String,
         options: SandboxOptions,
-        _purpose: SandboxPurpose,
+        _kind: SandboxKind,
     ) -> Result<(), IsolationError> {
         let directory = self.sandbox_dir(&id);
         private_directory(&directory)?;
@@ -135,7 +134,7 @@ impl IsolationEngine for TestbedIsolation {
         project: Project,
         recipes: Vec<ProfileRecipe>,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
+    ) -> Result<LayerImage, IsolationError> {
         sandbox::ensure_project(self, &self.config, project, recipes, progress).await
     }
 
@@ -144,28 +143,28 @@ impl IsolationEngine for TestbedIsolation {
         layers: Vec<BaseSandboxRecipe>,
         view: LayerView,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
+    ) -> Result<LayerImage, IsolationError> {
         // The machine is the base, so there is no workspace image to build: a layer
         // is only its commands, run once here.
-        let mut snapshot = self.host_base_snapshot();
+        let mut image = self.host_base_image();
         for layer in layers {
-            snapshot = self.ensure_layer(layer, &view, progress).await?;
+            image = self.ensure_layer(layer, &view, progress).await?;
         }
-        Ok(snapshot)
+        Ok(image)
     }
 
     async fn provision(
         &self,
         id: String,
-        task_snapshot: Option<TaskSnapshot>,
+        capsule: Option<TaskCapsule>,
         project: Project,
         recipes: Vec<ProfileRecipe>,
         vsock: Vec<VsockRoute>,
         progress: &dyn EnvironmentProgressSink,
     ) -> Result<(), IsolationError> {
-        let resumed_from = match &task_snapshot {
-            Some(TaskSnapshot::File(path)) => Some(PathBuf::from(path)),
-            Some(TaskSnapshot::Awaited) | None => None,
+        let resumed_from = match &capsule {
+            Some(TaskCapsule::File(path)) => Some(PathBuf::from(path)),
+            Some(TaskCapsule::Awaited) | None => None,
         };
         // Refused before anything is made: a machine whose home is a person's cannot
         // restore a workspace into it.
@@ -186,7 +185,7 @@ impl IsolationEngine for TestbedIsolation {
             &self.config,
             ProvisionRequest {
                 id: id.clone(),
-                snapshot: task_snapshot,
+                capsule,
                 project,
                 recipes,
                 vsock,
@@ -233,9 +232,9 @@ impl IsolationEngine for TestbedIsolation {
         sandbox::watcher(self, &self.config, id, project, recipes, progress).await
     }
 
-    fn project_snapshot(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String> {
+    fn project_layer_image(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String> {
         let recipe = sandbox::environment_top_layer(&self.config, project, recipes).ok()??;
-        let marker = recipe.snapshots_dir.join(LAYER_MARKER);
+        let marker = recipe.images_dir.join(LAYER_MARKER);
         marker
             .is_file()
             .then(|| marker.to_string_lossy().into_owned())
@@ -296,23 +295,23 @@ impl IsolationEngine for TestbedIsolation {
     async fn suspend(
         &self,
         id: String,
-        snapshot_name: String,
-        snapshots_dir: PathBuf,
+        capsule_name: String,
+        capsules_dir: PathBuf,
     ) -> Result<PathBuf, IsolationError> {
         if !self.exists(&id) {
             return Err(IsolationError::missing_sandbox(format!(
                 "this testbed sandbox is not on disk: {id}"
             )));
         }
-        private_directory(&snapshots_dir)?;
-        let path = snapshots_dir.join(snapshot_name);
+        private_directory(&capsules_dir)?;
+        let path = capsules_dir.join(capsule_name);
         if let Some(parent) = path.parent() {
             private_directory(parent)?;
         }
         // The archive takes its name only once it is whole, and the sandbox is removed
         // only after that: an archive that fails leaves the sandbox and no file a
         // resume would trust.
-        let partial = NamedTempFile::new_in(&snapshots_dir).map_err(io_error)?;
+        let partial = NamedTempFile::new_in(&capsules_dir).map_err(io_error)?;
         self.archive_sandbox(&id, partial.path())?;
         partial
             .persist(&path)
@@ -321,7 +320,7 @@ impl IsolationEngine for TestbedIsolation {
         Ok(path)
     }
 
-    async fn remove_snapshot(&self, path: PathBuf) -> Result<(), IsolationError> {
+    async fn remove_capsule(&self, path: PathBuf) -> Result<(), IsolationError> {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => match fs::remove_dir_all(&path) {

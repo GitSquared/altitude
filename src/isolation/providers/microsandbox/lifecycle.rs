@@ -43,9 +43,9 @@ impl MicrosandboxIsolation {
         mount_git_cache(&mut options, &self.config.git_cache_dir());
         let trusted = trust_host_roots(&mut options, self.config.data_dir());
         tracing::debug!(sandbox_id = %id, network_enabled = options.network_enabled, cpus = ceiling.cpus, memory_mib = ceiling.memory_mib, "creating sandbox");
-        let result = match options.snapshot_path {
-            Some(snapshot_path) => {
-                let mut restore = Sandbox::restore(snapshot_path)
+        let result = match options.restore_from {
+            Some(restore_from) => {
+                let mut restore = Sandbox::restore(restore_from)
                     .name(&id)
                     .cpus(ceiling.cpus)
                     .memory(ceiling.memory_mib);

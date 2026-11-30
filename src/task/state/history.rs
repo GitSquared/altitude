@@ -20,8 +20,8 @@ pub enum TaskHistoryEvent {
     IntentExpressed {
         execution_status: TaskExecutionStatus,
         execution_mode: TaskExecutionMode,
-        sandbox_available: bool,
-        snapshot_available: bool,
+        has_sandbox: bool,
+        has_capsule: bool,
         intent: String,
         project: Project,
         identity_id: String,
@@ -42,7 +42,7 @@ pub enum TaskHistoryEvent {
         claim_id: String,
     },
     SandboxProvisioned {
-        sandbox_available: bool,
+        has_sandbox: bool,
         sandbox_id: String,
     },
     TurnStarted {
@@ -123,10 +123,10 @@ pub enum TaskHistoryEvent {
     },
     ExecutionPaused {
         execution_status: TaskExecutionStatus,
-        sandbox_available: bool,
-        snapshot_available: bool,
+        has_sandbox: bool,
+        has_capsule: bool,
         execution_pause_reason: TaskExecutionPauseReason,
-        snapshot_path: String,
+        capsule_path: String,
     },
     // The account's limit holding the task, recorded with the pause it explains: what
     // holds it and when it lets go, which is the one wait nobody has to clear.
@@ -144,14 +144,14 @@ pub enum TaskHistoryEvent {
     },
     ExecutionRecovered {
         execution_status: TaskExecutionStatus,
-        sandbox_available: bool,
-        snapshot_available: bool,
-        snapshot_path: String,
+        has_sandbox: bool,
+        has_capsule: bool,
+        capsule_path: String,
     },
-    TaskSnapshotSaved {
-        sandbox_available: bool,
-        snapshot_available: bool,
-        snapshot_path: String,
+    CapsuleSaved {
+        has_sandbox: bool,
+        has_capsule: bool,
+        capsule_path: String,
     },
     ExecutionFailed {
         execution_status: TaskExecutionStatus,
@@ -164,9 +164,9 @@ pub enum TaskHistoryEvent {
         execution_status: TaskExecutionStatus,
         execution_pause_reason: TaskExecutionPauseReason,
         execution_mode: TaskExecutionMode,
-        sandbox_available: bool,
-        snapshot_available: bool,
-        snapshot_path: Option<String>,
+        has_sandbox: bool,
+        has_capsule: bool,
+        capsule_path: Option<String>,
     },
     // The receiving machine's record of a task coming in from `source`, before it has
     // landed. Each end names the other by its role, so one history can hold both
@@ -177,9 +177,9 @@ pub enum TaskHistoryEvent {
         execution_status: TaskExecutionStatus,
         execution_pause_reason: TaskExecutionPauseReason,
         execution_mode: TaskExecutionMode,
-        sandbox_available: bool,
-        snapshot_available: bool,
-        snapshot_path: Option<String>,
+        has_sandbox: bool,
+        has_capsule: bool,
+        capsule_path: Option<String>,
     },
     TransferLanded {
         transfer_id: String,
@@ -194,8 +194,8 @@ pub enum TaskHistoryEvent {
         transfer_id: String,
         execution_status: TaskExecutionStatus,
         execution_pause_reason: Option<TaskExecutionPauseReason>,
-        snapshot_available: bool,
-        snapshot_path: Option<String>,
+        has_capsule: bool,
+        capsule_path: Option<String>,
     },
     ExecutionQueued {
         execution_status: TaskExecutionStatus,
@@ -204,10 +204,10 @@ pub enum TaskHistoryEvent {
         opening: Option<String>,
     },
     SandboxRemoved {
-        sandbox_available: bool,
+        has_sandbox: bool,
     },
-    SnapshotRemoved {
-        snapshot_available: bool,
+    CapsuleRemoved {
+        has_capsule: bool,
     },
     TaskCompleted {
         execution_status: TaskExecutionStatus,
@@ -217,7 +217,7 @@ pub enum TaskHistoryEvent {
     },
     TaskHandedBack,
     TrackerIssueBound {
-        issue: IssueSnapshot,
+        issue: IssueCopy,
         #[serde(default)]
         delegation: Option<String>,
     },

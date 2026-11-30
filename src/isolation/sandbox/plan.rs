@@ -3,33 +3,20 @@ use std::path::{Path, PathBuf};
 use super::guest::relative_path;
 use super::*;
 
-use crate::{config::Config, isolation::TaskSnapshot, project::Project};
+use crate::{config::Config, isolation::TaskCapsule, project::Project};
 
 use super::{
-    BaseSandboxRecipe, EnvironmentProgressSink, IsolationEngine, IsolationError, SandboxPurpose,
+    BaseSandboxRecipe, EnvironmentProgressSink, IsolationEngine, IsolationError, SandboxKind,
     VsockRoute,
 };
 
-pub(crate) enum SnapshotSource {
+pub(crate) enum SandboxOrigin {
     Capsule(String),
-    Awaited,
-    Environment(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SandboxKind {
-    Task,
-    Shell,
+    AwaitedCapsule,
+    LayerImage(String),
 }
 
 impl SandboxKind {
-    pub(crate) fn purpose(self) -> SandboxPurpose {
-        match self {
-            Self::Task => SandboxPurpose::Capsule,
-            Self::Shell => SandboxPurpose::Command,
-        }
-    }
-
     pub(crate) fn state_root(self) -> &'static str {
         match self {
             Self::Task => "/altitude/task-state",
@@ -40,7 +27,7 @@ impl SandboxKind {
 
 pub(crate) struct ProvisionRequest {
     pub id: String,
-    pub snapshot: Option<TaskSnapshot>,
+    pub capsule: Option<TaskCapsule>,
     pub project: Project,
     pub recipes: Vec<ProfileRecipe>,
     pub vsock: Vec<VsockRoute>,
@@ -54,7 +41,7 @@ pub(crate) async fn provision(
 ) -> Result<(), IsolationError> {
     let ProvisionRequest {
         id,
-        snapshot,
+        capsule,
         project,
         recipes,
         vsock,
@@ -67,9 +54,9 @@ pub(crate) async fn provision(
         id,
         plan,
         SandboxKind::Task,
-        snapshot.map(|snapshot| match snapshot {
-            TaskSnapshot::File(path) => SnapshotSource::Capsule(path),
-            TaskSnapshot::Awaited => SnapshotSource::Awaited,
+        capsule.map(|capsule| match capsule {
+            TaskCapsule::File(path) => SandboxOrigin::Capsule(path),
+            TaskCapsule::Awaited => SandboxOrigin::AwaitedCapsule,
         }),
         progress,
     )

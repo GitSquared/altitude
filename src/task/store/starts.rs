@@ -116,7 +116,7 @@ impl TaskStore {
         };
         let is_staged =
             task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer);
-        if is_staged && !task.facts.sandbox_available {
+        if is_staged && !task.facts.has_sandbox {
             transaction.commit().await.map_err(TaskError::Database)?;
             return Ok(TransferStaging::AlreadyStopped(task));
         }
@@ -133,16 +133,16 @@ impl TaskStore {
                 execution_status: TaskExecutionStatus::Paused,
                 execution_pause_reason: TaskExecutionPauseReason::Transfer,
                 execution_mode: task.facts.execution_mode,
-                sandbox_available: task.facts.sandbox_available,
-                snapshot_available: task.facts.snapshot_available,
-                snapshot_path: task.facts.snapshot_path.clone(),
+                has_sandbox: task.facts.has_sandbox,
+                has_capsule: task.facts.has_capsule,
+                capsule_path: task.facts.capsule_path.clone(),
             }],
         )
         .await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         // The task as read before the staged write: the sandbox it names is the one the
-        // staging was decided from, so the caller suspends it rather than a snapshot
-        // taken before the lock.
+        // staging was decided from, so the caller suspends it rather than one named by
+        // a read taken before the lock.
         Ok(TransferStaging::Staged(task))
     }
 }

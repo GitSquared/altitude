@@ -309,7 +309,7 @@ impl AgentEngine for PiCode {
                 )
                 .with_managed_file("altitude-bridge.py", include_str!("assets/bridge.py"))
                 // Conversations live on the task's disk and travel with its
-                // snapshot; the rest of the profile is shared across tasks.
+                // capsule; the rest of the profile is shared across tasks.
                 .with_task_local_subdirectories(&["sessions"]),
             ],
             environment: vec![

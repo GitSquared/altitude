@@ -28,7 +28,7 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
 // A layer installs the newest release its commands name, so one older than this is
-// older software, and 72 hours is the window base snapshots refresh on. A cache has no
+// older software, and 72 hours is the window layer images refresh on. A cache has no
 // such rule: a stale package store is still correct, and the byte budget is what bounds it.
 const LAYER_FRESHNESS: Duration = Duration::from_secs(72 * 60 * 60);
 
@@ -128,7 +128,7 @@ pub(crate) enum ArchiveReply {
 }
 
 // What a master keeps of what its hosts leave. Nothing here knows what an archive is:
-// one per kind, environment and tag; layers age out like a base snapshot and caches only
+// one per kind, environment and tag; layers age out like a layer image and caches only
 // by the byte budget. A host is trusted to say which environment it is and which project
 // a cache is for, because the token is the boundary on this link and everywhere else: a
 // host holding it could already reach every task's channel, and a project's id is an

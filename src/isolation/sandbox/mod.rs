@@ -10,10 +10,10 @@ use std::{
 use crate::{config::Config, project::Project};
 
 use super::{
-    BaseSandboxRecipe, BaseSandboxSnapshot, CommandEvent, CredentialSandbox,
-    EnvironmentProgressSink, IsolationEngine, IsolationError, LayerView, OutputStream,
-    PORT_RELAY_GUEST_PORT, PROJECT_CACHE_QUOTA_MIB, STORE_QUOTA_MIB, SandboxMount, SandboxOptions,
-    SandboxPurpose, SetupStep, VsockRoute, environment_identity,
+    BaseSandboxRecipe, CommandEvent, CredentialSandbox, EnvironmentProgressSink, IsolationEngine,
+    IsolationError, LayerImage, LayerView, OutputStream, PORT_RELAY_GUEST_PORT,
+    PROJECT_CACHE_QUOTA_MIB, STORE_QUOTA_MIB, SandboxKind, SandboxMount, SandboxOptions, SetupStep,
+    VsockRoute, environment_identity,
 };
 
 mod guest;
@@ -25,9 +25,7 @@ use guest::relative_path;
 use plan::{cache_storage_path, expand_guest_path};
 
 pub(crate) use guest::{guest_absolute, run_collecting, shell_quote};
-pub(crate) use plan::{
-    ProvisionRequest, SandboxKind, SnapshotSource, environment_top_layer, provision,
-};
+pub(crate) use plan::{ProvisionRequest, SandboxOrigin, environment_top_layer, provision};
 pub use profile::{DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand};
 pub(crate) use run::{
     HarnessRun, add_commits_env, create, credential_shell, ensure_project, renew_session,
@@ -44,7 +42,7 @@ pub const REFRESH_AFTER: Duration = Duration::from_secs(72 * 60 * 60);
 pub(super) struct SandboxPlan {
     project: Project,
     // Bottom first: what the profiles install, then what the project adds on top
-    // of it. Each is one snapshot, and a layer is only a layer when it has
+    // of it. Each is one base image, and a layer is only a layer when it has
     // something of its own to run.
     layers: Vec<BaseSandboxRecipe>,
     options: SandboxOptions,
@@ -85,7 +83,7 @@ impl SandboxPlan {
             .map_err(|error| IsolationError::new(error.to_string()))?;
         // Each contributor to a layer is its own step, so a task waiting on a cold
         // environment can say what it is waiting for. The commands are also what the
-        // layer is, and so what names its snapshot.
+        // layer is, and so what names its image.
         let installs = recipes
             .iter()
             .map(|recipe| SetupStep::new(recipe.label, recipe.setup_command))
@@ -94,7 +92,7 @@ impl SandboxPlan {
         if !installs.iter().all(|step| step.command.trim().is_empty()) {
             layers.push(BaseSandboxRecipe::new(
                 "installs",
-                config.installs_snapshots_dir().join(tag_of(&installs)),
+                config.installs_images_dir().join(tag_of(&installs)),
                 REFRESH_AFTER,
                 installs,
             ));
@@ -111,7 +109,7 @@ impl SandboxPlan {
             project,
             layers,
             options: SandboxOptions {
-                snapshot_path: None,
+                restore_from: None,
                 network_enabled: true,
                 mounts: Vec::new(),
                 binds: Vec::new(),
@@ -213,7 +211,7 @@ impl SandboxPlan {
             add_commits_env(&mut plan.options.environment, commits);
         }
         // Caches are mounts, not build steps: adding or removing one changes what
-        // a task finds warm without invalidating a single built snapshot.
+        // a task finds warm without invalidating a single built image.
         for cache in &plan.project.caches {
             let guest_path = expand_guest_path(cache)?;
             let host_path = config

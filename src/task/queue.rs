@@ -39,7 +39,7 @@ pub fn tasks_waiting_to_start(tasks: &[Task]) -> Vec<&Task> {
 }
 
 pub fn waits_for_room(task: &Task) -> bool {
-    !task.facts.sandbox_available
+    !task.facts.has_sandbox
 }
 
 // The order the machine would take these in, and the one the screens show. It is one

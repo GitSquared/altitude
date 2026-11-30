@@ -23,9 +23,9 @@ use crate::isolation::{CREDENTIAL_PREFIX, IsolationError, VsockRoute, capacity::
 mod base;
 mod engine;
 mod files;
+mod image_store;
 mod lifecycle;
 mod packages;
-mod snapshot;
 mod transfer;
 
 pub(super) async fn connect(id: &str) -> Result<Sandbox, IsolationError> {

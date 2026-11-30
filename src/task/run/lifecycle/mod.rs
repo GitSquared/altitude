@@ -4,8 +4,8 @@ use crate::{
     config::InstallationIdentity,
     credentials,
     isolation::{
-        CommandEvent, CommandSession, FileTransferSink, GuestPath, IsolationEngine, SandboxOptions,
-        SandboxPurpose, TaskSnapshot, VsockRoute, guest_absolute, mounts,
+        CommandEvent, CommandSession, FileTransferSink, GuestPath, IsolationEngine, SandboxKind,
+        SandboxOptions, TaskCapsule, VsockRoute, guest_absolute, mounts,
     },
     project::Project,
     vcs::{VcsProviderKind, now_ms},
@@ -22,7 +22,7 @@ use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
 use crate::task::{
     Task, TaskDraft, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
     TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskService, TaskServiceError,
-    Turn, TurnOutcome, failure_events, run_ended, should_resume, should_suspend, snapshot_name,
+    Turn, TurnOutcome, capsule_name, failure_events, run_ended, should_resume, should_suspend,
 };
 
 mod events;
@@ -116,7 +116,7 @@ where
         self.isolation
             .ensure_project(project.clone(), mounts::task(&self.agents, agent), progress)
             .await
-            .map(|snapshot| snapshot.path)
+            .map(|image| image.path)
             .map_err(TaskServiceError::Isolation)
     }
 
@@ -172,7 +172,7 @@ where
         &self,
         task: Task,
     ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
-        let resume = task.facts.snapshot_available;
+        let resume = task.facts.has_capsule;
         let task = self.provision(task).await?;
         match task.agent_kind {
             Some(kind) => {
@@ -187,26 +187,26 @@ where
                 );
                 self.launch(
                     task,
-                    |snapshot| {
+                    |recorded| {
                         // Whatever woke this task says what the turn opens with. Anything
-                        // else is a paused capsule coming back, whose last turn may be
-                        // days old, so the agent is told what happened to it rather than
-                        // asked to resume.
-                        let prompt = snapshot.facts.opening.clone().unwrap_or_else(|| {
+                        // else is a paused task coming back from its capsule, whose last
+                        // turn may be days old, so the agent is told what happened to it
+                        // rather than asked to resume.
+                        let prompt = recorded.facts.opening.clone().unwrap_or_else(|| {
                             if resume {
-                                "altitude paused this task and restored its sandbox from a snapshot. You \
+                                "altitude paused this task and restored its sandbox from its capsule. You \
                                  are continuing the same conversation, and the current time is in the \
                                  context below. Review the conversation and workspace state, then continue \
                                  the task where it left off."
                                     .to_owned()
                             } else {
-                                snapshot.facts.intent.clone()
+                                recorded.facts.intent.clone()
                             }
                         });
                         engine.autopilot_command(
                             &conversation_id,
                             &prompt,
-                            &self.turn_context(snapshot, TaskExecutionMode::Autopilot),
+                            &self.turn_context(recorded, TaskExecutionMode::Autopilot),
                             resume,
                         )
                     },
@@ -218,7 +218,7 @@ where
             None => {
                 self.launch(
                     task,
-                    |snapshot| snapshot.facts.intent.clone(),
+                    |recorded| recorded.facts.intent.clone(),
                     TaskExecutionMode::Autopilot,
                     None,
                 )
@@ -248,19 +248,17 @@ where
                 )))?;
         let scoped = self.as_operator(&owner)?;
         let isolation = scoped.isolation.clone();
-        // The record is not the runtime: a task whose capsule went away with a hard
+        // The record is not the runtime: a task whose sandbox went away with a hard
         // stop would otherwise be provisioned for the sandbox it says it has, and
         // every later step would be reaching for something that is not there.
         let mut task = task;
-        if task.facts.sandbox_available
+        if task.facts.has_sandbox
             && let Some(sandbox_id) = task.facts.sandbox_id.clone()
             && !isolation.has_sandbox(sandbox_id).await
         {
-            // This is the one place that knows a capsule is gone rather than
+            // This is the one place that knows a sandbox is gone rather than
             // unparked, so it is where the agent is told its workspace went with it.
-            let mut events = vec![TaskHistoryEvent::SandboxRemoved {
-                sandbox_available: false,
-            }];
+            let mut events = vec![TaskHistoryEvent::SandboxRemoved { has_sandbox: false }];
             events.extend(notice_event(
                 &task,
                 "altitude lost this task's sandbox, so the workspace from earlier turns is \
@@ -269,19 +267,19 @@ where
             ));
             task = self.record(&task.id, &events).await?;
         }
-        if task.facts.sandbox_available {
+        if task.facts.has_sandbox {
             return Ok(task);
         }
         let sandbox_id = format!("altitude-{}", Uuid::new_v4());
-        let snapshot_path = if task.facts.snapshot_available {
-            task.facts.snapshot_path.clone()
+        let capsule_path = if task.facts.has_capsule {
+            task.facts.capsule_path.clone()
         } else {
             None
         };
         let progress = self.environment_progress.writer(&task.id);
         // The agent's channel belongs to the sandbox: opened before it is made,
         // because a vsock route is fixed at creation and does not survive a
-        // restored capsule's rebuild without being asked for again.
+        // sandbox's rebuild from its capsule without being asked for again.
         let vsock = match task.agent_kind {
             Some(_) => vec![
                 VsockRoute {
@@ -303,7 +301,7 @@ where
         let preparing = Instant::now();
         tracing::info!(
             task = %task.id,
-            resumed = snapshot_path.is_some(),
+            resumed = capsule_path.is_some(),
             agent = task.agent_kind.is_some(),
             "preparing a task's sandbox"
         );
@@ -336,7 +334,7 @@ where
                 isolation
                     .provision(
                         sandbox_id.clone(),
-                        snapshot_path.clone().map(TaskSnapshot::File),
+                        capsule_path.clone().map(TaskCapsule::File),
                         project,
                         vec![agent_recipe, vcs_recipe],
                         vsock,
@@ -348,8 +346,8 @@ where
                 isolation
                     .create(
                         sandbox_id.clone(),
-                        SandboxOptions::isolated(snapshot_path),
-                        SandboxPurpose::Capsule,
+                        SandboxOptions::isolated(capsule_path),
+                        SandboxKind::Task,
                     )
                     .await
             }
@@ -370,7 +368,7 @@ where
             .record(
                 &task.id,
                 &[TaskHistoryEvent::SandboxProvisioned {
-                    sandbox_available: true,
+                    has_sandbox: true,
                     sandbox_id: sandbox_id.clone(),
                 }],
             )
@@ -473,12 +471,12 @@ where
         // A failed turn is still a turn that is over, so its sandbox is put away the way
         // a pause puts one away: a task that stopped working must not go on holding a
         // machine while the record says nothing is happening.
-        let capsule = self.suspend_capsule(task).await;
+        let suspension = self.suspend_sandbox(task).await;
         let mut events = vec![run_ended(turn, TurnOutcome::Failed, exit_code)];
-        events.extend(capsule.workspace_events());
+        events.extend(suspension.workspace_events());
         events.extend(failure_events(format!(
             "{error}. {}",
-            capsule.workspace_report(task)
+            suspension.workspace_report(task)
         )));
         match self.record_run_outcome(turn, &events).await? {
             Some(updated) => Ok(updated),

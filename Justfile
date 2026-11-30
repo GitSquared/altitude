@@ -156,7 +156,7 @@ reset:
 
     echo "This removes only altitude's task database:"
     echo "  $database"
-    echo "Snapshots, persistent profiles, isolation state, and logs are kept."
+    echo "Capsules, layer images, persistent profiles, isolation state, and logs are kept."
     read -r -p "Make sure altitude is not running. Continue? [y/N] " answer
     if [[ "$answer" != "y" && "$answer" != "Y" ]]; then
         echo "cancelled"

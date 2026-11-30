@@ -4,14 +4,14 @@ use microsandbox::sandbox::PullPolicy;
 use tokio::time;
 
 use crate::isolation::{
-    BaseSandboxRecipe, BaseSandboxSnapshot, CommandEvent, EnvironmentProgress,
-    EnvironmentProgressSink, IsolationEngine, IsolationError, PackageInstallSink, SandboxOptions,
-    SetupStep,
+    BaseSandboxRecipe, CommandEvent, EnvironmentProgress, EnvironmentProgressSink, IsolationEngine,
+    IsolationError, LayerImage, PackageInstallSink, SandboxOptions, SetupStep,
 };
 
+use super::image_store::{LayerImageStore, artifact_name, build_namespace, now_ms};
 use super::packages::Packages;
-use super::snapshot::{BaseSandboxSnapshotStore, artifact_name, build_namespace, now_ms};
 use super::{MicrosandboxIsolation, output_tail};
+use microsandbox::snapshot::Snapshot;
 
 // The official Node image rather than a bare distribution: it already carries Node
 // 22, npm, git, and the C toolchain a project's setup expects, so building the
@@ -97,11 +97,11 @@ impl MicrosandboxIsolation {
     pub(super) async fn ensure_workspace(
         &self,
         installs: Option<&dyn PackageInstallSink>,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
-        self.ensure_snapshot(
+    ) -> Result<LayerImage, IsolationError> {
+        self.ensure_image(
             BaseSandboxRecipe::new(
                 "workspace",
-                self.config.base_snapshots_dir(),
+                self.config.workspace_images_dir(),
                 Duration::from_secs(72 * 60 * 60),
                 vec![SetupStep::new("preparing base packages", workspace_setup())],
             ),
@@ -112,14 +112,14 @@ impl MicrosandboxIsolation {
         .await
     }
 
-    pub(super) async fn ensure_snapshot(
+    pub(super) async fn ensure_image(
         &self,
         recipe: BaseSandboxRecipe,
-        parent: Option<BaseSandboxSnapshot>,
+        parent: Option<LayerImage>,
         progress: Option<&dyn EnvironmentProgressSink>,
         installs: Option<&dyn PackageInstallSink>,
-    ) -> Result<BaseSandboxSnapshot, IsolationError> {
-        let store = BaseSandboxSnapshotStore::new(&recipe);
+    ) -> Result<LayerImage, IsolationError> {
+        let store = LayerImageStore::new(&recipe);
         let current = store.current()?;
         // A cached child must be rebuilt when its workspace base is newer.
         let parent_refreshed = parent.as_ref().is_some_and(|parent| {
@@ -128,7 +128,7 @@ impl MicrosandboxIsolation {
                 .is_some_and(|current| parent.created_at_ms > current.created_at_ms)
         });
         if !parent_refreshed && !store.needs_refresh(current.as_ref(), &recipe.setup_command()) {
-            return Ok(current.expect("a base snapshot was present"));
+            return Ok(current.expect("a layer image was present"));
         }
 
         let steps: Vec<&SetupStep> = recipe
@@ -138,16 +138,15 @@ impl MicrosandboxIsolation {
             .collect();
         let sandbox_id = format!(
             "altitude-{}-{}{SETUP_SUFFIX}",
-            build_namespace(&recipe.snapshots_dir),
+            build_namespace(&recipe.images_dir),
             artifact_name(&recipe.name)
         );
         let created_at_ms = now_ms();
         let began = Instant::now();
         tracing::info!(environment = %recipe.name, steps = steps.len(), "building environment");
         self.remove_leftover(&sandbox_id).await;
-        let mut options = SandboxOptions::isolated(
-            parent.map(|snapshot| snapshot.path.to_string_lossy().into_owned()),
-        );
+        let mut options =
+            SandboxOptions::isolated(parent.map(|image| image.path.to_string_lossy().into_owned()));
         options.network_enabled = true;
         // An environment build is a sandbox like any other, so it takes the same
         // ceiling: it runs apt and a package manager, which is exactly the work
@@ -166,29 +165,31 @@ impl MicrosandboxIsolation {
                 }
                 self.run_setup_step(&sandbox_id, step, installs).await?;
             }
-            // Asked while the sandbox is still running, and before the snapshot
+            // Asked while the sandbox is still running, and before the image
             // is taken, because it can only be asked of a live machine.
-            let (os_release, packages) = self.describe_snapshot(&sandbox_id).await;
-            let path = self.suspend(
-                sandbox_id.clone(),
-                format!("base-{created_at_ms}"),
-                recipe.snapshots_dir.clone(),
-            ).await?;
-            let snapshot = BaseSandboxSnapshot {
+            let (os_release, packages) = self.describe_image(&sandbox_id).await;
+            let path = self
+                .suspend(
+                    sandbox_id.clone(),
+                    format!("base-{created_at_ms}"),
+                    recipe.images_dir.clone(),
+                )
+                .await?;
+            let image = LayerImage {
                 path,
                 created_at_ms,
                 os_release,
                 packages,
                 setup_command: recipe.setup_command(),
             };
-            store.publish(&snapshot)?;
-            for stale_snapshot in store.stale_snapshots().await? {
-                tracing::debug!(snapshot = %stale_snapshot.display(), "removing stale environment base sandbox snapshot");
-                if let Err(error) = self.remove_snapshot(stale_snapshot).await {
-                    tracing::warn!(%error, "could not remove stale environment base sandbox snapshot");
+            store.publish(&image)?;
+            for stale_image in store.stale_images().await? {
+                tracing::debug!(image = %stale_image.display(), "removing a stale layer image");
+                if let Err(error) = Snapshot::remove(&stale_image.to_string_lossy(), true).await {
+                    tracing::warn!(%error, "could not remove a stale layer image");
                 }
             }
-            Ok(snapshot)
+            Ok(image)
         }
         .await;
         if let Err(error) = &result {
@@ -197,14 +198,14 @@ impl MicrosandboxIsolation {
                 tracing::warn!(environment = %recipe.name, error = %remove_error, "could not remove failed environment setup sandbox");
             }
         }
-        let snapshot = result?;
+        let image = result?;
         tracing::info!(
             environment = %recipe.name,
             elapsed_s = began.elapsed().as_secs(),
-            snapshot = %snapshot.path.display(),
+            image = %image.path.display(),
             "environment built"
         );
-        Ok(snapshot)
+        Ok(image)
     }
 
     pub(super) async fn run_setup_step(
@@ -291,7 +292,7 @@ impl MicrosandboxIsolation {
         }
     }
 
-    pub(super) async fn describe_snapshot(&self, sandbox_id: &str) -> (String, String) {
+    pub(super) async fn describe_image(&self, sandbox_id: &str) -> (String, String) {
         let unreadable = || {
             tracing::warn!("the sandbox would not describe itself");
             (String::new(), String::new())

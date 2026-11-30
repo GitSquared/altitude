@@ -207,7 +207,7 @@ where
 {
     pub fn build_ready(&self, profile: &str) -> bool {
         self.credential_build(profile)
-            .is_ok_and(|(_, snapshot)| snapshot.is_some())
+            .is_ok_and(|(_, layer_image)| layer_image.is_some())
     }
 
     pub async fn answers(
@@ -286,15 +286,15 @@ where
         let recipes = vec![recipe.clone()];
         // A sandbox is only handed out for a layer that exists, so a machine that has
         // never built this profile's harness gets one built first.
-        let mut snapshot = self
+        let mut layer_image = self
             .isolation
-            .project_snapshot(Project::profile_build(), recipes.clone());
-        if snapshot.is_none() {
+            .project_layer_image(Project::profile_build(), recipes.clone());
+        if layer_image.is_none() {
             let (quiet, _) = watch::channel(IsolationStatus::Starting);
             self.isolation.prepare(&quiet).await.ok();
-            snapshot = self
+            layer_image = self
                 .isolation
-                .project_snapshot(Project::profile_build(), recipes.clone());
+                .project_layer_image(Project::profile_build(), recipes.clone());
         }
         // The session files the provider names are what a renewal has to keep: they come
         // back out of the sandbox into the directory this machine owns the profile in.
@@ -320,7 +320,7 @@ where
         let sandbox = CredentialSandbox {
             id: renewal_id(&self.config, profile),
             recipes,
-            snapshot,
+            layer_image,
             vsock: Vec::new(),
         };
         let used = renew_session(
@@ -387,10 +387,10 @@ where
         profile: &str,
     ) -> Result<(Vec<ProfileRecipe>, Option<String>), CredentialsError> {
         let recipes = vec![self.recipe(profile)?];
-        let snapshot = self
+        let layer_image = self
             .isolation
-            .project_snapshot(Project::profile_build(), recipes.clone());
-        Ok((recipes, snapshot))
+            .project_layer_image(Project::profile_build(), recipes.clone());
+        Ok((recipes, layer_image))
     }
 
     fn saved_login(&self, profile: &str) -> CredentialAnswer {

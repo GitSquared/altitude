@@ -73,8 +73,8 @@ class Dataset:
                 "execution_status": "pending",
                 "execution_mode": "autopilot",
                 "operator_attention_level": "nominal",
-                "sandbox_available": False,
-                "snapshot_available": False,
+                "has_sandbox": False,
+                "has_capsule": False,
                 "intent": title,
                 "project": project,
                 "identity_id": "demo-operator",
@@ -149,10 +149,10 @@ def paused(reason):
         "execution_paused",
         {
             "execution_status": "paused",
-            "sandbox_available": False,
-            "snapshot_available": False,
+            "has_sandbox": False,
+            "has_capsule": False,
             "execution_pause_reason": reason,
-            "snapshot_path": "",
+            "capsule_path": "",
         },
     )
 

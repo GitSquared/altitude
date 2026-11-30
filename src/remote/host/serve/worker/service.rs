@@ -182,14 +182,12 @@ impl WorkerService {
     // because it reads the profile files before it answers.
     pub(super) async fn dispatch(&self, call: WorkerCall, _progress: &Progress) -> WorkerReply {
         match call {
-            WorkerCall::Create {
-                id,
-                options,
-                purpose,
-            } => match self.engine.create(id, options, purpose).await {
-                Ok(()) => WorkerReply::Ok,
-                Err(error) => WorkerReply::Failed(error.to_string()),
-            },
+            WorkerCall::Create { id, options, kind } => {
+                match self.engine.create(id, options, kind).await {
+                    Ok(()) => WorkerReply::Ok,
+                    Err(error) => WorkerReply::Failed(error.to_string()),
+                }
+            }
             WorkerCall::Remove { id } => {
                 self.stop_channel(&id);
                 // Only once the sandbox is gone does nothing write the cache any more. The
@@ -221,7 +219,7 @@ impl WorkerService {
             | WorkerCall::DeliverFiles { .. }
             | WorkerCall::CollectFile { .. }
             | WorkerCall::CollectFiles { .. }
-            | WorkerCall::Snapshot { .. }
+            | WorkerCall::Capture { .. }
             | WorkerCall::Restore { .. } => unreachable!("this call is streamed"),
         }
     }
@@ -266,14 +264,14 @@ impl WorkerService {
         match call {
             WorkerCall::CredentialShell {
                 id,
-                snapshot,
+                layer_image,
                 vsock,
                 profile,
             } => {
                 let sandbox = CredentialSandbox {
                     id,
                     recipes,
-                    snapshot,
+                    layer_image,
                     vsock,
                 };
                 match self
@@ -303,7 +301,7 @@ impl WorkerService {
     ) -> WorkerReply {
         let WorkerCall::Provision {
             id,
-            snapshot,
+            capsule,
             project,
             agent_profile,
             vcs_profile,
@@ -348,7 +346,7 @@ impl WorkerService {
         tracing::info!(sandbox = %id, "composing and creating the sandbox");
         let outcome = self
             .engine
-            .provision(id.clone(), snapshot, project, recipes, vsock, progress)
+            .provision(id.clone(), capsule, project, recipes, vsock, progress)
             .await;
         tracing::info!(
             sandbox = %id,

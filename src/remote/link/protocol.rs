@@ -13,7 +13,7 @@ use crate::task::{
     LeadingThread, Task, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
     TaskHistoryEvent, TaskPlanStep, Thread,
 };
-use crate::tracker::{IssueReference, IssueSnapshot, TrackerKind, TrackerStatus};
+use crate::tracker::{IssueCopy, IssueReference, TrackerKind, TrackerStatus};
 use crate::vcs::ContributionState;
 use crate::{
     agent::{AgentKind, AgentWindow, TaskUsage, UsageLimits},
@@ -209,7 +209,7 @@ pub enum ConfigPush {
 
 #[derive(Clone, Debug)]
 pub enum WatchEvent {
-    Snapshot(Vec<TaskSummary>),
+    Tasks(Vec<TaskSummary>),
     Changed(Box<TaskSummary>),
     Removed(String),
     Ready,
@@ -283,7 +283,7 @@ pub struct TaskRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TaskOrigin {
     Intent(String),
-    Issue(Box<IssueSnapshot>),
+    Issue(Box<IssueCopy>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
