@@ -397,7 +397,7 @@ where
         Ok(updated.unwrap_or_else(|| task.clone()))
     }
 
-    pub(crate) async fn hold_review_checks(
+    pub(crate) async fn wait_on_pull_requests(
         &self,
         task: &Task,
         agent_run: Option<&TaskAgentRun>,

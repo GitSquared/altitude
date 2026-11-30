@@ -112,9 +112,9 @@ pub enum TaskHistoryEvent {
     // compared with this and not with the last observation, because a change that
     // landed between the agent's own look and altitude's is one it has not seen.
     PullRequestsShown {
-        snapshot: String,
+        pull_requests: String,
         #[serde(default)]
-        nudge: bool,
+        is_nudge: bool,
     },
     ExecutionPaused {
         execution_status: TaskExecutionStatus,

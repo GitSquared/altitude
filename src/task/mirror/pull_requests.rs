@@ -15,7 +15,7 @@ use crate::{
 
 use crate::task::{TaskError, TaskService, TaskServiceError};
 
-pub(crate) const REVIEW_POLL_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const PULL_REQUEST_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -28,7 +28,7 @@ pub(crate) enum Look {
     GivenUp(String),
 }
 
-pub(crate) struct Watchers<E> {
+pub(crate) struct PullRequestWatchers<E> {
     service: TaskService<E>,
     owners: Mutex<HashMap<String, Owner>>,
     stopped: AtomicBool,
@@ -41,7 +41,7 @@ struct Owner {
     retry_at: Option<Instant>,
 }
 
-impl<E> Watchers<E>
+impl<E> PullRequestWatchers<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -199,7 +199,7 @@ where
 
 fn backoff(failures: u32) -> Duration {
     let steps = failures.saturating_sub(1).min(OBSERVATION_ATTEMPTS - 1);
-    REVIEW_POLL_INTERVAL * 2u32.pow(steps)
+    PULL_REQUEST_POLL_INTERVAL * 2u32.pow(steps)
 }
 
 // What the agent is shown of its pull requests, as data: everything the provider said
@@ -207,7 +207,7 @@ fn backoff(failures: u32) -> Duration {
 // next look is compared with, so it holds what moves when something happened and not
 // what moves while nothing does: a check finishing is in it, a count of checks still
 // running is not.
-pub(crate) fn snapshot(
+pub(crate) fn shown_pull_requests(
     contributions: &[CodeContribution],
     observations: &[ContributionObservation],
     now_ms: i64,
@@ -253,7 +253,7 @@ pub(crate) fn snapshot(
         .unwrap_or_else(|_| "{}".to_owned())
 }
 
-pub(crate) fn unreadable_snapshot(reason: &str) -> String {
+pub(crate) fn unreadable_pull_requests(reason: &str) -> String {
     serde_json::to_string_pretty(&json!({
         "unreadable": format!(
             "altitude could not read these pull requests after {OBSERVATION_ATTEMPTS} attempts \

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::{
     agent::Activity,
     isolation::{Command, IsolationEngine, OutputStream},
-    task::mirror::review::Watchers,
+    task::mirror::pull_requests::PullRequestWatchers,
     task::{
         QueueStanding, Start, Task, TaskError, TaskExecutionMode, TaskHistoryEvent, TaskService,
         TaskServiceError, tasks_waiting_for_room,
@@ -23,7 +23,7 @@ use crate::{
 mod admission;
 mod control;
 mod lifecycle;
-mod review;
+mod pull_requests;
 mod shell;
 mod terminal;
 mod transfer;
@@ -87,7 +87,7 @@ pub struct TaskEventLoop<E> {
     // What this process calls itself on a claim it records. It is the one thing that
     // lets a claim left behind be attributed to the run that made it.
     start_owner: Arc<str>,
-    watchers: Arc<Watchers<E>>,
+    watchers: Arc<PullRequestWatchers<E>>,
     sends_home: Arc<Mutex<Option<Arc<dyn SendsTasksHome>>>>,
 }
 
@@ -128,7 +128,7 @@ where
         enabled: bool,
     ) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
         let (events, receiver) = mpsc::unbounded_channel();
-        let watchers = Arc::new(Watchers::new(service.clone()));
+        let watchers = Arc::new(PullRequestWatchers::new(service.clone()));
         let event_loop = Self {
             service,
             admission_enabled: Arc::new(AtomicBool::new(enabled)),

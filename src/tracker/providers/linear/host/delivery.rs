@@ -321,7 +321,7 @@ impl RemoteTracker {
                     .iter()
                     .rev()
                     .find_map(|(_, event)| match event {
-                        TaskHistoryEvent::PullRequestsShown { nudge, .. } => Some(*nudge),
+                        TaskHistoryEvent::PullRequestsShown { is_nudge, .. } => Some(*is_nudge),
                         _ => None,
                     })
                     == Some(true);

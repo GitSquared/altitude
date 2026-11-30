@@ -6,7 +6,9 @@ use tokio::time;
 
 use crate::{
     isolation::IsolationEngine,
-    task::mirror::review::{REVIEW_POLL_INTERVAL, snapshot, unreadable_snapshot},
+    task::mirror::pull_requests::{
+        PULL_REQUEST_POLL_INTERVAL, shown_pull_requests, unreadable_pull_requests,
+    },
     task::{
         Task, TaskExecutionStatus, TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource,
     },
@@ -22,7 +24,7 @@ where
     pub(super) fn watch_pull_requests(&self) {
         let event_loop = self.clone();
         tokio::spawn(async move {
-            let mut tick = time::interval(REVIEW_POLL_INTERVAL);
+            let mut tick = time::interval(PULL_REQUEST_POLL_INTERVAL);
             tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
@@ -41,7 +43,7 @@ where
     }
 
     pub(super) async fn observe_pull_requests(&self) {
-        let tasks = match self.service.store.list_watching_pull_requests().await {
+        let tasks = match self.service.store.list_pull_request_watches().await {
             Ok(tasks) => tasks,
             Err(error) => {
                 tracing::warn!(%error, "could not read the tasks whose pull requests are watched");
@@ -108,17 +110,17 @@ where
         let checks_running = read
             .iter()
             .any(|observation| observation.state.has_checks_running(now));
-        let current = snapshot(&task.code_contributions, &read, now);
-        self.decide_on_pull_requests(&task, |task, history| {
+        let current = shown_pull_requests(&task.code_contributions, &read, now);
+        self.record_pull_request_look(&task, |task, history| {
             pull_requests_seen(task, history, now, &current, checks_running)
         })
         .await;
     }
 
     pub(super) async fn show_unreadable_pull_requests(&self, task: &Task, reason: &str) {
-        let current = unreadable_snapshot(reason);
+        let current = unreadable_pull_requests(reason);
         let now = now_ms();
-        self.decide_on_pull_requests(task, |task, history| {
+        self.record_pull_request_look(task, |task, history| {
             pull_requests_seen(task, history, now, &current, false)
         })
         .await;
@@ -126,7 +128,7 @@ where
 
     // Every ending of a wait on pull requests goes through the one transaction, and what
     // it wrote is what happens next: a queued task is admission's.
-    pub(super) async fn decide_on_pull_requests(
+    pub(super) async fn record_pull_request_look(
         &self,
         task: &Task,
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
@@ -134,7 +136,7 @@ where
         match self
             .service
             .store
-            .decide_on_pull_requests(&task.id, decide)
+            .record_pull_request_look(&task.id, decide)
             .await
         {
             Ok(None) => {}
@@ -180,7 +182,7 @@ fn pull_requests_seen(
             return woken;
         }
     }
-    let Some((nudge, references, prompt)) = what_to_show(
+    let Some((is_nudge, references, prompt)) = what_to_show(
         history,
         now_ms,
         current,
@@ -200,8 +202,8 @@ fn pull_requests_seen(
         external_id: None,
     };
     let mut events = vec![TaskHistoryEvent::PullRequestsShown {
-        snapshot: current.to_owned(),
-        nudge,
+        pull_requests: current.to_owned(),
+        is_nudge,
     }];
     events.extend(TaskHistoryEvent::steer_or_wake(
         task,
@@ -225,9 +227,10 @@ fn what_to_show(
     may_nudge: bool,
 ) -> Option<(bool, Vec<String>, String)> {
     let last_shown = history.iter().rev().find_map(|(at_ms, event)| match event {
-        TaskHistoryEvent::PullRequestsShown { snapshot, nudge } => {
-            Some((*at_ms, snapshot.as_str(), *nudge))
-        }
+        TaskHistoryEvent::PullRequestsShown {
+            pull_requests,
+            is_nudge,
+        } => Some((*at_ms, pull_requests.as_str(), *is_nudge)),
         _ => None,
     });
     match last_shown {
@@ -325,8 +328,8 @@ fn references(previous: Option<&str>, current: &str) -> Vec<String> {
         .collect()
 }
 
-fn pull_requests(snapshot: &str) -> Vec<Value> {
-    serde_json::from_str::<Value>(snapshot)
+fn pull_requests(shown: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(shown)
         .ok()
         .and_then(|value| {
             value

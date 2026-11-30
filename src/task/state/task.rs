@@ -28,8 +28,8 @@ pub struct Task {
 }
 
 impl Task {
-    // A task stopped on its pull requests: holding a review for them, or a turn that
-    // ended on running checks with nothing held. Either way nothing is the operator's.
+    // A task stopped on its pull requests: its turn ended with what is left waiting on
+    // them, and nothing of it is the operator's.
     pub fn waits_on_pull_requests(&self) -> bool {
         self.facts.execution_status == TaskExecutionStatus::Paused
             && self.facts.execution_pause_reason

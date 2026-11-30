@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     agent::{AgentRefusal, TaskStreamDecoder},
     isolation::{CommandEvent, CommandSession, IsolationEngine},
-    task::mirror::review::Look,
+    task::mirror::pull_requests::Look,
     task::{
         Task, TaskAgentRun, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent,
         TaskServiceError,
@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::super::lifecycle::notice_event;
-use super::review::unread_messages;
+use super::pull_requests::unread_messages;
 use super::{ActiveRun, TaskEventLoop, TaskExecutionUpdate};
 
 impl<E> TaskEventLoop<E>
@@ -141,7 +141,7 @@ where
                 watching.push((*task).clone());
                 continue;
             }
-            match self.service.hold_review_checks(task, None).await {
+            match self.service.wait_on_pull_requests(task, None).await {
                 Ok(task) => watching.push(task),
                 Err(error) => {
                     tracing::warn!(task_id = %task.id, %error, "could not release a task capsule while watching its pull requests");
@@ -376,14 +376,14 @@ where
                 // still open has nothing to start the next one from but those pull
                 // requests, so the next one waits for them to say something.
                 if task.facts.pending_inputs.is_empty() && task.has_open_contributions() {
-                    let result = self.service.hold_review_checks(&task, Some(run)).await;
+                    let result = self.service.wait_on_pull_requests(&task, Some(run)).await;
                     let _ = self
                         .events
                         .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
                     // A message that landed after the ending was read is still unread,
                     // and the wait would sit on it until the checks move: it wakes the
                     // task now, under the same lock any other ending of the wait takes.
-                    self.decide_on_pull_requests(&task, |task, _| unread_messages(task))
+                    self.record_pull_request_look(&task, |task, _| unread_messages(task))
                         .await;
                     return Ok(());
                 }

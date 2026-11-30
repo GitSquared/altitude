@@ -300,11 +300,9 @@ impl TaskAgentTools {
                 ));
             }
         };
-        // A review is held until its linked pull requests settle, so one with no open
-        // pull request linked goes to the operator at once, before any check or
-        // reviewer has run. A pull request the agent pushed to without linking is the
-        // usual reason, and a merged one an earlier task linked hides it, so that is
-        // refused here. Work with no pull request at all declares it through
+        // A review with no open pull request linked is one altitude cannot watch for the
+        // agent. A pull request the agent pushed to without linking is the usual reason,
+        // and a merged one an earlier task linked hides it, so that is refused here. Work with no pull request at all declares it through
         // the argument, which is machinery between the agent and altitude only.
         let no_pull_request = arguments
             .get("no_pull_request")

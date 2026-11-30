@@ -169,7 +169,7 @@ impl TaskStore {
     // `decide` sees the task and its history as they are now, and says whether it is
     // still the wait it was asked about; nothing is written unless the task is still
     // stopped on its pull requests.
-    pub async fn decide_on_pull_requests(
+    pub async fn record_pull_request_look(
         &self,
         task_id: &str,
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
