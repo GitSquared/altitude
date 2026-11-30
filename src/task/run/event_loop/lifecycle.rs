@@ -102,7 +102,7 @@ where
             }
             if let Err(error) = event_loop
                 .service
-                .resolve_thread(&task_id, &thread_id, true)
+                .resolve_thread(&task_id, &thread_id)
                 .await
             {
                 event_loop.thread_action_failed(error);

@@ -526,19 +526,23 @@ impl App {
                     return;
                 }
                 if remote {
-                    self.act_on_remote_thread(
-                        thread.id,
-                        RemoteThreadAction::Resolve(resolved),
-                        None,
-                        remote_threads,
-                    );
+                    let action = if resolved {
+                        RemoteThreadAction::Resolve
+                    } else {
+                        RemoteThreadAction::Reopen
+                    };
+                    self.act_on_remote_thread(thread.id, action, None, remote_threads);
                 } else {
-                    // Through the run loop like a reply, so closing a thread that was
+                    // Through the run loop like a reply, so resolving a thread that was
                     // holding the task starts the work it was holding.
-                    match event_loop
-                        .close_thread(&thread.task_id, &thread.id, resolved)
-                        .await
-                    {
+                    let outcome = if resolved {
+                        event_loop
+                            .resolve_and_resume(&thread.task_id, &thread.id)
+                            .await
+                    } else {
+                        event_loop.reopen_thread(&thread.task_id, &thread.id).await
+                    };
+                    match outcome {
                         Ok(()) => {
                             self.resolve_thread_locally(&thread.id, resolved);
                             if resolved {

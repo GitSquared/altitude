@@ -151,8 +151,12 @@ impl App {
                 .reply_in_thread(peer, &remote.task_id, thread_id, answer.unwrap_or_default())
                 .await
                 .map_err(|error| error.to_string()),
-            RemoteThreadAction::Resolve(resolved) => client
-                .resolve_thread(peer, &remote.task_id, thread_id, resolved)
+            RemoteThreadAction::Resolve => client
+                .resolve_thread(peer, &remote.task_id, thread_id)
+                .await
+                .map_err(|error| error.to_string()),
+            RemoteThreadAction::Reopen => client
+                .reopen_thread(peer, &remote.task_id, thread_id)
                 .await
                 .map_err(|error| error.to_string()),
             RemoteThreadAction::Accept => client
@@ -205,11 +209,12 @@ impl App {
                 match result {
                     Ok(()) => match action {
                         RemoteThreadAction::Reply => {}
-                        RemoteThreadAction::Resolve(resolved) => {
-                            self.resolve_thread_locally(&thread_id, resolved);
-                            if resolved {
-                                self.select_next_open_thread();
-                            }
+                        RemoteThreadAction::Resolve => {
+                            self.resolve_thread_locally(&thread_id, true);
+                            self.select_next_open_thread();
+                        }
+                        RemoteThreadAction::Reopen => {
+                            self.resolve_thread_locally(&thread_id, false);
                         }
                         RemoteThreadAction::Accept => {
                             // Accepting is the end of the task on the machine that

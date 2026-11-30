@@ -13,7 +13,6 @@ pub enum ThreadKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewThread {
     pub id: String,
-    pub task_id: String,
     pub kind: ThreadKind,
     pub title: String,
     pub body: String,

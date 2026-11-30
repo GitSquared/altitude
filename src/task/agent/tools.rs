@@ -410,10 +410,6 @@ impl TaskAgentTools {
     async fn resolve_thread(&self, arguments: &Value) -> Result<Value, AgentToolError> {
         self.ensure_active().await?;
         let thread_id = argument(arguments, "thread_id")?;
-        let resolved = arguments
-            .get("resolved")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let resolving_message_id = arguments
             .get("resolving_message_id")
             .and_then(Value::as_str)
@@ -440,10 +436,21 @@ impl TaskAgentTools {
             .resolve_thread(
                 &self.task_id,
                 thread_id,
-                resolved,
                 ThreadAuthor::Agent,
                 resolving_message_id,
             )
+            .await
+            .map_err(tool_failure)?;
+        self.announce();
+        let thread = self.thread(thread_id).await?;
+        Ok(json!({ "thread": thread_json(&thread, &self.attachments_dir) }))
+    }
+
+    async fn reopen_thread(&self, arguments: &Value) -> Result<Value, AgentToolError> {
+        self.ensure_active().await?;
+        let thread_id = argument(arguments, "thread_id")?;
+        self.store
+            .reopen_thread(&self.task_id, thread_id, ThreadAuthor::Agent)
             .await
             .map_err(tool_failure)?;
         self.announce();
@@ -469,11 +476,12 @@ impl TaskAgentTools {
             Some("open") => self.open_thread(arguments).await,
             Some("reply") => self.reply_thread(arguments).await,
             Some("resolve") => self.resolve_thread(arguments).await,
+            Some("reopen") => self.reopen_thread(arguments).await,
             Some(other) => Err(AgentToolError::new(format!(
-                "unknown thread action {other:?}; use list, read, open, reply, or resolve"
+                "unknown thread action {other:?}; use list, read, open, reply, resolve or reopen"
             ))),
             None => Err(AgentToolError::new(
-                "tasks_thread needs action: list, read, open, reply, or resolve",
+                "tasks_thread needs action: list, read, open, reply, resolve or reopen",
             )),
         }
     }
@@ -612,18 +620,17 @@ impl AgentToolProvider for TaskAgentTools {
             ),
             AgentTool::new(
                 "tasks_thread",
-                "Read and change this task's threads with the operator: the one thing of yours that waits on them. A body is markdown their interface draws, and may carry diagrams and pictures.\n\nA thread is the one thing that needs a person, and there are two kinds. `blocking_question` stops the work until they answer, because continuing without their word would be guessing at their intent. `ready_for_review` puts finished work to them for accepting, which only they can give. One thread is open at a time, and a thread is a wait rather than a log. While it is open and unanswered, what has changed belongs in that thread. When their answer moves you past what you asked about, that thread is answered: say so in it, resolve it, do the work, and when you have the next thing to look at, open a new thread on what you now have. A review you have since replaced, left open in front of them, is a choice they cannot make.\n\nEverything else you have to say is a message: say it in your turn and it is delivered, in a form the operator reads at a glance and can unfold. What you assumed, what you found, what you deliberately did not do, and what you chose without them belong there, because they ask nothing and cost nobody a reply. A conclusion you wrote down so that they may challenge it later is a message, not a question: a question is only for what you cannot proceed without.\n\nA review is the operator's whole picture of the work, so it reads in the order they would ask it: what changed since they last looked, what you decided without them and how to undo it, what you verified and what you could not, and anything you deliberately left undone. Prose, because a form is longer to read than a paragraph: headings only when the answer is genuinely long. altitude appends what it can confirm for itself, so do not restate the pull request and the checks. A question is only for what you cannot proceed without: if you can name what you would do without their answer, that is an assumption, and assumptions are what messages are for.\n\naction=list returns every thread; action=read needs thread_id; action=open needs kind, title and body; action=reply needs thread_id and body; action=resolve needs thread_id and defaults resolved=true. A reply is a message and not a question: it joins the thread and leaves it as open or closed as it was, so reopening one is its own action. Messages carry ids m1, m2, ... inside their thread. What you have to say after a thread has been resolved belongs in a new thread, not in the resolved one: a follow-up in a resolved thread reads as closing it again, and the operator finds it where they stopped looking.\n\nResolving a thread means it needs nothing more from the operator. It does not mean you have said your part, and it does not mean your last reply was answered: it means the reason the thread exists is over and this task is not waiting on anything in it. When a thread closes on something you said — a withdrawn question, a direction you settled yourself — name that message so the thread reads as closed by it; when their answer settled it, name nothing. A thread that asked nothing — a question they have answered themselves, or one you opened and then no longer need — is yours to close, and say in it what it was for so it closes as withdrawn rather than as answered. If their message asks you something, or you still need a direction from them, it stays unresolved. This holds for a review: when their answer moves you past what you put in front of them, that review is no longer what you are asking them for, and resolving it is yours to do before you put the next one in front of them, but only they accept one, and a review you resolved is not work they agreed to.",
+                "Read and change this task's threads with the operator: the one thing of yours that waits on them. A body is markdown their interface draws, and may carry diagrams and pictures.\n\nA thread is the one thing that needs a person, and there are two kinds. `blocking_question` stops the work until they answer, because continuing without their word would be guessing at their intent. `ready_for_review` puts finished work to them for accepting, which only they can give. One thread is open at a time, and a thread is a wait rather than a log. While it is open and unanswered, what has changed belongs in that thread. When their answer moves you past what you asked about, that thread is answered: say so in it, resolve it, do the work, and when you have the next thing to look at, open a new thread on what you now have. A review you have since replaced, left open in front of them, is a choice they cannot make.\n\nEverything else you have to say is a message: say it in your turn and it is delivered, in a form the operator reads at a glance and can unfold. What you assumed, what you found, what you deliberately did not do, and what you chose without them belong there, because they ask nothing and cost nobody a reply. A conclusion you wrote down so that they may challenge it later is a message, not a question: a question is only for what you cannot proceed without.\n\nA review is the operator's whole picture of the work, so it reads in the order they would ask it: what changed since they last looked, what you decided without them and how to undo it, what you verified and what you could not, and anything you deliberately left undone. Prose, because a form is longer to read than a paragraph: headings only when the answer is genuinely long. altitude appends what it can confirm for itself, so do not restate the pull request and the checks. A question is only for what you cannot proceed without: if you can name what you would do without their answer, that is an assumption, and assumptions are what messages are for.\n\naction=list returns every thread; action=read needs thread_id; action=open needs kind, title and body; action=reply needs thread_id and body; action=resolve and action=reopen need thread_id. A reply is a message and not a question: it joins the thread and leaves it as open or closed as it was, so reopening one is its own action. Messages carry ids m1, m2, ... inside their thread. What you have to say after a thread has been resolved belongs in a new thread, not in the resolved one: a follow-up in a resolved thread reads as closing it again, and the operator finds it where they stopped looking.\n\nResolving a thread means it needs nothing more from the operator. It does not mean you have said your part, and it does not mean your last reply was answered: it means the reason the thread exists is over and this task is not waiting on anything in it. When a thread closes on something you said — a withdrawn question, a direction you settled yourself — name that message so the thread reads as closed by it; when their answer settled it, name nothing. A thread that asked nothing — a question they have answered themselves, or one you opened and then no longer need — is yours to close, and say in it what it was for so it closes as withdrawn rather than as answered. If their message asks you something, or you still need a direction from them, it stays unresolved. This holds for a review: when their answer moves you past what you put in front of them, that review is no longer what you are asking them for, and resolving it is yours to do before you put the next one in front of them, but only they accept one, and a review you resolved is not work they agreed to.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "action": { "enum": ["list", "read", "open", "reply", "resolve"], "description": "list all threads; read one; open a blocking question or a review of finished work; reply in one; resolve or reopen one." },
+                        "action": { "enum": ["list", "read", "open", "reply", "resolve", "reopen"], "description": "list all threads; read one; open a blocking question or a review of finished work; reply in one; resolve one; reopen a resolved one." },
                         "thread_id": { "type": "string", "description": "The thread for read, reply, or resolve." },
                         "kind": { "enum": ["blocking_question", "ready_for_review"], "description": "For open: blocking_question stops the task until they answer, because you cannot proceed without their word; ready_for_review puts finished work to them to review. A review needs a linked pull request unless no_pull_request is true." },
                         "no_pull_request": { "type": "boolean", "description": "For open with ready_for_review: true when this work has no pull request at all. Defaults to false; when a pull request exists, link it with vcs_link_pull_request instead." },
                         "title": { "type": "string", "description": "For open: one line the operator reads in the list." },
                         "body": { "type": "string", "description": "For open or reply: the message itself, as the operator reads it. Markdown: headings, lists, tables, `code`, quotes and links are drawn as such. A fenced ```mermaid block is drawn as a diagram in the operator's interface and in the task's issue. A picture from your workspace goes in as ordinary markdown, `![what it shows](/absolute/path/in/your/workspace.png)`, and the operator sees the picture where you put it: use one for what only pixels can show, such as the screen you changed or the failure you are explaining. Do not prefix the body with status or a summary heading." },
-                        "resolved": { "type": "boolean", "description": "For resolve: true to resolve, false to reopen. Defaults to true." },
                         "resolving_message_id": { "type": "string", "description": "For resolve: the id of your own message that settled this thread, when one did. Leave it out when their answer is what closed it: the thread then closes without naming a comment." }
                     },
                     "required": ["action"]

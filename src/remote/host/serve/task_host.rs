@@ -72,17 +72,23 @@ impl TaskHost for OwnTasks {
                     .reply_for_operator(&operator, &task_id, &thread_id, body)
                     .await
                     .map_err(|error| error.to_string()),
-                ThreadCommand::Resolve {
-                    task_id,
-                    thread_id,
-                    resolved,
-                } => {
+                ThreadCommand::Resolve { task_id, thread_id } => {
                     tasks
                         .task_for_thread(&operator, &task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())?;
                     tasks
-                        .close_thread(&task_id, &thread_id, resolved)
+                        .resolve_and_resume(&task_id, &thread_id)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+                ThreadCommand::Reopen { task_id, thread_id } => {
+                    tasks
+                        .task_for_thread(&operator, &task_id, &thread_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    tasks
+                        .reopen_thread(&task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())
                 }

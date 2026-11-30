@@ -296,7 +296,10 @@ pub enum ThreadCommand {
     Resolve {
         task_id: String,
         thread_id: String,
-        resolved: bool,
+    },
+    Reopen {
+        task_id: String,
+        thread_id: String,
     },
     Accept {
         task_id: String,

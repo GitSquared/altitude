@@ -424,7 +424,8 @@ pub(in crate::tui) struct RemoteThreads {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum RemoteThreadAction {
     Reply,
-    Resolve(bool),
+    Resolve,
+    Reopen,
     Accept,
 }
 

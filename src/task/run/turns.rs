@@ -234,7 +234,6 @@ where
             }
             answered.push(TaskHistoryEvent::ThreadResolved {
                 thread_id: thread.id,
-                resolved: true,
                 by: ThreadAuthor::Operator,
                 resolving_message_id: None,
             });

@@ -58,14 +58,28 @@ impl LinkClient {
         peer: impl Into<EndpointAddr>,
         task_id: &str,
         thread_id: &str,
-        resolved: bool,
     ) -> LinkResult<()> {
         self.thread(
             peer,
             ThreadCommand::Resolve {
                 task_id: task_id.into(),
                 thread_id: thread_id.into(),
-                resolved,
+            },
+        )
+        .await
+    }
+
+    pub async fn reopen_thread(
+        &self,
+        peer: impl Into<EndpointAddr>,
+        task_id: &str,
+        thread_id: &str,
+    ) -> LinkResult<()> {
+        self.thread(
+            peer,
+            ThreadCommand::Reopen {
+                task_id: task_id.into(),
+                thread_id: thread_id.into(),
             },
         )
         .await

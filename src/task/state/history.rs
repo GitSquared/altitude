@@ -91,13 +91,18 @@ pub enum TaskHistoryEvent {
     },
     ThreadResolved {
         thread_id: String,
-        resolved: bool,
         by: ThreadAuthor,
         // The message that settled the thread, when the agent named one. A tracker
         // reads a closed thread as answered by whatever closed it, and only the agent
         // knows which of its own words closed a thread it withdrew unanswered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolving_message_id: Option<String>,
+    },
+    // A resolved thread asking again. Its own event, because a message in a thread
+    // leaves it as open or as resolved as it was.
+    ThreadReopened {
+        thread_id: String,
+        by: ThreadAuthor,
     },
     ReviewAccepted {
         thread_id: String,

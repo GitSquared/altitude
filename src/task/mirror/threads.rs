@@ -91,32 +91,40 @@ where
         &self,
         task_id: &str,
         thread_id: &str,
-        resolved: bool,
     ) -> Result<Task, TaskServiceError> {
         self.store
-            .resolve_thread(task_id, thread_id, resolved, ThreadAuthor::Operator, None)
+            .resolve_thread(task_id, thread_id, ThreadAuthor::Operator, None)
             .await
             .map_err(TaskServiceError::Task)
     }
 
-    // Closing a thread is the operator's word like any other, and a word wakes the
-    // task it was waiting on: leaving a task paused behind a question nobody is asking
-    // any more is the same silence as a question that was never heard.
-    pub async fn close_thread(
+    pub async fn reopen_thread(
         &self,
         task_id: &str,
         thread_id: &str,
-        resolved: bool,
+    ) -> Result<Task, TaskServiceError> {
+        self.store
+            .reopen_thread(task_id, thread_id, ThreadAuthor::Operator)
+            .await
+            .map_err(TaskServiceError::Task)
+    }
+
+    // Resolving a thread is the operator's word like any other, and a word wakes the
+    // task it was waiting on: leaving a task paused behind a question nobody is asking
+    // any more is the same silence as a question that was never heard.
+    pub async fn resolve_and_resume(
+        &self,
+        task_id: &str,
+        thread_id: &str,
     ) -> Result<(), TaskServiceError> {
         let thread = self
             .store
             .thread(task_id, thread_id)
             .await
             .map_err(TaskServiceError::Task)?;
-        let task = self.resolve_thread(task_id, thread_id, resolved).await?;
+        let task = self.resolve_thread(task_id, thread_id).await?;
         let was_waiting = thread.as_ref().is_some_and(Thread::waits_on_operator);
-        if !resolved
-            || !was_waiting
+        if !was_waiting
             || task.facts.waits_on_operator()
             || task.facts.accepted
             || task.facts.execution_pause_reason != Some(TaskExecutionPauseReason::AwaitingOperator)
@@ -125,7 +133,7 @@ where
         }
         let title = thread.map(|thread| thread.title).unwrap_or_default();
         let prompt = format!(
-            "The operator closed the thread \"{title}\", so it needs nothing more from them. Read the task, carry on with the work, and say what you are doing in the thread if it is still worth saying."
+            "The operator resolved the thread \"{title}\", so it needs nothing more from them. Read the task, carry on with the work, and say what you are doing in the thread if it is still worth saying."
         );
         self.queue_turn(&task, prompt).await
     }

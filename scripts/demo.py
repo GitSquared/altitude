@@ -102,7 +102,6 @@ def thread(task_id, index, kind, title, body):
         {
             "thread": {
                 "id": f"{task_id}-thread-{index}",
-                "task_id": task_id,
                 "kind": kind,
                 "title": title,
                 "body": body,

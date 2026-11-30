@@ -149,7 +149,7 @@ impl RemoteTracker {
             return;
         };
         if let Err(error) = host
-            .mark_thread_resolved(task_id.to_owned(), thread.id.clone(), false)
+            .reopen_thread(task_id.to_owned(), thread.id.clone())
             .await
         {
             tracing::warn!(task = task_id, thread = %thread.id, %error, "could not reopen a closed thread");
@@ -448,7 +448,6 @@ impl RemoteTracker {
             }
             TaskHistoryEvent::ThreadResolved {
                 thread_id,
-                resolved: true,
                 resolving_message_id,
                 ..
             } => {
@@ -470,11 +469,7 @@ impl RemoteTracker {
                     *status = Some(TrackerStatus::InProgress);
                 }
             }
-            TaskHistoryEvent::ThreadResolved {
-                thread_id,
-                resolved: false,
-                ..
-            } => {
+            TaskHistoryEvent::ThreadReopened { thread_id, .. } => {
                 // Reopening a thread says the question is live again, so the
                 // tracker shows it open and the issue is waiting on the operator.
                 self.follow_comment_thread(report, thread_id, false, None)

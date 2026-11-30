@@ -173,15 +173,19 @@ impl DelegatedWork for OwnTasks {
         })
     }
 
-    fn mark_thread_resolved(
-        &self,
-        task_id: String,
-        thread_id: String,
-        resolved: bool,
-    ) -> DelegatedWorkFuture<'_, ()> {
+    fn resolve_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.tasks
-                .close_thread(&task_id, &thread_id, resolved)
+                .resolve_and_resume(&task_id, &thread_id)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn reopen_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()> {
+        Box::pin(async move {
+            self.tasks
+                .reopen_thread(&task_id, &thread_id)
                 .await
                 .map_err(|error| error.to_string())
         })

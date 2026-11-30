@@ -367,15 +367,12 @@ fn latest_status(events: &[(i64, TaskHistoryEvent)]) -> Option<TrackerStatus> {
             TaskHistoryEvent::ThreadOpened { thread } => {
                 raised.push((&thread.id, thread.kind));
             }
-            TaskHistoryEvent::ThreadResolved {
-                thread_id,
-                resolved,
-                ..
-            } => {
+            TaskHistoryEvent::ThreadResolved { thread_id, .. } => {
                 settled.retain(|id| id != thread_id);
-                if *resolved {
-                    settled.push(thread_id);
-                }
+                settled.push(thread_id);
+            }
+            TaskHistoryEvent::ThreadReopened { thread_id, .. } => {
+                settled.retain(|id| id != thread_id);
             }
             TaskHistoryEvent::TurnStarted { .. } => {
                 if status != Some(TrackerStatus::Done) {

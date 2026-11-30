@@ -63,14 +63,10 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn complete(&self, task_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn record_status(&self, task_id: String, status: TrackerStatus) -> DelegatedWorkFuture<'_, ()>;
     fn threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<Thread>>;
-    // Closing and reopening are one act with a flag: the operator's word on whether a
-    // thread needs anything more, said the same way from the interface and the tracker.
-    fn mark_thread_resolved(
-        &self,
-        task_id: String,
-        thread_id: String,
-        resolved: bool,
-    ) -> DelegatedWorkFuture<'_, ()>;
+    // The operator's word on whether a thread needs anything more, said the same way
+    // from the interface and the tracker.
+    fn resolve_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
+    fn reopen_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn events(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<(i64, TaskHistoryEvent)>>;
     fn steer(&self, task_id: String, message: String) -> DelegatedWorkFuture<'_, ()>;
     fn reply(

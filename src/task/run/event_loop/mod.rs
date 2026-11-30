@@ -289,18 +289,22 @@ where
         Ok(task)
     }
 
-    // Closing or reopening a thread is the same act whether it frees the task to work
-    // or takes the question back from it, so there is one way in.
-    pub async fn close_thread(
+    pub async fn resolve_and_resume(
         &self,
         task_id: &str,
         thread_id: &str,
-        resolved: bool,
     ) -> Result<(), TaskServiceError> {
-        self.service
-            .close_thread(task_id, thread_id, resolved)
-            .await?;
+        self.service.resolve_and_resume(task_id, thread_id).await?;
         self.admit();
+        Ok(())
+    }
+
+    pub async fn reopen_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<(), TaskServiceError> {
+        self.service.reopen_thread(task_id, thread_id).await?;
         Ok(())
     }
 

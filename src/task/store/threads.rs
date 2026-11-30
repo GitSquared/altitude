@@ -129,9 +129,7 @@ impl TaskStore {
                             thread.title = opened.title.clone();
                             thread.last_raised_at_ms = at_ms;
                             thread.proposal = opened.proposal.clone();
-                            thread.resolved = false;
-                            thread.resolved_by = None;
-                            thread.resolved_at_ms = None;
+                            thread.resolving_message_id = None;
                             thread.messages.push(ThreadMessage {
                                 id: format!("m{}", thread.messages.len() + 1),
                                 author: ThreadAuthor::Agent,
@@ -141,7 +139,7 @@ impl TaskStore {
                         }
                         None => threads.push(Thread {
                             id: opened.id,
-                            task_id: opened.task_id,
+                            task_id: task_id.to_owned(),
                             kind: opened.kind,
                             title: opened.title,
                             opened_at_ms: opened.raised_at_ms,
@@ -178,33 +176,52 @@ impl TaskStore {
                         });
                     }
                 }
+                // Whether a thread is resolved is the view's to say, so the screens and
+                // the pause read one answer. What the history adds is how it got there.
                 TaskHistoryEvent::ThreadResolved {
                     thread_id,
-                    resolved,
                     by,
                     resolving_message_id,
                 } => {
                     if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
-                        thread.resolved = resolved;
-                        thread.resolved_by = resolved.then_some(by);
-                        thread.resolving_message_id =
-                            resolved.then_some(resolving_message_id).flatten();
-                        thread.resolved_at_ms = resolved.then_some(at_ms);
+                        thread.resolving_message_id = resolving_message_id;
                         thread.transitions.push(ThreadTransition {
                             at_ms,
-                            resolved,
+                            resolved: true,
                             by,
                         });
                     }
                 }
-                TaskHistoryEvent::ReviewAccepted { thread_id } => {
+                TaskHistoryEvent::ThreadReopened { thread_id, by } => {
                     if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
-                        thread.resolved = true;
-                        thread.resolved_by = Some(ThreadAuthor::Operator);
-                        thread.resolved_at_ms = Some(at_ms);
+                        thread.resolving_message_id = None;
+                        thread.transitions.push(ThreadTransition {
+                            at_ms,
+                            resolved: false,
+                            by,
+                        });
                     }
                 }
                 _ => {}
+            }
+        }
+        let resolutions: Vec<Resolution> = sqlx::query_as(
+            "SELECT id, resolved, \
+             CASE WHEN resolved_by IS NULL THEN NULL ELSE json_quote(resolved_by) END AS resolved_by, \
+             resolved_at_ms FROM task_threads WHERE task_id = ?1",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        for thread in &mut threads {
+            if let Some(resolution) = resolutions
+                .iter()
+                .find(|resolution| resolution.id == thread.id)
+            {
+                thread.resolved = resolution.resolved;
+                thread.resolved_by = resolution.resolved_by.as_ref().map(|by| by.0);
+                thread.resolved_at_ms = resolution.resolved_at_ms;
             }
         }
         // Unresolved first, oldest first: an ask is answered in the order it was
@@ -322,7 +339,6 @@ impl TaskStore {
         &self,
         task_id: &str,
         thread_id: &str,
-        resolved: bool,
         by: ThreadAuthor,
         resolving_message_id: Option<String>,
     ) -> Result<Task, TaskError> {
@@ -331,9 +347,25 @@ impl TaskStore {
             task_id,
             &[TaskHistoryEvent::ThreadResolved {
                 thread_id: thread_id.to_owned(),
-                resolved,
                 by,
                 resolving_message_id,
+            }],
+        )
+        .await
+    }
+
+    pub async fn reopen_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        by: ThreadAuthor,
+    ) -> Result<Task, TaskError> {
+        self.thread_of(task_id, thread_id).await?;
+        self.append_events(
+            task_id,
+            &[TaskHistoryEvent::ThreadReopened {
+                thread_id: thread_id.to_owned(),
+                by,
             }],
         )
         .await
@@ -390,7 +422,6 @@ impl TaskStore {
         }
         let thread = NewThread {
             id: self.next_thread_id(task_id).await?,
-            task_id: task_id.to_owned(),
             kind,
             title: title.to_owned(),
             body: body.to_owned(),
@@ -543,4 +574,12 @@ fn render_inputs(inputs: &[TaskInput]) -> String {
         ));
     }
     text
+}
+
+#[derive(sqlx::FromRow)]
+struct Resolution {
+    id: String,
+    resolved: bool,
+    resolved_by: Option<Json<ThreadAuthor>>,
+    resolved_at_ms: Option<i64>,
 }

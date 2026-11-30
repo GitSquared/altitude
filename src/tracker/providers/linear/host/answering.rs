@@ -320,8 +320,14 @@ impl RemoteTracker {
         if thread.is_resolved() == event.resolved {
             return Ok(());
         }
-        host.mark_thread_resolved(task.task_id.clone(), thread.id.clone(), event.resolved)
-            .await?;
+        // Linear says resolved or not; altitude hears which of the two the operator did.
+        if event.resolved {
+            host.resolve_thread(task.task_id.clone(), thread.id.clone())
+                .await?;
+        } else {
+            host.reopen_thread(task.task_id.clone(), thread.id.clone())
+                .await?;
+        }
         tracing::info!(
             task = %task.task_id,
             thread = %thread.id,

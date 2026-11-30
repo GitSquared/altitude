@@ -105,7 +105,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "altitude", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "altitude owns this task. Its tools read and change the task's own state. `tasks_thread` is the one thread tool: action=list, read, open, reply, or resolve, with thread_id, kind, title, body, no_pull_request, resolved and resolving_message_id as the action needs. A reply is a message; a thread is unresolved or resolved, and only reading it tells you what the operator said. Use `tasks_title` for the task name and `tasks_read_issue` for tracker context. The operator is usually away; a question that needs their answer ends your turn and stops the task."
+        "instructions": "altitude owns this task. Its tools read and change the task's own state. `tasks_thread` is the one thread tool: action=list, read, open, reply, resolve or reopen, with thread_id, kind, title, body, no_pull_request and resolving_message_id as the action needs. A reply is a message; a thread is unresolved or resolved, and only reading it tells you what the operator said. Use `tasks_title` for the task name and `tasks_read_issue` for tracker context. The operator is usually away; a question that needs their answer ends your turn and stops the task."
     })
 }
 

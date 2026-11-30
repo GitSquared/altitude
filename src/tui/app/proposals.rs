@@ -64,7 +64,7 @@ impl App {
             );
             self.act_on_remote_thread(
                 thread.id.clone(),
-                RemoteThreadAction::Resolve(true),
+                RemoteThreadAction::Resolve,
                 None,
                 remote_threads,
             );
