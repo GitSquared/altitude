@@ -114,13 +114,9 @@ fn snapshot_name(task_id: &str) -> String {
     format!("task-{task_id}-{}", Uuid::new_v4())
 }
 
-fn run_ended(
-    agent_run: &TaskAgentRun,
-    outcome: TaskAgentRunOutcome,
-    exit_code: Option<i32>,
-) -> TaskHistoryEvent {
-    TaskHistoryEvent::AgentRunEnded {
-        agent_run_id: agent_run.id.clone(),
+fn run_ended(turn: &Turn, outcome: TurnOutcome, exit_code: Option<i32>) -> TaskHistoryEvent {
+    TaskHistoryEvent::TurnEnded {
+        turn_id: turn.id.clone(),
         outcome,
         exit_code,
     }

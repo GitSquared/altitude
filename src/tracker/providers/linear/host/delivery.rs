@@ -362,10 +362,10 @@ impl RemoteTracker {
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            TaskHistoryEvent::AgentRunStarted { agent_run_id, .. } => {
-                let previous_run = events[..index].iter().rposition(|(_, event)| {
-                    matches!(event, TaskHistoryEvent::AgentRunStarted { .. })
-                });
+            TaskHistoryEvent::TurnStarted { turn_id, .. } => {
+                let previous_run = events[..index]
+                    .iter()
+                    .rposition(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }));
                 match previous_run {
                     // The session's first run, and the one activity that replaces
                     // whatever was said while the task waited: a queue notice is
@@ -403,7 +403,7 @@ impl RemoteTracker {
                     {
                         self.say_system(
                             report,
-                            &stable_id(&report.task_id, agent_run_id),
+                            &stable_id(&report.task_id, turn_id),
                             AgentActivityContent::Thought {
                                 body: format!(
                                     "altitude read {}'s reply and is continuing the task.",
@@ -736,7 +736,7 @@ fn wake_notice(events: &[(i64, TaskHistoryEvent)], index: usize) -> &'static str
     });
     let ran = events[..index]
         .iter()
-        .any(|(_, event)| matches!(event, TaskHistoryEvent::AgentRunStarted { .. }));
+        .any(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }));
     match (kept, ran) {
         (true, _) => "altitude is resuming this task from its saved workspace",
         (false, true) => "altitude is starting this task again from the project's repository",

@@ -35,8 +35,8 @@ pub(super) fn was_running(events: &[TaskHistoryEvent]) -> bool {
         .iter()
         .rev()
         .find_map(|event| match event {
-            TaskHistoryEvent::AgentRunStarted { .. } => Some(true),
-            TaskHistoryEvent::AgentRunEnded { .. } => Some(false),
+            TaskHistoryEvent::TurnStarted { .. } => Some(true),
+            TaskHistoryEvent::TurnEnded { .. } => Some(false),
             _ => None,
         })
         .unwrap_or(false)

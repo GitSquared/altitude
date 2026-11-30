@@ -80,7 +80,7 @@ pub struct TaskEventLoop<E> {
     // not leave two of each behind.
     watching: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<TaskExecutionUpdate>,
-    runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    runs: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     control_requests: Arc<Mutex<HashMap<String, RequestedControl>>>,
     terminal_output: Arc<Mutex<HashMap<String, CachedTerminalOutput>>>,
     shells: TaskShells,
@@ -94,14 +94,14 @@ pub struct TaskEventLoop<E> {
     sends_home: Arc<Mutex<Option<Arc<dyn SendsTasksHome>>>>,
 }
 
-struct ActiveRun {
+struct ActiveTurn {
     commands: mpsc::UnboundedSender<Command>,
-    agent_run_id: String,
+    turn_id: String,
     suspending: bool,
 }
 
 struct RequestedControl {
-    agent_run_id: String,
+    turn_id: String,
     requested_mode: TaskExecutionMode,
 }
 

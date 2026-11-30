@@ -336,13 +336,13 @@ impl TaskStore {
         &self,
         task_id: &str,
         requested_mode: TaskExecutionMode,
-        agent_run_id: &str,
+        turn_id: &str,
     ) -> Result<Task, TaskError> {
         self.append_events(
             task_id,
             &[TaskHistoryEvent::ControlRequested {
                 requested_mode,
-                agent_run_id: agent_run_id.to_owned(),
+                turn_id: turn_id.to_owned(),
             }],
         )
         .await

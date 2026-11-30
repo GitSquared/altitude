@@ -377,7 +377,7 @@ fn latest_status(events: &[(i64, TaskHistoryEvent)]) -> Option<TrackerStatus> {
                     settled.push(thread_id);
                 }
             }
-            TaskHistoryEvent::AgentRunStarted { .. } => {
+            TaskHistoryEvent::TurnStarted { .. } => {
                 if status != Some(TrackerStatus::Done) {
                     status = Some(TrackerStatus::InProgress);
                 }

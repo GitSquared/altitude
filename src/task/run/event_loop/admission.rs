@@ -9,7 +9,7 @@ use crate::isolation::capacity::SAMPLE_INTERVAL;
 use crate::isolation::{CommandSession, IsolationEngine, Pressure};
 
 use crate::task::{
-    Task, TaskAgentRun, TaskExecutionUpdate, TaskService, TaskServiceError,
+    Task, TaskExecutionUpdate, TaskService, TaskServiceError, Turn,
     queue::{tasks_waiting_to_start, waits_for_room},
 };
 
@@ -75,7 +75,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
     async fn start_unless_wedged(
         &self,
         task: &Task,
-    ) -> Option<Result<(Task, TaskAgentRun, CommandSession), TaskServiceError>> {
+    ) -> Option<Result<(Task, Turn, CommandSession), TaskServiceError>> {
         let start = self.service.start(task.clone());
         tokio::pin!(start);
         let mut tick = time::interval(START_HEARTBEAT);
@@ -296,7 +296,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
                     started = started.is_ok(),
                     "a task's start is over"
                 );
-                self.watch_agent_run(started);
+                self.watch_turn(started);
             }
             None => self.give_up_starting(task).await,
         }

@@ -11,7 +11,7 @@ use crate::task::{
 
 // A run's start, and the task as it was read under the lock that wrote it: `before`
 // is the snapshot the turn's command is rendered from, `after` the task once
-// AgentRunStarted is recorded.
+// TurnStarted is recorded.
 pub struct RunStart {
     pub before: Task,
     pub after: Task,
@@ -35,7 +35,7 @@ impl TaskStore {
     }
 
     // The read that decides what the turn is given happens under the same lock that
-    // commits AgentRunStarted: an input cannot fall between the turn it arrived for
+    // commits TurnStarted: an input cannot fall between the turn it arrived for
     // and the next turn's pending inputs. The run starts only on the task the command
     // was prepared for -- still in play and on the same sandbox the caller prepared --
     // and the command is rendered from `before` after the lock is gone. An accepted
@@ -44,7 +44,7 @@ impl TaskStore {
     pub async fn record_run_start(
         &self,
         task_id: &str,
-        agent_run_id: &str,
+        turn_id: &str,
         sandbox_id: &str,
         execution_mode: TaskExecutionMode,
         answering_thread_id: Option<String>,
@@ -69,9 +69,9 @@ impl TaskStore {
         Self::write_events(
             &mut transaction,
             task_id,
-            &[TaskHistoryEvent::AgentRunStarted {
+            &[TaskHistoryEvent::TurnStarted {
                 execution_status: TaskExecutionStatus::Running,
-                agent_run_id: agent_run_id.to_owned(),
+                turn_id: turn_id.to_owned(),
                 sandbox_id: sandbox_id.to_owned(),
                 execution_mode,
                 answering_thread_id,
@@ -91,7 +91,7 @@ impl TaskStore {
     pub async fn record_run_outcome(
         &self,
         task_id: &str,
-        agent_run_id: &str,
+        turn_id: &str,
         events: &[TaskHistoryEvent],
     ) -> Result<Option<Task>, TaskError> {
         let mut transaction = self
@@ -99,7 +99,7 @@ impl TaskStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(TaskError::Database)?;
-        if !run_can_settle(&mut transaction, task_id, agent_run_id).await? {
+        if !run_can_settle(&mut transaction, task_id, turn_id).await? {
             transaction.rollback().await.map_err(TaskError::Database)?;
             return Ok(None);
         }
@@ -148,13 +148,9 @@ impl TaskStore {
     // The same predicate as the write, for a caller that only wants to know before
     // touching a sandbox: a duplicate or superseded ending can be dropped here
     // without suspending or releasing anything.
-    pub async fn run_can_settle(
-        &self,
-        task_id: &str,
-        agent_run_id: &str,
-    ) -> Result<bool, TaskError> {
+    pub async fn run_can_settle(&self, task_id: &str, turn_id: &str) -> Result<bool, TaskError> {
         let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
-        let can_settle = run_can_settle(&mut transaction, task_id, agent_run_id).await?;
+        let can_settle = run_can_settle(&mut transaction, task_id, turn_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(can_settle)
     }
@@ -275,19 +271,19 @@ async fn read_history<'e>(
 }
 
 // The predicate an outcome write consumes and a preflight reads: the task's newest
-// started run is this one, and it carries no AgentRunEnded yet. The newest run is
+// started run is this one, and it carries no TurnEnded yet. The newest run is
 // read from the same events that record it, and the ended marker is the outcome
 // itself, so nothing new has to be kept in step.
 async fn run_can_settle(
     transaction: &mut Transaction<'_, Sqlite>,
     task_id: &str,
-    agent_run_id: &str,
+    turn_id: &str,
 ) -> Result<bool, TaskError> {
     let latest: Option<String> = sqlx::query_scalar(
         r#"
-        SELECT payload ->> '$.data.agent_run_id'
+        SELECT payload ->> '$.data.turn_id'
         FROM task_event_logs
-        WHERE task_id = ?1 AND event_type = 'agent_run_started'
+        WHERE task_id = ?1 AND event_type = 'turn_started'
         ORDER BY sequence DESC LIMIT 1
         "#,
     )
@@ -295,7 +291,7 @@ async fn run_can_settle(
     .fetch_optional(&mut **transaction)
     .await
     .map_err(TaskError::Database)?;
-    if latest.as_deref() != Some(agent_run_id) {
+    if latest.as_deref() != Some(turn_id) {
         return Ok(false);
     }
     let already_ended: Option<i64> = sqlx::query_scalar(
@@ -303,13 +299,13 @@ async fn run_can_settle(
         SELECT 1
         FROM task_event_logs
         WHERE task_id = ?1
-          AND event_type = 'agent_run_ended'
-          AND payload ->> '$.data.agent_run_id' = ?2
+          AND event_type = 'turn_ended'
+          AND payload ->> '$.data.turn_id' = ?2
         LIMIT 1
         "#,
     )
     .bind(task_id)
-    .bind(agent_run_id)
+    .bind(turn_id)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(TaskError::Database)?;

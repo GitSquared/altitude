@@ -69,7 +69,7 @@ impl TaskStore {
               AND sequence > COALESCE((
                   SELECT MAX(sequence) FROM task_event_logs
                   WHERE task_id = ?1
-                    AND event_type IN ('start_relinquished', 'agent_run_started')
+                    AND event_type IN ('start_relinquished', 'turn_started')
               ), 0)
             ORDER BY sequence DESC LIMIT 1
             "#,

@@ -12,9 +12,9 @@ use uuid::Uuid;
 use crate::{
     agent::AgentWindow,
     task::{
-        IsolationError, Task, TaskAgentRun, TaskAgentRunOutcome, TaskError, TaskExecutionMode,
-        TaskExecutionPauseReason, TaskHistoryEvent, TaskService, TaskServiceError, ThreadAuthor,
-        ThreadKind, run_ended,
+        IsolationError, Task, TaskError, TaskExecutionMode, TaskExecutionPauseReason,
+        TaskHistoryEvent, TaskService, TaskServiceError, ThreadAuthor, ThreadKind, Turn,
+        TurnOutcome, run_ended,
     },
 };
 
@@ -26,17 +26,17 @@ where
         &self,
         task_id: &str,
         requested_mode: TaskExecutionMode,
-        agent_run_id: &str,
+        turn_id: &str,
     ) -> Result<Task, TaskServiceError> {
         self.store
-            .request_control(task_id, requested_mode, agent_run_id)
+            .request_control(task_id, requested_mode, turn_id)
             .await
             .map_err(TaskServiceError::Task)
     }
     pub async fn continue_autopilot(
         &self,
         task: Task,
-    ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
         self.start_autopilot_turn(
             task,
             "Continue the task autonomously from the current state. You were resumed because nothing of yours is waiting on the operator: a message in a thread does not hand the work back. If the work is done, raise `in_review`; if you cannot go on without them, raise `blocked`. Otherwise carry on with the next step.",
@@ -47,7 +47,7 @@ where
     pub async fn resume_autopilot_after_operator(
         &self,
         task: Task,
-    ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
         self.start_autopilot_turn(task, "The operator has returned control to altitude. Review the preceding conversation and current workspace state, then continue the task autonomously wherever the original intent reasonably permits. Do not wait for routine confirmation.", None).await
     }
     // A shell in the sandbox the operator is working in. It is not a run and it says
@@ -182,7 +182,7 @@ where
         // The thread this turn answers, when the operator started it by
         // replying to one.
         answering: Option<String>,
-    ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
         // The record is not the runtime: a task whose capsule went away — a host
         // that restarted, a sandbox that could not be saved — is built again before
         // a turn reaches for its transcript or its files. Provisioning a task that
@@ -212,7 +212,7 @@ where
     pub async fn start_operator(
         &self,
         mut task: Task,
-    ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
         if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
             return Err(TaskServiceError::Task(TaskError::OperationRejected(
                 "the task is awaiting transfer confirmation",
@@ -282,7 +282,7 @@ where
         command: impl FnOnce(&Task) -> String,
         mode: TaskExecutionMode,
         answering_thread_id: Option<String>,
-    ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
         if task.facts.accepted {
             return Err(TaskServiceError::Task(TaskError::OperationRejected(
                 "this task has already been accepted",
@@ -293,7 +293,7 @@ where
             .sandbox_id
             .clone()
             .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
-        let agent_run = TaskAgentRun {
+        let turn = Turn {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
             answering_thread_id,
@@ -302,10 +302,10 @@ where
             .store
             .record_run_start(
                 &task.id,
-                &agent_run.id,
+                &turn.id,
                 &sandbox_id,
                 mode,
-                agent_run.answering_thread_id.clone(),
+                turn.answering_thread_id.clone(),
             )
             .await
             .map_err(TaskServiceError::Task)?;
@@ -316,17 +316,17 @@ where
             Ok(session) => {
                 tracing::info!(
                     task = %run_start.after.id,
-                    run = %agent_run.id,
+                    run = %turn.id,
                     elapsed_ms = launching.elapsed().as_millis() as u64,
                     mode = ?mode,
                     "the agent is running"
                 );
-                Ok((run_start.after, agent_run, session))
+                Ok((run_start.after, turn, session))
             }
             Err(error) => {
                 self.finish(
                     &run_start.after,
-                    &agent_run,
+                    &turn,
                     CommandEvent::Failed(error.to_string()),
                     None,
                 )
@@ -338,26 +338,26 @@ where
     pub async fn await_operator(
         &self,
         task: &Task,
-        agent_run: &TaskAgentRun,
+        turn: &Turn,
         reason: TaskExecutionPauseReason,
     ) -> Result<Task, TaskServiceError> {
-        if !self.run_can_settle(agent_run).await? {
+        if !self.run_can_settle(turn).await? {
             return Ok(task.clone());
         }
         let capsule = self.suspend_capsule(task).await;
         let events = match capsule.pause_event(task, reason) {
             Some(pause) => vec![
-                run_ended(agent_run, TaskAgentRunOutcome::AwaitingOperator, Some(0)),
+                run_ended(turn, TurnOutcome::AwaitingOperator, Some(0)),
                 pause,
             ],
             None => {
-                let mut events = vec![run_ended(agent_run, TaskAgentRunOutcome::Failed, None)];
+                let mut events = vec![run_ended(turn, TurnOutcome::Failed, None)];
                 events.extend(capsule.unpaused_events(task, "This turn could not be paused."));
                 events
             }
         };
         let updated = self
-            .record_run_outcome_snapshot(task, agent_run, &events)
+            .record_run_outcome_snapshot(task, turn, &events)
             .await?;
         Ok(updated.unwrap_or_else(|| task.clone()))
     }
@@ -367,18 +367,18 @@ where
     pub async fn hold_for_limit(
         &self,
         task: &Task,
-        agent_run: &TaskAgentRun,
+        turn: &Turn,
         window: AgentWindow,
         clears_at_ms: i64,
         exit_code: Option<i32>,
     ) -> Result<Task, TaskServiceError> {
-        if !self.run_can_settle(agent_run).await? {
+        if !self.run_can_settle(turn).await? {
             return Ok(task.clone());
         }
         let capsule = self.suspend_capsule(task).await;
         let events = match capsule.pause_event(task, TaskExecutionPauseReason::AwaitingLimit) {
             Some(pause) => vec![
-                run_ended(agent_run, TaskAgentRunOutcome::Limited, exit_code),
+                run_ended(turn, TurnOutcome::Limited, exit_code),
                 pause,
                 TaskHistoryEvent::LimitHeld {
                     window,
@@ -386,13 +386,13 @@ where
                 },
             ],
             None => {
-                let mut events = vec![run_ended(agent_run, TaskAgentRunOutcome::Failed, exit_code)];
+                let mut events = vec![run_ended(turn, TurnOutcome::Failed, exit_code)];
                 events.extend(capsule.unpaused_events(task, "This turn could not be paused."));
                 events
             }
         };
         let updated = self
-            .record_run_outcome_snapshot(task, agent_run, &events)
+            .record_run_outcome_snapshot(task, turn, &events)
             .await?;
         Ok(updated.unwrap_or_else(|| task.clone()))
     }
@@ -400,10 +400,10 @@ where
     pub(crate) async fn wait_on_pull_requests(
         &self,
         task: &Task,
-        agent_run: Option<&TaskAgentRun>,
+        turn: Option<&Turn>,
     ) -> Result<Task, TaskServiceError> {
-        if let Some(agent_run) = agent_run
-            && !self.run_can_settle(agent_run).await?
+        if let Some(turn) = turn
+            && !self.run_can_settle(turn).await?
         {
             return Ok(task.clone());
         }
@@ -411,26 +411,22 @@ where
         let mut events = Vec::new();
         match capsule.pause_event(task, TaskExecutionPauseReason::AwaitingReviewChecks) {
             Some(pause) => {
-                if let Some(agent_run) = agent_run {
-                    events.push(run_ended(
-                        agent_run,
-                        TaskAgentRunOutcome::AwaitingOperator,
-                        Some(0),
-                    ));
+                if let Some(turn) = turn {
+                    events.push(run_ended(turn, TurnOutcome::AwaitingOperator, Some(0)));
                 }
                 events.push(pause);
             }
             None => {
-                if let Some(agent_run) = agent_run {
-                    events.push(run_ended(agent_run, TaskAgentRunOutcome::Failed, None));
+                if let Some(turn) = turn {
+                    events.push(run_ended(turn, TurnOutcome::Failed, None));
                 }
                 events.extend(capsule.unpaused_events(task, "This turn could not be paused."));
             }
         }
-        match agent_run {
-            Some(agent_run) => {
+        match turn {
+            Some(turn) => {
                 let updated = self
-                    .record_run_outcome_snapshot(task, agent_run, &events)
+                    .record_run_outcome_snapshot(task, turn, &events)
                     .await?;
                 Ok(updated.unwrap_or_else(|| task.clone()))
             }
@@ -457,16 +453,9 @@ where
             .await
             .map_err(TaskServiceError::Isolation)
     }
-    pub async fn continue_turn(&self, agent_run: &TaskAgentRun) -> Result<bool, TaskServiceError> {
+    pub async fn continue_turn(&self, turn: &Turn) -> Result<bool, TaskServiceError> {
         Ok(self
-            .record_run_outcome(
-                agent_run,
-                &[run_ended(
-                    agent_run,
-                    TaskAgentRunOutcome::Continued,
-                    Some(0),
-                )],
-            )
+            .record_run_outcome(turn, &[run_ended(turn, TurnOutcome::Continued, Some(0))])
             .await?
             .is_some())
     }

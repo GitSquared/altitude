@@ -117,7 +117,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
        AND json_type(payload, '$.data.error') IS NOT NULL
        AND sequence > COALESCE(
          (SELECT MAX(sequence) FROM task_event_logs
-          WHERE task_id = tasks.id AND event_type = 'agent_run_started'), 0)
+          WHERE task_id = tasks.id AND event_type = 'turn_started'), 0)
      ORDER BY sequence DESC LIMIT 1) AS last_error,
     (SELECT json_object(
          'id', 'm' || e.sequence,
@@ -177,7 +177,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
        AND claim.sequence > COALESCE((
            SELECT MAX(superseding.sequence) FROM task_event_logs AS superseding
            WHERE superseding.task_id = tasks.id
-             AND superseding.event_type IN ('start_relinquished', 'agent_run_started')
+             AND superseding.event_type IN ('start_relinquished', 'turn_started')
        ), 0)
      ORDER BY claim.sequence DESC LIMIT 1) AS start_claim,
     -- What the run that is about to start opens with, said by whatever queued the task.
@@ -188,7 +188,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
        AND json_extract(queued.payload, '$.data.opening') IS NOT NULL
        AND queued.sequence > COALESCE(
          (SELECT MAX(sequence) FROM task_event_logs
-          WHERE task_id = tasks.id AND event_type = 'agent_run_started'), 0)
+          WHERE task_id = tasks.id AND event_type = 'turn_started'), 0)
      ORDER BY queued.sequence DESC LIMIT 1) AS opening,
     -- What the operator said while the agent was working. Read by the next turn, so a
     -- message that arrives mid-run is answered rather than lost.
@@ -201,7 +201,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
            AND json_type(expressed.payload, '$.data.input') IS NOT NULL
            AND expressed.sequence > COALESCE(
              (SELECT MAX(sequence) FROM task_event_logs
-              WHERE task_id = tasks.id AND event_type = 'agent_run_started'), 0)
+              WHERE task_id = tasks.id AND event_type = 'turn_started'), 0)
          ORDER BY expressed.sequence
      )), '[]') AS pending_inputs,
     tasks.created_at_ms AS created_at_ms,
@@ -213,7 +213,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
               WHERE task_id = tasks.id
                 AND event_type IN (
                     'intent_expressed', 'task_title_set', 'task_arrived_from',
-                    'agent_run_started', 'agent_run_ended',
+                    'turn_started', 'turn_ended',
                     'control_requested', 'execution_queued', 'execution_paused',
                     'execution_recovered', 'execution_failed', 'task_completed',
                     'task_handed_back', 'thread_opened', 'thread_resolved',

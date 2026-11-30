@@ -20,10 +20,9 @@ use uuid::Uuid;
 
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
 use crate::task::{
-    Task, TaskAgentRun, TaskAgentRunOutcome, TaskDraft, TaskError, TaskExecutionMode,
-    TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskInput, TaskInputAuthor,
-    TaskInputSource, TaskService, TaskServiceError, failure_events, run_ended, should_resume,
-    should_suspend, snapshot_name,
+    Task, TaskDraft, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
+    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskService, TaskServiceError,
+    Turn, TurnOutcome, failure_events, run_ended, should_resume, should_suspend, snapshot_name,
 };
 
 mod events;
@@ -150,11 +149,11 @@ where
     // is told so with None.
     pub(crate) async fn record_run_outcome(
         &self,
-        agent_run: &TaskAgentRun,
+        turn: &Turn,
         events: &[TaskHistoryEvent],
     ) -> Result<Option<Task>, TaskServiceError> {
         self.store
-            .record_run_outcome(&agent_run.task_id, &agent_run.id, events)
+            .record_run_outcome(&turn.task_id, &turn.id, events)
             .await
             .map_err(TaskServiceError::Task)
     }
@@ -163,19 +162,16 @@ where
     // no ending of its own recorded for it. The outcome write asks again under its
     // own lock; this read is here so a duplicate or superseded run does not touch
     // its sandbox.
-    pub(crate) async fn run_can_settle(
-        &self,
-        agent_run: &TaskAgentRun,
-    ) -> Result<bool, TaskServiceError> {
+    pub(crate) async fn run_can_settle(&self, turn: &Turn) -> Result<bool, TaskServiceError> {
         self.store
-            .run_can_settle(&agent_run.task_id, &agent_run.id)
+            .run_can_settle(&turn.task_id, &turn.id)
             .await
             .map_err(TaskServiceError::Task)
     }
     pub async fn start(
         &self,
         task: Task,
-    ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
         let resume = task.facts.snapshot_available;
         let task = self.provision(task).await?;
         match task.agent_kind {
@@ -457,7 +453,7 @@ where
     pub async fn finish(
         &self,
         task: &Task,
-        agent_run: &TaskAgentRun,
+        turn: &Turn,
         event: CommandEvent,
         diagnostic: Option<&str>,
     ) -> Result<Task, TaskServiceError> {
@@ -478,13 +474,13 @@ where
         // a pause puts one away: a task that stopped working must not go on holding a
         // machine while the record says nothing is happening.
         let capsule = self.suspend_capsule(task).await;
-        let mut events = vec![run_ended(agent_run, TaskAgentRunOutcome::Failed, exit_code)];
+        let mut events = vec![run_ended(turn, TurnOutcome::Failed, exit_code)];
         events.extend(capsule.workspace_events());
         events.extend(failure_events(format!(
             "{error}. {}",
             capsule.workspace_report(task)
         )));
-        match self.record_run_outcome(agent_run, &events).await? {
+        match self.record_run_outcome(turn, &events).await? {
             Some(updated) => Ok(updated),
             None => Ok(task.clone()),
         }

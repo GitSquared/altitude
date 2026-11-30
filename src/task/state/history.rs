@@ -31,7 +31,7 @@ pub enum TaskHistoryEvent {
     // A task chosen for a start is claimed before any sandbox work begins. The task
     // stays Pending, so the claim — and not the execution status — is what says this
     // machine is already preparing it and no other caller may. The claim is spent by
-    // the AgentRunStarted it produces, or given back by StartRelinquished.
+    // the TurnStarted it produces, or given back by StartRelinquished.
     StartClaimed {
         claim_id: String,
         owner: String,
@@ -45,9 +45,9 @@ pub enum TaskHistoryEvent {
         sandbox_available: bool,
         sandbox_id: String,
     },
-    AgentRunStarted {
+    TurnStarted {
         execution_status: TaskExecutionStatus,
-        agent_run_id: String,
+        turn_id: String,
         sandbox_id: String,
         execution_mode: TaskExecutionMode,
         #[serde(default)]
@@ -55,11 +55,11 @@ pub enum TaskHistoryEvent {
     },
     ControlRequested {
         requested_mode: TaskExecutionMode,
-        agent_run_id: String,
+        turn_id: String,
     },
-    AgentRunEnded {
-        agent_run_id: String,
-        outcome: TaskAgentRunOutcome,
+    TurnEnded {
+        turn_id: String,
+        outcome: TurnOutcome,
         exit_code: Option<i32>,
     },
     AgentModelObserved {

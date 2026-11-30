@@ -145,8 +145,9 @@ impl RemoteTracker {
             .rev()
             .filter(|(at_ms, _)| *at_ms <= occurred_at_ms)
             .find_map(|(_, event)| match event {
-                TaskHistoryEvent::AgentRunStarted { .. }
-                | TaskHistoryEvent::ExecutionQueued { .. } => Some(false),
+                TaskHistoryEvent::TurnStarted { .. } | TaskHistoryEvent::ExecutionQueued { .. } => {
+                    Some(false)
+                }
                 TaskHistoryEvent::ExecutionPaused {
                     execution_pause_reason,
                     ..

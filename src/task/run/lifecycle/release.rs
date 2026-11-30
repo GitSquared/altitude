@@ -305,10 +305,10 @@ where
     pub(crate) async fn record_run_outcome_snapshot(
         &self,
         task: &Task,
-        agent_run: &TaskAgentRun,
+        turn: &Turn,
         events: &[TaskHistoryEvent],
     ) -> Result<Option<Task>, TaskServiceError> {
-        let Some(updated) = self.record_run_outcome(agent_run, events).await? else {
+        let Some(updated) = self.record_run_outcome(turn, events).await? else {
             return Ok(None);
         };
         self.remove_superseded_snapshot(task, &updated).await;

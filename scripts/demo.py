@@ -126,7 +126,7 @@ def deferred():
                 "body": "held",
                 "raised_at_ms": 0,
             },
-            "agent_run_id": str(uuid.uuid4()),
+            "turn_id": str(uuid.uuid4()),
         },
     )
 
@@ -179,10 +179,10 @@ def paused(reason):
 
 def running(mode="autopilot"):
     return (
-        "agent_run_started",
+        "turn_started",
         {
             "execution_status": "running",
-            "agent_run_id": str(uuid.uuid4()),
+            "turn_id": str(uuid.uuid4()),
             "sandbox_id": "demo-sandbox",
             "execution_mode": mode,
             "answering_thread_id": None,

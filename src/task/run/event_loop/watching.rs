@@ -5,23 +5,22 @@ use crate::{
     isolation::{CommandEvent, CommandSession, IsolationEngine},
     task::mirror::pull_requests::Look,
     task::{
-        Task, TaskAgentRun, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent,
-        TaskServiceError,
+        Task, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent, TaskServiceError, Turn,
     },
     vcs::{CodeContribution, ContributionObservation},
 };
 
 use super::super::lifecycle::notice_event;
 use super::pull_requests::unread_messages;
-use super::{ActiveRun, TaskEventLoop, TaskExecutionUpdate};
+use super::{ActiveTurn, TaskEventLoop, TaskExecutionUpdate};
 
 impl<E> TaskEventLoop<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub(super) fn watch_agent_run(
+    pub(super) fn watch_turn(
         &self,
-        result: Result<(Task, TaskAgentRun, CommandSession), TaskServiceError>,
+        result: Result<(Task, Turn, CommandSession), TaskServiceError>,
     ) {
         let (task, run, mut session) = match result {
             Ok(result) => result,
@@ -40,9 +39,9 @@ where
             .send(TaskExecutionUpdate::Started(Ok(task.clone())));
         self.runs.lock().expect("task run lock poisoned").insert(
             task.id.clone(),
-            ActiveRun {
+            ActiveTurn {
                 commands: session.commands.clone(),
-                agent_run_id: run.id.clone(),
+                turn_id: run.id.clone(),
                 suspending: false,
             },
         );
@@ -201,7 +200,7 @@ where
     pub(super) async fn settle_finished_run(
         &self,
         task: Task,
-        run: &TaskAgentRun,
+        run: &Turn,
         mode: TaskExecutionMode,
         control: Option<TaskExecutionMode>,
         mut stream: Option<Box<dyn TaskStreamDecoder>>,
@@ -308,7 +307,7 @@ where
                 .ok()
                 .filter(|(task, _, _)| task.facts.execution_mode == TaskExecutionMode::Operator)
                 .map(|(task, _, _)| task.clone());
-            self.watch_agent_run(result);
+            self.watch_turn(result);
             if let Some(task) = operator_task {
                 let _ = self.events.send(TaskExecutionUpdate::OperatorReady(task));
             }
@@ -400,7 +399,7 @@ where
                 if !self.service.continue_turn(run).await? {
                     return Ok(());
                 }
-                self.watch_agent_run(self.service.continue_autopilot(task).await);
+                self.watch_turn(self.service.continue_autopilot(task).await);
             }
             // An operator's terminal ending is dropping the task off their desk,
             // which is the same thing as handing it back deliberately: the work
@@ -445,7 +444,7 @@ where
                 {
                     tracing::warn!(task_id = %task.id, %error, "could not say the operator left a task");
                 }
-                self.watch_agent_run(self.service.resume_autopilot_after_operator(task).await);
+                self.watch_turn(self.service.resume_autopilot_after_operator(task).await);
             }
         }
         Ok(())

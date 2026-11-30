@@ -131,7 +131,7 @@ pub enum TaskExecutionMode {
 }
 
 #[derive(Clone, Debug)]
-pub struct TaskAgentRun {
+pub struct Turn {
     pub id: String,
     pub task_id: String,
     pub answering_thread_id: Option<String>,
@@ -151,7 +151,7 @@ pub struct StartClaim {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskAgentRunOutcome {
+pub enum TurnOutcome {
     Continued,
     AwaitingOperator,
     // The account refused the turn and said when it clears: nothing about the work
