@@ -310,10 +310,7 @@ impl SandboxPlan {
             let brief_dir = config.project_brief_dir(&plan.project.id);
             for (name, contents) in [
                 ("project.md", plan.project.brief(checkout.as_deref())),
-                (
-                    "harness.md",
-                    include_str!("../assets/harness.md").to_owned(),
-                ),
+                ("rules.md", include_str!("../assets/rules.md").to_owned()),
             ] {
                 let host_path = brief_dir.join(name);
                 plan.managed_files.push((host_path.clone(), contents));

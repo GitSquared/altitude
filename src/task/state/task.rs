@@ -205,7 +205,7 @@ impl fmt::Display for TaskAgentTurnContext {
             }
             writeln!(
                 formatter,
-                "project_brief=/altitude/project.md; harness=/altitude/harness.md"
+                "project_brief=/altitude/project.md; rules=/altitude/rules.md"
             )?;
         }
         writeln!(
