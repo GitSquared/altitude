@@ -42,10 +42,10 @@ pub(super) struct WatchedCollect {
 }
 
 pub(super) async fn transfer_committed(
-    tasks: &TaskRunner<ServeIsolation>,
+    runner: &TaskRunner<ServeIsolation>,
     prepared: &PreparedTransfer,
 ) -> Result<bool, String> {
-    let history = tasks
+    let history = runner
         .events(&prepared.handover.task_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -79,7 +79,7 @@ fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
 }
 
 async fn bundle_task_files<E>(
-    tasks: &TaskRunner<E>,
+    runner: &TaskRunner<E>,
     task: &Task,
     directory: &Path,
     progress: &dyn FileTransferSink,
@@ -93,7 +93,7 @@ where
         len: 0,
         digest: blake3::hash(&[]).to_hex().to_string(),
     };
-    tasks
+    runner
         .pack_task_files(task, directory, progress)
         .await
         .map_err(|error| error.to_string())?;
@@ -165,7 +165,7 @@ impl WatchedCollect {
 
 pub(crate) async fn export_task<E>(
     config: &Config,
-    tasks: &TaskRunner<E>,
+    runner: &TaskRunner<E>,
     task_id: &str,
     recipient: &str,
     progress: &dyn FileTransferSink,
@@ -190,7 +190,7 @@ where
             return Ok(prepared.handover);
         }
     }
-    let owned = tasks.list().await.map_err(|e| e.to_string())?;
+    let owned = runner.list().await.map_err(|e| e.to_string())?;
     let task = owned
         .iter()
         .find(|task| task.id == task_id)
@@ -198,11 +198,11 @@ where
     // What this machine's memory directory holds becomes the task's to carry, so a
     // machine receiving it starts from what earlier tasks found rather than nothing.
     if let Some(project) = task.project() {
-        tasks
+        runner
             .capture_project_memory(task.operator_id(), &task.id, &project.id)
             .await;
     }
-    let held = tasks
+    let held = runner
         .events(task_id)
         .await
         .map_err(|e| e.to_string())?
@@ -248,7 +248,7 @@ where
     for name in [WORK_FILE, TRANSCRIPT_FILE] {
         let _ = fs::remove_file(directory.join(name));
     }
-    let stopped = tasks
+    let stopped = runner
         .stage_transfer(task_id, &transfer_id, recipient)
         .await
         .map_err(|e| e.to_string())?;
@@ -256,7 +256,7 @@ where
     // that fails after being staged leaves the task paused for a hand-over that will
     // never happen, so the work is put back as it was found.
     let prepared = async {
-        let mut events: Vec<RecordedEvent> = tasks
+        let mut events: Vec<RecordedEvent> = runner
             .events(&stopped.id)
             .await
             .map_err(|e| e.to_string())?
@@ -271,7 +271,7 @@ where
         // the task writes its directory from these events, whoever on this machine
         // wrote the files.
         if let Some(project) = stopped.project() {
-            match tasks.project_memory_state(&project.id).await {
+            match runner.project_memory_state(&project.id).await {
                 Ok(state) => {
                     let held: HashSet<(String, Option<String>)> = events
                         .iter()
@@ -324,7 +324,7 @@ where
         if history.len > protocol::MAX_BLOB_BYTES {
             return Err("task history exceeds the transfer limit".to_owned());
         }
-        let (work, transcript) = bundle_task_files(tasks, &stopped, &directory, progress).await?;
+        let (work, transcript) = bundle_task_files(runner, &stopped, &directory, progress).await?;
         let handover = Handover {
             task_id: task_id.to_owned(),
             transfer_id: transfer_id.clone(),
@@ -350,7 +350,7 @@ where
     .await;
     if let Err(error) = &prepared {
         tracing::warn!(task = %task_id, %error, "a staged hand-over could not be prepared; the task stays where it is");
-        if let Err(problem) = tasks.abandon_transfer(task_id, &transfer_id).await {
+        if let Err(problem) = runner.abandon_transfer(task_id, &transfer_id).await {
             tracing::warn!(task = %task_id, %problem, "could not unstage a hand-over that was never prepared");
         }
         let _ = fs::remove_dir_all(&directory);

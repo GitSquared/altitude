@@ -53,7 +53,7 @@ where
         mode: TaskExecutionMode,
     ) -> TaskAgentTurnContext {
         let mut context = task.turn_context(mode);
-        context.vcs_identity = self.vcs_identity(task);
+        context.vcs_account = self.vcs_account(task);
         context
     }
 
@@ -125,7 +125,7 @@ where
         }
     }
 
-    fn vcs_identity(&self, task: &Task) -> Option<String> {
+    fn vcs_account(&self, task: &Task) -> Option<String> {
         let credential = task.facts.project.as_ref()?.vcs_credential.as_deref()?;
         let settings = self.credentials.config().settings_if_written()?;
         let label = settings.credential(credential)?.label.trim().to_owned();

@@ -47,7 +47,7 @@ pub(crate) use transfer::export_task;
 
 struct OwnTasks {
     config: Arc<Config>,
-    tasks: Arc<TaskRunner<ServeIsolation>>,
+    runner: Arc<TaskRunner<ServeIsolation>>,
     incoming: IncomingTransfers<ServeIsolation>,
     preparation_lock: Arc<AsyncMutex<()>>,
     transfers: Arc<Transfers>,
@@ -205,20 +205,20 @@ fn summary_of(task: &Task, place: Option<&QueuePlace>) -> protocol::TaskSummary 
 
 // A card for one task, and then the queue again: one start or finish moves every
 // number behind it, and the numbering is the machine's to say.
-async fn publish_change(watchers: &Subscribers, tasks: &TaskRunner<ServeIsolation>, task: &Task) {
+async fn publish_change(watchers: &Subscribers, runner: &TaskRunner<ServeIsolation>, task: &Task) {
     if let Some(operator) = task.operator_id() {
         watchers.publish(operator, summary_of(task, None));
     }
-    publish_queue(watchers, tasks).await;
+    publish_queue(watchers, runner).await;
 }
 
 // One start moves every number behind it, so a change anywhere in the queue is said to
 // every task still waiting in it.
-async fn publish_queue(watchers: &Subscribers, tasks: &TaskRunner<ServeIsolation>) {
-    let Ok(all) = tasks.recorder().list_in_play().await else {
+async fn publish_queue(watchers: &Subscribers, runner: &TaskRunner<ServeIsolation>) {
+    let Ok(all) = runner.recorder().list_in_play().await else {
         return;
     };
-    let places = tasks.places(&all);
+    let places = runner.places(&all);
     for task in all.iter().filter(|task| waits_for_room(task)) {
         let Some(operator) = task.operator_id() else {
             continue;
@@ -239,8 +239,8 @@ impl OwnTasks {
         let Ok(_packaging) = self.preparation_lock.try_lock() else {
             return;
         };
-        let tasks = match self.tasks.list().await {
-            Ok(tasks) => tasks,
+        let tasks = match self.runner.list().await {
+            Ok(runner) => runner,
             Err(error) => {
                 tracing::warn!(%error, "could not read tasks to release a stalled transfer");
                 return;
@@ -262,7 +262,7 @@ impl OwnTasks {
             if last < Duration::from_millis(TRANSFER_IDLE_MS as u64) {
                 continue;
             }
-            if let Err(error) = self.tasks.abandon_transfer(&task.id, &transfer_id).await {
+            if let Err(error) = self.runner.abandon_transfer(&task.id, &transfer_id).await {
                 tracing::warn!(task = %task.id, %transfer_id, %error, "could not take a stalled transfer back");
                 continue;
             }
@@ -277,7 +277,7 @@ impl OwnTasks {
     }
 
     async fn staged_transfer(&self, task_id: &str) -> Option<(String, i64)> {
-        self.tasks
+        self.runner
             .events(task_id)
             .await
             .ok()?

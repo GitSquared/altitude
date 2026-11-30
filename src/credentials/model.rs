@@ -163,7 +163,7 @@ pub fn new_id(service: Service, label: &str, taken: impl Fn(&str) -> bool) -> St
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let slug = if slug.is_empty() { "identity" } else { &slug };
+    let slug = if slug.is_empty() { "credential" } else { &slug };
     let base = service.id();
     let candidate = format!("{base}/{slug}");
     if !taken(&candidate) {

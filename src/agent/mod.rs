@@ -107,8 +107,8 @@ When you create or find a pull request for this task, link it with `vcs_link_pul
 // Three kinds of voice reach a task and only two of them are the agent's to answer.
 // Which account is the operator's comes from the project's credential; a machine that
 // cannot name it says where the sandbox can be asked.
-fn engagement_rules(identity: Option<&str>) -> String {
-    let operator = match identity.map(str::trim).filter(|login| !login.is_empty()) {
+fn engagement_rules(account: Option<&str>) -> String {
+    let operator = match account.map(str::trim).filter(|login| !login.is_empty()) {
         Some(login) => format!("`{login}`, the account this task's work is contributed as"),
         None => "the account this sandbox is signed in as, which `gh auth status` or `gh api user \
                  --jq .login` names"
@@ -137,7 +137,7 @@ fn engagement_rules(identity: Option<&str>) -> String {
 fn system_prompt(base: &str, context: &TaskAgentTurnContext) -> String {
     let mut prompt = format!(
         "{base}\n\n{ALTITUDE_CONTEXT}\n{}",
-        engagement_rules(context.vcs_identity.as_deref())
+        engagement_rules(context.vcs_account.as_deref())
     );
     if let Some(project) = &context.project {
         let checkout = project.checkout_path();

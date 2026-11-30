@@ -173,7 +173,7 @@ pub struct TaskAgentTurnContext {
     pub pending_replies: Vec<PendingReply>,
     // The account this project's work is contributed as, which is the one person
     // whose review the agent may answer.
-    pub vcs_identity: Option<String>,
+    pub vcs_account: Option<String>,
     // A rule the task itself shows is unmet, so the turn says so rather than a
     // second model call being spent finding out.
     pub title_missing: bool,
@@ -314,7 +314,7 @@ impl Task {
             pull_request_observations: self.pull_request_observations.clone(),
             pending_inputs: self.facts.pending_inputs.clone(),
             pending_replies: self.facts.pending_replies.clone(),
-            vcs_identity: None,
+            vcs_account: None,
             title_missing: self.facts.title.is_none(),
         }
     }

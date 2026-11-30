@@ -85,7 +85,7 @@ impl DelegatedWork for OwnTasks {
                 .or_else(|| settings.settings().agent())
                 .ok_or(StartRefusal::NoAgent)?;
             let task = self
-                .tasks
+                .runner
                 .create_issue_for_operator(
                     issue,
                     project,
@@ -106,7 +106,7 @@ impl DelegatedWork for OwnTasks {
 
     fn complete(&self, task_id: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .complete_task(&task_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -120,14 +120,14 @@ impl DelegatedWork for OwnTasks {
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             if let Some(task) = self
-                .tasks
+                .runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?
                 .into_iter()
                 .find(|task| task.id == task_id)
             {
-                self.tasks
+                self.runner
                     .stop(task, reason)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -138,7 +138,7 @@ impl DelegatedWork for OwnTasks {
 
     fn record_status(&self, task_id: String, status: TrackerStatus) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .record_status(&task_id, status)
                 .await
                 .map_err(|error| error.to_string())
@@ -147,7 +147,7 @@ impl DelegatedWork for OwnTasks {
 
     fn threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<Thread>> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .recorder()
                 .threads(&task_id)
                 .await
@@ -157,7 +157,7 @@ impl DelegatedWork for OwnTasks {
 
     fn resolve_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .resolve_and_resume(&task_id, &thread_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -166,7 +166,7 @@ impl DelegatedWork for OwnTasks {
 
     fn reopen_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .reopen_thread(&task_id, &thread_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -175,7 +175,7 @@ impl DelegatedWork for OwnTasks {
 
     fn events(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<(i64, TaskHistoryEvent)>> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .events(&task_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -188,7 +188,7 @@ impl DelegatedWork for OwnTasks {
     // sandbox it was working in.
     fn steer(&self, task_id: String, message: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .express_input(&task_id, message)
                 .await
                 .map(|_| ())
@@ -203,7 +203,7 @@ impl DelegatedWork for OwnTasks {
         answer: String,
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .reply(&task_id, &thread_id, answer)
                 .await
                 .map_err(|error| error.to_string())
@@ -212,7 +212,7 @@ impl DelegatedWork for OwnTasks {
 
     fn accept(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .accept(&task_id, &thread_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -221,7 +221,7 @@ impl DelegatedWork for OwnTasks {
 
     fn react(&self, task_id: String, note: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .react(&task_id, note)
                 .await
                 .map_err(|error| error.to_string())
@@ -231,7 +231,7 @@ impl DelegatedWork for OwnTasks {
     fn delegation_of(&self, task_id: String) -> DelegatedWorkFuture<'_, Option<String>> {
         Box::pin(async move {
             Ok(self
-                .tasks
+                .runner
                 .task(&task_id)
                 .await
                 .map_err(|error| error.to_string())?
@@ -247,7 +247,7 @@ impl DelegatedWork for OwnTasks {
         Box::pin(async move {
             let wanted: Vec<&str> = delegations.iter().map(String::as_str).collect();
             let task = self
-                .tasks
+                .runner
                 .work_for_issue(&issue_id, &wanted)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -270,7 +270,7 @@ impl DelegatedWork for OwnTasks {
     fn session_agent(&self, task_id: String) -> DelegatedWorkFuture<'_, Option<String>> {
         Box::pin(async move {
             Ok(self
-                .tasks
+                .runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?
@@ -281,12 +281,12 @@ impl DelegatedWork for OwnTasks {
     }
 
     fn current_activity(&self, task_id: String) -> DelegatedWorkFuture<'_, Option<Activity>> {
-        Box::pin(async move { Ok(self.tasks.current_activity(&task_id)) })
+        Box::pin(async move { Ok(self.runner.current_activity(&task_id)) })
     }
 
     fn queue_places(&self) -> DelegatedWorkFuture<'_, HashMap<String, QueuePlace>> {
         Box::pin(async move {
-            self.tasks
+            self.runner
                 .queue_places()
                 .await
                 .map_err(|error| error.to_string())
@@ -295,7 +295,11 @@ impl DelegatedWork for OwnTasks {
 
     fn bound_tasks(&self) -> DelegatedWorkFuture<'_, Vec<BoundTask>> {
         Box::pin(async move {
-            let tasks = self.tasks.list().await.map_err(|error| error.to_string())?;
+            let tasks = self
+                .runner
+                .list()
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(tasks
                 .into_iter()
                 .filter_map(|task| {
@@ -342,7 +346,7 @@ impl DelegatedWork for OwnTasks {
     fn is_kept(&self, task_id: String) -> DelegatedWorkFuture<'_, bool> {
         Box::pin(async move {
             Ok(self
-                .tasks
+                .runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?

@@ -34,7 +34,7 @@ pub struct HomeSender<E: IsolationEngine + Clone + 'static> {
     config: Arc<Config>,
     keys: RemoteKeys,
     client: LinkClient,
-    tasks: TaskRunner<E>,
+    runner: TaskRunner<E>,
 }
 
 impl<E: IsolationEngine + Clone + 'static> HomeSender<E> {
@@ -42,13 +42,13 @@ impl<E: IsolationEngine + Clone + 'static> HomeSender<E> {
         config: Arc<Config>,
         keys: RemoteKeys,
         client: LinkClient,
-        tasks: TaskRunner<E>,
+        runner: TaskRunner<E>,
     ) -> Self {
         Self {
             config,
             keys,
             client,
-            tasks,
+            runner,
         }
     }
 }
@@ -59,15 +59,15 @@ impl<E: IsolationEngine + Clone + 'static> SendsTasksHome for HomeSender<E> {
             return Box::pin(async { Ok(()) });
         };
         let (transfer, _) = Transfer::start("handing the task back…");
-        self.tasks
+        self.runner
             .announce_transfer(task.id.clone(), address.clone(), transfer.watching());
         let config = Arc::clone(&self.config);
         let keys = self.keys.clone();
         let client = self.client.clone();
-        let tasks = self.tasks.clone();
+        let runner = self.runner.clone();
         Box::pin(async move {
             send_to_remote(
-                &address, &task.id, &config, &keys, &client, &tasks, &transfer,
+                &address, &task.id, &config, &keys, &client, &runner, &transfer,
             )
             .await
             .map(|_| ())

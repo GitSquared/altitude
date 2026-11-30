@@ -36,9 +36,9 @@ use crate::remote::transfer::TransferUpdate;
 
 impl TaskHost for OwnTasks {
     fn threads(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<Vec<Thread>, String>> {
-        let tasks = self.tasks.clone();
+        let runner = self.runner.clone();
         Box::pin(async move {
-            let task = tasks
+            let task = runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?
@@ -47,7 +47,7 @@ impl TaskHost for OwnTasks {
                     task.id == task_id && task.operator_id() == Some(peer.to_string().as_str())
                 })
                 .ok_or("this task is not active under your identity")?;
-            tasks
+            runner
                 .recorder()
                 .threads(&task.id)
                 .await
@@ -60,7 +60,7 @@ impl TaskHost for OwnTasks {
         peer: EndpointId,
         command: protocol::ThreadCommand,
     ) -> BoxFuture<Result<(), String>> {
-        let tasks = self.tasks.clone();
+        let runner = self.runner.clone();
         Box::pin(async move {
             let operator = peer.to_string();
             match command {
@@ -68,36 +68,36 @@ impl TaskHost for OwnTasks {
                     task_id,
                     thread_id,
                     body,
-                } => tasks
+                } => runner
                     .reply_for_operator(&operator, &task_id, &thread_id, body)
                     .await
                     .map_err(|error| error.to_string()),
                 ThreadCommand::Resolve { task_id, thread_id } => {
-                    tasks
+                    runner
                         .task_for_thread(&operator, &task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())?;
-                    tasks
+                    runner
                         .resolve_and_resume(&task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())
                 }
                 ThreadCommand::Reopen { task_id, thread_id } => {
-                    tasks
+                    runner
                         .task_for_thread(&operator, &task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())?;
-                    tasks
+                    runner
                         .reopen_thread(&task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())
                 }
                 ThreadCommand::Accept { task_id, thread_id } => {
-                    tasks
+                    runner
                         .task_for_thread(&operator, &task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())?;
-                    tasks
+                    runner
                         .accept(&task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())
@@ -112,9 +112,9 @@ impl TaskHost for OwnTasks {
         task_id: String,
         body: String,
     ) -> BoxFuture<Result<(), String>> {
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         Box::pin(async move {
-            let task = tasks
+            let task = runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?
@@ -123,7 +123,7 @@ impl TaskHost for OwnTasks {
                     task.id == task_id && task.operator_id() == Some(peer.to_string().as_str())
                 })
                 .ok_or("this task is not active under your identity")?;
-            tasks
+            runner
                 .express_input(&task.id, body)
                 .await
                 .map_err(|error| error.to_string())
@@ -138,14 +138,14 @@ impl TaskHost for OwnTasks {
     }
 
     fn hand_over(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<Handover, String>> {
-        let tasks = self.tasks.clone();
+        let runner = self.runner.clone();
         let config = self.config.clone();
         let lock = self.preparation_lock.clone();
         let transfers = Arc::clone(&self.transfers);
         let collecting = Arc::clone(&self.collecting);
         Box::pin(async move {
             let _preparing = lock.lock().await;
-            if let Some(task) = tasks
+            if let Some(task) = runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?
@@ -160,7 +160,7 @@ impl TaskHost for OwnTasks {
                 collecting: Arc::clone(&collecting),
             };
             let handover =
-                export_task(&config, &tasks, &task_id, &peer.to_string(), &watched).await;
+                export_task(&config, &runner, &task_id, &peer.to_string(), &watched).await;
             if let Ok(mut held) = collecting.lock() {
                 held.remove(&task_id);
             }
@@ -254,12 +254,12 @@ impl TaskHost for OwnTasks {
     }
 
     fn abandon_take(&self, peer: EndpointId, transfer_id: String) -> BoxFuture<Result<(), String>> {
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         let root = self.config.data_dir().join("transfers");
         Box::pin(async move {
             let mut staged = None;
-            for task in tasks.list().await.map_err(|error| error.to_string())? {
-                let history = tasks
+            for task in runner.list().await.map_err(|error| error.to_string())? {
+                let history = runner
                     .events(&task.id)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -277,7 +277,7 @@ impl TaskHost for OwnTasks {
                 }
             }
             let task = staged.ok_or("that transfer is no longer staged")?;
-            tasks
+            runner
                 .abandon_transfer(&task.id, &transfer_id)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -294,17 +294,17 @@ impl TaskHost for OwnTasks {
         transfer_id: String,
     ) -> BoxFuture<Result<String, String>> {
         let incoming = self.incoming.clone();
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         let watchers = Arc::clone(&self.watchers);
         Box::pin(async move {
             let task_id = incoming.stage(peer, &transfer_id).await?;
             // A landing is a change like any other, and the machine the task left is
             // watching: without this the task seems to vanish until something asks
             // again, which is the one thing a person checking on it will not do.
-            if let Ok(all) = tasks.list().await
+            if let Ok(all) = runner.list().await
                 && let Some(task) = all.iter().find(|task| task.id == task_id)
             {
-                super::publish_change(&watchers, &tasks, task).await;
+                super::publish_change(&watchers, &runner, task).await;
             }
             Ok(task_id)
         })
@@ -316,14 +316,14 @@ impl TaskHost for OwnTasks {
         transfer_id: String,
     ) -> BoxFuture<Result<(), String>> {
         let incoming = self.incoming.clone();
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         Box::pin(async move {
             incoming.commit(peer, &transfer_id).await?;
             // The task this transfer landed, named by the transfer rather than guessed
             // from which one looks like an arrival: it was finished with by a person
             // rather than staged for one, so the machine that owns it runs it.
-            for task in tasks.list().await.map_err(|e| e.to_string())? {
-                let landed_here = tasks
+            for task in runner.list().await.map_err(|e| e.to_string())? {
+                let landed_here = runner
                     .events(&task.id)
                     .await
                     .map_err(|e| e.to_string())?
@@ -334,7 +334,7 @@ impl TaskHost for OwnTasks {
                             if landed == &transfer_id)
                     });
                 if landed_here {
-                    tasks.admit();
+                    runner.admit();
                     break;
                 }
             }
@@ -344,7 +344,7 @@ impl TaskHost for OwnTasks {
 
     fn handed_over(&self, peer: EndpointId, transfer_id: String) -> BoxFuture<Result<(), String>> {
         let directory = self.transfer_directory(&transfer_id);
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         let preparation_lock = Arc::clone(&self.preparation_lock);
         let transfers = Arc::clone(&self.transfers);
         Box::pin(async move {
@@ -357,10 +357,10 @@ impl TaskHost for OwnTasks {
             if prepared.recipient != peer.to_string() {
                 return Err("this transfer belongs to another recipient".into());
             }
-            if transfer_committed(&tasks, &prepared).await? {
+            if transfer_committed(&runner, &prepared).await? {
                 return Ok(());
             }
-            let task = tasks
+            let task = runner
                 .list()
                 .await
                 .map_err(|e| e.to_string())?
@@ -370,7 +370,7 @@ impl TaskHost for OwnTasks {
             if task.facts.execution_pause_reason != Some(TaskExecutionPauseReason::Transfer) {
                 return Err("the source task is no longer staged for transfer".into());
             }
-            let matches_preparation = tasks
+            let matches_preparation = runner
                 .events(&task.id)
                 .await
                 .map_err(|e| e.to_string())?
@@ -388,7 +388,7 @@ impl TaskHost for OwnTasks {
             if !matches_preparation {
                 return Err("the task belongs to another transfer preparation".into());
             }
-            tasks
+            runner
                 .relinquish(task, &transfer_id, &peer.to_string())
                 .await
                 .map_err(|e| e.to_string())?;
@@ -407,7 +407,7 @@ impl TaskHost for OwnTasks {
         wants_profiles_forgotten: bool,
     ) -> BoxFuture<Result<(), String>> {
         let config = Arc::clone(&self.config);
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         let phase = self.readiness.clone();
         let mut runtime = self.runtime.clone();
         Box::pin(async move {
@@ -431,7 +431,7 @@ impl TaskHost for OwnTasks {
                     phase.send_replace(Phase::Ready);
                 });
                 prepare_projects(
-                    &tasks,
+                    &runner,
                     &owner,
                     settings.settings().projects(),
                     agent,
@@ -451,7 +451,7 @@ impl TaskHost for OwnTasks {
                 .map(|project| project.id.clone())
                 .collect();
             let mut keep = configured.clone();
-            for task in tasks.list().await.map_err(|e| e.to_string())? {
+            for task in runner.list().await.map_err(|e| e.to_string())? {
                 if task.operator_id() == Some(owner.as_str())
                     && let Some(project) = task.project()
                 {
@@ -502,7 +502,7 @@ impl TaskHost for OwnTasks {
 
     fn run(&self, peer: EndpointId, request: TaskRequest) -> BoxFuture<Result<(), String>> {
         let config = Arc::clone(&self.config);
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         Box::pin(async move {
             let owner = peer.to_string();
             let settings = config
@@ -515,7 +515,7 @@ impl TaskHost for OwnTasks {
                 .project(&request.project_id)
                 .cloned()
                 .ok_or_else(|| format!("this machine has no project {}", request.project_id))?;
-            tasks
+            runner
                 .prepare_project_as_operator(&owner, &project, request.agent, &Unwatched)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -525,19 +525,19 @@ impl TaskHost for OwnTasks {
             };
             match request.origin {
                 protocol::TaskOrigin::Intent(intent) => {
-                    tasks
+                    runner
                         .recorder()
                         .create(intent, project, request.agent, Some(operator))
                         .await
                         .map_err(|error| error.to_string())?;
-                    tasks.admit();
+                    runner.admit();
                 }
                 // An issue a client linked is a reference it keeps to itself: the
                 // work was asked for on the client, so that is where its conversation
                 // and its action stay. Only a delegation makes the tracker the place
                 // the work is talked about.
                 protocol::TaskOrigin::Issue(issue) => {
-                    tasks
+                    runner
                         .create_issue_for_operator(*issue, project, request.agent, operator, None)
                         .await
                         .map_err(|error| error.to_string())?;
@@ -548,11 +548,11 @@ impl TaskHost for OwnTasks {
     }
 
     fn list(&self, peer: EndpointId) -> BoxFuture<Result<Vec<TaskSummary>, String>> {
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         Box::pin(async move {
             let owner = peer.to_string();
-            let all = tasks.list().await.map_err(|e| e.to_string())?;
-            let places = tasks.places(&all);
+            let all = runner.list().await.map_err(|e| e.to_string())?;
+            let places = runner.places(&all);
             Ok(all
                 .iter()
                 .filter(|task| task.operator_id() == Some(owner.as_str()))
@@ -562,7 +562,7 @@ impl TaskHost for OwnTasks {
     }
 
     fn watch(&self, peer: EndpointId) -> BoxFuture<Result<TaskFeed, String>> {
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         let watchers = Arc::clone(&self.watchers);
         let readiness = self.readiness.clone();
         Box::pin(async move {
@@ -576,8 +576,8 @@ impl TaskHost for OwnTasks {
                 let _ = say.send(WatchEvent::Ready);
             }
             let owner = peer.to_string();
-            let all = tasks.list().await.map_err(|error| error.to_string())?;
-            let places = tasks.places(&all);
+            let all = runner.list().await.map_err(|error| error.to_string())?;
+            let places = runner.places(&all);
             let operator_tasks = all
                 .iter()
                 .filter(|task| task.operator_id() == Some(owner.as_str()))
@@ -591,11 +591,11 @@ impl TaskHost for OwnTasks {
     }
 
     fn remove(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<(), String>> {
-        let tasks = Arc::clone(&self.tasks);
+        let runner = Arc::clone(&self.runner);
         let tracker = self.tracker.clone();
         Box::pin(async move {
             let owner = peer.to_string();
-            let task = tasks
+            let task = runner
                 .list()
                 .await
                 .map_err(|error| error.to_string())?
@@ -605,7 +605,7 @@ impl TaskHost for OwnTasks {
             if task.operator_id() != Some(owner.as_str()) {
                 return Err("that task belongs to another operator".into());
             }
-            tasks
+            runner
                 .remove_and_wait(task.clone())
                 .await
                 .map_err(|error| error.to_string())?;

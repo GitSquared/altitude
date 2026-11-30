@@ -34,7 +34,7 @@ struct IncomingTransfer {
 #[derive(Clone)]
 pub struct IncomingTransfers<E> {
     config: Config,
-    tasks: Arc<TaskRunner<E>>,
+    runner: Arc<TaskRunner<E>>,
     lock: Arc<Mutex<()>>,
 }
 
@@ -42,10 +42,10 @@ impl<E> IncomingTransfers<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub fn new(config: Config, tasks: Arc<TaskRunner<E>>) -> Self {
+    pub fn new(config: Config, runner: Arc<TaskRunner<E>>) -> Self {
         Self {
             config,
-            tasks,
+            runner,
             lock: Arc::new(Mutex::new(())),
         }
     }
@@ -125,7 +125,7 @@ where
         // not work that arrived: nobody finished with it, and leaving it behind
         // would make one task into two, on two machines, with the same issue.
         if let Some(task) = self.landed_task(&transfer_id, &metadata.peer).await?
-            && let Err(error) = self.tasks.remove_and_wait(task).await
+            && let Err(error) = self.runner.remove_and_wait(task).await
         {
             tracing::warn!(
                 %error,
@@ -146,7 +146,7 @@ where
         let metadata = self.metadata(&transfer_id, peer)?;
         let directory = self.incoming_directory(&transfer_id);
         if let Some(task) = self.landed_task(&transfer_id, &metadata.peer).await? {
-            self.tasks
+            self.runner
                 .verify_landing(task.clone())
                 .await
                 .map_err(message)?;
@@ -173,7 +173,7 @@ where
             .map(|recorded| (recorded.recorded_at_ms, recorded.event))
             .collect::<Vec<_>>();
         refuse_foreign_founder(&history, &metadata.peer)?;
-        self.tasks
+        self.runner
             .prepare_project_as_operator(
                 &metadata.peer,
                 &record.draft.project,
@@ -184,7 +184,7 @@ where
             .map_err(message)?;
         let files = unpack_task_files(&directory, handover).await?;
         let task = self
-            .tasks
+            .runner
             .land(TaskArrival {
                 intent: record.draft.intent,
                 project: record.draft.project,
@@ -200,8 +200,8 @@ where
         // Provisioning is part of landing, and the task it returns is the one that
         // names this machine's sandbox: delivering into the record that arrived would
         // be reaching for the sandbox of the machine the task came from.
-        let task = self.tasks.verify_landing(task).await.map_err(message)?;
-        self.tasks
+        let task = self.runner.verify_landing(task).await.map_err(message)?;
+        self.runner
             .deliver_arrivals(&task, &UnwatchedFiles)
             .await
             .map_err(message)?;
@@ -220,13 +220,13 @@ where
             .landed_task(&transfer_id, &metadata.peer)
             .await?
             .ok_or_else(|| "the transfer was never staged".to_owned())?;
-        let history = self.tasks.events(&task.id).await.map_err(message)?;
+        let history = self.runner.events(&task.id).await.map_err(message)?;
         let landed = history.iter().any(|(_, event)| {
             matches!(event,
                 TaskHistoryEvent::TransferLanded { transfer_id: id, .. } if id == &transfer_id)
         });
         if !landed {
-            self.tasks
+            self.runner
                 .finish_remote_transfer(&task.id, &transfer_id)
                 .await
                 .map_err(message)?;
@@ -263,8 +263,8 @@ where
     }
 
     async fn landed_task(&self, transfer_id: &str, peer: &str) -> Result<Option<Task>, String> {
-        for task in self.tasks.list().await.map_err(message)? {
-            let history = self.tasks.events(&task.id).await.map_err(message)?;
+        for task in self.runner.list().await.map_err(message)? {
+            let history = self.runner.events(&task.id).await.map_err(message)?;
             let landed = history.iter().any(|(_, event)| {
                 matches!(event,
                     TaskHistoryEvent::TransferArriving { transfer_id: id, source: who, .. }

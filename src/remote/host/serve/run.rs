@@ -365,7 +365,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let incoming = IncomingTransfers::new(config.clone(), runner.clone());
     let host = Arc::new(OwnTasks {
         config: Arc::new(config.clone()),
-        tasks: runner,
+        runner,
         incoming,
         preparation_lock: Arc::new(AsyncMutex::new(())),
         transfers: Arc::new(Transfers::new()),
@@ -444,11 +444,11 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // available while the answer is still "not yet".
     let mut runtime = host.runtime.clone();
     let readiness = host.readiness.clone();
-    let resumed = host.tasks.clone();
+    let resumed = host.runner.clone();
     // The remote keeps each operator's sign-ins alive while that operator's client is
     // away. It is started once the runtime can make a sandbox, so a renewal is not
     // what builds the base image.
-    let keeper_tasks = Arc::clone(&host.tasks);
+    let keeper_runner = Arc::clone(&host.runner);
     let keeper_config = config.clone();
     let preparation = async {
         loop {
@@ -496,7 +496,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         resumed.enable_admission();
         readiness.send_replace(Phase::Ready);
         {
-            let recorder = keeper_tasks.recorder().clone();
+            let recorder = keeper_runner.recorder().clone();
             let config = keeper_config.clone();
             tokio::spawn(async move {
                 super::keepers::watch(recorder, config).await;
@@ -555,7 +555,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // loss than work that never reached a capsule. The budget is what keeps the
     // wind-down ours: a host that is going away gives a guest a minute, and being
     // cut off inside a suspend is worse than a task that starts again afterwards.
-    let suspended = match timeout(STOP_BUDGET, host.tasks.suspend_all()).await {
+    let suspended = match timeout(STOP_BUDGET, host.runner.suspend_all()).await {
         Ok(suspended) => suspended,
         Err(_) => {
             tracing::warn!(
