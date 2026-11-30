@@ -6,7 +6,7 @@ use crate::{
     credentials::{Credential, Service, Slot, new_id},
     isolation::IsolationEngine,
     project::GitIdentity,
-    task::TaskService,
+    task::TaskRecorder,
     tui::screens::settings::Section,
 };
 
@@ -38,7 +38,7 @@ impl App {
     pub(in crate::tui) async fn identity_setup_key<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
     ) where
@@ -51,7 +51,7 @@ impl App {
             SetupDecision::Still => self.foreground = Foreground::IdentitySetup(setup),
             SetupDecision::Closed => self.foreground = Foreground::Panel,
             SetupDecision::Chosen(IdentityChoice::Service(service)) => {
-                self.create_identity(service, task_service, events, tracker_connects)
+                self.create_identity(service, recorder, events, tracker_connects)
             }
             SetupDecision::Chosen(IdentityChoice::GitIdentity) => {
                 self.foreground = Foreground::Panel;
@@ -63,7 +63,7 @@ impl App {
     pub(in crate::tui) fn create_identity<E>(
         &mut self,
         service: Service,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
     ) where
@@ -102,13 +102,13 @@ impl App {
         self.tracker_states
             .insert(id.clone(), TrackerState::NotConnected);
         if service.is_mounted()
-            && let Some(summary) = task_service.credentials().summary(&id)
+            && let Some(summary) = recorder.credentials().summary(&id)
         {
             self.profiles.push(summary);
         }
         match service.slot() {
-            Slot::Tracker => self.connect_tracker_for(&id, task_service, tracker_connects),
-            _ => self.begin_sign_in(&label, &id, task_service, events),
+            Slot::Tracker => self.connect_tracker_for(&id, recorder, tracker_connects),
+            _ => self.begin_sign_in(&label, &id, recorder, events),
         }
     }
 
@@ -299,7 +299,7 @@ impl App {
         &mut self,
         display: &str,
         profile: &str,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -308,7 +308,7 @@ impl App {
         // that is an identity being created, so record it before the shell opens.
         if self.ensure_credential(profile, display)
             && Service::from_id(profile).is_some_and(|service| service.is_mounted())
-            && let Some(summary) = task_service.credentials().summary(profile)
+            && let Some(summary) = recorder.credentials().summary(profile)
             && !self
                 .profiles
                 .iter()
@@ -329,14 +329,14 @@ impl App {
                 )));
                 self.alert = None;
             }
-            _ => self.open_credential_shell(display, profile.to_owned(), task_service, events),
+            _ => self.open_credential_shell(display, profile.to_owned(), recorder, events),
         }
     }
 
     pub(in crate::tui) async fn sign_in_key<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -349,7 +349,7 @@ impl App {
             Some(SignInDecision::Cancel) => self.foreground = Foreground::Panel,
             Some(SignInDecision::Open) => {
                 self.foreground = Foreground::Panel;
-                self.open_credential_shell(&sign_in.display, sign_in.profile, task_service, events);
+                self.open_credential_shell(&sign_in.display, sign_in.profile, recorder, events);
             }
         }
     }
@@ -358,7 +358,7 @@ impl App {
         &mut self,
         display: &str,
         profile: String,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -369,7 +369,7 @@ impl App {
         }
         self.signing_in = Some(profile.clone());
         if self.ensure_credential(&profile, display)
-            && let Some(summary) = task_service.credentials().summary(&profile)
+            && let Some(summary) = recorder.credentials().summary(&profile)
             && !self
                 .profiles
                 .iter()
@@ -381,7 +381,7 @@ impl App {
         let id = credential_shell_id();
         // A built environment is a wait of a moment, so it gets no wait to look at:
         // the box appears only when there is an install to watch.
-        let progress = (!task_service.credentials().build_ready(&profile))
+        let progress = (!recorder.credentials().build_ready(&profile))
             .then(|| "Preparing your sign-in…".to_owned());
         self.credential_shell = CredentialShellState::Opening {
             id: id.clone(),
@@ -390,10 +390,10 @@ impl App {
             cancel: cancel.clone(),
         };
         self.alert = None;
-        let service = task_service.clone();
+        let recorder = recorder.clone();
         let events = events.clone();
         tokio::spawn(async move {
-            match service
+            match recorder
                 .credentials()
                 .open_shell(id.clone(), &profile, cancel, &events)
                 .await
@@ -413,7 +413,7 @@ impl App {
         &mut self,
         event: CredentialShellEvent,
         terminal: &DefaultTerminal,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -424,9 +424,9 @@ impl App {
         };
         if expected != Some(event.id()) {
             if let CredentialShellEvent::Opened(shell) = event {
-                let service = task_service.clone();
+                let recorder = recorder.clone();
                 tokio::spawn(async move {
-                    let _ = service.credentials().close_shell(shell.id()).await;
+                    let _ = recorder.credentials().close_shell(shell.id()).await;
                 });
             }
             return;
@@ -442,7 +442,7 @@ impl App {
                     mem::replace(&mut self.credential_shell, CredentialShellState::Idle)
                 else {
                     // Nothing is waiting for it any more, so it has no reason to run.
-                    if let Err(error) = task_service.credentials().close_shell(shell.id()).await {
+                    if let Err(error) = recorder.credentials().close_shell(shell.id()).await {
                         tracing::warn!(%error, "could not remove an unwanted credential shell");
                     }
                     return;
@@ -456,9 +456,9 @@ impl App {
                 ));
                 self.alert = None;
                 let Some((rows, cols)) = self.shell_size(terminal) else {
-                    let service = task_service.clone();
+                    let recorder = recorder.clone();
                     tokio::spawn(async move {
-                        let _ = service.credentials().close_shell(shell.id()).await;
+                        let _ = recorder.credentials().close_shell(shell.id()).await;
                     });
                     self.leave_credentials();
                     return;
@@ -485,11 +485,11 @@ impl App {
                 // finished one look the same from here, and the row's next check says
                 // what came of it.
                 tracing::debug!(code, "a credential shell exited");
-                self.close_credential_shell(task_service).await;
+                self.close_credential_shell(recorder).await;
             }
             CredentialShellEvent::Failed { error, .. } => {
                 self.problem(format!("The shell ended: {error}"));
-                self.close_credential_shell(task_service).await;
+                self.close_credential_shell(recorder).await;
             }
             CredentialShellEvent::Unavailable { reason, .. } => {
                 self.credential_shell = CredentialShellState::Idle;
@@ -511,7 +511,7 @@ impl App {
         self.credential_checking.remove(&profile);
     }
 
-    pub(in crate::tui) async fn close_credential_shell<E>(&mut self, task_service: &TaskService<E>)
+    pub(in crate::tui) async fn close_credential_shell<E>(&mut self, recorder: &TaskRecorder<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -534,9 +534,9 @@ impl App {
             // Back to the screen that asked, with the row that asked still on it.
             self.foreground = self.shell_behind.uncover().unwrap_or(Foreground::Panel);
         }
-        let service = task_service.clone();
+        let recorder = recorder.clone();
         tokio::spawn(async move {
-            if let Err(error) = service.credentials().close_shell(shell.id()).await {
+            if let Err(error) = recorder.credentials().close_shell(shell.id()).await {
                 tracing::warn!(%error, "could not remove a credential shell's sandbox");
             }
         });

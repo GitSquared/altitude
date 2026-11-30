@@ -2,7 +2,7 @@ use crossterm::event::KeyEvent;
 use ratatui::{DefaultTerminal, layout::Rect};
 
 use crate::isolation::IsolationEngine;
-use crate::task::{ShellOpening, TaskEventLoop, TaskService};
+use crate::task::{ShellOpening, TaskRecorder, TaskRunner};
 use crate::tui::screens;
 use crate::tui::screens::shell::Shell;
 use crate::tui::widgets::chrome;
@@ -18,13 +18,13 @@ impl App {
         &self,
         id: &ShellId,
         bytes: Vec<u8>,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         match id {
-            ShellId::Task(task_id) => event_loop.send_terminal_input(task_id, bytes),
-            ShellId::TaskShell(task_id) => event_loop.send_task_shell_input(task_id, bytes),
+            ShellId::Task(task_id) => runner.send_terminal_input(task_id, bytes),
+            ShellId::TaskShell(task_id) => runner.send_task_shell_input(task_id, bytes),
             ShellId::Credentials(_) => {
                 if let CredentialShellState::Open(shell) = &self.credential_shell {
                     shell.input(bytes);
@@ -33,12 +33,8 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn resize_shell<E>(
-        &mut self,
-        rows: u16,
-        cols: u16,
-        event_loop: &TaskEventLoop<E>,
-    ) where
+    pub(in crate::tui) fn resize_shell<E>(&mut self, rows: u16, cols: u16, runner: &TaskRunner<E>)
+    where
         E: IsolationEngine + Clone + 'static,
     {
         let Some(id) = self.open_shell().cloned() else {
@@ -48,8 +44,8 @@ impl App {
             shell.resize(rows, cols);
         }
         match &id {
-            ShellId::Task(task_id) => event_loop.resize_terminal(task_id, rows, cols),
-            ShellId::TaskShell(task_id) => event_loop.resize_task_shell(task_id, rows, cols),
+            ShellId::Task(task_id) => runner.resize_terminal(task_id, rows, cols),
+            ShellId::TaskShell(task_id) => runner.resize_task_shell(task_id, rows, cols),
             ShellId::Credentials(_) => {
                 if let CredentialShellState::Open(shell) = &self.credential_shell {
                     shell.resize(rows, cols);
@@ -65,7 +61,7 @@ impl App {
 
     // What ctrl-q does from either half of a take-over: give the task back and take
     // both terminals with it.
-    fn end_take_over<E>(&mut self, task_id: &str, event_loop: &TaskEventLoop<E>)
+    fn end_take_over<E>(&mut self, task_id: &str, runner: &TaskRunner<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -78,14 +74,14 @@ impl App {
             .filter(|task| task.facts.arrived_from.is_some())
             .cloned();
         match borrowed {
-            Some(task) => event_loop.hand_back(task),
+            Some(task) => runner.hand_back(task),
             None => {
-                if !event_loop.return_to_autopilot(task_id) {
+                if !runner.return_to_autopilot(task_id) {
                     self.say("This task is no longer running; control stayed with autopilot");
                 }
             }
         }
-        self.remove_shell(task_id, event_loop);
+        self.remove_shell(task_id, runner);
         self.hide_shell();
     }
 
@@ -108,7 +104,7 @@ impl App {
 
     // Both of a task's terminals go together: the shell was opened to look at the
     // take-over that is ending, and a take-over that has ended has nothing to look at.
-    pub(in crate::tui) fn remove_shell<E>(&mut self, task_id: &str, event_loop: &TaskEventLoop<E>)
+    pub(in crate::tui) fn remove_shell<E>(&mut self, task_id: &str, runner: &TaskRunner<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -121,15 +117,15 @@ impl App {
                 self.foreground = Foreground::Tasks;
             }
         }
-        event_loop.close_task_shell(task_id);
+        runner.close_task_shell(task_id);
     }
 
     pub(in crate::tui) async fn shell_key<E>(
         &mut self,
         key: KeyEvent,
         terminal: &DefaultTerminal,
-        event_loop: &TaskEventLoop<E>,
-        task_service: &TaskService<E>,
+        runner: &TaskRunner<E>,
+        recorder: &TaskRecorder<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -150,7 +146,7 @@ impl App {
                         return;
                     };
                     let id = ShellId::TaskShell(task_id.clone());
-                    match event_loop.open_task_shell(task, rows, cols) {
+                    match runner.open_task_shell(task, rows, cols) {
                         // A shell that is already open keeps its screen: switching
                         // back and forth must not cost what was scrolled past.
                         ShellOpening::Attached => {
@@ -159,7 +155,7 @@ impl App {
                             }
                         }
                         ShellOpening::Opened => {
-                            let history = event_loop.cached_task_shell_output(task_id);
+                            let history = runner.cached_task_shell_output(task_id);
                             self.shells
                                 .insert(id.clone(), Shell::new(rows, cols, history, title));
                         }
@@ -177,7 +173,7 @@ impl App {
                             if let Some(shell) = self.shells.get_mut(&id) {
                                 shell.resize(rows, cols);
                             }
-                            event_loop.resize_terminal(task_id, rows, cols);
+                            runner.resize_terminal(task_id, rows, cols);
                         }
                         self.foreground = Foreground::Shell(id);
                     } else {
@@ -194,9 +190,9 @@ impl App {
                 // leaving the take-over: one key ends it from either half. Closing
                 // only the shell is what `exit` is for.
                 ShellId::Task(task_id) | ShellId::TaskShell(task_id) => {
-                    self.end_take_over(task_id, event_loop);
+                    self.end_take_over(task_id, runner);
                 }
-                ShellId::Credentials(_) => self.close_credential_shell(task_service).await,
+                ShellId::Credentials(_) => self.close_credential_shell(recorder).await,
             }
             return;
         }
@@ -205,7 +201,7 @@ impl App {
             .get_mut(&id)
             .and_then(|shell| shell.key_bytes(key));
         if let Some(bytes) = bytes {
-            self.send_shell_input(&id, bytes, event_loop);
+            self.send_shell_input(&id, bytes, runner);
         }
     }
 

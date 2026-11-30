@@ -15,7 +15,7 @@ use crate::{
         RemoteKeyStatus, RemoteKeys, Transfer, TransferPart, meet, protocol::TRANSFER_PIECE_BYTES,
         serve, transfer,
     },
-    task::{HomeFuture, SendsTasksHome, Task, TaskEventLoop, TaskHistoryEvent},
+    task::{HomeFuture, SendsTasksHome, Task, TaskHistoryEvent, TaskRunner},
 };
 
 use super::{
@@ -34,7 +34,7 @@ pub struct HomeSender<E: IsolationEngine + Clone + 'static> {
     config: Arc<Config>,
     keys: RemoteKeys,
     client: LinkClient,
-    tasks: TaskEventLoop<E>,
+    tasks: TaskRunner<E>,
 }
 
 impl<E: IsolationEngine + Clone + 'static> HomeSender<E> {
@@ -42,7 +42,7 @@ impl<E: IsolationEngine + Clone + 'static> HomeSender<E> {
         config: Arc<Config>,
         keys: RemoteKeys,
         client: LinkClient,
-        tasks: TaskEventLoop<E>,
+        tasks: TaskRunner<E>,
     ) -> Self {
         Self {
             config,
@@ -81,7 +81,7 @@ pub async fn send_to_remote<E>(
     config: &Config,
     keys: &RemoteKeys,
     client: &LinkClient,
-    event_loop: &TaskEventLoop<E>,
+    runner: &TaskRunner<E>,
     transfer: &Transfer,
 ) -> Result<String, String>
 where
@@ -105,8 +105,8 @@ where
     // A project names the machine its work belongs to, and a task does not choose
     // another. The interface only offers that machine, so this is the check that
     // keeps a stale question or a caller from moving work somewhere it does not run.
-    let task = event_loop
-        .service()
+    let task = runner
+        .recorder()
         .task(task_id)
         .await
         .map_err(|error| error.to_string())?
@@ -161,7 +161,7 @@ where
 
     transfer.waiting("collecting the working files…");
     let handover =
-        serve::export_task(config, event_loop, task_id, &peer.id.to_string(), transfer).await?;
+        serve::export_task(config, runner, task_id, &peer.id.to_string(), transfer).await?;
     let directory = transfer_directory(config, &handover.transfer_id)?;
     // Written before a single byte travels: a client that restarts after the
     // source committed but before the recipient acknowledged needs to know where
@@ -198,14 +198,14 @@ where
     // The recipient has staged and booted the task, so ownership can move. A
     // failure after this point leaves the destination ticket in place and the
     // transfer resumable rather than stranding the task between machines.
-    let source_task = event_loop
+    let source_task = runner
         .list()
         .await
         .map_err(message)?
         .into_iter()
         .find(|task| task.id == handover.task_id)
         .ok_or_else(|| "the source task is no longer here".to_owned())?;
-    event_loop
+    runner
         .relinquish(source_task, &handover.transfer_id, &peer.id.to_string())
         .await
         .map_err(message)?;
@@ -263,7 +263,7 @@ async fn upload_handover(
 pub async fn resume_outgoing<E>(
     config: &Config,
     client: &LinkClient,
-    event_loop: &TaskEventLoop<E>,
+    runner: &TaskRunner<E>,
 ) -> Result<(), String>
 where
     E: IsolationEngine + Clone + 'static,
@@ -284,10 +284,7 @@ where
             continue;
         };
         let recipient = outgoing.peer.id.to_string();
-        let history = event_loop
-            .events(&outgoing.task_id)
-            .await
-            .map_err(message)?;
+        let history = runner.events(&outgoing.task_id).await.map_err(message)?;
         let committed = history.iter().any(|(_, event)| {
             matches!(event,
                 TaskHistoryEvent::TransferCommitted { transfer_id: id, destination: who }

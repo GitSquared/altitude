@@ -21,14 +21,14 @@ use uuid::Uuid;
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
 use crate::task::{
     Task, TaskDraft, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
-    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskService, TaskServiceError,
+    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskRecorder, TaskRecorderError,
     Turn, TurnOutcome, capsule_name, failure_events, run_ended, should_resume, should_suspend,
 };
 
 mod events;
 mod release;
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -58,11 +58,11 @@ where
         draft: TaskDraft,
         history: Option<&[(i64, TaskHistoryEvent)]>,
         arrival: &[TaskHistoryEvent],
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.store
             .create(draft, history, arrival)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     pub async fn create(
@@ -71,7 +71,7 @@ where
         project: Project,
         agent: AgentKind,
         requester: Option<InstallationIdentity>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.adopt(
             self.draft(intent, project, agent, None, requester),
             None,
@@ -80,16 +80,16 @@ where
         .await
     }
 
-    pub(crate) fn as_operator(&self, owner: &str) -> Result<Self, TaskServiceError> {
+    pub(crate) fn as_operator(&self, owner: &str) -> Result<Self, TaskRecorderError> {
         Ok(Self {
             isolation: self
                 .isolation
                 .for_operator(owner)
-                .map_err(TaskServiceError::Isolation)?,
+                .map_err(TaskRecorderError::Isolation)?,
             credentials: self
                 .credentials
                 .for_operator(owner)
-                .map_err(TaskServiceError::Credentials)?,
+                .map_err(TaskRecorderError::Credentials)?,
             ..self.clone()
         })
     }
@@ -99,10 +99,10 @@ where
     pub(crate) fn credentials_for_operator(
         &self,
         owner: &str,
-    ) -> Result<credentials::Credentials<E>, TaskServiceError> {
+    ) -> Result<credentials::Credentials<E>, TaskRecorderError> {
         self.credentials
             .for_operator(owner)
-            .map_err(TaskServiceError::Credentials)
+            .map_err(TaskRecorderError::Credentials)
     }
 
     // Where the minutes of a cold environment go. A caller with something to say
@@ -112,12 +112,12 @@ where
         project: &Project,
         agent: AgentKind,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<PathBuf, TaskServiceError> {
+    ) -> Result<PathBuf, TaskRecorderError> {
         self.isolation
             .ensure_project(project.clone(), mounts::task(&self.agents, agent), progress)
             .await
             .map(|image| image.path)
-            .map_err(TaskServiceError::Isolation)
+            .map_err(TaskRecorderError::Isolation)
     }
 
     pub async fn prepare_project_as_operator(
@@ -126,7 +126,7 @@ where
         project: &Project,
         agent: AgentKind,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<PathBuf, TaskServiceError> {
+    ) -> Result<PathBuf, TaskRecorderError> {
         self.as_operator(owner)?
             .prepare_project(project, agent, progress)
             .await
@@ -136,11 +136,11 @@ where
         &self,
         task_id: &str,
         events: &[TaskHistoryEvent],
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.store
             .append_events(task_id, events)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     // The ending of a run is written only while that run may still settle: it is
@@ -151,27 +151,27 @@ where
         &self,
         turn: &Turn,
         events: &[TaskHistoryEvent],
-    ) -> Result<Option<Task>, TaskServiceError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         self.store
             .record_run_outcome(&turn.task_id, &turn.id, events)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     // Whether this run may still settle: the task names it as its newest run and has
     // no ending of its own recorded for it. The outcome write asks again under its
     // own lock; this read is here so a duplicate or superseded run does not touch
     // its sandbox.
-    pub(crate) async fn run_can_settle(&self, turn: &Turn) -> Result<bool, TaskServiceError> {
+    pub(crate) async fn run_can_settle(&self, turn: &Turn) -> Result<bool, TaskRecorderError> {
         self.store
             .run_can_settle(&turn.task_id, &turn.id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
     pub async fn start(
         &self,
         task: Task,
-    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         let resume = task.facts.has_capsule;
         let task = self.provision(task).await?;
         match task.agent_kind {
@@ -234,16 +234,16 @@ where
             .join(task_id)
     }
 
-    pub(crate) async fn provision(&self, task: Task) -> Result<Task, TaskServiceError> {
+    pub(crate) async fn provision(&self, task: Task) -> Result<Task, TaskRecorderError> {
         if task.facts.accepted {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task has already been accepted",
             )));
         }
         let owner =
             task.operator_id()
                 .map(|owner| owner.to_owned())
-                .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
+                .ok_or(TaskRecorderError::Task(TaskError::OperationRejected(
                     "the task records no operator to build for",
                 )))?;
         let scoped = self.as_operator(&owner)?;
@@ -295,7 +295,7 @@ where
         let project = task
             .project()
             .cloned()
-            .ok_or(TaskServiceError::Task(TaskError::MissingProject))?;
+            .ok_or(TaskRecorderError::Task(TaskError::MissingProject))?;
         // The longest wait in a start, and the one a wedged machine never gets past,
         // so it is bracketed: what a log shows between these two lines is the answer.
         let preparing = Instant::now();
@@ -319,11 +319,11 @@ where
                 let agent_recipe = self
                     .credentials
                     .recipe(&agent_id)
-                    .map_err(TaskServiceError::Credentials)?;
+                    .map_err(TaskRecorderError::Credentials)?;
                 let vcs_recipe = self
                     .credentials
                     .recipe(&vcs_id)
-                    .map_err(TaskServiceError::Credentials)?;
+                    .map_err(TaskRecorderError::Credentials)?;
                 // The sign-in this task is about to be handed is renewed first, here, by the
                 // machine handing it out: a credential is refreshed because work is waiting on
                 // it, not because a clock said so, and a machine holding a sign-in has the
@@ -362,7 +362,7 @@ where
         if let Err(error) = create {
             self.release_agent_channel(&task.id);
             self.fail(&task, error.to_string()).await?;
-            return Err(TaskServiceError::Isolation(error));
+            return Err(TaskRecorderError::Isolation(error));
         }
         match self
             .record(
@@ -379,12 +379,12 @@ where
                     .store
                     .is_kept(&task.id)
                     .await
-                    .map_err(TaskServiceError::Task)?
+                    .map_err(TaskRecorderError::Task)?
                 {
                     Ok(task)
                 } else {
                     self.release_resources(&task).await?;
-                    Err(TaskServiceError::Task(TaskError::OperationRejected(
+                    Err(TaskRecorderError::Task(TaskError::OperationRejected(
                         "the task was cancelled during preparation",
                     )))
                 }
@@ -403,7 +403,7 @@ where
         task: &Task,
         sandbox_id: &str,
         progress: &dyn FileTransferSink,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let arrivals = self.arrivals_dir(&task.id);
         if !arrivals.is_dir() {
             return Ok(());
@@ -419,7 +419,7 @@ where
             let tally = isolation
                 .deliver_files(sandbox_id.to_owned(), work, checkout, progress)
                 .await
-                .map_err(TaskServiceError::Isolation)?;
+                .map_err(TaskRecorderError::Isolation)?;
             tracing::info!(
                 task = %task.id,
                 files = tally.files,
@@ -440,7 +440,7 @@ where
             isolation
                 .deliver_file(sandbox_id.to_owned(), transcript, guest)
                 .await
-                .map_err(TaskServiceError::Isolation)?;
+                .map_err(TaskRecorderError::Isolation)?;
         }
         // The arrivals are the only copy of what came off the other machine, so they
         // are dropped once they are in the sandbox and not before.
@@ -454,7 +454,7 @@ where
         turn: &Turn,
         event: CommandEvent,
         diagnostic: Option<&str>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         let (exit_code, error) = match event {
             // A clean exit reached here is not an ending the task has words for: a
             // turn that exits without raising anything is resumed by the loop, so this
@@ -465,7 +465,7 @@ where
             ),
             CommandEvent::Exited(code) => (Some(code), format!("command exited with code {code}")),
             CommandEvent::Failed(error) => (None, error),
-            CommandEvent::Output { .. } => unreachable!("output is handled by the event_loop"),
+            CommandEvent::Output { .. } => unreachable!("output is handled by the runner"),
         };
         let error = diagnostic.map_or(error.clone(), |detail| format!("{error}: {detail}"));
         // A failed turn is still a turn that is over, so its sandbox is put away the way
@@ -577,17 +577,17 @@ where
         }
     }
 
-    pub async fn remove(&self, task: Task) -> Result<(), TaskServiceError> {
+    pub async fn remove(&self, task: Task) -> Result<(), TaskRecorderError> {
         // Record cancellation before cleanup so a concurrent provision cannot resume the work.
         self.store
             .remove(&task.id)
             .await
-            .map_err(TaskServiceError::Task)?;
+            .map_err(TaskRecorderError::Task)?;
         let task = self
             .store
             .get(&task.id)
             .await
-            .map_err(TaskServiceError::Task)?
+            .map_err(TaskRecorderError::Task)?
             .unwrap_or(task);
         self.release_resources(&task).await?;
         Ok(())

@@ -11,13 +11,13 @@ use crate::{
     project::Project,
     task::{
         Task, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent,
-        TaskServiceError, TransferStaging,
+        TaskRecorderError, TransferStaging,
     },
 };
 
-use super::TaskEventLoop;
+use super::TaskRunner;
 
-impl<E> TaskEventLoop<E>
+impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -26,18 +26,18 @@ where
         task_id: &str,
         transfer_id: &str,
         peer: &str,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         // The store's transaction is authoritative: it reads the task and writes the
         // first staged pause together, so the facts used to suspend come from the same
         // read the staging was decided from. A read out here could be older than a
         // start that finished between it and the transaction, and suspending a task
         // whose sandbox was just made would miss the sandbox the record now names.
         let (mut capture, is_staged) = match self
-            .service
+            .recorder
             .store
             .begin_transfer(task_id, transfer_id, peer)
             .await
-            .map_err(TaskServiceError::Task)?
+            .map_err(TaskRecorderError::Task)?
         {
             TransferStaging::Staged(task) => {
                 let is_staged =
@@ -46,12 +46,12 @@ where
             }
             TransferStaging::AlreadyStopped(task) => return Ok(task),
             TransferStaging::Starting => {
-                return Err(TaskServiceError::Task(TaskError::OperationRejected(
+                return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                     "the task is still starting",
                 )));
             }
             TransferStaging::Missing => {
-                return Err(TaskServiceError::Task(TaskError::MissingSandbox));
+                return Err(TaskRecorderError::Task(TaskError::MissingSandbox));
             }
         };
         if is_staged {
@@ -64,8 +64,8 @@ where
             .await?
             .into_iter()
             .find(|task| task.id == task_id)
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
-        self.service
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
+        self.recorder
             .record(
                 task_id,
                 &[TaskHistoryEvent::TransferStaged {
@@ -87,17 +87,17 @@ where
         task: &Task,
         destination: &Path,
         progress: &dyn FileTransferSink,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let owner =
             task.operator_id()
-                .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
+                .ok_or(TaskRecorderError::Task(TaskError::OperationRejected(
                     "the task records no operator to pack for",
                 )))?;
         let isolation = self
-            .service
+            .recorder
             .isolation
             .for_operator(owner)
-            .map_err(TaskServiceError::Isolation)?;
+            .map_err(TaskRecorderError::Isolation)?;
         // Files come from a sandbox the task is holding, or from one restored from its
         // capsule. A task with neither has no files to carry — and provisioning a
         // machine to copy nothing out of it is a build that ends in the same failure
@@ -114,7 +114,7 @@ where
         // sandbox that cannot be stood up — its host is gone, or none can be had — is a
         // reason to hand the task over without its working tree, not a reason to leave
         // the operator with a progress line that cannot finish.
-        let resumed = match self.service.provision(task.clone()).await {
+        let resumed = match self.recorder.provision(task.clone()).await {
             Ok(resumed) => resumed,
             Err(error) => {
                 tracing::warn!(
@@ -162,7 +162,7 @@ where
             tracing::warn!(%error, "could not remove the sandbox a task was packed from");
         }
         if let Err(error) = self
-            .service
+            .recorder
             .record(
                 &task.id,
                 &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
@@ -171,7 +171,7 @@ where
         {
             tracing::warn!(task = %task.id, %error, "could not record that a packed sandbox is gone");
         }
-        self.service.release_agent_channel(&task.id);
+        self.recorder.release_agent_channel(&task.id);
         packed
     }
 
@@ -182,15 +182,15 @@ where
         sandbox_id: String,
         destination: &Path,
         progress: &dyn FileTransferSink,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let project = task
             .project()
-            .ok_or(TaskServiceError::Task(TaskError::MissingProject))?;
+            .ok_or(TaskRecorderError::Task(TaskError::MissingProject))?;
         if let Some(checkout) = project.checkout_path() {
-            let checkout = guest_absolute(&checkout).map_err(TaskServiceError::Isolation)?;
+            let checkout = guest_absolute(&checkout).map_err(TaskRecorderError::Isolation)?;
             let mut excluded = Vec::new();
             for cache in &project.caches {
-                excluded.push(guest_absolute(cache).map_err(TaskServiceError::Isolation)?);
+                excluded.push(guest_absolute(cache).map_err(TaskRecorderError::Isolation)?);
             }
             isolation
                 .collect_files(
@@ -201,13 +201,13 @@ where
                     progress,
                 )
                 .await
-                .map_err(TaskServiceError::Isolation)?;
+                .map_err(TaskRecorderError::Isolation)?;
         }
         if let (Some(conversation), Some(kind)) =
             (&task.facts.agent_conversation_id, task.agent_kind)
         {
             let guest = self
-                .service
+                .recorder
                 .agents
                 .engine(kind)
                 .conversation_transcript_path(conversation);
@@ -220,12 +220,12 @@ where
             let exists = isolation
                 .guest_regular_file_exists(sandbox_id.clone(), guest.clone())
                 .await
-                .map_err(TaskServiceError::Isolation)?;
+                .map_err(TaskRecorderError::Isolation)?;
             if exists {
                 isolation
                     .collect_file(sandbox_id, guest, destination.join(TRANSCRIPT_FILE))
                     .await
-                    .map_err(TaskServiceError::Isolation)?;
+                    .map_err(TaskRecorderError::Isolation)?;
             }
         }
         Ok(())
@@ -235,23 +235,23 @@ where
         &self,
         task: &Task,
         progress: &dyn FileTransferSink,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let owner =
             task.operator_id()
-                .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
+                .ok_or(TaskRecorderError::Task(TaskError::OperationRejected(
                     "the task records no operator to deliver for",
                 )))?;
         let isolation = self
-            .service
+            .recorder
             .isolation
             .for_operator(owner)
-            .map_err(TaskServiceError::Isolation)?;
+            .map_err(TaskRecorderError::Isolation)?;
         let sandbox_id = task
             .facts
             .sandbox_id
             .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
-        self.service
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
+        self.recorder
             .deliver_arrivals(&isolation, task, &sandbox_id, progress)
             .await
     }
@@ -261,8 +261,10 @@ where
         project: &Project,
         agent: AgentKind,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<PathBuf, TaskServiceError> {
-        self.service.prepare_project(project, agent, progress).await
+    ) -> Result<PathBuf, TaskRecorderError> {
+        self.recorder
+            .prepare_project(project, agent, progress)
+            .await
     }
 
     pub async fn prepare_project_as_operator(
@@ -271,13 +273,13 @@ where
         project: &Project,
         agent: AgentKind,
         progress: &dyn EnvironmentProgressSink,
-    ) -> Result<PathBuf, TaskServiceError> {
-        self.service
+    ) -> Result<PathBuf, TaskRecorderError> {
+        self.recorder
             .prepare_project_as_operator(owner, project, agent, progress)
             .await
     }
 
-    pub async fn land(&self, arrival: TaskArrival) -> Result<Task, TaskServiceError> {
+    pub async fn land(&self, arrival: TaskArrival) -> Result<Task, TaskRecorderError> {
         let TaskArrival {
             intent,
             project,
@@ -290,9 +292,9 @@ where
         } = arrival;
         let project_id = project.id.clone();
         let task = self
-            .service
+            .recorder
             .adopt(
-                self.service
+                self.recorder
                     .draft(intent, project, agent, conversation, None),
                 Some(&history),
                 &[TaskHistoryEvent::TransferArriving {
@@ -310,14 +312,14 @@ where
         // What the task brought with it: the memory events are in its history now, so
         // writing the directory from them gives this machine the project's memory as
         // the task that carried it found it.
-        self.service
+        self.recorder
             .apply_project_memory(task.operator_id(), &project_id)
             .await;
         // Filed under the task's own id, where provisioning looks for them: the
         // sandbox does not exist yet, and this is the only place to put them until
         // it does.
         if let Some(files) = files {
-            let arrivals = self.service.arrivals_dir(&task.id);
+            let arrivals = self.recorder.arrivals_dir(&task.id);
             match file_arrivals(&files, &arrivals) {
                 Ok(()) => tracing::info!(
                     task = %task.id,
@@ -336,14 +338,14 @@ where
         &self,
         task_id: &str,
         transfer_id: &str,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let task = self
             .list()
             .await?
             .into_iter()
             .find(|task| task.id == task_id)
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
-        self.service
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
+        self.recorder
             .record(
                 task_id,
                 &[TaskHistoryEvent::TransferAbandoned {
@@ -359,44 +361,44 @@ where
         Ok(())
     }
 
-    pub async fn verify_landing(&self, task: Task) -> Result<Task, TaskServiceError> {
+    pub async fn verify_landing(&self, task: Task) -> Result<Task, TaskRecorderError> {
         let task = if task.facts.has_sandbox {
             task
         } else {
-            self.service.provision(task).await?
+            self.recorder.provision(task).await?
         };
         let id = task
             .facts
             .sandbox_id
             .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
         let mut running = self
-            .service
+            .recorder
             .isolation
             .run_command(id, "true".to_owned())
             .await
-            .map_err(TaskServiceError::Isolation)?;
+            .map_err(TaskRecorderError::Isolation)?;
         while let Some(event) = running.events.recv().await {
             match event {
                 CommandEvent::Exited(0) => return Ok(task),
                 CommandEvent::Output { .. } => {}
                 _ => {
-                    return Err(TaskServiceError::Task(TaskError::OperationRejected(
+                    return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                         "the transferred sandbox did not boot",
                     )));
                 }
             }
         }
-        Err(TaskServiceError::Task(TaskError::MissingSandbox))
+        Err(TaskRecorderError::Task(TaskError::MissingSandbox))
     }
 
     pub async fn finish_remote_transfer(
         &self,
         task_id: &str,
         transfer_id: &str,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let blocked = self
-            .service
+            .recorder
             .unresolved_threads(task_id)
             .await?
             .iter()
@@ -406,7 +408,7 @@ where
                     ThreadKind::BlockingQuestion | ThreadKind::ReadyForReview
                 )
             });
-        self.service
+        self.recorder
             .record(
                 task_id,
                 &[TaskHistoryEvent::TransferLanded {
@@ -432,8 +434,8 @@ where
         &self,
         task_id: &str,
         transfer_id: &str,
-    ) -> Result<(), TaskServiceError> {
-        self.service
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder
             .record(
                 task_id,
                 &[TaskHistoryEvent::TransferLanded {
@@ -453,8 +455,8 @@ where
         &self,
         task_id: &str,
         address: &str,
-    ) -> Result<(), TaskServiceError> {
-        self.service
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder
             .record(
                 task_id,
                 &[TaskHistoryEvent::TaskArrivedFrom {

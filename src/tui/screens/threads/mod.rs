@@ -130,7 +130,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     app.thread_targets.clear();
     app.thread_focus_ring.clear();
     app.thread_focus_ring.add(ThreadFocus::List);
-    // The runner clears what was behind this screen and draws the field; the
+    // The run loop clears what was behind this screen and draws the field; the
     // surface below is what the screen puts on top of it.
     let [header_area, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);

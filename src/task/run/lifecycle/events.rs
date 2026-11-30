@@ -1,6 +1,6 @@
 use super::*;
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {

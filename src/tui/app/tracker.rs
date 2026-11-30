@@ -7,7 +7,7 @@ use crate::{
     credentials::Slot,
     isolation::IsolationEngine,
     remote::Announcement,
-    task::TaskService,
+    task::TaskRecorder,
     tracker::{TrackerAccount, TrackerKind},
     tui::keys::is_dismiss,
 };
@@ -97,7 +97,7 @@ impl App {
     pub(super) fn connect_tracker_for<E>(
         &mut self,
         credential: &str,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<TrackerConnectReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -112,7 +112,7 @@ impl App {
             self.say("Tracker sign-in cancelled");
             return;
         }
-        let Some(tracker) = task_service.tracker_connectable(credential) else {
+        let Some(tracker) = recorder.tracker_connectable(credential) else {
             self.problem("This tracker identity is not available");
             return;
         };
@@ -153,14 +153,14 @@ impl App {
 
     pub(in crate::tui) fn connect_tracker<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<TrackerConnectReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         let kind = TrackerKind::sole();
         self.ensure_credential(kind.profile(), kind.label());
-        self.connect_tracker_for(kind.profile(), task_service, replies);
+        self.connect_tracker_for(kind.profile(), recorder, replies);
     }
 
     pub(in crate::tui) fn tracker_connect_resolved(&mut self, reply: TrackerConnectReply) {
@@ -248,7 +248,7 @@ impl App {
             .unwrap_or(TrackerState::NotConnected)
     }
 
-    pub(in crate::tui) fn refresh_tracker_state<E>(&mut self, task_service: &TaskService<E>)
+    pub(in crate::tui) fn refresh_tracker_state<E>(&mut self, recorder: &TaskRecorder<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -260,7 +260,7 @@ impl App {
             {
                 // A tracker that answers at all is one with a saved sign-in: that is
                 // what this row says, and it does not wait for a connection to be opened.
-                let state = match task_service.tracker_for(&credential.id) {
+                let state = match recorder.tracker_for(&credential.id) {
                     Some(_) => TrackerState::Connected,
                     None => TrackerState::NotConnected,
                 };

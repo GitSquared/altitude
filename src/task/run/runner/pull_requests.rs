@@ -15,35 +15,35 @@ use crate::{
     vcs::{PullRequestObservation, now_ms},
 };
 
-use super::{TaskEventLoop, TaskExecutionUpdate, watcher_key};
+use super::{TaskExecutionUpdate, TaskRunner, watcher_key};
 
-impl<E> TaskEventLoop<E>
+impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
     pub(super) fn watch_pull_requests(&self) {
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
             let mut tick = time::interval(PULL_REQUEST_POLL_INTERVAL);
             tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                if event_loop.watchers.is_stopped() {
+                if runner.watchers.is_stopped() {
                     return;
                 }
                 // The runtime may not be ready yet; a wait on pull requests waits
                 // for it rather than being observed through a sandbox that cannot be
                 // made.
-                if !event_loop.admission_enabled.load(Ordering::Acquire) {
+                if !runner.admission_enabled.load(Ordering::Acquire) {
                     continue;
                 }
-                event_loop.observe_pull_requests().await;
+                runner.observe_pull_requests().await;
             }
         });
     }
 
     pub(super) async fn observe_pull_requests(&self) {
-        let tasks = match self.service.store.list_pull_request_watches().await {
+        let tasks = match self.recorder.store.list_pull_request_watches().await {
             Ok(tasks) => tasks,
             Err(error) => {
                 tracing::warn!(%error, "could not read the tasks whose pull requests are watched");
@@ -134,7 +134,7 @@ where
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
     ) {
         match self
-            .service
+            .recorder
             .store
             .record_pull_request_look(&task.id, decide)
             .await

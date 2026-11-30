@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::mpsc;
 
-use crate::{isolation::IsolationEngine, task::TaskService};
+use crate::{isolation::IsolationEngine, task::TaskRecorder};
 
 use super::{
     App, CredentialShellEvent, Foreground, RemoteStatus, TrackerConnectReply, is_dismiss,
@@ -18,7 +18,7 @@ impl App {
     pub(in crate::tui) async fn panel_key<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
     ) where
@@ -127,7 +127,7 @@ impl App {
                 self.ask_to_delete()
             }
             KeyCode::Enter => {
-                self.activate_selected(task_service, events, tracker_connects)
+                self.activate_selected(recorder, events, tracker_connects)
                     .await
             }
             _ => {}
@@ -142,7 +142,7 @@ impl App {
 
     pub(in crate::tui) async fn activate_selected<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
     ) where
@@ -199,10 +199,10 @@ impl App {
             },
             Some(RowKind::Credential(credential)) => match credential.kind {
                 CredentialKind::Profile { profile, .. } => {
-                    self.begin_sign_in(&credential.label, &profile, task_service, events);
+                    self.begin_sign_in(&credential.label, &profile, recorder, events);
                 }
                 CredentialKind::Tracker { profile, .. } => {
-                    self.connect_tracker_for(&profile, task_service, tracker_connects);
+                    self.connect_tracker_for(&profile, recorder, tracker_connects);
                 }
                 CredentialKind::Installation { .. } => {
                     self.foreground = Foreground::Setup(Setup::new(
@@ -216,7 +216,7 @@ impl App {
     }
 }
 
-pub(in crate::tui) async fn open_panel<E>(app: &mut App, task_service: &TaskService<E>)
+pub(in crate::tui) async fn open_panel<E>(app: &mut App, recorder: &TaskRecorder<E>)
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -228,9 +228,9 @@ where
     if !app.reload_settings() {
         return;
     }
-    app.base_description = task_service.base_description();
-    app.reload_profiles(task_service);
-    app.refresh_tracker_state(task_service);
+    app.base_description = recorder.base_description();
+    app.reload_profiles(recorder);
+    app.refresh_tracker_state(recorder);
     match app.remote_keys.list().await {
         Ok(keys) => app.remembered_keys = keys,
         Err(error) => app.problem(format!("could not read remembered remotes: {error}")),
@@ -239,12 +239,12 @@ where
 
 pub(in crate::tui) async fn open_panel_at<E>(
     app: &mut App,
-    task_service: &TaskService<E>,
+    recorder: &TaskRecorder<E>,
     section: Section,
 ) where
     E: IsolationEngine + Clone + 'static,
 {
-    open_panel(app, task_service).await;
+    open_panel(app, recorder).await;
     app.panel.section = section;
     app.panel.list.reset();
 }

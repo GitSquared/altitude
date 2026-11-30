@@ -25,7 +25,7 @@ use tokio::{
 use crate::{
     isolation::{IsolationEngine, Unwatched},
     remote::{ConfigBundle, ProfilePush, Scan, transfer},
-    task::{TaskEventLoop, TaskExecutionUpdate, TaskService},
+    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner},
 };
 
 use super::App;
@@ -50,8 +50,8 @@ pub async fn run<E>(
     terminal: &mut DefaultTerminal,
     terminate: &mut Signal,
     interrupt: &mut Signal,
-    event_loop: TaskEventLoop<E>,
-    task_service: TaskService<E>,
+    runner: TaskRunner<E>,
+    recorder: TaskRecorder<E>,
     app: App,
     feeds: Feeds,
 ) -> io::Result<()>
@@ -62,8 +62,8 @@ where
         terminal,
         terminate,
         interrupt,
-        event_loop.clone(),
-        task_service,
+        runner.clone(),
+        recorder,
         app,
         feeds,
     )
@@ -81,7 +81,7 @@ where
         PopKeyboardEnhancementFlags
     )?;
     ratatui::restore();
-    if let Err(error) = event_loop.suspend_all().await {
+    if let Err(error) = runner.suspend_all().await {
         tracing::error!(%error, "not every task could be suspended on the way out");
     }
     result
@@ -91,8 +91,8 @@ async fn run_loop<E>(
     terminal: &mut DefaultTerminal,
     terminate: &mut Signal,
     interrupt: &mut Signal,
-    event_loop: TaskEventLoop<E>,
-    task_service: TaskService<E>,
+    runner: TaskRunner<E>,
+    recorder: TaskRecorder<E>,
     mut app: App,
     feeds: Feeds,
 ) -> io::Result<()>
@@ -112,8 +112,8 @@ where
     app.reload_remembered_keys().await;
     // What a profile is called where an operator reads it, and the first thing a
     // new installation is shown.
-    app.reload_profiles(&task_service);
-    app.refresh_tracker_state(&task_service);
+    app.reload_profiles(&recorder);
+    app.refresh_tracker_state(&recorder);
     app.refresh_git_identity().await;
     // A task cannot run without these, so the list is not behind the card: the
     // card is what there is until they are settled.
@@ -127,7 +127,7 @@ where
     } = feeds;
     // Ports a sandbox makes reachable while its terminal is open are said on that
     // terminal's border, for a moment.
-    let mut port_notices = task_service.port_notices();
+    let mut port_notices = recorder.port_notices();
     let mut events = EventStream::new();
     let mut refresh = time::interval(Duration::from_secs(2));
     let mut shell_notice = time::interval(Duration::from_millis(100));
@@ -228,9 +228,9 @@ where
     // lay out the interface again.
     let mut drawn_frame: Option<Buffer> = None;
     // Comments on a thread come from the agent's tools, not from this
-    // loop, so the service tells whoever is showing the thread instead of the
+    // loop, so the recorder tells whoever is showing the thread instead of the
     // screen asking on a clock.
-    let mut thread_changes = task_service.subscribe_thread_changes();
+    let mut thread_changes = recorder.subscribe_thread_changes();
     let mut listen_for_threads = true;
     let mut motion = time::interval(Duration::from_millis(8));
     motion.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -249,9 +249,9 @@ where
             .into_iter()
             .find(|project| project.id == app.active_project_id())
     {
-        let service = task_service.clone();
+        let recorder = recorder.clone();
         tokio::spawn(async move {
-            if let Err(error) = service.prepare_project(&project, agent, &Unwatched).await {
+            if let Err(error) = recorder.prepare_project(&project, agent, &Unwatched).await {
                 tracing::debug!(%error, "could not prepare the first project");
             }
         });
@@ -367,18 +367,18 @@ where
         }
         tokio::select! {
             _ = terminate.recv() => {
-                app.close_credential_shell(&task_service).await;
+                app.close_credential_shell(&recorder).await;
                 return Ok(());
             }
             _ = interrupt.recv() => {
-                app.close_credential_shell(&task_service).await;
+                app.close_credential_shell(&recorder).await;
                 return Ok(());
             }
             _ = refresh.tick(), if app.open_shell().is_none() => {
-                if let Ok(tasks) = event_loop.list().await {
+                if let Ok(tasks) = runner.list().await {
                     app.list_tasks(tasks);
                 }
-                app.pressure = event_loop.pressure();
+                app.pressure = runner.pressure();
                 redraw = true;
             }
             event = async { scan.as_mut().expect("discovery active").recv().await }, if scan.is_some() => {
@@ -449,14 +449,14 @@ where
                 let mut changed = false;
                 changed |= app.sync_credentials();
                 if app.wants_credential_check() {
-                    app.ask_credential_checks(&task_service, &credential_reports);
+                    app.ask_credential_checks(&recorder, &credential_reports);
                     changed = true;
                 }
                 if app.wants_setup_check() {
-                    app.ask_setup_check(&task_service, &credential_reports);
+                    app.ask_setup_check(&recorder, &credential_reports);
                     changed = true;
                 }
-                changed |= app.prefetch_setup_repositories(&task_service, &repository_lists);
+                changed |= app.prefetch_setup_repositories(&recorder, &repository_lists);
                 redraw |= changed;
             }
             Some(reply) = repositories_listed.recv() => {
@@ -478,11 +478,11 @@ where
             Some(outcome) = landed.recv() => {
                 match outcome {
                     Ok(id) => {
-                        if let Ok(tasks) = event_loop.list().await {
+                        if let Ok(tasks) = runner.list().await {
                             app.list_tasks(tasks);
                         }
                         app.settle_take(true);
-                        app.task_landed(&id, terminal, &event_loop, &landings);
+                        app.task_landed(&id, terminal, &runner, &landings);
                     }
                     Err(error) if error == transfer::STOPPED => {
                         // The operator pressed the key that stops it, and the task
@@ -526,12 +526,12 @@ where
                 || (app.open_shell().is_none() && app.is_awaiting_progress()) => {
                 app.observe_transfer();
                 if app.open_shell().is_none() && app.is_awaiting_progress() {
-                    app.environment_builds = task_service.environment_builds();
+                    app.environment_builds = recorder.environment_builds();
                 }
                 redraw = true;
             }
             Some(update) = task_execution_updates.recv() => {
-                app.apply(update, terminal, &event_loop).await?;
+                app.apply(update, terminal, &runner).await?;
                 tracker_sync.notify_one();
                 redraw = true;
             }
@@ -542,7 +542,7 @@ where
                 }
             }
             Some(event) = credential_shell_events.recv() => {
-                app.credential_shell_event(event, terminal, &task_service).await;
+                app.credential_shell_event(event, terminal, &recorder).await;
                 redraw = true;
             }
             // The creation question debounces its search, so the clock only has to
@@ -551,7 +551,7 @@ where
                 if let Some((token, query)) = app.due_issue_search() {
                     let tracker = app
                         .tracker_credential()
-                        .and_then(|credential| task_service.tracker_for(&credential));
+                        .and_then(|credential| recorder.tracker_for(&credential));
                     match tracker {
                         Some(tracker) => {
                             let replies = issue_search_replies.clone();
@@ -571,11 +571,11 @@ where
                 }
             }
             Some(reply) = issue_search_replied.recv() => {
-                app.issue_search_resolved(reply, &task_service, &issue_read_replies);
+                app.issue_search_resolved(reply, &recorder, &issue_read_replies);
                 redraw = true;
             }
             Some(reply) = issue_read_replied.recv() => {
-                app.issue_read_resolved(reply, &event_loop, &delegations).await;
+                app.issue_read_resolved(reply, &runner, &delegations).await;
                 redraw = true;
             }
             Some(reply) = delegated.recv() => {
@@ -604,9 +604,9 @@ where
             }
             changed = thread_changes.recv(), if listen_for_threads => {
                 match changed {
-                    Ok(task_id) => app.thread_changed(&task_id, &event_loop).await,
+                    Ok(task_id) => app.thread_changed(&task_id, &runner).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        app.thread_changes_lagged(&event_loop).await
+                        app.thread_changes_lagged(&runner).await
                     }
                     Err(broadcast::error::RecvError::Closed) => listen_for_threads = false,
                 }
@@ -644,8 +644,8 @@ where
                 let quit = handle_event(
                     event,
                     terminal,
-                    &event_loop,
-                    &task_service,
+                    &runner,
+                    &recorder,
                     &mut app,
                     &EventReplies {
                         landings: &landings,

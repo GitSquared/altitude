@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 use crate::{
     credentials::{CredentialShellEvent, Slot},
     isolation::IsolationEngine,
-    task::TaskService,
+    task::TaskRecorder,
     tui::keys::{is_dismiss, is_secondary},
     tui::popups,
     tui::screens,
@@ -21,7 +21,7 @@ impl App {
     pub(in crate::tui) async fn panel_keys<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
         repository_lists: &mpsc::UnboundedSender<RepositoryListReply>,
@@ -31,7 +31,7 @@ impl App {
     {
         if matches!(self.credential_shell, CredentialShellState::Opening { .. }) {
             if is_dismiss(key) {
-                self.close_credential_shell(task_service).await;
+                self.close_credential_shell(recorder).await;
             }
             return;
         }
@@ -46,7 +46,7 @@ impl App {
                     && form.focus == Focus::Repository
             });
             if wants_repositories {
-                self.begin_repository_listing(task_service, repository_lists);
+                self.begin_repository_listing(recorder, repository_lists);
                 return;
             }
             let scope_credential = self.panel.form.as_ref().and_then(|form| {
@@ -66,12 +66,12 @@ impl App {
                     .as_deref()
                     .is_some_and(|id| self.tracker_state_for(id) == TrackerState::Connected);
             if wants_scopes {
-                self.begin_scope_listing(task_service, tracker_scopes, scope_credential);
+                self.begin_scope_listing(recorder, tracker_scopes, scope_credential);
                 return;
             }
             self.panel_form_key(key).await;
         } else {
-            self.panel_key(key, task_service, events, tracker_connects)
+            self.panel_key(key, recorder, events, tracker_connects)
                 .await;
         }
     }

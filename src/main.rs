@@ -14,7 +14,7 @@ use crate::{
     db::Database,
     isolation::{IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     remote::{InstallationKey, LinkClient, RemoteKeys},
-    task::{TaskEventLoop, TaskService, TaskStore, TrackerHost},
+    task::{TaskRecorder, TaskRunner, TaskStore, TrackerHost},
     tracker::TrackerKind,
 };
 
@@ -194,7 +194,7 @@ where
         let issue_reader = trackers
             .for_credential(&identity.id, TrackerKind::sole().profile())
             .map(|tracker| tracker as Arc<dyn tracker::IssueReader>);
-        let mut tasks = TaskService::new(
+        let mut tasks = TaskRecorder::new(
             TaskStore::new(&database),
             isolation,
             config.clone(),
@@ -245,10 +245,10 @@ where
         // What each remote address last answered with. Read by the settings
         // panel, and written by the dial once there is one.
         let remote_keys = RemoteKeys::new(database.pool());
-        let (event_loop, task_execution_updates) = TaskEventLoop::new(tasks.clone());
+        let (runner, task_execution_updates) = TaskRunner::new(tasks.clone());
         // Recovered tasks are waiting, not running: they are admitted against what
         // the host can carry, like everything else.
-        event_loop.admit();
+        runner.admit();
 
         let link = LinkClient::bind(
             &InstallationKey::load_or_create(config.data_dir().join("identity.key"))
@@ -258,24 +258,24 @@ where
         .map_err(io::Error::other)?;
         // The task layer owns when a taken-over task goes home; this is how it gets
         // there. Attached here because only a client has a link and an address book.
-        event_loop.attach_sends_home(Arc::new(remote::send::HomeSender::new(
+        runner.attach_sends_home(Arc::new(remote::send::HomeSender::new(
             Arc::new(config.clone()),
             remote_keys.clone(),
             link.clone(),
-            event_loop.clone(),
+            runner.clone(),
         )));
         // A borrowed task is here for a desk, and a desk that is not open holds
         // nothing: quitting mid-take-over or dying with one open leaves the task with
         // nobody to work on it, so it goes back to the machine it came from rather
         // than sitting here as work this machine is pretending to do.
         for task in task_rows.iter().filter(|task| task.facts.is_borrowed()) {
-            event_loop.hand_back(task.clone());
+            runner.hand_back(task.clone());
         }
         // Finish any outgoing transfer whose final acknowledgement was lost to a
         // crash. The source already committed, so this retries only the import
         // commit; a task still stopped at the source is left where the operator can
         // see it.
-        let resuming = event_loop.clone();
+        let resuming = runner.clone();
         let resume_config = config.clone();
         let resume_link = link.clone();
         tokio::spawn(async move {
@@ -306,7 +306,7 @@ where
             &mut terminal,
             &mut terminate,
             &mut interrupt,
-            event_loop,
+            runner,
             tasks,
             tui::App::new(
                 task_rows,

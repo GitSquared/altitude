@@ -5,7 +5,7 @@ use crate::{
     credentials::Service,
     isolation::IsolationEngine,
     project::{GitIdentity, Project, TrackerBinding, normalize_repository},
-    task::{TaskEventLoop, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus},
+    task::{TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus, TaskRunner},
     tui::popups,
     tui::screens,
 };
@@ -319,7 +319,7 @@ impl App {
         &mut self,
         id: &str,
         terminal: &DefaultTerminal,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         landings: &mpsc::UnboundedSender<Result<String, String>>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -338,7 +338,7 @@ impl App {
             .find(|held| held.summary.id == id)
             .cloned()
         {
-            self.ask_for_task(&held, event_loop, landings, true);
+            self.ask_for_task(&held, runner, landings, true);
             return;
         }
         let Some(task) = self.tasks.iter().find(|task| task.id == id).cloned() else {
@@ -352,7 +352,7 @@ impl App {
             task.facts.execution_status,
             TaskExecutionStatus::Paused | TaskExecutionStatus::Failed
         ) {
-            event_loop.start_operator_control(task);
+            runner.start_operator_control(task);
             return;
         }
         if !matches!(task.facts.execution_status, TaskExecutionStatus::Running) {
@@ -360,14 +360,14 @@ impl App {
             return;
         }
         if matches!(task.facts.execution_mode, TaskExecutionMode::Autopilot) {
-            if !event_loop.take_control(&task.id) {
+            if !runner.take_control(&task.id) {
                 self.say("This task is not running, so there is nothing to take over");
             }
             return;
         }
         // Already the operator's: put its terminal back in front.
         let shell_id = ShellId::Task(task.id.clone());
-        if !self.shells.contains_key(&shell_id) && !event_loop.has_active_run(&task.id) {
+        if !self.shells.contains_key(&shell_id) && !runner.has_active_run(&task.id) {
             self.say("This task has no run to attach to");
             return;
         }
@@ -377,7 +377,7 @@ impl App {
             let Some((rows, cols)) = self.shell_size(terminal) else {
                 return;
             };
-            event_loop.resize_terminal(&task.id, rows, cols);
+            runner.resize_terminal(&task.id, rows, cols);
             let id = shell_id;
             if let Some(shell) = self.shells.get_mut(&id) {
                 shell.resize(rows, cols);
@@ -388,8 +388,8 @@ impl App {
         let Some((rows, cols)) = self.shell_size(terminal) else {
             return;
         };
-        let history = event_loop.cached_terminal_output(&task.id);
-        event_loop.resize_terminal(&task.id, rows, cols);
+        let history = runner.cached_terminal_output(&task.id);
+        runner.resize_terminal(&task.id, rows, cols);
         let id = ShellId::Task(task.id.clone());
         self.shells.insert(
             id.clone(),

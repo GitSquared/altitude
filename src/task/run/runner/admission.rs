@@ -9,11 +9,11 @@ use crate::isolation::capacity::SAMPLE_INTERVAL;
 use crate::isolation::{IsolationEngine, Pressure, RunningCommand};
 
 use crate::task::{
-    Task, TaskExecutionUpdate, TaskService, TaskServiceError, Turn,
+    Task, TaskExecutionUpdate, TaskRecorder, TaskRecorderError, Turn,
     queue::{tasks_waiting_to_start, waits_for_room},
 };
 
-use crate::task::TaskEventLoop;
+use crate::task::TaskRunner;
 
 // What a bounded admission call hands back: the task it claimed, and the claim that
 // authorises starting it. The caller owns the start from here; a successful return
@@ -42,28 +42,28 @@ const START_BUDGET: Duration = Duration::from_secs(35 * 60);
 // what tells a slow start from a stopped one, which otherwise read the same.
 const START_HEARTBEAT: Duration = Duration::from_secs(30);
 
-impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
+impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
     pub fn pressure(&self) -> Option<Pressure> {
-        self.service.isolation.pressure()
+        self.recorder.isolation.pressure()
     }
 
     // The machine's own answer, taken on a clock: this is the whole of what a queue
     // knows about a host it does not measure itself.
     pub(crate) fn watch_pressure(&self) {
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
             let mut tick = time::interval(SAMPLE_INTERVAL);
             loop {
                 tick.tick().await;
-                let pressure = event_loop.service.isolation.observe_pressure();
-                let room = event_loop.service.isolation.sandbox_room();
+                let pressure = runner.recorder.isolation.observe_pressure();
+                let room = runner.recorder.isolation.sandbox_room();
                 tracing::debug!(
                     ?pressure,
                     promised_mib = room.promised_mib,
                     ceiling_mib = ?room.offered.map(|offered| offered.memory_mib),
                     "measured the machine"
                 );
-                event_loop.admit();
+                runner.admit();
             }
         });
     }
@@ -75,8 +75,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
     async fn start_unless_wedged(
         &self,
         task: &Task,
-    ) -> Option<Result<(Task, Turn, RunningCommand), TaskServiceError>> {
-        let start = self.service.start(task.clone());
+    ) -> Option<Result<(Task, Turn, RunningCommand), TaskRecorderError>> {
+        let start = self.recorder.start(task.clone());
         tokio::pin!(start);
         let mut tick = time::interval(START_HEARTBEAT);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -120,7 +120,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         {
             return "the agent is running".to_owned();
         }
-        if let Some(step) = self.service.environment_step(task_id) {
+        if let Some(step) = self.recorder.environment_step(task_id) {
             return format!(
                 "building the environment · {} · step {} of {}",
                 step.label,
@@ -145,8 +145,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         if !self.admission_enabled.load(Ordering::Acquire) {
             return;
         }
-        let event_loop = self.clone();
-        tokio::spawn(async move { event_loop.admit_waiting().await });
+        let runner = self.clone();
+        tokio::spawn(async move { runner.admit_waiting().await });
     }
 
     // The bounded half of admission: choose the next task the machine may start,
@@ -155,8 +155,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
     // call. The claim re-checks the queue's own rule under a write lock, so an
     // overlapping call cannot take the same task and a task that was removed, held,
     // borrowed or already claimed is refused there.
-    pub(crate) async fn claim_due(&self) -> Result<Option<ClaimedTask>, TaskServiceError> {
-        let tasks = self.service.list_in_play().await?;
+    pub(crate) async fn claim_due(&self) -> Result<Option<ClaimedTask>, TaskRecorderError> {
+        let tasks = self.recorder.list_in_play().await?;
         // The tasks already claimed are being started. The claim is the durable fact
         // that replaced the process-local set, so a restart and a second caller read
         // the same answer.
@@ -168,7 +168,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         // A machine busy with something that is not ours must not starve the queue, so
         // the valve only holds work back while the machine is carrying some of it.
         let carrying = tasks.iter().any(|task| task.facts.has_sandbox) || !claimed.is_empty();
-        let stalled = self.service.isolation.pressure().filter(|_| carrying);
+        let stalled = self.recorder.isolation.pressure().filter(|_| carrying);
         // A start that has not booted yet is invisible in the load that would have said
         // no to it, so landings are counted rather than measured.
         let landing = claimed.len();
@@ -179,8 +179,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         // Asked of the machine rather than taken from the last reading: what has been
         // promised changes when a sandbox is made, and a start admitted in the same
         // second as another would otherwise be admitted against memory that is gone.
-        let room = self.service.isolation.sandbox_room();
-        let may_land = self.service.isolation.start_landings().min(room.fitting);
+        let room = self.recorder.isolation.sandbox_room();
+        let may_land = self.recorder.isolation.start_landings().min(room.fitting);
         // Why nothing started is the question a quiet machine raises, and this is the
         // call that answers it.
         tracing::debug!(
@@ -198,7 +198,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             }
             let claim_id = Uuid::new_v4().to_string();
             let claimed_task = match self
-                .service
+                .recorder
                 .store
                 .claim_start(&task.id, &claim_id, &self.start_owner)
                 .await
@@ -208,7 +208,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
                 // the read and the write. Losing the race is an ordinary answer: this
                 // call tries the next candidate, or returns and lets the next pass try.
                 Ok(None) => continue,
-                Err(error) => return Err(TaskServiceError::Task(error)),
+                Err(error) => return Err(TaskRecorderError::Task(error)),
             };
             debug_assert_eq!(
                 claimed_task
@@ -229,7 +229,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         if !self.admission_enabled.load(Ordering::Acquire) {
             return;
         }
-        let tasks = match self.service.list_in_play().await {
+        let tasks = match self.recorder.list_in_play().await {
             Ok(tasks) => tasks,
             Err(error) => {
                 tracing::warn!(%error, "could not read tasks to admit work");
@@ -239,7 +239,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         // A limit that has cleared is a task that starts again by itself. It is put
         // back before the queue is read, so the same pass that measures room is the
         // one that starts it, and no clock of its own has to be kept for it.
-        for result in self.service.resume_limits_due(&tasks).await {
+        for result in self.recorder.resume_limits_due(&tasks).await {
             match result {
                 Ok(task) => tracing::info!(task_id = %task.id, "a usage limit cleared"),
                 Err(error) => {
@@ -263,8 +263,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
                     break;
                 }
             };
-            let event_loop = self.clone();
-            tokio::spawn(async move { event_loop.advance(claimed).await });
+            let runner = self.clone();
+            tokio::spawn(async move { runner.advance(claimed).await });
         }
     }
 
@@ -279,13 +279,13 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         let began = Instant::now();
         let task_id = task.id.clone();
         // The first question asked of a machine that ran out of memory later.
-        let room = self.service.isolation.sandbox_room();
+        let room = self.recorder.isolation.sandbox_room();
         tracing::info!(
             task = %task_id,
             claim = %claim_id,
             ceiling_mib = ?room.offered.map(|offered| offered.memory_mib),
             promised_mib = room.promised_mib,
-            pressure = ?self.service.isolation.pressure(),
+            pressure = ?self.recorder.isolation.pressure(),
             "starting a task"
         );
         match self.start_unless_wedged(&task).await {
@@ -304,7 +304,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         // was cancelled, or ran out of progress gives it back so the next pass can try
         // again.
         if let Err(error) = self
-            .service
+            .recorder
             .store
             .relinquish_start(&task_id, &claim_id)
             .await
@@ -322,7 +322,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
     // a record cannot name — a half-built environment — is removed by the next
     // attempt at that environment, which starts by clearing its own leftovers.
     async fn give_up_starting(&self, task: Task) {
-        let held = match self.service.list().await {
+        let held = match self.recorder.list().await {
             Ok(tasks) => tasks.into_iter().find(|held| held.id == task.id),
             Err(error) => {
                 tracing::warn!(task = %task.id, %error, "could not read a task whose start ran out");
@@ -345,14 +345,14 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
              trying. It was still {stage}.",
             START_BUDGET.as_secs() / 60
         );
-        let held = match self.service.fail(&held, message).await {
+        let held = match self.recorder.fail(&held, message).await {
             Ok(failed) => failed,
             Err(error) => {
                 tracing::warn!(task = %held.id, %error, "could not end a task whose start ran out");
                 return;
             }
         };
-        let held = match self.service.release_resources(&held).await {
+        let held = match self.recorder.release_resources(&held).await {
             Ok(released) => released,
             Err(error) => {
                 tracing::warn!(task = %held.id, %error, "a task whose start ran out needs cleanup");
@@ -364,7 +364,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             .send(TaskExecutionUpdate::Finished(held.id.clone(), Ok(held)));
     }
 
-    pub(crate) fn service(&self) -> &TaskService<E> {
-        &self.service
+    pub(crate) fn recorder(&self) -> &TaskRecorder<E> {
+        &self.recorder
     }
 }

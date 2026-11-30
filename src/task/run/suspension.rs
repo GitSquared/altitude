@@ -1,7 +1,7 @@
 use crate::{
     isolation::IsolationEngine,
     task::{
-        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskService,
+        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorder,
         capsule_name, failure_events,
     },
 };
@@ -97,7 +97,7 @@ impl Suspension {
     }
 }
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {

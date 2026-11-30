@@ -13,12 +13,12 @@ use crate::{
     agent::AgentWindow,
     task::{
         IsolationError, Task, TaskError, TaskExecutionMode, TaskExecutionPauseReason,
-        TaskHistoryEvent, TaskService, TaskServiceError, ThreadAuthor, ThreadKind, Turn,
+        TaskHistoryEvent, TaskRecorder, TaskRecorderError, ThreadAuthor, ThreadKind, Turn,
         TurnOutcome, run_ended,
     },
 };
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -27,16 +27,16 @@ where
         task_id: &str,
         requested_mode: TaskExecutionMode,
         turn_id: &str,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.store
             .request_control(task_id, requested_mode, turn_id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
     pub async fn continue_autopilot(
         &self,
         task: Task,
-    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         self.start_autopilot_turn(
             task,
             "Continue the task autonomously from the current state. You were resumed because nothing of yours is waiting on the operator: a message in a thread does not hand the work back. If the work is done, raise `in_review`; if you cannot go on without them, raise `blocked`. Otherwise carry on with the next step.",
@@ -47,7 +47,7 @@ where
     pub async fn resume_autopilot_after_operator(
         &self,
         task: Task,
-    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         self.start_autopilot_turn(task, "The operator has returned control to altitude. Review the preceding conversation and current workspace state, then continue the task autonomously wherever the original intent reasonably permits. Do not wait for routine confirmation.", None).await
     }
     // A shell in the sandbox the operator is working in. It is not a run and it says
@@ -56,21 +56,21 @@ where
     pub(crate) async fn start_task_shell(
         &self,
         task: &Task,
-    ) -> Result<RunningCommand, TaskServiceError> {
+    ) -> Result<RunningCommand, TaskRecorderError> {
         let sandbox_id = task
             .facts
             .sandbox_id
             .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
         let owner =
             task.operator_id()
-                .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
+                .ok_or(TaskRecorderError::Task(TaskError::OperationRejected(
                     "the task records no operator to open a shell for",
                 )))?;
         let isolation = self
             .isolation
             .for_operator(owner)
-            .map_err(TaskServiceError::Isolation)?;
+            .map_err(TaskRecorderError::Isolation)?;
         // A debug shell belongs where the work is, and a login shell reads the
         // profile that put the toolchains on the path.
         let command = match task
@@ -79,25 +79,25 @@ where
             .map(|checkout| guest_absolute(&checkout))
         {
             Some(Ok(checkout)) => format!("cd {} && exec bash -l", shell_quote(&checkout)),
-            Some(Err(error)) => return Err(TaskServiceError::Isolation(error)),
+            Some(Err(error)) => return Err(TaskRecorderError::Isolation(error)),
             None => "exec bash -l".to_owned(),
         };
         isolation
             .run_command(sandbox_id, command)
             .await
-            .map_err(TaskServiceError::Isolation)
+            .map_err(TaskRecorderError::Isolation)
     }
 
     pub(crate) async fn run_captured(
         &self,
         sandbox_id: &str,
         command: String,
-    ) -> Result<String, TaskServiceError> {
+    ) -> Result<String, TaskRecorderError> {
         let mut running = self
             .isolation
             .run_command(sandbox_id.to_owned(), command)
             .await
-            .map_err(TaskServiceError::Isolation)?;
+            .map_err(TaskRecorderError::Isolation)?;
         let mut output = String::new();
         // What it said when it failed is the only thing that explains why: a
         // provider that refuses without a reason leaves the operator guessing.
@@ -115,7 +115,7 @@ where
                 CommandEvent::Exited(0) => return Ok(output),
                 CommandEvent::Exited(code) => {
                     let said = complaint.trim();
-                    return Err(TaskServiceError::Isolation(IsolationError::new(
+                    return Err(TaskRecorderError::Isolation(IsolationError::new(
                         if said.is_empty() {
                             format!("observation command exited with code {code}")
                         } else {
@@ -124,11 +124,11 @@ where
                     )));
                 }
                 CommandEvent::Failed(error) => {
-                    return Err(TaskServiceError::Isolation(IsolationError::new(error)));
+                    return Err(TaskRecorderError::Isolation(IsolationError::new(error)));
                 }
             }
         }
-        Err(TaskServiceError::Isolation(IsolationError::new(
+        Err(TaskRecorderError::Isolation(IsolationError::new(
             "observation command closed without an exit status",
         )))
     }
@@ -182,7 +182,7 @@ where
         // The thread this turn answers, when the operator started it by
         // replying to one.
         answering: Option<String>,
-    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         // The record is not the runtime: a task whose sandbox went away — a host
         // that restarted, a sandbox that could not be saved — is built again before
         // a turn reaches for its transcript or its files. Provisioning a task that
@@ -212,9 +212,9 @@ where
     pub async fn start_operator(
         &self,
         mut task: Task,
-    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "the task is awaiting transfer confirmation",
             )));
         }
@@ -281,9 +281,9 @@ where
         command: impl FnOnce(&Task) -> String,
         mode: TaskExecutionMode,
         answering_thread_id: Option<String>,
-    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         if task.facts.accepted {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task has already been accepted",
             )));
         }
@@ -291,7 +291,7 @@ where
             .facts
             .sandbox_id
             .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
         let turn = Turn {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
@@ -307,7 +307,7 @@ where
                 turn.answering_thread_id.clone(),
             )
             .await
-            .map_err(TaskServiceError::Task)?;
+            .map_err(TaskRecorderError::Task)?;
         // The command is rendered from the task as the run start was written with it.
         let command = command(&run_start.before);
         let launching = Instant::now();
@@ -330,7 +330,7 @@ where
                     None,
                 )
                 .await?;
-                Err(TaskServiceError::Isolation(error))
+                Err(TaskRecorderError::Isolation(error))
             }
         }
     }
@@ -339,7 +339,7 @@ where
         task: &Task,
         turn: &Turn,
         reason: TaskExecutionPauseReason,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         if !self.run_can_settle(turn).await? {
             return Ok(task.clone());
         }
@@ -368,7 +368,7 @@ where
         window: AgentWindow,
         clears_at_ms: i64,
         exit_code: Option<i32>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         if !self.run_can_settle(turn).await? {
             return Ok(task.clone());
         }
@@ -396,7 +396,7 @@ where
         &self,
         task: &Task,
         turn: Option<&Turn>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         if let Some(turn) = turn
             && !self.run_can_settle(turn).await?
         {
@@ -431,11 +431,11 @@ where
         &self,
         id: String,
         vcs_credential: &str,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let recipe = self
             .credentials
             .recipe(vcs_credential)
-            .map_err(TaskServiceError::Credentials)?;
+            .map_err(TaskRecorderError::Credentials)?;
         self.isolation
             .watcher(
                 id,
@@ -444,9 +444,9 @@ where
                 &Unwatched,
             )
             .await
-            .map_err(TaskServiceError::Isolation)
+            .map_err(TaskRecorderError::Isolation)
     }
-    pub async fn continue_turn(&self, turn: &Turn) -> Result<bool, TaskServiceError> {
+    pub async fn continue_turn(&self, turn: &Turn) -> Result<bool, TaskRecorderError> {
         Ok(self
             .record_run_outcome(turn, &[run_ended(turn, TurnOutcome::Continued, Some(0))])
             .await?

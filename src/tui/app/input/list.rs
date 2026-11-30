@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use crate::{
     credentials::CredentialShellEvent,
     isolation::IsolationEngine,
-    task::TaskService,
+    task::TaskRecorder,
     tui::keys::{is_remove, is_secondary},
     tui::popups,
     tui::screens,
@@ -23,7 +23,7 @@ impl App {
     pub(in crate::tui) async fn list_key<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) -> io::Result<bool>
     where
@@ -69,7 +69,7 @@ impl App {
             // The same screen this machine's tasks use, for a task whose actions
             // travel to the machine that owns it.
             if key.code == KeyCode::Enter || key.code == KeyCode::Char('i') {
-                self.open_threads(task_service, remote_threads).await;
+                self.open_threads(recorder, remote_threads).await;
                 return Ok(false);
             }
             // The issue a task is bound to is a page, and it opens the same way
@@ -132,11 +132,11 @@ impl App {
                 }
             }
             KeyCode::Char(',') => {
-                open_panel(self, task_service).await;
+                open_panel(self, recorder).await;
             }
             KeyCode::Char('s') => self.task_sort.open(),
             KeyCode::Char('f') => self.task_filter.open(),
-            KeyCode::Char('i') => self.open_threads(task_service, remote_threads).await,
+            KeyCode::Char('i') => self.open_threads(recorder, remote_threads).await,
             _ if is_remove(key) => {
                 // A remote's task is removed the same way. Which machine holds it
                 // is where the act happens, not what the act is.
@@ -159,7 +159,7 @@ impl App {
             }
             // Enter reads what the task is asking. Taking over has a key of its
             // own, and asks first, because it ends the agent's autonomy.
-            KeyCode::Enter => self.open_threads(task_service, remote_threads).await,
+            KeyCode::Enter => self.open_threads(recorder, remote_threads).await,
             // Moving a task across is one key: which way it goes is decided by
             // where the task already is, so there is nothing to remember.
             KeyCode::Char('p') => {
@@ -243,7 +243,7 @@ impl App {
     pub(in crate::tui) async fn started_mouse<E>(
         &mut self,
         mouse: MouseEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         repository_lists: &mpsc::UnboundedSender<RepositoryListReply>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
@@ -287,7 +287,7 @@ impl App {
         if let Some(key) = press {
             self.started_key(
                 KeyEvent::new(key, KeyModifiers::NONE),
-                task_service,
+                recorder,
                 events,
                 repository_lists,
                 tracker_connects,

@@ -35,7 +35,7 @@ mod run;
 mod state;
 
 use agent::tools::TaskAgentTools;
-pub use run::event_loop::{ShellOpening, TaskEventLoop, TaskExecutionUpdate};
+pub use run::runner::{ShellOpening, TaskExecutionUpdate, TaskRunner};
 
 pub type HomeFuture = BoxFuture<'static, Result<(), String>>;
 
@@ -65,7 +65,7 @@ pub struct TaskArrival {
 }
 
 #[derive(Clone)]
-pub struct TaskService<E> {
+pub struct TaskRecorder<E> {
     store: TaskStore,
     isolation: E,
     capsules_dir: PathBuf,
@@ -146,7 +146,7 @@ impl fmt::Display for TaskError {
 impl Error for TaskError {}
 
 #[derive(Debug)]
-pub enum TaskServiceError {
+pub enum TaskRecorderError {
     Agent(AgentError),
     Task(TaskError),
     Isolation(IsolationError),
@@ -154,7 +154,7 @@ pub enum TaskServiceError {
     RepositoryListing(String),
     Credentials(CredentialsError),
 }
-impl fmt::Display for TaskServiceError {
+impl fmt::Display for TaskRecorderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Agent(error) => error.fmt(formatter),
@@ -166,7 +166,7 @@ impl fmt::Display for TaskServiceError {
         }
     }
 }
-impl Error for TaskServiceError {}
+impl Error for TaskRecorderError {}
 
 // Execution policy consumes recorded values; the store does not infer these decisions.
 
@@ -192,7 +192,7 @@ fn should_suspend(task: &Task) -> bool {
         )
 }
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -228,8 +228,8 @@ where
         self.thread_changes.subscribe()
     }
 
-    pub async fn task(&self, id: &str) -> Result<Option<Task>, TaskServiceError> {
-        self.store.get(id).await.map_err(TaskServiceError::Task)
+    pub async fn task(&self, id: &str) -> Result<Option<Task>, TaskRecorderError> {
+        self.store.get(id).await.map_err(TaskRecorderError::Task)
     }
 
     pub fn credentials(&self) -> &Credentials<E> {
@@ -239,10 +239,10 @@ where
     pub async fn repositories(
         &self,
         kind: VcsProviderKind,
-    ) -> Result<Vec<Repository>, TaskServiceError> {
+    ) -> Result<Vec<Repository>, TaskRecorderError> {
         vcs::listing::repositories(&self.isolation, kind)
             .await
-            .map_err(|error| TaskServiceError::RepositoryListing(error.to_string()))
+            .map_err(|error| TaskRecorderError::RepositoryListing(error.to_string()))
     }
 
     pub fn with_trackers(mut self, trackers: Arc<dyn TrackerHost>) -> Self {
@@ -293,25 +293,25 @@ where
     // nothing. Run when the application starts: it is the only moment every body is
     // known and none is being written. Every recorded body is asked, because a deferred
     // review holds the same body a thread does, and a picture named by either is live.
-    pub async fn sweep_pictures(&self) -> Result<usize, TaskServiceError> {
+    pub async fn sweep_pictures(&self) -> Result<usize, TaskRecorderError> {
         let mut keep = HashSet::new();
         for payload in self
             .store
             .payloads()
             .await
-            .map_err(TaskServiceError::Task)?
+            .map_err(TaskRecorderError::Task)?
         {
             keep.extend(picture::take(&payload).1.into_iter().map(|named| named.id));
         }
         picture::sweep(&self.attachments_dir, &keep).map_err(|_| {
-            TaskServiceError::Task(TaskError::OperationRejected("could not sweep pictures"))
+            TaskRecorderError::Task(TaskError::OperationRejected("could not sweep pictures"))
         })
     }
 
-    pub(crate) fn bind_agent_channel(&self, task_id: &str) -> Result<PathBuf, TaskServiceError> {
+    pub(crate) fn bind_agent_channel(&self, task_id: &str) -> Result<PathBuf, TaskRecorderError> {
         self.agent_channels
             .bind(task_id, self.agent_tools(task_id))
-            .map_err(TaskServiceError::AgentChannel)
+            .map_err(TaskRecorderError::AgentChannel)
     }
 
     pub(crate) fn release_agent_channel(&self, task_id: &str) {
@@ -322,11 +322,11 @@ where
         self.port_relays.channel(sandbox_id)
     }
 
-    pub(crate) fn bind_ports(&self, sandbox_id: &str) -> Result<(), TaskServiceError> {
+    pub(crate) fn bind_ports(&self, sandbox_id: &str) -> Result<(), TaskRecorderError> {
         self.port_relays
             .bind(sandbox_id)
             .map(|_| ())
-            .map_err(|error| TaskServiceError::Isolation(IsolationError::new(error.to_string())))
+            .map_err(|error| TaskRecorderError::Isolation(IsolationError::new(error.to_string())))
     }
 
     pub fn port_notices(&self) -> broadcast::Receiver<PortNotice> {
@@ -345,11 +345,11 @@ where
     pub fn environment_step(&self, task_id: &str) -> Option<EnvironmentProgress> {
         self.environment_progress.step(task_id)
     }
-    pub async fn list(&self) -> Result<Vec<Task>, TaskServiceError> {
-        self.store.list().await.map_err(TaskServiceError::Task)
+    pub async fn list(&self) -> Result<Vec<Task>, TaskRecorderError> {
+        self.store.list().await.map_err(TaskRecorderError::Task)
     }
-    pub async fn list_in_play(&self) -> Result<Vec<Task>, TaskServiceError> {
-        self.store.in_play().await.map_err(TaskServiceError::Task)
+    pub async fn list_in_play(&self) -> Result<Vec<Task>, TaskRecorderError> {
+        self.store.in_play().await.map_err(TaskRecorderError::Task)
     }
     pub fn base_description(&self) -> Option<EnvironmentDescription> {
         self.isolation.base_description()

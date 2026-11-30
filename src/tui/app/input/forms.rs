@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     isolation::IsolationEngine,
-    task::{TaskEventLoop, TaskService},
+    task::{TaskRecorder, TaskRunner},
     tui::keys::is_dismiss,
 };
 
@@ -15,8 +15,8 @@ impl App {
     pub(in crate::tui) async fn new_task_key<E>(
         &mut self,
         key: KeyEvent,
-        event_loop: &TaskEventLoop<E>,
-        task_service: &TaskService<E>,
+        runner: &TaskRunner<E>,
+        recorder: &TaskRecorder<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
         delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
@@ -26,22 +26,15 @@ impl App {
             return;
         };
         let answer = question.handle_key(key);
-        self.resolve_new_task(
-            question,
-            answer,
-            event_loop,
-            task_service,
-            issue_reads,
-            delegations,
-        )
-        .await;
+        self.resolve_new_task(question, answer, runner, recorder, issue_reads, delegations)
+            .await;
     }
 
     pub(in crate::tui) async fn new_task_mouse<E>(
         &mut self,
         mouse: MouseEvent,
-        event_loop: &TaskEventLoop<E>,
-        task_service: &TaskService<E>,
+        runner: &TaskRunner<E>,
+        recorder: &TaskRecorder<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
         delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
@@ -51,21 +44,14 @@ impl App {
             return;
         };
         let answer = question.mouse(mouse, &self.new_task_targets);
-        self.resolve_new_task(
-            question,
-            answer,
-            event_loop,
-            task_service,
-            issue_reads,
-            delegations,
-        )
-        .await;
+        self.resolve_new_task(question, answer, runner, recorder, issue_reads, delegations)
+            .await;
     }
 
     pub(in crate::tui) fn composer_key<E>(
         &mut self,
         key: KeyEvent,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -97,7 +83,7 @@ impl App {
                     remote_threads,
                 );
             } else {
-                event_loop.reply_thread(task_id, thread_id.clone(), answer.clone());
+                runner.reply_thread(task_id, thread_id.clone(), answer.clone());
             }
             self.remember_thread_reply(&thread_id, answer);
             return;

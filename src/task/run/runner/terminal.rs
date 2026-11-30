@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use crate::isolation::IsolationEngine;
 
 use crate::isolation::Command;
-use crate::task::TaskEventLoop;
+use crate::task::TaskRunner;
 
 #[derive(Default)]
 pub(crate) struct CachedTerminalOutput {
@@ -27,7 +27,7 @@ impl CachedTerminalOutput {
     }
 }
 
-impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
+impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
     pub fn cached_terminal_output(&self, task_id: &str) -> Vec<Vec<u8>> {
         self.terminal_output
             .lock()

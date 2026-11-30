@@ -2,7 +2,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     isolation::IsolationEngine,
-    task::{TaskEventLoop, Thread},
+    task::{TaskRunner, Thread},
 };
 
 use super::*;
@@ -12,7 +12,7 @@ impl App {
         &mut self,
         thread: &Thread,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -69,7 +69,7 @@ impl App {
                 remote_threads,
             );
         } else {
-            event_loop.settle_thread(thread.task_id.clone(), thread.id.clone(), answer);
+            runner.settle_thread(thread.task_id.clone(), thread.id.clone(), answer);
             self.resolve_thread_locally(&thread.id, true);
         }
     }

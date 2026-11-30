@@ -3,9 +3,9 @@ use crate::{
     task::{Task, TaskExecutionMode},
 };
 
-use super::{ActiveTurn, RequestedControl, TaskEventLoop, TaskExecutionUpdate};
+use super::{ActiveTurn, RequestedControl, TaskExecutionUpdate, TaskRunner};
 
-impl<E> TaskEventLoop<E>
+impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -21,15 +21,13 @@ where
     }
 
     pub fn start_operator_control(&self, task: Task) {
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
-            let result = event_loop.service.start_operator(task).await;
+            let result = runner.recorder.start_operator(task).await;
             let operator_task = result.as_ref().ok().map(|(task, _, _)| task.clone());
-            event_loop.watch_turn(result);
+            runner.watch_turn(result);
             if let Some(task) = operator_task {
-                let _ = event_loop
-                    .events
-                    .send(TaskExecutionUpdate::OperatorReady(task));
+                let _ = runner.events.send(TaskExecutionUpdate::OperatorReady(task));
             }
         });
     }
@@ -59,10 +57,13 @@ where
                     requested_mode,
                 },
             );
-        let service = self.service.clone();
+        let recorder = self.recorder.clone();
         let id = task_id.to_owned();
         tokio::spawn(async move {
-            if let Err(error) = service.request_control(&id, requested_mode, &turn_id).await {
+            if let Err(error) = recorder
+                .request_control(&id, requested_mode, &turn_id)
+                .await
+            {
                 tracing::error!(task_id = %id, %error, "could not record a control request");
             }
         });

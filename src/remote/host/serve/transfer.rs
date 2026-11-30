@@ -23,7 +23,7 @@ use crate::{
     config::Config,
     isolation::IsolationEngine,
     task::TaskHistoryEvent,
-    task::{Task, TaskEventLoop},
+    task::{Task, TaskRunner},
 };
 
 use super::ServeIsolation;
@@ -42,7 +42,7 @@ pub(super) struct WatchedCollect {
 }
 
 pub(super) async fn transfer_committed(
-    tasks: &TaskEventLoop<ServeIsolation>,
+    tasks: &TaskRunner<ServeIsolation>,
     prepared: &PreparedTransfer,
 ) -> Result<bool, String> {
     let history = tasks
@@ -79,7 +79,7 @@ fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
 }
 
 async fn bundle_task_files<E>(
-    tasks: &TaskEventLoop<E>,
+    tasks: &TaskRunner<E>,
     task: &Task,
     directory: &Path,
     progress: &dyn FileTransferSink,
@@ -165,7 +165,7 @@ impl WatchedCollect {
 
 pub(crate) async fn export_task<E>(
     config: &Config,
-    tasks: &TaskEventLoop<E>,
+    tasks: &TaskRunner<E>,
     task_id: &str,
     recipient: &str,
     progress: &dyn FileTransferSink,

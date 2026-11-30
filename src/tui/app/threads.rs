@@ -8,8 +8,8 @@ use crate::{
     isolation::IsolationEngine,
     project::Project,
     task::{
-        TaskEventLoop, TaskExecutionPauseReason, TaskExecutionStatus, TaskExecutionUpdate,
-        TaskPlanStep, TaskService, Thread, ThreadAuthor, ThreadKind, ThreadMessage,
+        TaskExecutionPauseReason, TaskExecutionStatus, TaskExecutionUpdate, TaskPlanStep,
+        TaskRecorder, TaskRunner, Thread, ThreadAuthor, ThreadKind, ThreadMessage,
         ThreadTransition,
     },
     tui::popups,
@@ -438,7 +438,7 @@ impl App {
         }
     }
 
-    pub(in crate::tui) async fn reload_threads<E>(&mut self, task_service: &TaskService<E>)
+    pub(in crate::tui) async fn reload_threads<E>(&mut self, recorder: &TaskRecorder<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -448,7 +448,7 @@ impl App {
         let Some(task_id) = self.thread_task_id.clone() else {
             return;
         };
-        let Ok(threads) = task_service.threads(&task_id).await else {
+        let Ok(threads) = recorder.threads(&task_id).await else {
             return;
         };
         self.all_threads = threads;
@@ -495,7 +495,7 @@ impl App {
         &mut self,
         action: ThreadAction,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -536,11 +536,9 @@ impl App {
                     // Through the run loop like a reply, so resolving a thread that was
                     // holding the task starts the work it was holding.
                     let outcome = if resolved {
-                        event_loop
-                            .resolve_and_resume(&thread.task_id, &thread.id)
-                            .await
+                        runner.resolve_and_resume(&thread.task_id, &thread.id).await
                     } else {
-                        event_loop.reopen_thread(&thread.task_id, &thread.id).await
+                        runner.reopen_thread(&thread.task_id, &thread.id).await
                     };
                     match outcome {
                         Ok(()) => {
@@ -554,7 +552,7 @@ impl App {
                 }
             }
             ThreadAction::Apply => {
-                self.apply_project_proposal(&thread, remote_threads, event_loop)
+                self.apply_project_proposal(&thread, remote_threads, runner)
                     .await;
             }
             ThreadAction::Accept => {
@@ -573,7 +571,7 @@ impl App {
         }
     }
 
-    pub(super) async fn open_local_threads<E>(&mut self, task_service: &TaskService<E>)
+    pub(super) async fn open_local_threads<E>(&mut self, recorder: &TaskRecorder<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -584,7 +582,7 @@ impl App {
         // The threads are this machine's now, whatever remote was open before.
         self.remote_threads = None;
         self.remote_threads_loading = false;
-        let threads = match task_service.threads(&task_id).await {
+        let threads = match recorder.threads(&task_id).await {
             Ok(threads) => threads,
             Err(error) => {
                 self.problem(error.to_string());
@@ -628,7 +626,7 @@ impl App {
         &mut self,
         update: TaskExecutionUpdate,
         terminal: &mut DefaultTerminal,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
     ) -> io::Result<()>
     where
         E: IsolationEngine + Clone + 'static,
@@ -658,7 +656,7 @@ impl App {
                 {
                     self.moving = None;
                 }
-                self.remove_shell(&id, event_loop);
+                self.remove_shell(&id, runner);
                 self.replace_task(task);
             }
             // A run's failure is the task's own news rather than the
@@ -687,7 +685,7 @@ impl App {
             TaskExecutionUpdate::ShellOutput { task_id, bytes } => {
                 let id = ShellId::TaskShell(task_id);
                 for reply in self.forward_shell_output(&id, bytes) {
-                    self.send_shell_input(&id, reply, event_loop);
+                    self.send_shell_input(&id, reply, runner);
                 }
             }
             TaskExecutionUpdate::Output {
@@ -698,7 +696,7 @@ impl App {
                 let _ = stream;
                 let id = ShellId::Task(task_id);
                 for reply in self.forward_shell_output(&id, bytes) {
-                    self.send_shell_input(&id, reply, event_loop);
+                    self.send_shell_input(&id, reply, runner);
                 }
             }
             TaskExecutionUpdate::HandedBack(task_id, outcome) => {
@@ -740,8 +738,8 @@ impl App {
                 self.foreground = Foreground::Shell(shell_id.clone());
                 self.alert = None;
                 let (rows, cols) = screens::shell::size(self.shell_area(terminal.size()?.into()));
-                let history = event_loop.cached_terminal_output(&id);
-                event_loop.resize_terminal(&id, rows, cols);
+                let history = runner.cached_terminal_output(&id);
+                runner.resize_terminal(&id, rows, cols);
                 self.shells
                     .insert(shell_id.clone(), Shell::new(rows, cols, history, title));
                 self.foreground = Foreground::Shell(shell_id);
@@ -753,7 +751,7 @@ impl App {
         // selection is kept by id, so this cannot move the ground under the
         // operator.
         if matches!(self.foreground, Foreground::Threads) {
-            self.refresh_threads(event_loop).await;
+            self.refresh_threads(runner).await;
         }
         Ok(())
     }

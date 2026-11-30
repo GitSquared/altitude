@@ -7,7 +7,7 @@ use crate::{
     credentials::{Credential, Service, Slot, describe, host},
     isolation::IsolationEngine,
     remote::Announcement,
-    task::TaskService,
+    task::TaskRecorder,
     tui::popups,
     tui::screens,
     tui::widgets::format,
@@ -53,7 +53,7 @@ impl App {
     pub(super) fn ask_profiles<E>(
         &mut self,
         profiles: Vec<String>,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         reports: &mpsc::UnboundedSender<CredentialCheckReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -75,11 +75,11 @@ impl App {
             }
         }
         self.credential_retry_at = None;
-        let service = task_service.clone();
+        let recorder = recorder.clone();
         let reports = reports.clone();
         let generation = self.credential_check_generation;
         tokio::spawn(async move {
-            let answers = match service.credentials().answers(profiles.clone()).await {
+            let answers = match recorder.credentials().answers(profiles.clone()).await {
                 Ok(answers) => answers
                     .into_iter()
                     .map(|(profile, answer)| (profile, credential_status(answer)))
@@ -171,7 +171,7 @@ impl App {
     pub(in crate::tui) async fn forget_credentials<E>(
         &mut self,
         id: String,
-        service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -186,12 +186,12 @@ impl App {
         }
         let service_of = Service::from_id(&id);
         let removed = if service_of.is_some_and(|service| service.is_mounted()) {
-            service
+            recorder
                 .credentials()
                 .forget(&id)
                 .map_err(|error| error.to_string())
         } else {
-            match service.tracker_connectable(&id) {
+            match recorder.tracker_connectable(&id) {
                 Some(tracker) => tracker
                     .clear_credentials()
                     .await
@@ -310,14 +310,14 @@ impl App {
             .unwrap_or_default()
     }
 
-    pub(in crate::tui) fn reload_profiles<E>(&mut self, task_service: &TaskService<E>)
+    pub(in crate::tui) fn reload_profiles<E>(&mut self, recorder: &TaskRecorder<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
         self.profiles = self
             .settings_credentials()
             .iter()
-            .filter_map(|credential| task_service.credentials().summary(&credential.id))
+            .filter_map(|credential| recorder.credentials().summary(&credential.id))
             .collect();
     }
 
@@ -327,7 +327,7 @@ impl App {
     pub(in crate::tui) async fn import_host_credential<E>(
         &mut self,
         host_credential: host::HostCredential,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         may_choose_agent: bool,
     ) -> bool
     where
@@ -375,7 +375,7 @@ impl App {
             self.choose_active_agent(kind);
         }
         self.panel.section = Section::for_service(service);
-        self.reload_profiles(task_service);
+        self.reload_profiles(recorder);
         // The imported credential has not been asked about here yet, so it is checked
         // again rather than left on the answer the offer carried.
         self.credential_status.remove(&id);
@@ -406,7 +406,7 @@ impl App {
     pub(in crate::tui) async fn import_credentials_key<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -418,7 +418,7 @@ impl App {
             Decision::Import(host_credential) => {
                 let service = host_credential.service;
                 if self
-                    .import_host_credential(host_credential, task_service, true)
+                    .import_host_credential(host_credential, recorder, true)
                     .await
                 {
                     // The row turning into "imported" is the answer; the notice
@@ -452,13 +452,13 @@ impl App {
 
     pub(in crate::tui) fn ask_credential_checks<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         reports: &mpsc::UnboundedSender<CredentialCheckReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         let profiles = self.unasked_profiles();
-        self.ask_profiles(profiles, task_service, reports);
+        self.ask_profiles(profiles, recorder, reports);
     }
 
     pub(in crate::tui) fn credential_checked(&mut self, reply: CredentialCheckReply) {

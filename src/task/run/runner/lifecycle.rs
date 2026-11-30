@@ -8,14 +8,14 @@ use crate::{
     isolation::IsolationEngine,
     project::Project,
     task::{
-        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskServiceError,
+        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorderError,
     },
     tracker::{IssueCopy, TrackerStatus},
 };
 
-use super::{TaskEventLoop, TaskExecutionUpdate};
+use super::{TaskExecutionUpdate, TaskRunner};
 
-impl<E> TaskEventLoop<E>
+impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -27,92 +27,82 @@ where
         requester: Option<InstallationIdentity>,
     ) {
         tracing::info!(agent = %agent, project = %project.name, "creating task");
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
-            let task = match event_loop
-                .service
+            let task = match runner
+                .recorder
                 .create(prompt, project, agent, requester)
                 .await
             {
                 Ok(task) => task,
                 Err(error) => {
-                    let _ = event_loop
-                        .events
-                        .send(TaskExecutionUpdate::Created(Err(error)));
+                    let _ = runner.events.send(TaskExecutionUpdate::Created(Err(error)));
                     return;
                 }
             };
-            let _ = event_loop
+            let _ = runner
                 .events
                 .send(TaskExecutionUpdate::Created(Ok(task.clone())));
             // A new task is not started here: it waits for a slot like everything
             // else, so a burst of them queues instead of all running at once.
-            event_loop.admit();
+            runner.admit();
         });
     }
 
     pub fn create_from_issue(&self, issue: IssueCopy, project: Project, agent: AgentKind) {
         tracing::info!(issue = %issue.issue.reference.identifier, "creating task from issue");
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
-            let task = match event_loop
-                .service
+            let task = match runner
+                .recorder
                 .create_from_issue(issue, project, agent)
                 .await
             {
                 Ok(task) => task,
                 Err(error) => {
-                    let _ = event_loop
-                        .events
-                        .send(TaskExecutionUpdate::Created(Err(error)));
+                    let _ = runner.events.send(TaskExecutionUpdate::Created(Err(error)));
                     return;
                 }
             };
-            let _ = event_loop
-                .events
-                .send(TaskExecutionUpdate::Created(Ok(task)));
-            event_loop.admit();
+            let _ = runner.events.send(TaskExecutionUpdate::Created(Ok(task)));
+            runner.admit();
         });
     }
 
     pub fn reply_thread(&self, task_id: String, thread_id: String, body: String) {
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
-            match event_loop
-                .service
+            match runner
+                .recorder
                 .reply_in_thread(&task_id, &thread_id, body)
                 .await
             {
-                Ok(()) => event_loop.admit(),
-                Err(error) => event_loop.thread_action_failed(error),
+                Ok(()) => runner.admit(),
+                Err(error) => runner.thread_action_failed(error),
             }
         });
     }
 
     pub fn settle_thread(&self, task_id: String, thread_id: String, body: String) {
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = event_loop
-                .service
+            if let Err(error) = runner
+                .recorder
                 .reply_in_thread(&task_id, &thread_id, body)
                 .await
             {
-                event_loop.thread_action_failed(error);
+                runner.thread_action_failed(error);
                 return;
             }
-            if let Err(error) = event_loop
-                .service
-                .resolve_thread(&task_id, &thread_id)
-                .await
-            {
-                event_loop.thread_action_failed(error);
+            if let Err(error) = runner.recorder.resolve_thread(&task_id, &thread_id).await {
+                runner.thread_action_failed(error);
                 return;
             }
-            event_loop.admit();
+            runner.admit();
         });
     }
 
-    fn thread_action_failed(&self, error: TaskServiceError) {
+    fn thread_action_failed(&self, error: TaskRecorderError) {
         tracing::warn!(%error, "could not record what the operator did in a thread");
         let _ = self
             .events
@@ -135,22 +125,22 @@ where
     }
 
     pub fn remove(&self, task: Task) {
-        let event_loop = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
             let id = task.id.clone();
-            let result = event_loop.remove_and_wait(task).await;
+            let result = runner.remove_and_wait(task).await;
             if let Err(error) = result {
-                let _ = event_loop
+                let _ = runner
                     .events
                     .send(TaskExecutionUpdate::Removed(id, Err(error)));
             }
         });
     }
 
-    pub async fn remove_and_wait(&self, task: Task) -> Result<(), TaskServiceError> {
+    pub async fn remove_and_wait(&self, task: Task) -> Result<(), TaskRecorderError> {
         self.detach_task(&task.id);
         let id = task.id.clone();
-        self.service.remove(task).await?;
+        self.recorder.remove(task).await?;
         let _ = self.events.send(TaskExecutionUpdate::Removed(id, Ok(())));
         Ok(())
     }
@@ -159,15 +149,15 @@ where
         &self,
         task: Task,
         reason: TaskExecutionPauseReason,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         self.mark_suspending(&task.id);
-        for result in self.service.suspend_all(vec![task], reason).await {
+        for result in self.recorder.suspend_all(vec![task], reason).await {
             result?;
         }
         Ok(())
     }
 
-    pub async fn suspend_all(&self) -> Result<(), TaskServiceError> {
+    pub async fn suspend_all(&self) -> Result<(), TaskRecorderError> {
         self.admission_enabled.store(false, Ordering::Release);
         let tasks = self.list().await?;
         // The flag lives on the run it describes, so a task suspended now and
@@ -180,7 +170,7 @@ where
         // once the rest have had their turn.
         let mut first_error = None;
         for result in self
-            .service
+            .recorder
             .suspend_all(tasks, TaskExecutionPauseReason::ApplicationShutdown)
             .await
         {
@@ -202,9 +192,9 @@ where
         &self,
         task_id: &str,
         status: TrackerStatus,
-    ) -> Result<(), TaskServiceError> {
-        let events = self.service.events(task_id).await?;
-        self.service
+    ) -> Result<(), TaskRecorderError> {
+        let events = self.recorder.events(task_id).await?;
+        self.recorder
             .record(
                 task_id,
                 &[TaskHistoryEvent::TrackerSynced {
@@ -219,7 +209,7 @@ where
     // The tracker is where the operator said this work is over, which is the same
     // ending accepting it in altitude would be: the task is done, not paused with a
     // reason someone has to interpret later.
-    pub async fn complete_task(&self, task_id: &str) -> Result<(), TaskServiceError> {
+    pub async fn complete_task(&self, task_id: &str) -> Result<(), TaskRecorderError> {
         let Some(task) = self
             .list()
             .await?
@@ -231,9 +221,9 @@ where
         if task.facts.execution_status == TaskExecutionStatus::Completed {
             return Ok(());
         }
-        self.service.release_resources(&task).await?;
+        self.recorder.release_resources(&task).await?;
         let task = self
-            .service
+            .recorder
             .record(
                 &task.id,
                 &[TaskHistoryEvent::TaskCompleted {
@@ -252,7 +242,7 @@ where
         &self,
         task: Task,
         reason: TaskExecutionPauseReason,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         if task.facts.execution_pause_reason.as_ref() == Some(&reason) {
             return Ok(());
         }
@@ -260,7 +250,7 @@ where
             self.suspend(task, reason).await?;
             return Ok(());
         }
-        self.service
+        self.recorder
             .record(
                 &task.id,
                 &[TaskHistoryEvent::ExecutionPaused {
@@ -280,13 +270,13 @@ where
         task: Task,
         transfer_id: &str,
         recipient: &str,
-    ) -> Result<(), TaskServiceError> {
-        self.service
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder
             .store
             .relinquish(&task.id, transfer_id, recipient)
             .await
-            .map_err(TaskServiceError::Task)?;
-        if let Err(error) = self.service.release_resources(&task).await {
+            .map_err(TaskRecorderError::Task)?;
+        if let Err(error) = self.recorder.release_resources(&task).await {
             tracing::warn!(task = %task.id, %error, "transferred task storage needs cleanup");
         }
         let _ = self
@@ -302,9 +292,9 @@ where
         agent: AgentKind,
         operator: InstallationIdentity,
         delegation: Option<String>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         let task = self
-            .service
+            .recorder
             .create_from_issue_bound(issue, project, agent, Some(operator), delegation)
             .await?;
         let _ = self
@@ -323,7 +313,7 @@ where
         &self,
         issue_id: &str,
         delegations: &[&str],
-    ) -> Result<Option<Task>, TaskServiceError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         Ok(self.list().await?.into_iter().find(|task| {
             task.facts
                 .tracker_issue

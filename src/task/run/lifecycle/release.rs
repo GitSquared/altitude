@@ -1,11 +1,11 @@
 use super::events::{restart_events, resumed, was_running, woke_up_saying};
 use super::*;
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub(crate) async fn release_resources(&self, task: &Task) -> Result<Task, TaskServiceError> {
+    pub(crate) async fn release_resources(&self, task: &Task) -> Result<Task, TaskRecorderError> {
         self.release_agent_channel(&task.id);
         self.release_ports(task);
         let mut task = task.clone();
@@ -14,7 +14,7 @@ where
                 .facts
                 .sandbox_id
                 .clone()
-                .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
+                .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
             // The sandbox is about to go: take the sign-in it refreshed back to the profile
             // that will hand the next one out.
             self.keep_agent_sign_in(&task).await;
@@ -22,7 +22,7 @@ where
                 if !task.facts.accepted {
                     self.fail(&task, error.to_string()).await?;
                 }
-                return Err(TaskServiceError::Isolation(error));
+                return Err(TaskRecorderError::Isolation(error));
             }
             task = self
                 .record(
@@ -41,7 +41,7 @@ where
                 if !task.facts.accepted {
                     self.fail(&task, error.to_string()).await?;
                 }
-                return Err(TaskServiceError::Isolation(error));
+                return Err(TaskRecorderError::Isolation(error));
             }
             task = self
                 .record(
@@ -57,7 +57,7 @@ where
     // task is Pending again, which is what the queue already knows how to start. A
     // hold with no clock on it is not a hold, so it comes back rather than staying
     // stopped with nothing to wake it.
-    pub async fn resume_limits_due(&self, tasks: &[Task]) -> Vec<Result<Task, TaskServiceError>> {
+    pub async fn resume_limits_due(&self, tasks: &[Task]) -> Vec<Result<Task, TaskRecorderError>> {
         let due = tasks.iter().filter(|task| {
             task.facts.execution_status == TaskExecutionStatus::Paused
                 && task.facts.execution_pause_reason
@@ -68,22 +68,22 @@ where
                     .is_none_or(|clears_at_ms| clears_at_ms <= now_ms())
         });
         join_all(due.map(|task| {
-            let service = self.clone();
+            let recorder = self.clone();
             async move {
                 let event = resumed(task, task.facts.capsule_path.clone().unwrap_or_default());
-                service.record(&task.id, &[event]).await
+                recorder.record(&task.id, &[event]).await
             }
         }))
         .await
     }
 
-    pub async fn recover_all(&self) -> Vec<Result<Task, TaskServiceError>> {
+    pub async fn recover_all(&self) -> Vec<Result<Task, TaskRecorderError>> {
         let tasks = match self.list().await {
             Ok(tasks) => tasks,
             Err(error) => return vec![Err(error)],
         };
         join_all(tasks.into_iter().filter(should_resume).map(|task| {
-            let service = self.clone();
+            let recorder = self.clone();
             async move {
                 let mut task = task;
                 // A claim belongs to the process that made it, and every process but
@@ -96,22 +96,22 @@ where
                 if let Some(sandbox_id) = &task.facts.sandbox_id
                     && task.facts.has_sandbox
                 {
-                    if let Err(error) = service.isolation.stop_work(sandbox_id.clone()).await {
+                    if let Err(error) = recorder.isolation.stop_work(sandbox_id.clone()).await {
                         tracing::warn!(%error, "could not stop the sandbox before archiving it");
                     }
-                    match service
+                    match recorder
                         .isolation
                         .suspend(
                             sandbox_id.clone(),
                             capsule_name(&task.id),
-                            service.capsules_dir.clone(),
+                            recorder.capsules_dir.clone(),
                         )
                         .await
                     {
                         Ok(path) => {
-                            service.release_agent_channel(&task.id);
+                            recorder.release_agent_channel(&task.id);
                             let event = resumed(&task, path.to_string_lossy().into_owned());
-                            task = service.record_capsule(&task, &[event]).await?;
+                            task = recorder.record_capsule(&task, &[event]).await?;
                         }
                         Err(error) if error.is_missing_sandbox() => {
                             // The machine went away under this task and its sandbox
@@ -132,19 +132,19 @@ where
                                 "This task's sandbox did not survive the restart, so it starts \
                                  again from the project's repository.",
                             ));
-                            task = service.record(&task.id, &events).await?;
+                            task = recorder.record(&task.id, &events).await?;
                         }
                         Err(error) => {
-                            service
+                            recorder
                                 .fail(
                                     &task,
                                     format!(
                                         "could not recover the task sandbox from {}: {error}",
-                                        service.capsules_dir.display()
+                                        recorder.capsules_dir.display()
                                     ),
                                 )
                                 .await?;
-                            return Err(TaskServiceError::Isolation(error));
+                            return Err(TaskRecorderError::Isolation(error));
                         }
                     }
                 } else if task.facts.has_capsule
@@ -160,7 +160,7 @@ where
                     // A history that cannot be read is not a history that says the task
                     // was idle: saying nothing happened and saying nothing are the same
                     // answer here, and only one of them is honest.
-                    let interrupted = match service.events(&task.id).await {
+                    let interrupted = match recorder.events(&task.id).await {
                         Ok(history) => {
                             let events: Vec<_> = history
                                 .into_iter()
@@ -188,7 +188,7 @@ where
                         resumed(&task, task.facts.capsule_path.clone().unwrap_or_default())
                     }];
                     events.extend(restart_events(&task, &woke_up_saying(&task, interrupted)));
-                    task = service.record(&task.id, &events).await?;
+                    task = recorder.record(&task.id, &events).await?;
                 }
                 if let Some((claim_id, owner)) = previous_claim {
                     // A start was claimed and the process that claimed it is gone.
@@ -203,11 +203,11 @@ where
                         owner = %owner,
                         "releasing a start claim left by a previous run"
                     );
-                    if let Some(released) = service
+                    if let Some(released) = recorder
                         .store
                         .relinquish_start(&task.id, &claim_id)
                         .await
-                        .map_err(TaskServiceError::Task)?
+                        .map_err(TaskRecorderError::Task)?
                     {
                         task = released;
                     }
@@ -220,22 +220,22 @@ where
     pub async fn events(
         &self,
         task_id: &str,
-    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskServiceError> {
+    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskRecorderError> {
         self.store
             .events(task_id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     pub async fn suspend_all(
         &self,
         tasks: Vec<Task>,
         reason: TaskExecutionPauseReason,
-    ) -> Vec<Result<(), TaskServiceError>> {
+    ) -> Vec<Result<(), TaskRecorderError>> {
         join_all(tasks.into_iter().filter(should_suspend).map(|task| {
-            let service = self.clone();
+            let recorder = self.clone();
             let reason = reason.clone();
-            async move { service.put_away(&task, reason).await }
+            async move { recorder.put_away(&task, reason).await }
         }))
         .await
     }
@@ -248,7 +248,7 @@ where
         &self,
         task: &Task,
         reason: TaskExecutionPauseReason,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let suspension = self.suspend_sandbox(task).await;
         // A sandbox that could not be put away keeps the work in it. A machine on its
         // way down leaves the record alone for the boot that follows to read, but
@@ -267,7 +267,7 @@ where
                 &suspension.unpaused_events(task, "This task could not be stopped."),
             )
             .await?;
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task's sandbox could not be put away, so its work was kept where it is",
             )));
         };
@@ -288,7 +288,7 @@ where
         &self,
         task: &Task,
         events: &[TaskHistoryEvent],
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         let updated = self.record(&task.id, events).await?;
         self.remove_superseded_capsule(task, &updated).await;
         Ok(updated)
@@ -303,7 +303,7 @@ where
         task: &Task,
         turn: &Turn,
         events: &[TaskHistoryEvent],
-    ) -> Result<Option<Task>, TaskServiceError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         let Some(updated) = self.record_run_outcome(turn, events).await? else {
             return Ok(None);
         };
@@ -321,7 +321,7 @@ where
         }
     }
 
-    pub(crate) async fn fail(&self, task: &Task, error: String) -> Result<Task, TaskServiceError> {
+    pub(crate) async fn fail(&self, task: &Task, error: String) -> Result<Task, TaskRecorderError> {
         tracing::error!(task_id = %task.id, %error, "task execution failed");
         let events = self.stopped_events(error);
         self.record(&task.id, &events).await

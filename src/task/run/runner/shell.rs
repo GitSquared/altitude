@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use crate::isolation::{Command, CommandEvent, IsolationEngine};
 
 use super::terminal::CachedTerminalOutput;
-use super::{Task, TaskEventLoop, TaskExecutionUpdate};
+use super::{Task, TaskExecutionUpdate, TaskRunner};
 
 // A shell the operator opened inside a sandbox they are operating. It lives beside
 // the agent's terminal for as long as the take-over does, because the point of it is
@@ -94,7 +94,7 @@ pub enum ShellOpening {
     NoSandbox,
 }
 
-impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
+impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
     // Opens a shell in the task's sandbox, or attaches to the one already open. What
     // is returned is a command the sandbox keeps running on its own: nothing here is
     // recorded as a run, because a shell is the operator looking, not the task doing.
@@ -109,10 +109,10 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         if !task.facts.has_sandbox || task.facts.sandbox_id.is_none() {
             return ShellOpening::NoSandbox;
         }
-        let event_loop = self.clone();
+        let runner = self.clone();
         let task_id = task.id.clone();
         tokio::spawn(async move {
-            let opening = event_loop.service.start_task_shell(&task).await;
+            let opening = runner.recorder.start_task_shell(&task).await;
             let mut running = match opening {
                 Ok(running) => running,
                 Err(error) => {
@@ -122,18 +122,15 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             };
             // Registered only once it is open: a shell that failed to start must not
             // leave the interface believing one is there to switch to.
-            if !event_loop
-                .shells
-                .register(&task_id, running.commands.clone())
-            {
+            if !runner.shells.register(&task_id, running.commands.clone()) {
                 return;
             }
             let _ = running.commands.send(Command::Resize { rows, cols });
             while let Some(event) = running.events.recv().await {
                 match event {
                     CommandEvent::Output { bytes, .. } => {
-                        event_loop.shells.record(&task_id, &bytes);
-                        let _ = event_loop.events.send(TaskExecutionUpdate::ShellOutput {
+                        runner.shells.record(&task_id, &bytes);
+                        let _ = runner.events.send(TaskExecutionUpdate::ShellOutput {
                             task_id: task_id.clone(),
                             bytes,
                         });
@@ -148,8 +145,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             // Ending here is the shell's own end, which the interface answers by
             // going back to the terminal underneath rather than by standing on a
             // shell that is not there any more.
-            event_loop.shells.close(&task_id);
-            let _ = event_loop
+            runner.shells.close(&task_id);
+            let _ = runner
                 .events
                 .send(TaskExecutionUpdate::ShellEnded { task_id });
         });

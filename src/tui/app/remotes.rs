@@ -14,7 +14,7 @@ use crate::{
         Compatibility, LOCAL_VERSION, LinkClient, Phase, RemoteKeyStatus, RemoteKeys, RemoteState,
         TaskOrigin, TaskRequest, TaskSummary, WatchEvent, bring_home, meet, send::send_to_remote,
     },
-    task::{TaskEventLoop, TaskService},
+    task::{TaskRecorder, TaskRunner},
     tui::{screens::tasks::TaskRef, widgets::progress},
 };
 
@@ -378,7 +378,7 @@ impl App {
     pub(in crate::tui) fn ask_for_task<E>(
         &mut self,
         held: &HeldTask,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         landings: &mpsc::UnboundedSender<Result<String, String>>,
         opens_terminal: bool,
     ) where
@@ -388,7 +388,7 @@ impl App {
         let summary = held.summary.clone();
         let keys = self.remote_keys.clone();
         let client = self.link.clone();
-        let event_loop = event_loop.clone();
+        let runner = runner.clone();
         let landings = landings.clone();
         // Asked for is as good as taken: the source keeps listing the task until it
         // lets go, and the operator has just decided where it lives.
@@ -401,8 +401,7 @@ impl App {
             opens_terminal,
         );
         tokio::spawn(async move {
-            let outcome =
-                bring_home(&address, &summary, &keys, &client, &event_loop, &transfer).await;
+            let outcome = bring_home(&address, &summary, &keys, &client, &runner, &transfer).await;
             // A take-over runs away from the interface, so where it stopped is a log
             // line rather than only a message that has already been replaced.
             match &outcome {
@@ -484,7 +483,7 @@ impl App {
         &mut self,
         id: &str,
         terminal: &DefaultTerminal,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         landings: &mpsc::UnboundedSender<Result<String, String>>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -494,7 +493,7 @@ impl App {
             .take()
             .is_none_or(|transfer| transfer.opens_terminal);
         if opens_terminal {
-            self.take_over(id, terminal, event_loop, landings);
+            self.take_over(id, terminal, runner, landings);
         }
     }
 
@@ -648,7 +647,7 @@ impl App {
         address: String,
         task_id: String,
         title: String,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         replies: &mpsc::Sender<SendTaskReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -663,17 +662,11 @@ impl App {
         let config = self.config.clone();
         let keys = self.remote_keys.clone();
         let client = self.link.clone();
-        let event_loop = event_loop.clone();
+        let runner = runner.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
             let result = send_to_remote(
-                &address,
-                &task_id,
-                &config,
-                &keys,
-                &client,
-                &event_loop,
-                &transfer,
+                &address, &task_id, &config, &keys, &client, &runner, &transfer,
             )
             .await;
             match &result {
@@ -710,8 +703,8 @@ impl App {
     pub(in crate::tui) async fn send_task_key<E>(
         &mut self,
         key: KeyEvent,
-        event_loop: &TaskEventLoop<E>,
-        task_service: &TaskService<E>,
+        runner: &TaskRunner<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::Sender<SendTaskReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -723,7 +716,7 @@ impl App {
             None => self.foreground = Foreground::SendTask(sending),
             Some(SendDecision::Cancel) => {}
             Some(SendDecision::Settings) => {
-                open_panel(self, task_service).await;
+                open_panel(self, recorder).await;
                 self.panel.section = Section::Remotes;
                 self.panel.select_row(0);
             }
@@ -732,7 +725,7 @@ impl App {
                     address,
                     sending.task_id().to_owned(),
                     sending.title().to_owned(),
-                    event_loop,
+                    runner,
                     replies,
                 );
             }

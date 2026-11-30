@@ -16,7 +16,7 @@ use crate::{
 
 use super::{App, Pictures, screens, widgets};
 
-// Draws the task list over a database of fabricated tasks, with no task service
+// Draws the task list over a database of fabricated tasks, with no task recorder
 // behind it: nothing can start, nothing is watched, and the only keys are the
 // ones the list itself answers.
 //

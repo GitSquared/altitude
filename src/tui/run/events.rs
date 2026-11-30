@@ -10,7 +10,7 @@ use ratatui::DefaultTerminal;
 
 use crate::{
     isolation::IsolationEngine,
-    task::{TaskEventLoop, TaskService},
+    task::{TaskRecorder, TaskRunner},
 };
 
 use crate::tui::App;
@@ -21,8 +21,8 @@ use crate::tui::popups::confirm::handle_confirm_key;
 pub(super) async fn handle_event<E>(
     event: Event,
     terminal: &DefaultTerminal,
-    event_loop: &TaskEventLoop<E>,
-    task_service: &TaskService<E>,
+    runner: &TaskRunner<E>,
+    recorder: &TaskRecorder<E>,
     app: &mut App,
     replies: &EventReplies<'_>,
 ) -> io::Result<bool>
@@ -47,7 +47,7 @@ where
         let Some((rows, cols)) = app.shell_size(terminal) else {
             return Ok(false);
         };
-        app.resize_shell(rows, cols, event_loop);
+        app.resize_shell(rows, cols, runner);
         return Ok(false);
     }
     if let Event::Paste(text) = event {
@@ -88,7 +88,7 @@ where
                 .get(&id)
                 .and_then(|shell| shell.paste_bytes(text))
         {
-            app.send_shell_input(&id, bytes, event_loop);
+            app.send_shell_input(&id, bytes, runner);
         }
         return Ok(false);
     }
@@ -104,18 +104,18 @@ where
             return Ok(false);
         }
         if matches!(app.foreground, Foreground::NewTask(_)) {
-            app.new_task_mouse(mouse, event_loop, task_service, issue_reads, delegations)
+            app.new_task_mouse(mouse, runner, recorder, issue_reads, delegations)
                 .await;
             return Ok(false);
         }
         if matches!(app.foreground, Foreground::Threads) {
-            app.threads_mouse(mouse, remote_threads, event_loop).await;
+            app.threads_mouse(mouse, remote_threads, runner).await;
             return Ok(false);
         }
         // A prompt holds the pointer the way it holds the keys: what is behind it is
         // not what the click was for.
         if matches!(app.foreground, Foreground::Message(_)) {
-            app.message_mouse(mouse, event_loop, remote_threads).await;
+            app.message_mouse(mouse, runner, remote_threads).await;
             return Ok(false);
         }
         if matches!(app.foreground, Foreground::Tasks) {
@@ -129,7 +129,7 @@ where
         if matches!(app.foreground, Foreground::GetStarted(_)) {
             app.started_mouse(
                 mouse,
-                task_service,
+                recorder,
                 credential_events,
                 repositories,
                 tracker_connects,
@@ -144,7 +144,7 @@ where
                 .get_mut(&id)
                 .and_then(|shell| shell.mouse_bytes(mouse, size));
             if let Some(bytes) = bytes {
-                app.send_shell_input(&id, bytes, event_loop);
+                app.send_shell_input(&id, bytes, runner);
             }
         } else {
             app.scroll_mouse(mouse);
@@ -203,7 +203,7 @@ where
             handle_confirm_key(
                 app,
                 terminal,
-                event_loop,
+                runner,
                 key,
                 landings,
                 removals,
@@ -211,19 +211,16 @@ where
             )
             .await
         }
-        Foreground::SendTask(_) => {
-            app.send_task_key(key, event_loop, task_service, sends)
-                .await
-        }
+        Foreground::SendTask(_) => app.send_task_key(key, runner, recorder, sends).await,
         Foreground::NewTask(_) => {
-            app.new_task_key(key, event_loop, task_service, issue_reads, delegations)
+            app.new_task_key(key, runner, recorder, issue_reads, delegations)
                 .await
         }
         Foreground::GetStarted(_) => {
             if app
                 .started_key(
                     key,
-                    task_service,
+                    recorder,
                     credential_events,
                     repositories,
                     tracker_connects,
@@ -233,12 +230,12 @@ where
                 return Ok(true);
             }
         }
-        Foreground::ImportCredentials(_) => app.import_credentials_key(key, task_service).await,
-        Foreground::Message(_) => app.message_key(key, event_loop, remote_threads).await,
+        Foreground::ImportCredentials(_) => app.import_credentials_key(key, recorder).await,
+        Foreground::Message(_) => app.message_key(key, runner, remote_threads).await,
         Foreground::Panel => {
             app.panel_keys(
                 key,
-                task_service,
+                recorder,
                 credential_events,
                 tracker_connects,
                 repositories,
@@ -247,17 +244,17 @@ where
             .await
         }
         Foreground::IdentitySetup(_) => {
-            app.identity_setup_key(key, task_service, credential_events, tracker_connects)
+            app.identity_setup_key(key, recorder, credential_events, tracker_connects)
                 .await
         }
         Foreground::RenameIdentity(_) => app.rename_identity_key(key),
         Foreground::GitIdentity(_) => app.git_identity_key(key).await,
         Foreground::Setup(_) => app.setup_key(key),
-        Foreground::SignIn(_) => app.sign_in_key(key, task_service, credential_events).await,
-        Foreground::Threads => app.threads_key(key, remote_threads, event_loop).await,
-        Foreground::Shell(_) => app.shell_key(key, terminal, event_loop, task_service).await,
+        Foreground::SignIn(_) => app.sign_in_key(key, recorder, credential_events).await,
+        Foreground::Threads => app.threads_key(key, remote_threads, runner).await,
+        Foreground::Shell(_) => app.shell_key(key, terminal, runner, recorder).await,
         Foreground::Tasks => {
-            if app.list_key(key, task_service, remote_threads).await? {
+            if app.list_key(key, recorder, remote_threads).await? {
                 return Ok(true);
             }
         }

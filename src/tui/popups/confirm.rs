@@ -13,7 +13,7 @@ use crate::{
     credentials::host::HostCredential,
     isolation::IsolationEngine,
     project::GitIdentity,
-    task::TaskEventLoop,
+    task::TaskRunner,
     tui::{
         App,
         app::{Foreground, RemoteThreadAction, RemoteThreadsReply, RemoveTaskReply},
@@ -246,7 +246,7 @@ enum ConfirmAction {
 pub(in crate::tui) async fn handle_confirm_key<E>(
     app: &mut App,
     terminal: &DefaultTerminal,
-    event_loop: &TaskEventLoop<E>,
+    runner: &TaskRunner<E>,
     key: KeyEvent,
     landings: &mpsc::UnboundedSender<Result<String, String>>,
     removals: &mpsc::Sender<RemoveTaskReply>,
@@ -277,21 +277,21 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
                 if let Some(task) = app.tasks.iter().find(|task| task.id == id).cloned() {
                     tracing::info!(task_id = %id, "removing task from overview");
                     app.begin_removing(&id);
-                    app.remove_shell(&id, event_loop);
-                    event_loop.remove(task);
+                    app.remove_shell(&id, runner);
+                    runner.remove(task);
                 }
             }
             ConfirmAction::RemoveRemoteTask { address, task_id } => {
                 app.begin_remove_remote(&address, &task_id, removals);
             }
             ConfirmAction::ReplaceKey { address } => app.accept_remote_key(&address).await,
-            ConfirmAction::TakeOver { id } => app.take_over(&id, terminal, event_loop, landings),
+            ConfirmAction::TakeOver { id } => app.take_over(&id, terminal, runner, landings),
             ConfirmAction::DeleteSetting(target) => app.delete(target).await,
             ConfirmAction::DeleteGitIdentity(git_identity) => {
                 app.delete_git_identity(&git_identity);
             }
             ConfirmAction::ForgetCredentials(target) => {
-                app.forget_credentials(target, event_loop.service()).await
+                app.forget_credentials(target, runner.recorder()).await
             }
             ConfirmAction::AcceptReview { task_id, thread_id } => {
                 if app.remote_threads.is_some() {
@@ -307,9 +307,9 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
                 // Accepting is the end of the task, and the ending is the loop's to
                 // record and announce: the card goes to done here the way it does when
                 // the same acceptance arrives from the tracker.
-                match event_loop.accept(&task_id, &thread_id).await {
+                match runner.accept(&task_id, &thread_id).await {
                     Ok(()) => {
-                        app.reload_threads(event_loop.service()).await;
+                        app.reload_threads(runner.recorder()).await;
                         app.foreground = Foreground::Tasks;
                     }
                     Err(error) => {
@@ -319,7 +319,7 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
                 }
             }
             ConfirmAction::ImportHostCredential(host_credential) => {
-                app.import_host_credential(host_credential, event_loop.service(), false)
+                app.import_host_credential(host_credential, runner.recorder(), false)
                     .await;
                 app.foreground = Foreground::Panel;
             }

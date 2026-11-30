@@ -15,7 +15,7 @@ use crate::{
         TRANSCRIPT_FILE, TaskSummary, Transfer, TransferPart, WORK_FILE, WORK_PLAIN_FILE, archive,
         meet, protocol,
     },
-    task::{Task, TaskArrival, TaskEventLoop, TaskHistoryEvent},
+    task::{Task, TaskArrival, TaskHistoryEvent, TaskRunner},
 };
 use std::fs;
 
@@ -24,7 +24,7 @@ pub async fn bring_home<E>(
     summary: &TaskSummary,
     keys: &RemoteKeys,
     client: &LinkClient,
-    event_loop: &TaskEventLoop<E>,
+    runner: &TaskRunner<E>,
     transfer: &Transfer,
 ) -> Result<String, String>
 where
@@ -75,11 +75,8 @@ where
     uuid::Uuid::parse_str(&handover.transfer_id)
         .map_err(|_| "invalid transfer identifier".to_owned())?;
     // The staged record survives a lost acknowledgement or either process restarting.
-    for task in event_loop.list().await.map_err(|e| e.to_string())? {
-        let history = event_loop
-            .events(&task.id)
-            .await
-            .map_err(|e| e.to_string())?;
+    for task in runner.list().await.map_err(|e| e.to_string())? {
+        let history = runner.events(&task.id).await.map_err(|e| e.to_string())?;
         let is_arrival = history.iter().any(|(_, event)| {
             matches!(event,
             TaskHistoryEvent::TransferArriving { transfer_id, source, .. }
@@ -95,7 +92,7 @@ where
                 &peer,
                 &handover.transfer_id,
                 client,
-                event_loop,
+                runner,
                 &task,
                 transfer,
                 address,
@@ -104,7 +101,7 @@ where
         }
         return Ok(task.id);
     }
-    let outcome = receive(&peer, &handover, client, event_loop, transfer, address).await;
+    let outcome = receive(&peer, &handover, client, runner, transfer, address).await;
     if let Err(error) = &outcome {
         // The task stays where it was, so the log is where the reason outlives the
         // line the interface showed for a moment.
@@ -123,7 +120,7 @@ async fn receive<E>(
     peer: &iroh::EndpointAddr,
     handover: &Handover,
     client: &LinkClient,
-    event_loop: &TaskEventLoop<E>,
+    runner: &TaskRunner<E>,
     transfer: &Transfer,
     address: &str,
 ) -> Result<String, String>
@@ -156,7 +153,7 @@ where
     // Building the base here is a wait with nothing to count, so the bar gives
     // way to the words until there are bytes again.
     transfer.waiting("building the environment here…");
-    event_loop
+    runner
         .prepare_project(&project, record.draft.agent, transfer)
         .await
         .map_err(|e| e.to_string())?;
@@ -213,7 +210,7 @@ where
         .map(|recorded| (recorded.recorded_at_ms, recorded.event))
         .collect::<Vec<_>>();
     transfer.waiting("starting it…");
-    let task = event_loop
+    let task = runner
         .land(TaskArrival {
             intent: record.draft.intent,
             project,
@@ -230,7 +227,7 @@ where
         peer,
         &handover.transfer_id,
         client,
-        event_loop,
+        runner,
         &task,
         transfer,
         address,
@@ -240,7 +237,7 @@ where
         // Nothing has been confirmed, so the source still owns this work: what
         // arrived here is a copy that would be a second task on the same issue.
         // It goes, and the source is told to carry on rather than wait.
-        if let Err(problem) = event_loop.remove_and_wait(task.clone()).await {
+        if let Err(problem) = runner.remove_and_wait(task.clone()).await {
             tracing::warn!(task = %task.id, %problem, "could not take back a task that did not land");
         }
         give_back(peer, &handover.transfer_id, client).await;
@@ -259,7 +256,7 @@ async fn complete_landing<E>(
     peer: &iroh::EndpointAddr,
     transfer_id: &str,
     client: &LinkClient,
-    event_loop: &TaskEventLoop<E>,
+    runner: &TaskRunner<E>,
     task: &Task,
     transfer: &Transfer,
     address: &str,
@@ -269,12 +266,12 @@ where
 {
     // Provisioning is part of landing: the sandbox a task arrives with was the
     // other machine's, so the task that comes back says which one is here.
-    let task = event_loop
+    let task = runner
         .verify_landing(task.clone())
         .await
         .map_err(|e| e.to_string())?;
     transfer.waiting("putting the files in…");
-    event_loop
+    runner
         .deliver_arrivals(&task, transfer)
         .await
         .map_err(|e| e.to_string())?;
@@ -282,13 +279,13 @@ where
         .confirm_take(peer, transfer_id)
         .await
         .map_err(|e| e.to_string())?;
-    event_loop
+    runner
         .finish_transfer(&task.id, transfer_id)
         .await
         .map_err(|e| e.to_string())?;
     // This machine is now the desk the task is worked at, and the address is what
     // sends it home when the person at that desk stops.
-    event_loop
+    runner
         .note_arrived_from(&task.id, address)
         .await
         .map_err(|e| e.to_string())

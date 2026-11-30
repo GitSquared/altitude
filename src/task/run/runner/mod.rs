@@ -15,8 +15,8 @@ use crate::{
     isolation::{Command, IsolationEngine, OutputStream},
     task::mirror::pull_requests::PullRequestWatchers,
     task::{
-        QueuePlace, Start, Task, TaskError, TaskExecutionMode, TaskHistoryEvent, TaskService,
-        TaskServiceError, tasks_waiting_for_room,
+        QueuePlace, Start, Task, TaskError, TaskExecutionMode, TaskHistoryEvent, TaskRecorder,
+        TaskRecorderError, tasks_waiting_for_room,
     },
 };
 
@@ -40,13 +40,13 @@ pub enum TaskExecutionUpdate {
         transfer: TransferProgress,
     },
     HandedBack(String, Result<(), String>),
-    Created(Result<Task, TaskServiceError>),
-    Started(Result<Task, TaskServiceError>),
-    Finished(String, Result<Task, TaskServiceError>),
-    Removed(String, Result<(), TaskServiceError>),
+    Created(Result<Task, TaskRecorderError>),
+    Started(Result<Task, TaskRecorderError>),
+    Finished(String, Result<Task, TaskRecorderError>),
+    Removed(String, Result<(), TaskRecorderError>),
     // A reply or a resolution the operator asked for could not be recorded. Nothing
     // about the task changed, so it carries no task, only what went wrong.
-    ThreadActionFailed(TaskServiceError),
+    ThreadActionFailed(TaskRecorderError),
     Output {
         task_id: String,
         stream: OutputStream,
@@ -73,10 +73,10 @@ pub enum TaskExecutionUpdate {
 }
 
 #[derive(Clone)]
-pub struct TaskEventLoop<E> {
-    service: TaskService<E>,
+pub struct TaskRunner<E> {
+    recorder: TaskRecorder<E>,
     admission_enabled: Arc<AtomicBool>,
-    // Whether the periodic watchers have been started, so a loop started twice does
+    // Whether the periodic watchers have been started, so a runner started twice does
     // not leave two of each behind.
     watching: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<TaskExecutionUpdate>,
@@ -105,35 +105,35 @@ struct RequestedControl {
     requested_mode: TaskExecutionMode,
 }
 
-impl<E> TaskEventLoop<E>
+impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    // A resident loop: admission is enabled and the watchers that keep the machine
+    // A resident runner: admission is enabled and the watchers that keep the machine
     // sampled and the pull requests it waits on observed start now.
-    pub fn new(service: TaskService<E>) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
-        let (event_loop, receiver) = Self::with_admission(service, true);
-        event_loop.watch_for_work();
-        (event_loop, receiver)
+    pub fn new(recorder: TaskRecorder<E>) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
+        let (runner, receiver) = Self::with_admission(recorder, true);
+        runner.watch_for_work();
+        (runner, receiver)
     }
 
     // A host that is not yet the resident driver: construction starts nothing, so a
     // caller can handle a command and return without a scheduler left behind. The
     // watchers start when admission does.
     pub fn waiting_for_runtime(
-        service: TaskService<E>,
+        recorder: TaskRecorder<E>,
     ) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
-        Self::with_admission(service, false)
+        Self::with_admission(recorder, false)
     }
 
     fn with_admission(
-        service: TaskService<E>,
+        recorder: TaskRecorder<E>,
         enabled: bool,
     ) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
         let (events, receiver) = mpsc::unbounded_channel();
-        let watchers = Arc::new(PullRequestWatchers::new(service.clone()));
-        let event_loop = Self {
-            service,
+        let watchers = Arc::new(PullRequestWatchers::new(recorder.clone()));
+        let runner = Self {
+            recorder,
             admission_enabled: Arc::new(AtomicBool::new(enabled)),
             watching: Arc::new(AtomicBool::new(false)),
             events,
@@ -146,12 +146,12 @@ where
             watchers,
             sends_home: Arc::new(Mutex::new(None)),
         };
-        (event_loop, receiver)
+        (runner, receiver)
     }
 
     // The periodic work only a resident host does: sampling the machine so room opens
     // as it frees, and observing the pull requests tasks wait on. A dormant
-    // host starts neither, and a loop already watching starts nothing a second time.
+    // host starts neither, and a runner already watching starts nothing a second time.
     fn watch_for_work(&self) {
         if self.watching.swap(true, Ordering::AcqRel) {
             return;
@@ -160,8 +160,8 @@ where
         self.watch_pull_requests();
     }
 
-    pub async fn task(&self, task_id: &str) -> Result<Option<Task>, TaskServiceError> {
-        self.service.task(task_id).await
+    pub async fn task(&self, task_id: &str) -> Result<Option<Task>, TaskRecorderError> {
+        self.recorder.task(task_id).await
     }
 
     // Where every task waiting for room stands, read once for the whole queue. A
@@ -175,7 +175,7 @@ where
             .enumerate()
             .map(|(ahead, task)| {
                 let start = task.facts.active_start_claim().is_some().then(|| {
-                    match self.service.environment_step(&task.id) {
+                    match self.recorder.environment_step(&task.id) {
                         Some(progress) => Start::Building(progress),
                         None => Start::Provisioning,
                     }
@@ -193,27 +193,27 @@ where
             .collect()
     }
 
-    pub async fn queue_places(&self) -> Result<HashMap<String, QueuePlace>, TaskServiceError> {
-        let tasks = self.service.list_in_play().await?;
+    pub async fn queue_places(&self) -> Result<HashMap<String, QueuePlace>, TaskRecorderError> {
+        let tasks = self.recorder.list_in_play().await?;
         Ok(self.places(&tasks))
     }
 
-    pub async fn list(&self) -> Result<Vec<Task>, TaskServiceError> {
-        self.service.list().await
+    pub async fn list(&self) -> Result<Vec<Task>, TaskRecorderError> {
+        self.recorder.list().await
     }
 
     pub async fn events(
         &self,
         task_id: &str,
-    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskServiceError> {
-        self.service.events(task_id).await
+    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskRecorderError> {
+        self.recorder.events(task_id).await
     }
 
     pub async fn project_memory_state(
         &self,
         project_id: &str,
-    ) -> Result<Vec<ProjectMemoryFile>, TaskServiceError> {
-        self.service.project_memory_state(project_id).await
+    ) -> Result<Vec<ProjectMemoryFile>, TaskRecorderError> {
+        self.recorder.project_memory_state(project_id).await
     }
 
     pub async fn capture_project_memory(
@@ -222,13 +222,13 @@ where
         task_id: &str,
         project_id: &str,
     ) {
-        self.service
+        self.recorder
             .capture_project_memory(owner, task_id, project_id)
             .await
     }
 
-    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskServiceError> {
-        self.service.threads(task_id).await
+    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskRecorderError> {
+        self.recorder.threads(task_id).await
     }
 
     pub async fn reply(
@@ -236,8 +236,8 @@ where
         task_id: &str,
         thread_id: &str,
         answer: String,
-    ) -> Result<(), TaskServiceError> {
-        self.service
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder
             .reply_in_thread(task_id, thread_id, answer)
             .await?;
         self.admit();
@@ -252,7 +252,7 @@ where
         task_id: &str,
         thread_id: &str,
         answer: String,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         self.task_for_thread(operator, task_id, thread_id).await?;
         self.reply(task_id, thread_id, answer).await
     }
@@ -265,21 +265,21 @@ where
         operator: &str,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         let task = self
-            .service
+            .recorder
             .task_for_thread(task_id, thread_id)
             .await?
-            .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
+            .ok_or(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task is no longer active",
             )))?;
         if task.operator_id() != Some(operator) {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task belongs to another operator",
             )));
         }
         if !self.list().await?.iter().any(|active| active.id == task.id) {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task is no longer active",
             )));
         }
@@ -290,8 +290,8 @@ where
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<(), TaskServiceError> {
-        self.service.resolve_and_resume(task_id, thread_id).await?;
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder.resolve_and_resume(task_id, thread_id).await?;
         self.admit();
         Ok(())
     }
@@ -300,13 +300,17 @@ where
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<(), TaskServiceError> {
-        self.service.reopen_thread(task_id, thread_id).await?;
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder.reopen_thread(task_id, thread_id).await?;
         Ok(())
     }
 
-    pub async fn express_input(&self, task_id: &str, body: String) -> Result<(), TaskServiceError> {
-        self.service.express_input(task_id, body).await?;
+    pub async fn express_input(
+        &self,
+        task_id: &str,
+        body: String,
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder.express_input(task_id, body).await?;
         self.admit();
         Ok(())
     }
@@ -314,8 +318,8 @@ where
     // Accepting is the end of a task whichever door it came through, and the ending is
     // announced here rather than by whoever asked for it: every surface watching learns
     // that the task finished, rather than reading a card until something refreshes.
-    pub async fn accept(&self, task_id: &str, thread_id: &str) -> Result<(), TaskServiceError> {
-        let task = self.service.accept_review(task_id, thread_id).await?;
+    pub async fn accept(&self, task_id: &str, thread_id: &str) -> Result<(), TaskRecorderError> {
+        let task = self.recorder.accept_review(task_id, thread_id).await?;
         tracing::debug!(task = %task.id, thread = %thread_id, "a task was accepted");
         let _ = self
             .events
@@ -324,8 +328,8 @@ where
     }
 
     // A reaction is news for a run that is going and nothing worth starting one for.
-    pub async fn react(&self, task_id: &str, note: String) -> Result<(), TaskServiceError> {
-        self.service.note_operator_reaction(task_id, note).await
+    pub async fn react(&self, task_id: &str, note: String) -> Result<(), TaskRecorderError> {
+        self.recorder.note_operator_reaction(task_id, note).await
     }
 
     fn activity(&self) -> MutexGuard<'_, HashMap<String, Activity>> {
@@ -362,10 +366,10 @@ where
         let Some(home) = self.sends_home() else {
             return;
         };
-        let loop_ = self.clone();
+        let runner = self.clone();
         tokio::spawn(async move {
-            let _ = loop_
-                .service
+            let _ = runner
+                .recorder
                 .record(&task.id, &[TaskHistoryEvent::TaskHandedBack])
                 .await;
             let outcome = home.send_home(task.clone()).await;
@@ -374,9 +378,9 @@ where
                 // The task is here with no desk holding it, which is a state the
                 // operator has to be told about rather than left to discover: taking
                 // it over again is the way to try the move once more.
-                let _ = loop_.service.fail(&task, error.clone()).await;
+                let _ = runner.recorder.fail(&task, error.clone()).await;
             }
-            let _ = loop_
+            let _ = runner
                 .events
                 .send(TaskExecutionUpdate::HandedBack(task.id, outcome));
         });

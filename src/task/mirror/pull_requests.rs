@@ -13,7 +13,7 @@ use crate::{
     vcs::{ProviderBatch, PullRequest, PullRequestObservation},
 };
 
-use crate::task::{TaskError, TaskService, TaskServiceError};
+use crate::task::{TaskError, TaskRecorder, TaskRecorderError};
 
 pub(crate) const PULL_REQUEST_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -29,7 +29,7 @@ pub(crate) enum Look {
 }
 
 pub(crate) struct PullRequestWatchers<E> {
-    service: TaskService<E>,
+    recorder: TaskRecorder<E>,
     owners: Mutex<HashMap<String, Owner>>,
     stopped: AtomicBool,
 }
@@ -45,9 +45,9 @@ impl<E> PullRequestWatchers<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub(crate) fn new(service: TaskService<E>) -> Self {
+    pub(crate) fn new(recorder: TaskRecorder<E>) -> Self {
         Self {
-            service,
+            recorder,
             owners: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
         }
@@ -146,13 +146,13 @@ where
         }
     }
 
-    async fn open(&self, owner: &str) -> Result<String, TaskServiceError> {
+    async fn open(&self, owner: &str) -> Result<String, TaskRecorderError> {
         let (operator, credential) = owner
             .split_once('\0')
-            .ok_or_else(|| TaskServiceError::Task(TaskError::MissingProject))?;
-        let service = self.service.as_operator(operator)?;
+            .ok_or_else(|| TaskRecorderError::Task(TaskError::MissingProject))?;
+        let recorder = self.recorder.as_operator(operator)?;
         let id = watcher_sandbox_id(owner);
-        service.open_watcher(id.clone(), credential).await?;
+        recorder.open_watcher(id.clone(), credential).await?;
         Ok(id)
     }
 
@@ -164,19 +164,21 @@ where
         let mut observations = Vec::with_capacity(pull_requests.len());
         for batch in ProviderBatch::of(pull_requests) {
             let command = batch.command();
-            let read =
-                match time::timeout(READ_TIMEOUT, self.service.run_captured(sandbox_id, command))
-                    .await
-                {
-                    Ok(Ok(read)) => read,
-                    Ok(Err(error)) => return Err(error.to_string()),
-                    Err(_) => {
-                        return Err(format!(
-                            "the provider did not answer within {}s",
-                            READ_TIMEOUT.as_secs()
-                        ));
-                    }
-                };
+            let read = match time::timeout(
+                READ_TIMEOUT,
+                self.recorder.run_captured(sandbox_id, command),
+            )
+            .await
+            {
+                Ok(Ok(read)) => read,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => {
+                    return Err(format!(
+                        "the provider did not answer within {}s",
+                        READ_TIMEOUT.as_secs()
+                    ));
+                }
+            };
             // What came back is the provider's words, so a reply this machine
             // cannot read is quoted rather than summarised as "unreadable".
             let parsed = batch.observations(&read).ok_or_else(|| {
@@ -191,7 +193,7 @@ where
     }
 
     async fn remove(&self, id: &str) {
-        if let Err(error) = self.service.isolation.remove(id.to_owned()).await {
+        if let Err(error) = self.recorder.isolation.remove(id.to_owned()).await {
             tracing::debug!(sandbox_id = %id, %error, "no watcher sandbox to remove");
         }
     }

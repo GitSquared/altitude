@@ -3,7 +3,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     isolation::IsolationEngine,
-    task::TaskEventLoop,
+    task::TaskRunner,
     tui::keys::{is_dismiss, is_secondary},
     tui::popups,
     tui::screens,
@@ -21,7 +21,7 @@ impl App {
         &mut self,
         mouse: MouseEvent,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -71,13 +71,13 @@ impl App {
                     ThreadHit::Action(index) => {
                         self.thread_focus = ThreadFocus::Action(index);
                         if let Some(action) = self.thread_actions().get(index).copied() {
-                            self.act_on_thread(action, remote_threads, event_loop).await;
+                            self.act_on_thread(action, remote_threads, runner).await;
                         }
                     }
                     ThreadHit::ComposerSend => {
                         self.composer_key(
                             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                            event_loop,
+                            runner,
                             remote_threads,
                         );
                     }
@@ -91,7 +91,7 @@ impl App {
     pub(in crate::tui) async fn message_key<E>(
         &mut self,
         key: KeyEvent,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -102,14 +102,14 @@ impl App {
             };
             (prompt.task_id().to_owned(), prompt.handle_key(key))
         };
-        self.settle_message(task_id, decision, event_loop, remote_threads)
+        self.settle_message(task_id, decision, runner, remote_threads)
             .await;
     }
 
     pub(in crate::tui) async fn message_mouse<E>(
         &mut self,
         mouse: MouseEvent,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -120,7 +120,7 @@ impl App {
             };
             (prompt.task_id().to_owned(), prompt.handle_mouse(mouse))
         };
-        self.settle_message(task_id, decision, event_loop, remote_threads)
+        self.settle_message(task_id, decision, runner, remote_threads)
             .await;
     }
 
@@ -128,7 +128,7 @@ impl App {
         &mut self,
         task_id: String,
         decision: Option<MessageDecision>,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -140,7 +140,7 @@ impl App {
                     self.act_on_remote_input(remote, body, remote_threads);
                     self.foreground = Foreground::Threads;
                 } else {
-                    match event_loop.express_input(&task_id, body).await {
+                    match runner.express_input(&task_id, body).await {
                         Ok(()) => {
                             self.foreground = Foreground::Threads;
                             self.alert = Some(Alert::note("Message sent to the agent."));
@@ -157,12 +157,12 @@ impl App {
         &mut self,
         key: KeyEvent,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         if self.thread_composer.is_some() {
-            self.composer_key(key, event_loop, remote_threads);
+            self.composer_key(key, runner, remote_threads);
             return;
         }
         // Tab switches the screen's tabs where it has them; the horizontal
@@ -259,13 +259,13 @@ impl App {
             }
             KeyCode::Enter if is_secondary(key) => {
                 if let Some(action) = self.thread().and_then(secondary_action) {
-                    self.act_on_thread(action, remote_threads, event_loop).await
+                    self.act_on_thread(action, remote_threads, runner).await
                 }
             }
             KeyCode::Enter => match self.thread_focus {
                 ThreadFocus::Action(index) => {
                     if let Some(action) = self.thread_actions().get(index).copied() {
-                        self.act_on_thread(action, remote_threads, event_loop).await
+                        self.act_on_thread(action, remote_threads, runner).await
                     }
                 }
                 ThreadFocus::List
@@ -273,7 +273,7 @@ impl App {
                 | ThreadFocus::Plan
                 | ThreadFocus::Activity => {
                     if let Some(action) = self.thread().and_then(primary_action) {
-                        self.act_on_thread(action, remote_threads, event_loop).await
+                        self.act_on_thread(action, remote_threads, runner).await
                     }
                 }
             },

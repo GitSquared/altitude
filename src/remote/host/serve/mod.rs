@@ -21,7 +21,7 @@ use crate::{
     isolation::IsolationStatus,
     remote::announce::Phase,
     remote::protocol::{self, TaskSummary},
-    task::{QueuePlace, Task, TaskEventLoop, TaskHistoryEvent, waits_for_room},
+    task::{QueuePlace, Task, TaskHistoryEvent, TaskRunner, waits_for_room},
 };
 
 use crate::tracker::TrackerIntegration;
@@ -47,7 +47,7 @@ pub(crate) use transfer::export_task;
 
 struct OwnTasks {
     config: Arc<Config>,
-    tasks: Arc<TaskEventLoop<ServeIsolation>>,
+    tasks: Arc<TaskRunner<ServeIsolation>>,
     incoming: IncomingTransfers<ServeIsolation>,
     preparation_lock: Arc<AsyncMutex<()>>,
     transfers: Arc<Transfers>,
@@ -205,11 +205,7 @@ fn summary_of(task: &Task, place: Option<&QueuePlace>) -> protocol::TaskSummary 
 
 // A card for one task, and then the queue again: one start or finish moves every
 // number behind it, and the numbering is the machine's to say.
-async fn publish_change(
-    watchers: &Subscribers,
-    tasks: &TaskEventLoop<ServeIsolation>,
-    task: &Task,
-) {
+async fn publish_change(watchers: &Subscribers, tasks: &TaskRunner<ServeIsolation>, task: &Task) {
     if let Some(operator) = task.operator_id() {
         watchers.publish(operator, summary_of(task, None));
     }
@@ -218,8 +214,8 @@ async fn publish_change(
 
 // One start moves every number behind it, so a change anywhere in the queue is said to
 // every task still waiting in it.
-async fn publish_queue(watchers: &Subscribers, tasks: &TaskEventLoop<ServeIsolation>) {
-    let Ok(all) = tasks.service().list_in_play().await else {
+async fn publish_queue(watchers: &Subscribers, tasks: &TaskRunner<ServeIsolation>) {
+    let Ok(all) = tasks.recorder().list_in_play().await else {
         return;
     };
     let places = tasks.places(&all);

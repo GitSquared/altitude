@@ -148,7 +148,7 @@ impl DelegatedWork for OwnTasks {
     fn threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<Thread>> {
         Box::pin(async move {
             self.tasks
-                .service()
+                .recorder()
                 .threads(&task_id)
                 .await
                 .map_err(|error| error.to_string())

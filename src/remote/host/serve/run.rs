@@ -41,7 +41,7 @@ use crate::{
         protocol::builder,
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
-    task::{TaskEventLoop, TaskExecutionUpdate, TaskService, TaskStore},
+    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskStore},
     tracker::providers::linear::host as linear_host,
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
 };
@@ -228,7 +228,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // run, rather than from a shared configuration at startup.
     let (phase, phases) = watch::channel(Phase::Runtime);
     let database = Database::open(&config).await.map_err(io::Error::other)?;
-    let tasks = TaskService::new(
+    let tasks = TaskRecorder::new(
         TaskStore::new(&database),
         isolation,
         config.clone(),
@@ -259,8 +259,8 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     if reports_through_pushed_credentials {
         tasks = tasks.with_trackers(Arc::new(PushedTrackers::new(config.clone())));
     }
-    let (task_loop, mut updates) = TaskEventLoop::waiting_for_runtime(tasks);
-    let task_loop = Arc::new(task_loop);
+    let (runner, mut updates) = TaskRunner::waiting_for_runtime(tasks);
+    let runner = Arc::new(runner);
     let watchers = Arc::new(Subscribers::default());
     {
         // A machine that finishes preparing says so, rather than leaving the
@@ -281,7 +281,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let logout_sync = Arc::new(Notify::new());
     {
         let watchers = Arc::clone(&watchers);
-        let tasks = Arc::clone(&task_loop);
+        let tasks = Arc::clone(&runner);
         // A task's history moving is what the tracker has to look at, so it is told
         // here rather than left to ask on a clock of its own.
         let tracker = tracker_integration.clone();
@@ -350,22 +350,22 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         });
     }
     if reports_through_pushed_credentials {
-        let syncing = Arc::clone(&task_loop);
+        let syncing = Arc::clone(&runner);
         tokio::spawn(async move {
             // What a task's history added is what has to be reported, so the queue is
             // drained when it moves rather than every ten seconds whether it did.
             loop {
                 logout_sync.notified().await;
-                if let Err(error) = syncing.service().sync_tracker().await {
+                if let Err(error) = syncing.recorder().sync_tracker().await {
                     tracing::warn!(%error, "tracker updates remain queued");
                 }
             }
         });
     }
-    let incoming = IncomingTransfers::new(config.clone(), task_loop.clone());
+    let incoming = IncomingTransfers::new(config.clone(), runner.clone());
     let host = Arc::new(OwnTasks {
         config: Arc::new(config.clone()),
-        tasks: task_loop,
+        tasks: runner,
         incoming,
         preparation_lock: Arc::new(AsyncMutex::new(())),
         transfers: Arc::new(Transfers::new()),
@@ -481,7 +481,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             runtime.changed().await.map_err(io::Error::other)?;
         }
         tracing::info!("Sandbox ready · recovering saved tasks");
-        for result in resumed.service().recover_all().await {
+        for result in resumed.recorder().recover_all().await {
             if let Err(error) = result {
                 tracing::warn!(%error, "a task needs attention after restart");
             }
@@ -496,10 +496,10 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         resumed.enable_admission();
         readiness.send_replace(Phase::Ready);
         {
-            let service = keeper_tasks.service().clone();
+            let recorder = keeper_tasks.recorder().clone();
             let config = keeper_config.clone();
             tokio::spawn(async move {
-                super::keepers::watch(service, config).await;
+                super::keepers::watch(recorder, config).await;
             });
         }
         tracing::info!("Remote ready · open altitude → Settings → Remotes");
@@ -593,7 +593,7 @@ pub(super) async fn wait_until_ready(
 // push builds them from nothing, so each one is what the machine says it is doing
 // while it lasts.
 pub(super) async fn prepare_projects(
-    tasks: &TaskEventLoop<ServeIsolation>,
+    tasks: &TaskRunner<ServeIsolation>,
     owner: &str,
     projects: &[Project],
     agent: AgentKind,

@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::{isolation::IsolationEngine, task::TaskService, tui::screens};
+use crate::{isolation::IsolationEngine, task::TaskRecorder, tui::screens};
 
 use screens::get_started::{RemoteOffer, SetupState};
 
@@ -58,7 +58,7 @@ impl App {
 
     pub(in crate::tui) fn ask_setup_check<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         reports: &mpsc::UnboundedSender<CredentialCheckReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -68,6 +68,6 @@ impl App {
             .into_iter()
             .filter(|profile| !self.credential_status.contains_key(profile.as_str()))
             .collect();
-        self.ask_profiles(profiles, task_service, reports);
+        self.ask_profiles(profiles, recorder, reports);
     }
 }

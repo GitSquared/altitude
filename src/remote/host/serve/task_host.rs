@@ -48,7 +48,7 @@ impl TaskHost for OwnTasks {
                 })
                 .ok_or("this task is not active under your identity")?;
             tasks
-                .service()
+                .recorder()
                 .threads(&task.id)
                 .await
                 .map_err(|error| error.to_string())
@@ -526,7 +526,7 @@ impl TaskHost for OwnTasks {
             match request.origin {
                 protocol::TaskOrigin::Intent(intent) => {
                     tasks
-                        .service()
+                        .recorder()
                         .create(intent, project, request.agent, Some(operator))
                         .await
                         .map_err(|error| error.to_string())?;

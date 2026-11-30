@@ -8,7 +8,7 @@ use crate::{
     credentials::{CredentialShellEvent, Slot},
     isolation::IsolationEngine,
     project::Project,
-    task::{TaskExecutionStatus, TaskService},
+    task::{TaskExecutionStatus, TaskRecorder},
     tracker::TrackerKind,
     tui::keys::is_dismiss,
     tui::popups,
@@ -27,14 +27,14 @@ use super::*;
 impl App {
     pub(super) fn begin_scope_listing<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<TrackerScopesReply>,
         credential: Option<String>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         let credential = credential.unwrap_or_else(|| TrackerKind::sole().profile().to_owned());
-        let Some(tracker) = task_service.tracker_for(&credential) else {
+        let Some(tracker) = recorder.tracker_for(&credential) else {
             self.say("Connect that task tracker identity before choosing a team");
             return;
         };
@@ -50,7 +50,7 @@ impl App {
 
     pub(in crate::tui) fn begin_repository_listing<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<RepositoryListReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -77,23 +77,23 @@ impl App {
             &cached,
             (!current.is_empty()).then_some(current),
         ));
-        self.spawn_repository_list(kind, task_service, replies);
+        self.spawn_repository_list(kind, recorder, replies);
     }
 
     pub(super) fn spawn_repository_list<E>(
         &mut self,
         kind: VcsProviderKind,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<RepositoryListReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         self.repositories_listing = true;
         self.repositories_requested = true;
-        let service = task_service.clone();
+        let recorder = recorder.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
-            let result = service
+            let result = recorder
                 .repositories(kind)
                 .await
                 .map_err(|error| error.to_string());
@@ -103,7 +103,7 @@ impl App {
 
     pub(in crate::tui) fn prefetch_setup_repositories<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<RepositoryListReply>,
     ) -> bool
     where
@@ -112,7 +112,7 @@ impl App {
         if !self.wants_setup_repositories() {
             return false;
         }
-        self.spawn_repository_list(self.active_vcs(), task_service, replies);
+        self.spawn_repository_list(self.active_vcs(), recorder, replies);
         true
     }
 
@@ -225,7 +225,7 @@ impl App {
     pub(super) fn open_setup_repositories<E>(
         &mut self,
         panel: &mut GetStarted,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         replies: &mpsc::UnboundedSender<RepositoryListReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -233,7 +233,7 @@ impl App {
         let cached = self.repositories.clone().unwrap_or_default();
         let current = self.active_repository();
         panel.repositories = Some(Repositories::new(&cached, current.as_deref()));
-        self.spawn_repository_list(self.active_vcs(), task_service, replies);
+        self.spawn_repository_list(self.active_vcs(), recorder, replies);
     }
 
     pub(super) fn bind_project_remote(&mut self, address: &str) {
@@ -354,7 +354,7 @@ impl App {
     pub(in crate::tui) async fn started_key<E>(
         &mut self,
         key: KeyEvent,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         events: &mpsc::UnboundedSender<CredentialShellEvent>,
         repository_lists: &mpsc::UnboundedSender<RepositoryListReply>,
         tracker_connects: &mpsc::UnboundedSender<TrackerConnectReply>,
@@ -368,7 +368,7 @@ impl App {
         // A shell being prepared is a wait; leaving it is the only key it has.
         if matches!(self.credential_shell, CredentialShellState::Opening { .. }) {
             if is_dismiss(key) {
-                self.close_credential_shell(task_service).await;
+                self.close_credential_shell(recorder).await;
             }
             self.foreground = Foreground::GetStarted(panel);
             return false;
@@ -414,7 +414,7 @@ impl App {
                     self.open_credential_shell(
                         &chosen.to_string(),
                         chosen.profile().to_owned(),
-                        task_service,
+                        recorder,
                         events,
                     );
                 }
@@ -438,7 +438,7 @@ impl App {
                 self.open_credential_shell(
                     chosen.label(),
                     chosen.profile().to_owned(),
-                    task_service,
+                    recorder,
                     events,
                 );
                 return false;
@@ -459,7 +459,7 @@ impl App {
                 if self.tracker_state != TrackerState::Connecting
                     && self.tracker_state != TrackerState::Connected
                 {
-                    self.connect_tracker(task_service, tracker_connects);
+                    self.connect_tracker(recorder, tracker_connects);
                 }
             }
             self.foreground = Foreground::GetStarted(panel);
@@ -505,7 +505,7 @@ impl App {
                         self.open_credential_shell(
                             &kind.to_string(),
                             kind.profile().to_owned(),
-                            task_service,
+                            recorder,
                             events,
                         );
                         return false;
@@ -523,7 +523,7 @@ impl App {
                         .get(self.active_vcs().profile())
                         .is_some_and(signed_in)
                     {
-                        self.open_setup_repositories(&mut panel, task_service, repository_lists);
+                        self.open_setup_repositories(&mut panel, recorder, repository_lists);
                         // The card stays behind the list it just opened: taking the
                         // foreground leaves the default (the task list) in front
                         // unless it is put back.
@@ -545,7 +545,7 @@ impl App {
                 SetupFocus::Tracker => {
                     if self.tracker_state == TrackerState::Connected {
                         self.foreground = Foreground::GetStarted(panel);
-                        open_panel_at(self, task_service, Section::Trackers).await;
+                        open_panel_at(self, recorder, Section::Trackers).await;
                         return false;
                     }
                     if self.tracker_state != TrackerState::Connecting {
@@ -566,7 +566,7 @@ impl App {
                     }
                     _ => {
                         self.foreground = Foreground::GetStarted(panel);
-                        open_panel_at(self, task_service, Section::Remotes).await;
+                        open_panel_at(self, recorder, Section::Remotes).await;
                         return false;
                     }
                 },
@@ -582,7 +582,7 @@ impl App {
                 }
                 SetupFocus::Settings => {
                     self.foreground = Foreground::GetStarted(panel);
-                    open_panel(self, task_service).await;
+                    open_panel(self, recorder).await;
                     return false;
                 }
             },

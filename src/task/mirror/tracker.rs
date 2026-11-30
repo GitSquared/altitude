@@ -13,7 +13,7 @@ use crate::{
 };
 
 use crate::task::{
-    Task, TaskError, TaskExecutionPauseReason, TaskHistoryEvent, TaskService, TaskServiceError,
+    Task, TaskError, TaskExecutionPauseReason, TaskHistoryEvent, TaskRecorder, TaskRecorderError,
     ThreadKind,
 };
 
@@ -86,7 +86,7 @@ impl TrackerHost for OwnTrackers {
     }
 }
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -95,7 +95,7 @@ where
         issue: IssueCopy,
         project: Project,
         agent: AgentKind,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.create_from_issue_as_operator(issue, project, agent, None)
             .await
     }
@@ -106,7 +106,7 @@ where
         project: Project,
         agent: AgentKind,
         requester: Option<InstallationIdentity>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.create_from_issue_bound(issue, project, agent, requester, None)
             .await
     }
@@ -118,7 +118,7 @@ where
         agent: AgentKind,
         requester: Option<InstallationIdentity>,
         delegation: Option<String>,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         // A requester is what makes this a delegation: the tracker says a person
         // asked for the work, and that person is who the agent is answering. A task
         // started from the operator's own machine has no such person to name.
@@ -154,7 +154,7 @@ where
             )
             .await?;
         if task.operator_id() != Some(operator.id.as_str()) {
-            return Err(TaskServiceError::Task(TaskError::OperationRejected(
+            return Err(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this issue is already being worked on for another operator",
             )));
         }
@@ -322,7 +322,7 @@ where
     }
 }
 
-impl<E> TaskService<E> {
+impl<E> TaskRecorder<E> {
     fn record_refusal(&self, task_id: &str) -> usize {
         let Ok(mut refusals) = self.refused_status_syncs.lock() else {
             return STATUS_SYNC_ATTEMPTS;

@@ -17,7 +17,7 @@ use crate::{
         WORK_PLAIN_FILE, archive,
         protocol::{MAX_BLOB_BYTES, TRANSFER_PIECE_BYTES},
     },
-    task::{Task, TaskArrival, TaskEventLoop, TaskHistoryEvent},
+    task::{Task, TaskArrival, TaskHistoryEvent, TaskRunner},
 };
 
 use super::{
@@ -34,7 +34,7 @@ struct IncomingTransfer {
 #[derive(Clone)]
 pub struct IncomingTransfers<E> {
     config: Config,
-    tasks: Arc<TaskEventLoop<E>>,
+    tasks: Arc<TaskRunner<E>>,
     lock: Arc<Mutex<()>>,
 }
 
@@ -42,7 +42,7 @@ impl<E> IncomingTransfers<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub fn new(config: Config, tasks: Arc<TaskEventLoop<E>>) -> Self {
+    pub fn new(config: Config, tasks: Arc<TaskRunner<E>>) -> Self {
         Self {
             config,
             tasks,

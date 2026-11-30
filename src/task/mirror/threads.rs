@@ -3,10 +3,10 @@ use crate::task::Cue;
 
 use crate::task::{
     Task, TaskError, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
-    TaskInputAuthor, TaskInputSource, TaskService, TaskServiceError, Thread, ThreadAuthor,
+    TaskInputAuthor, TaskInputSource, TaskRecorder, TaskRecorderError, Thread, ThreadAuthor,
 };
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -14,18 +14,22 @@ where
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<Option<Task>, TaskServiceError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         self.store
             .task_for_thread(task_id, thread_id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
-    pub async fn express_input(&self, task_id: &str, body: String) -> Result<(), TaskServiceError> {
+    pub async fn express_input(
+        &self,
+        task_id: &str,
+        body: String,
+    ) -> Result<(), TaskRecorderError> {
         self.store
             .express_operator_input(task_id, body)
             .await
-            .map_err(TaskServiceError::Task)?;
+            .map_err(TaskRecorderError::Task)?;
         Ok(())
     }
 
@@ -37,13 +41,13 @@ where
         &self,
         task_id: &str,
         note: String,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let task = self
             .store
             .get(task_id)
             .await
-            .map_err(TaskServiceError::Task)?
-            .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
+            .map_err(TaskRecorderError::Task)?
+            .ok_or(TaskRecorderError::Task(TaskError::OperationRejected(
                 "this task is no longer in play",
             )))?;
         if !matches!(
@@ -73,40 +77,43 @@ where
         Ok(())
     }
 
-    pub async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskServiceError> {
+    pub async fn unresolved_threads(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<Thread>, TaskRecorderError> {
         self.store
             .unresolved_threads(task_id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
-    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskServiceError> {
+    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskRecorderError> {
         self.store
             .threads(task_id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     pub async fn resolve_thread(
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.store
             .resolve_thread(task_id, thread_id, ThreadAuthor::Operator, None)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     pub async fn reopen_thread(
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         self.store
             .reopen_thread(task_id, thread_id, ThreadAuthor::Operator)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     // Resolving a thread is the operator's word like any other, and a word wakes the
@@ -116,12 +123,12 @@ where
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         let thread = self
             .store
             .thread(task_id, thread_id)
             .await
-            .map_err(TaskServiceError::Task)?;
+            .map_err(TaskRecorderError::Task)?;
         let task = self.resolve_thread(task_id, thread_id).await?;
         let was_waiting = thread.as_ref().is_some_and(Thread::waits_on_operator);
         if !was_waiting
@@ -143,7 +150,7 @@ where
         task_id: &str,
         thread_id: &str,
         reply: String,
-    ) -> Result<(), TaskServiceError> {
+    ) -> Result<(), TaskRecorderError> {
         // The turn reads the whole task and the thread; it does not receive a
         // pre-digested command.
         let opening = format!(
@@ -152,14 +159,14 @@ where
         self.store
             .reply_in_thread(task_id, thread_id, &reply, opening)
             .await
-            .map_err(TaskServiceError::Task)?;
+            .map_err(TaskRecorderError::Task)?;
         Ok(())
     }
 
     // Every way a person or a pull request puts a task back to work ends here: the
     // task is queued with what woke it, and admission decides when the machine has
     // room for its sandbox. A wake is never the thing that makes a sandbox.
-    async fn queue_turn(&self, task: &Task, prompt: String) -> Result<(), TaskServiceError> {
+    async fn queue_turn(&self, task: &Task, prompt: String) -> Result<(), TaskRecorderError> {
         self.record(
             &task.id,
             &[TaskHistoryEvent::ExecutionQueued {
@@ -175,7 +182,7 @@ where
         &self,
         task_id: &str,
         thread_id: &str,
-    ) -> Result<Task, TaskServiceError> {
+    ) -> Result<Task, TaskRecorderError> {
         let task = match self.store.accept_review(task_id, thread_id).await {
             Ok(task) => task,
             Err(error) => {
@@ -183,15 +190,15 @@ where
                     .store
                     .task_for_thread(task_id, thread_id)
                     .await
-                    .map_err(TaskServiceError::Task)?;
+                    .map_err(TaskRecorderError::Task)?;
                 let Some(task) = existing else {
-                    return Err(TaskServiceError::Task(error));
+                    return Err(TaskRecorderError::Task(error));
                 };
                 let events = self
                     .store
                     .events(&task.id)
                     .await
-                    .map_err(TaskServiceError::Task)?;
+                    .map_err(TaskRecorderError::Task)?;
                 let already_confirmed = events.iter().any(|(_, event)| {
                     matches!(
                         event,
@@ -200,7 +207,7 @@ where
                     )
                 });
                 if !already_confirmed {
-                    return Err(TaskServiceError::Task(error));
+                    return Err(TaskRecorderError::Task(error));
                 }
                 task
             }

@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use crate::task::memory;
 use crate::task::{
     AgentError, ProjectMemoryFile, Task, TaskAgentTurnContext, TaskError, TaskExecutionMode,
-    TaskService, TaskServiceError,
+    TaskRecorder, TaskRecorderError,
 };
 
-impl<E> TaskService<E>
+impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -19,7 +19,7 @@ where
         &self,
         task: &Task,
         require_transcript: bool,
-    ) -> Result<String, TaskServiceError> {
+    ) -> Result<String, TaskRecorderError> {
         let kind = self.agent_kind(task)?;
         let Some(conversation_id) = task.facts.agent_conversation_id.as_deref() else {
             return self
@@ -37,7 +37,7 @@ where
             .facts
             .sandbox_id
             .clone()
-            .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
+            .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
         match self.isolation.guest_regular_file_exists(sandbox_id, transcript_path).await {
             Ok(true) => Ok(conversation_id.to_owned()),
             Ok(false) => self.conversation_failure(task, format!("{kind} conversation transcript is missing; the task cannot resume without it")).await,
@@ -60,11 +60,11 @@ where
     pub(crate) async fn project_memory_state(
         &self,
         project_id: &str,
-    ) -> Result<Vec<ProjectMemoryFile>, TaskServiceError> {
+    ) -> Result<Vec<ProjectMemoryFile>, TaskRecorderError> {
         self.store
             .project_memory_state(project_id)
             .await
-            .map_err(TaskServiceError::Task)
+            .map_err(TaskRecorderError::Task)
     }
 
     // The directory the sandbox mounts for this project, for the operator whose work
@@ -132,12 +132,12 @@ where
         (!label.is_empty()).then_some(label)
     }
 
-    pub(crate) fn engine(&self, task: &Task) -> Result<&dyn AgentEngine, TaskServiceError> {
+    pub(crate) fn engine(&self, task: &Task) -> Result<&dyn AgentEngine, TaskRecorderError> {
         Ok(self.agents.engine(self.agent_kind(task)?))
     }
-    pub(crate) fn agent_kind(&self, task: &Task) -> Result<AgentKind, TaskServiceError> {
+    pub(crate) fn agent_kind(&self, task: &Task) -> Result<AgentKind, TaskRecorderError> {
         task.agent_kind
-            .ok_or(TaskServiceError::Task(TaskError::MissingAgent))
+            .ok_or(TaskRecorderError::Task(TaskError::MissingAgent))
     }
     pub fn progress_decoder(&self, task: &Task) -> Option<Box<dyn TaskProgressDecoder>> {
         self.agent_kind(task)
@@ -153,9 +153,9 @@ where
         &self,
         task: &Task,
         message: impl Into<String>,
-    ) -> Result<T, TaskServiceError> {
+    ) -> Result<T, TaskRecorderError> {
         let error = AgentError::new(message);
         self.fail(task, error.to_string()).await?;
-        Err(TaskServiceError::Agent(error))
+        Err(TaskRecorderError::Agent(error))
     }
 }

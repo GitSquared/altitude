@@ -23,7 +23,7 @@ use crate::{
         RemoteKey, RemoteKeyStatus, RemoteKeys, TaskOrigin, TaskSummary, TrackerConnection, meet,
         transfer, transfer::TransferUpdate,
     },
-    task::{Task, TaskExecutionPauseReason, TaskServiceError, Thread},
+    task::{Task, TaskExecutionPauseReason, TaskRecorderError, Thread},
     tracker::{IssueCopy, IssueSummary, ScopeSummary, TrackerKind},
     tui::keys::{is_dismiss, is_remove},
     tui::popups,
@@ -754,7 +754,7 @@ async fn deliver_config(
         })
 }
 
-fn show_task_error(app: &mut App, id: &str, error: TaskServiceError) {
+fn show_task_error(app: &mut App, id: &str, error: TaskRecorderError) {
     let title = app
         .tasks
         .iter()

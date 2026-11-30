@@ -6,7 +6,7 @@ use crate::{
     agent::Activity,
     isolation::IsolationEngine,
     remote::TaskOrigin,
-    task::{Task, TaskEventLoop, TaskService, Thread, ThreadAuthor},
+    task::{Task, TaskRecorder, TaskRunner, Thread, ThreadAuthor},
     tracker::IssueReference,
     tui::popups,
     tui::screens,
@@ -22,8 +22,8 @@ impl App {
         &mut self,
         question: Box<NewTask>,
         answer: Option<Answer>,
-        event_loop: &TaskEventLoop<E>,
-        task_service: &TaskService<E>,
+        runner: &TaskRunner<E>,
+        recorder: &TaskRecorder<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
         delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
@@ -62,7 +62,7 @@ impl App {
                             address: None,
                             started: Instant::now(),
                         });
-                        event_loop.create(task, *project, agent, None);
+                        runner.create(task, *project, agent, None);
                     }
                     // The answer was fine; the machine is not. The question stays
                     // in front so the operator can fix it or answer differently.
@@ -76,7 +76,7 @@ impl App {
             // wait, and can still dismiss it.
             Some(Answer::ReadIssue { token }) => {
                 self.foreground = Foreground::NewTask(question);
-                self.start_issue_read(token, task_service, issue_reads);
+                self.start_issue_read(token, recorder, issue_reads);
             }
         }
     }
@@ -84,7 +84,7 @@ impl App {
     pub(super) fn start_issue_read<E>(
         &mut self,
         token: u64,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -94,7 +94,7 @@ impl App {
         };
         let tracker = self
             .tracker_credential()
-            .and_then(|credential| task_service.tracker_for(&credential));
+            .and_then(|credential| recorder.tracker_for(&credential));
         let Some(tracker) = tracker else {
             if let Foreground::NewTask(question) = &mut self.foreground {
                 question.read_failed(token, NO_TRACKER.to_owned());
@@ -121,7 +121,7 @@ impl App {
     pub(in crate::tui) async fn issue_read_resolved<E>(
         &mut self,
         reply: IssueReadReply,
-        event_loop: &TaskEventLoop<E>,
+        runner: &TaskRunner<E>,
         delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -155,11 +155,7 @@ impl App {
                             address: None,
                             started: Instant::now(),
                         });
-                        event_loop.create_from_issue(
-                            issue_copy,
-                            submission.project,
-                            submission.agent,
-                        );
+                        runner.create_from_issue(issue_copy, submission.project, submission.agent);
                         self.foreground = Foreground::Tasks;
                     }
                     Err(reason) => {
@@ -195,7 +191,7 @@ impl App {
     pub(in crate::tui) fn issue_search_resolved<E>(
         &mut self,
         reply: IssueSearchReply,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -207,7 +203,7 @@ impl App {
             question.apply_search(reply.token, reply.result)
         };
         if let Some(token) = token {
-            self.start_issue_read(token, task_service, issue_reads);
+            self.start_issue_read(token, recorder, issue_reads);
         }
     }
 
@@ -260,7 +256,7 @@ impl App {
         self.activities.get(task_id)
     }
 
-    pub(in crate::tui) async fn refresh_threads<E>(&mut self, event_loop: &TaskEventLoop<E>)
+    pub(in crate::tui) async fn refresh_threads<E>(&mut self, runner: &TaskRunner<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -278,7 +274,7 @@ impl App {
             .iter()
             .map(|thread| (thread.id.clone(), (thread.messages.len(), thread.resolved)))
             .collect();
-        let Ok(threads) = event_loop.threads(&task_id).await else {
+        let Ok(threads) = runner.threads(&task_id).await else {
             return;
         };
         let grown = selected.as_ref().is_some_and(|id| {
@@ -307,37 +303,34 @@ impl App {
         }
     }
 
-    pub(in crate::tui) async fn thread_changed<E>(
-        &mut self,
-        task_id: &str,
-        event_loop: &TaskEventLoop<E>,
-    ) where
+    pub(in crate::tui) async fn thread_changed<E>(&mut self, task_id: &str, runner: &TaskRunner<E>)
+    where
         E: IsolationEngine + Clone + 'static,
     {
         if self.tasks.iter().any(|task| task.id == task_id)
-            && let Ok(Some(task)) = event_loop.task(task_id).await
+            && let Ok(Some(task)) = runner.task(task_id).await
         {
             self.replace_task(task);
         }
         if matches!(self.foreground, Foreground::Threads)
             && self.thread_task_id.as_deref() == Some(task_id)
         {
-            self.refresh_threads(event_loop).await;
+            self.refresh_threads(runner).await;
         }
     }
 
-    pub(in crate::tui) async fn thread_changes_lagged<E>(&mut self, event_loop: &TaskEventLoop<E>)
+    pub(in crate::tui) async fn thread_changes_lagged<E>(&mut self, runner: &TaskRunner<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
         if matches!(self.foreground, Foreground::Threads) && self.remote_threads.is_none() {
-            self.refresh_threads(event_loop).await;
+            self.refresh_threads(runner).await;
         }
     }
 
     pub(in crate::tui) async fn open_threads<E>(
         &mut self,
-        task_service: &TaskService<E>,
+        recorder: &TaskRecorder<E>,
         remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -346,6 +339,6 @@ impl App {
             self.open_remote_threads(held, remote_threads);
             return;
         }
-        self.open_local_threads(task_service).await;
+        self.open_local_threads(recorder).await;
     }
 }
