@@ -91,7 +91,7 @@ impl TaskStore {
 
 // GitHub works mergeability out lazily, and a pull request it has not finished with
 // reads as unknown for a minute before it reads as what it was. That is the provider
-// thinking, not the pull request moving: counted as news, it put a held review back
+// thinking, not the pull request moving: counted as news, it put a wait back
 // on its fastest look every other minute for as long as one check stayed pending. So
 // an unknown merge state over what was already known says nothing, and the last
 // known observation stands.

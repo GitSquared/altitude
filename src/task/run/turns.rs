@@ -222,31 +222,6 @@ where
                 "the task is awaiting transfer confirmation",
             )));
         }
-        // Taking over a held review ends the wait: the operator is looking at the
-        // work now, and a hold left behind would keep admission from running the
-        // task again after they hand it back.
-        if let Some(deferred) = task.facts.deferred_review.clone() {
-            // The request was never delivered, so its thread either does not exist
-            // or is waiting on the agent. Inspecting the task ends the wait either
-            // way, and a later request opens a thread of its own.
-            task = self
-                .record(
-                    &task.id,
-                    &[
-                        TaskHistoryEvent::ReviewDeferralCleared {
-                            signal_id: deferred.signal.id.clone(),
-                            reason: "the operator took the task over to inspect it".to_owned(),
-                        },
-                        TaskHistoryEvent::OperatorSignalResolved {
-                            signal_id: deferred.signal.id,
-                            resolved: true,
-                            by: TaskAskAuthor::Operator,
-                            resolving_message_id: None,
-                        },
-                    ],
-                )
-                .await?;
-        }
         // The machine's remaining questions were addressed to a person, and a person
         // is now at the terminal: a failure thread or a review thread left open would
         // stop the very next report as though nothing had been answered. An agent

@@ -125,8 +125,3 @@ impl LeadingAsk {
         self.wants_a_person
     }
 }
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DeferredReview {
-    pub signal: TaskAskQuestion,
-}

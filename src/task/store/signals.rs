@@ -104,27 +104,13 @@ impl TaskStore {
             },
             taken,
         ];
-        // A held review ends only where a turn is already guaranteed: a queued task has
-        // its wake, and a stopped task's hold is cleared with the queue that wakes it, in
-        // one write. A running task's ending reads the hold and pauses into it, so
-        // clearing it here would race that pause and leave a task stopped for a review
-        // that is no longer held, with no turn queued.
         if !awake {
             let mut intends = Self::inputs_in(&mut transaction, &task).await?;
             intends.push(input);
-            events.extend(TaskHistoryEvent::held_review_cleared(
-                &task,
-                "the operator asked this task to continue while its review was held",
-            ));
             events.push(TaskHistoryEvent::ExecutionQueued {
                 execution_status: TaskExecutionStatus::Pending,
                 wake: Some(instruction_wake(&intends)),
             });
-        } else if task.facts.execution_status == TaskExecutionStatus::Pending {
-            events.extend(TaskHistoryEvent::held_review_cleared(
-                &task,
-                "the operator asked this task to continue while its review was held",
-            ));
         }
         Self::write_events(&mut transaction, task_id, &events).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
@@ -323,15 +309,6 @@ impl TaskStore {
                     wake: Some(wake_news),
                 });
             }
-            // The hold is cleared only where a turn is already guaranteed. A running
-            // task keeps it: its ending read the hold and will pause into it, and the
-            // review watcher is what clears a stopped, held task.
-            if !matches!(task.facts.execution_status, TaskExecutionStatus::Running) {
-                events.extend(TaskHistoryEvent::held_review_cleared(
-                    &task,
-                    "the operator replied while this task's review was held",
-                ));
-            }
         }
         Self::write_events(&mut transaction, task_id, &events).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
@@ -385,9 +362,6 @@ impl TaskStore {
             let exists: Option<i64> = sqlx::query_scalar(
                 r#"
                 SELECT 1 FROM task_operator_signals WHERE task_id = ?1 AND id = ?2
-                UNION ALL
-                SELECT 1 FROM task_deferred_reviews
-                WHERE task_id = ?1 AND json_extract(payload, '$.data.signal.id') = ?2
                 "#,
             )
             .bind(task_id)
@@ -431,16 +405,6 @@ impl TaskStore {
                  in that thread with what changed",
             ));
         }
-        // A review this machine is holding for its pull requests is a wait of its own:
-        // it becomes a thread once they settle, so a second one now would be the same
-        // question asked twice with nothing to review in between.
-        if task.facts.deferred_review.is_some() {
-            return Err(TaskError::OperationRejected(
-                "this task's review is already asked for and held until its pull requests \
-                 settle; it becomes a thread by itself then, and nothing about it waits on \
-                 the operator",
-            ));
-        }
         let signal = TaskAskQuestion {
             id: self.next_signal_id(task_id).await?,
             task_id: task_id.to_owned(),
@@ -451,16 +415,7 @@ impl TaskStore {
             proposal,
         };
         let id = signal.id.clone();
-        // A review with pull requests to wait for is held rather than raised: the
-        // host watches them and delivers it when they can answer, so the operator
-        // is asked to look at work that is actually reviewable. One with nothing to
-        // watch goes out at once, and a pull request this task has seen merged or
-        // closed is nothing to watch.
-        let event = if kind == TaskAskKind::ReadyForReview && task.has_open_contributions() {
-            TaskHistoryEvent::ReviewDeferred { signal }
-        } else {
-            TaskHistoryEvent::OperatorSignalRaised { signal }
-        };
+        let event = TaskHistoryEvent::OperatorSignalRaised { signal };
         let task = self.append_events(task_id, &[event]).await?;
         Ok((task, id))
     }

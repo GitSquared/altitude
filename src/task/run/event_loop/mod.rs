@@ -108,7 +108,7 @@ where
     E: IsolationEngine + Clone + 'static,
 {
     // A resident loop: admission is enabled and the watchers that keep the machine
-    // sampled and its held reviews observed start now.
+    // sampled and the pull requests it waits on observed start now.
     pub fn new(service: TaskService<E>) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
         let (event_loop, receiver) = Self::with_admission(service, true);
         event_loop.watch_for_work();
@@ -149,14 +149,14 @@ where
     }
 
     // The periodic work only a resident host does: sampling the machine so room opens
-    // as it frees, and observing held reviews so they are not left unread. A dormant
+    // as it frees, and observing the pull requests tasks wait on. A dormant
     // host starts neither, and a loop already watching starts nothing a second time.
     fn watch_for_work(&self) {
         if self.watching.swap(true, Ordering::AcqRel) {
             return;
         }
         self.watch_pressure();
-        self.watch_held_reviews();
+        self.watch_pull_request_waits();
     }
 
     pub async fn task(&self, task_id: &str) -> Result<Option<Task>, TaskServiceError> {

@@ -13,7 +13,7 @@ use crate::{
     vcs::{CodeContribution, ContributionObservation, ProviderBatch},
 };
 
-use crate::task::{TaskAskQuestion, TaskError, TaskService, TaskServiceError};
+use crate::task::{TaskError, TaskService, TaskServiceError};
 
 pub(crate) const REVIEW_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -314,15 +314,6 @@ pub(crate) fn news(needing_action: &[ContributionObservation]) -> String {
     // history afterwards, and neither is helped by one long line.
     serde_json::to_string_pretty(&json!({ "pull_requests": pull_requests }))
         .unwrap_or_else(|_| "{}".to_owned())
-}
-
-pub(crate) fn unreadable(signal: &TaskAskQuestion, reason: &str) -> TaskAskQuestion {
-    let mut signal = signal.clone();
-    signal.body = format!(
-        "{}\n\naltitude could not read this task's pull requests after {OBSERVATION_ATTEMPTS} attempts, so it has stopped waiting on them. What the provider said: {reason}",
-        signal.body
-    );
-    signal
 }
 
 fn tail(text: &str, limit: usize) -> String {

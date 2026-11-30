@@ -358,7 +358,7 @@ fn observation_of(
     pending_checks.truncate(CHECK_NAMES_KEPT);
     // The checks past the queried page are judged by the rollup's own state, which
     // the provider computes over every check: a pull request with more than a page
-    // of checks would otherwise never settle, and its held review never go out.
+    // of checks would otherwise never settle.
     if rollup
         .and_then(|rollup| rollup.contexts.as_ref())
         .and_then(|contexts| contexts.page_info.as_ref())

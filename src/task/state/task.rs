@@ -100,18 +100,13 @@ pub struct TaskFacts {
     // pause and the agent all read the same answer to "does this wait on them?".
     #[sqlx(json(nullable))]
     pub leading_ask: Option<LeadingAsk>,
-    #[sqlx(json(nullable))]
-    pub deferred_review: Option<DeferredReview>,
     // The start claim a task is holding while its sandbox is prepared. A task that is
     // not Pending holds no claim even when one is recorded, because the run that
     // claim produced is what moved it on.
     #[sqlx(json(nullable))]
     pub start_claim: Option<StartClaim>,
-    // What the run that is starting opens with, said by whatever queued the task. The
-    // second is the last thing said about this task's pull requests, which is what a
-    // review poll compares itself against: saying it again unchanged is a wake loop.
+    // What the run that is starting opens with, said by whatever queued the task.
     pub wake_news: Option<String>,
-    pub last_wake_news: Option<String>,
     #[sqlx(json)]
     pub pending_inputs: Vec<TaskInput>,
 }

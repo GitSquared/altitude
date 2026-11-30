@@ -180,7 +180,7 @@ where
             }
         };
         for task in &watching {
-            self.decide_held_review(task, &observations).await;
+            self.decide_pull_request_wait(task, &observations).await;
         }
     }
 
@@ -367,21 +367,6 @@ where
                     Ok(Some(moved)) => moved,
                     _ => task,
                 };
-                if task.facts.deferred_review.is_some() {
-                    // A review with pull requests to wait for: give the capsule back
-                    // now, and let the host watch them.
-                    let result = self.service.hold_review_checks(&task, Some(run)).await;
-                    let _ = self
-                        .events
-                        .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
-                    // A message the operator sent while this turn ran only steered it,
-                    // and answers the review it asked for: the hold ends and the task
-                    // is woken now, under the same lock any ending of the wait takes,
-                    // rather than the message waiting behind the pull requests.
-                    self.end_pull_request_wait(&task, |task, _| unread_messages(task))
-                        .await;
-                    return Ok(());
-                }
                 if task.facts.waits_on_operator() {
                     let result = self
                         .service

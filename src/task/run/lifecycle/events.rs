@@ -46,7 +46,7 @@ pub(super) fn woke_up_saying(task: &Task, interrupted: bool) -> String {
     if interrupted {
         return "Its run was cut in half by the restart, so it picks the work back up.".to_owned();
     }
-    if task.facts.deferred_review.is_some() {
+    if task.waits_on_pull_requests() {
         return "It was waiting on its pull requests, and the machine is watching them again."
             .to_owned();
     }
@@ -58,7 +58,7 @@ pub(super) fn woke_up_saying(task: &Task, interrupted: bool) -> String {
 }
 
 pub(super) fn resumed(task: &Task, snapshot_path: String) -> TaskHistoryEvent {
-    if task.facts.deferred_review.is_some() {
+    if task.waits_on_pull_requests() {
         TaskHistoryEvent::ExecutionPaused {
             execution_status: TaskExecutionStatus::Paused,
             sandbox_available: false,

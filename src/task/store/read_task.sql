@@ -161,10 +161,6 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      FROM task_operator_signals
      WHERE task_id = tasks.id AND resolved = 0
      ORDER BY raised_at_ms DESC LIMIT 1) AS leading_ask,
-    (SELECT json_object('signal', json(payload -> '$.data.signal'))
-     FROM task_deferred_reviews
-     WHERE task_id = tasks.id
-     ORDER BY sequence DESC LIMIT 1) AS deferred_review,
     -- The claim a task holds while its sandbox is prepared. It is superseded by the
     -- run it produces and by a deliberate release, and a newer claim replaces an
     -- older one; what a task that is not Pending holds is decided when this is read,
@@ -192,14 +188,6 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
          (SELECT MAX(sequence) FROM task_event_logs
           WHERE task_id = tasks.id AND event_type = 'agent_run_started'), 0)
      ORDER BY queued.sequence DESC LIMIT 1) AS wake_news,
-    -- Everything the machine has said about this task's pull requests, most recently
-    -- last. Saying it again when nothing has moved is what a wake loop is made of, so
-    -- the last one is what this pass compares itself against.
-    (SELECT json_extract(cleared.payload, '$.data.reason')
-     FROM task_event_logs AS cleared
-     WHERE cleared.task_id = tasks.id
-       AND cleared.event_type = 'review_deferral_cleared'
-     ORDER BY cleared.sequence DESC LIMIT 1) AS last_wake_news,
     -- What the operator said while the agent was working. Read by the next turn, so a
     -- message that arrives mid-run is answered rather than lost.
     COALESCE((SELECT json_group_array(json(input))
@@ -226,7 +214,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
                     'control_requested', 'execution_queued', 'execution_paused',
                     'execution_recovered', 'execution_failed', 'task_completed',
                     'task_handed_back', 'operator_signal_raised', 'operator_signal_resolved',
-                    'operator_signal_confirmed', 'review_deferred', 'review_deferral_cleared',
+                    'operator_signal_confirmed',
                     'code_contribution_linked', 'code_contribution_observed',
                     'tracker_issue_bound', 'transfer_staged', 'transfer_landed',
                     'transfer_committed', 'transfer_abandoned',

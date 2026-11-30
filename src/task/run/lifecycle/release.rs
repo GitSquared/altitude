@@ -127,15 +127,10 @@ where
                                 task_id = %task.id,
                                 "a task's sandbox did not survive the restart"
                             );
-                            let mut events = TaskHistoryEvent::held_review_cleared(
-                                &task,
-                                "the machine restarted and this task's sandbox was lost, so its \
-                                 held review is cleared and it starts again",
-                            );
-                            events.push(TaskHistoryEvent::ExecutionQueued {
+                            let mut events = vec![TaskHistoryEvent::ExecutionQueued {
                                 execution_status: TaskExecutionStatus::Pending,
                                 wake: None,
-                            });
+                            }];
                             events.extend(restart_events(
                                 &task,
                                 "This task's sandbox did not survive the restart, so it starts \
@@ -197,19 +192,6 @@ where
                         resumed(&task, task.facts.snapshot_path.clone().unwrap_or_default())
                     }];
                     events.extend(restart_events(&task, &woke_up_saying(&task, interrupted)));
-                    task = service.record(&task.id, &events).await?;
-                } else if task.facts.deferred_review.is_some() && task.facts.snapshot_available {
-                    // A shutdown can catch a review between the hold being
-                    // recorded and its capsule being suspended, which leaves it
-                    // paused for the shutdown — a pause recovery resumes.
-                    let mut events = vec![TaskHistoryEvent::ExecutionPaused {
-                        execution_status: TaskExecutionStatus::Paused,
-                        sandbox_available: false,
-                        snapshot_available: true,
-                        execution_pause_reason: TaskExecutionPauseReason::AwaitingReviewChecks,
-                        snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
-                    }];
-                    events.extend(restart_events(&task, &woke_up_saying(&task, false)));
                     task = service.record(&task.id, &events).await?;
                 }
                 if let Some((claim_id, owner)) = previous_claim {

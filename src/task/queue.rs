@@ -27,9 +27,6 @@ pub enum Start {
 // answer is the bug.
 pub(crate) fn is_due(task: &Task) -> bool {
     task.facts.execution_status == TaskExecutionStatus::Pending
-        // A task with a held review is the scheduler's: it is not waiting for
-        // room, it is waiting for a person or a check.
-        && task.facts.deferred_review.is_none()
         // A borrowed task is worked at a desk or not at all, so it never enters a
         // queue: scheduling it would be this machine running someone else's work.
         && !task.facts.is_borrowed()

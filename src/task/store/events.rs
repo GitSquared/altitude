@@ -120,10 +120,6 @@ impl TaskStore {
                 .any(TaskInput::is_instruction)
             {
                 let inputs = Self::inputs_in(&mut transaction, &task).await?;
-                events.extend(TaskHistoryEvent::held_review_cleared(
-                    &task,
-                    "the operator asked this task to continue while its review was held",
-                ));
                 events.push(TaskHistoryEvent::ExecutionQueued {
                     execution_status: TaskExecutionStatus::Pending,
                     wake: Some(instruction_wake(&inputs)),

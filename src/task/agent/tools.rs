@@ -254,23 +254,11 @@ impl TaskAgentTools {
             .signal_threads(&self.task_id)
             .await
             .map_err(tool_failure)?;
-        // A review that was asked for and is being held for its pull requests is not
-        // a thread yet, so a list of threads is not the whole state of the task. It
-        // is said here rather than only when the next question is refused, because
-        // the agent reading its own signals is exactly who needs to know.
-        let held_review = self.task().await?.facts.deferred_review.map(|review| {
-            json!({
-                "kind": "review",
-                "title": review.signal.title,
-                "held_until": "its pull requests settle, or they stop moving and the operator decides",
-            })
-        });
         Ok(json!({
             "signals": threads
                 .iter()
                 .map(|thread| thread_json(thread, &self.attachments_dir))
                 .collect::<Vec<_>>(),
-            "held_review": held_review,
         }))
     }
 
@@ -332,28 +320,12 @@ impl TaskAgentTools {
             ));
         }
         let (body, pictures) = self.settle_pictures(body).await;
-        let (task, signal_id) = self
+        let (_, signal_id) = self
             .store
             .open_signal(&self.task_id, kind, title, &body, None)
             .await
             .map_err(tool_failure)?;
         self.announce();
-        // A review held for its pull requests is not a thread until they settle, so
-        // looking one up would answer a request that went through with an error.
-        if let Some(held) = task
-            .facts
-            .deferred_review
-            .filter(|held| held.signal.id == signal_id)
-        {
-            return Ok(json!({
-                "held_review": {
-                    "kind": "review",
-                    "title": held.signal.title,
-                    "held_until": "its pull requests settle, or they stop moving and the operator decides",
-                },
-                "pictures": pictures,
-            }));
-        }
         let thread = self.thread(&signal_id).await?;
         Ok(json!({ "signal": thread_json(&thread, &self.attachments_dir), "pictures": pictures }))
     }
