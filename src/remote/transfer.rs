@@ -28,19 +28,19 @@ pub struct Transfer {
 }
 
 #[derive(Clone)]
-pub struct Watching {
+pub struct TransferProgress {
     pub updates: watch::Receiver<TransferUpdate>,
     stopped: Arc<AtomicBool>,
 }
 
-impl Watching {
+impl TransferProgress {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
     }
 }
 
 impl Transfer {
-    pub fn start(stage: impl Into<String>) -> (Self, Watching) {
+    pub fn start(stage: impl Into<String>) -> (Self, TransferProgress) {
         let stopped = Arc::new(AtomicBool::new(false));
         let (updates, watching) = watch::channel(TransferUpdate {
             stage: stage.into(),
@@ -53,7 +53,7 @@ impl Transfer {
                 updates,
                 stopped: Arc::clone(&stopped),
             },
-            Watching {
+            TransferProgress {
                 updates: watching,
                 stopped,
             },
@@ -73,8 +73,8 @@ impl Transfer {
         self.updates.send_modify(|update| update.stage = stage);
     }
 
-    pub fn watching(&self) -> Watching {
-        Watching {
+    pub fn watching(&self) -> TransferProgress {
+        TransferProgress {
             updates: self.updates.subscribe(),
             stopped: Arc::clone(&self.stopped),
         }

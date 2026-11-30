@@ -11,7 +11,7 @@ use super::{
     pages::{hostname, public_identity, tilde},
     panel::{Section, Setting},
     rows::{
-        Credential, CredentialKind, GitIdentity, ProjectDefaults, Row, RowKind, TrackerBinding,
+        CredentialKind, CredentialRow, GitIdentity, ProjectDefaults, Row, RowKind, TrackerSummary,
         View, switch_row,
     },
 };
@@ -235,7 +235,7 @@ impl App {
                 service.label(),
                 account.unwrap_or(status)
             )),
-            kind: RowKind::Credential(Credential {
+            kind: RowKind::Credential(CredentialRow {
                 label,
                 kind,
                 used_by,
@@ -243,10 +243,10 @@ impl App {
         }
     }
 
-    fn installation_credential(&self) -> Credential {
+    fn installation_credential(&self) -> CredentialRow {
         let identity = self.config.identity();
         let hostname = hostname();
-        Credential {
+        CredentialRow {
             label: hostname.clone(),
             kind: CredentialKind::Installation {
                 hostname,
@@ -320,7 +320,7 @@ impl App {
         rows
     }
 
-    fn tracker_binding(&self, address: &str) -> Option<TrackerBinding> {
+    fn tracker_binding(&self, address: &str) -> Option<TrackerSummary> {
         let projects: Vec<_> = self
             .projects()
             .into_iter()
@@ -375,7 +375,7 @@ impl App {
                 project.name.clone(),
             ));
         }
-        (!identities.is_empty() || !teams.is_empty()).then_some(TrackerBinding {
+        (!identities.is_empty() || !teams.is_empty()).then_some(TrackerSummary {
             workspace,
             identities,
             teams,

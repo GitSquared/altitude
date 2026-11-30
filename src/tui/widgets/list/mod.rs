@@ -185,15 +185,15 @@ impl List {
         if open == !folded {
             return None;
         }
-        self.set_fold(title.to_owned(), !open)
+        self.change_fold(title.to_owned(), !open)
     }
 
     fn toggle_at_cursor(&mut self) -> Option<Event> {
         let (title, folded) = self.layout.group_of(self.cursor)?;
-        self.set_fold(title.to_owned(), !folded)
+        self.change_fold(title.to_owned(), !folded)
     }
 
-    fn set_fold(&mut self, title: String, folded: bool) -> Option<Event> {
+    fn change_fold(&mut self, title: String, folded: bool) -> Option<Event> {
         if folded {
             self.folded.insert(title.clone());
         } else {

@@ -51,7 +51,7 @@ struct OwnTasks {
     preparation_lock: Arc<AsyncMutex<()>>,
     transfers: Arc<Transfers>,
     collecting: Arc<Mutex<HashMap<String, TransferUpdate>>>,
-    watchers: Arc<Watchers>,
+    watchers: Arc<Subscribers>,
     read_slots: Arc<Semaphore>,
     readiness: watch::Sender<Phase>,
     runtime: watch::Receiver<IsolationStatus>,
@@ -121,16 +121,16 @@ impl Transfers {
 }
 
 #[derive(Default)]
-struct Watchers {
-    peers: Mutex<Vec<WatchingPeer>>,
+struct Subscribers {
+    peers: Mutex<Vec<Subscriber>>,
 }
 
-struct WatchingPeer {
+struct Subscriber {
     peer: EndpointId,
     changes: mpsc::UnboundedSender<WatchEvent>,
 }
 
-impl Watchers {
+impl Subscribers {
     // The sender comes back with the receiver because a client can open a watch on
     // a machine that is already ready, and the one word that says so was broadcast
     // to the clients listening when the build finished.
@@ -144,7 +144,7 @@ impl Watchers {
         let (changes, receiving) = mpsc::unbounded_channel();
         let mut peers = self.peers.lock().expect("watchers lock poisoned");
         peers.retain(|watching| !watching.changes.is_closed());
-        peers.push(WatchingPeer {
+        peers.push(Subscriber {
             peer,
             changes: changes.clone(),
         });
@@ -204,7 +204,11 @@ fn summary_of(task: &Task, place: Option<&QueuePlace>) -> protocol::TaskSummary 
 
 // A card for one task, and then the queue again: one start or finish moves every
 // number behind it, and the numbering is the machine's to say.
-async fn publish_change(watchers: &Watchers, tasks: &TaskEventLoop<ServeIsolation>, task: &Task) {
+async fn publish_change(
+    watchers: &Subscribers,
+    tasks: &TaskEventLoop<ServeIsolation>,
+    task: &Task,
+) {
     if let Some(operator) = task.operator_id() {
         watchers.publish(operator, summary_of(task, None));
     }
@@ -213,7 +217,7 @@ async fn publish_change(watchers: &Watchers, tasks: &TaskEventLoop<ServeIsolatio
 
 // One start moves every number behind it, so a change anywhere in the queue is said to
 // every task still waiting in it.
-async fn publish_queue(watchers: &Watchers, tasks: &TaskEventLoop<ServeIsolation>) {
+async fn publish_queue(watchers: &Subscribers, tasks: &TaskEventLoop<ServeIsolation>) {
     let Ok(all) = tasks.service().list_in_play().await else {
         return;
     };

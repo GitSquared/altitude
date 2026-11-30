@@ -301,7 +301,7 @@ pub(in crate::tui) enum CredentialShellState {
 
 pub(in crate::tui) struct Moving {
     pub task_id: String,
-    pub watching: transfer::Watching,
+    pub watching: transfer::TransferProgress,
 }
 
 pub(in crate::tui) struct PendingTask {
@@ -313,7 +313,7 @@ pub(in crate::tui) struct PendingTask {
 pub(in crate::tui) struct TransferView {
     title: String,
     label: String,
-    watching: transfer::Watching,
+    watching: transfer::TransferProgress,
     update: TransferUpdate,
     measured: Option<(Instant, u64)>,
     rate: Option<f64>,

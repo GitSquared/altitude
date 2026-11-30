@@ -48,7 +48,7 @@ use crate::{
 
 use super::settings::ServeSettings;
 use super::tracker_host::PushedTrackers;
-use super::{OwnTasks, Transfers, Watchers, publish_change, publish_queue, summary_of};
+use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
 use super::{worker, workers::WorkerFleet};
 use crate::remote::host::{admin, install};
@@ -261,7 +261,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     }
     let (task_loop, mut updates) = TaskEventLoop::waiting_for_runtime(tasks);
     let task_loop = Arc::new(task_loop);
-    let watchers = Arc::new(Watchers::default());
+    let watchers = Arc::new(Subscribers::default());
     {
         // A machine that finishes preparing says so, rather than leaving the
         // clients that asked before it was ready believing it never got there.
@@ -316,6 +316,8 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     // task sees the card change when the task moves, not before.
                     TaskExecutionUpdate::HandingBack { .. }
                     | TaskExecutionUpdate::HandedBack(..) => {}
+                    // Nothing was recorded, so no card changed.
+                    TaskExecutionUpdate::ThreadActionFailed(_) => {}
                     TaskExecutionUpdate::Created(Ok(task))
                     | TaskExecutionUpdate::Started(Ok(task))
                     | TaskExecutionUpdate::Finished(_, Ok(task))

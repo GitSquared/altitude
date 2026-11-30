@@ -56,7 +56,7 @@ pub trait TaskHost: Send + Sync + 'static {
     fn configure(&self, peer: EndpointId, forget_logins: bool) -> BoxFuture<Result<(), String>>;
     fn run(&self, peer: EndpointId, request: TaskRequest) -> BoxFuture<Result<(), String>>;
     fn list(&self, peer: EndpointId) -> BoxFuture<Result<Vec<TaskSummary>, String>>;
-    fn watch(&self, peer: EndpointId) -> BoxFuture<Result<Watching, String>>;
+    fn watch(&self, peer: EndpointId) -> BoxFuture<Result<TaskFeed, String>>;
     fn remove(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<(), String>>;
     fn take_progress(&self, task_id: &str) -> Option<TransferUpdate>;
     fn hand_over(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<Handover, String>>;
@@ -94,7 +94,7 @@ pub trait TaskHost: Send + Sync + 'static {
     -> BoxFuture<Result<(), String>>;
 }
 
-pub struct Watching {
+pub struct TaskFeed {
     pub snapshot: Vec<TaskSummary>,
     pub changes: UnboundedReceiver<WatchEvent>,
 }

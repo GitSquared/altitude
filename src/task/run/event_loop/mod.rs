@@ -6,7 +6,7 @@ use std::{
 
 use uuid::Uuid;
 
-use crate::remote::Watching;
+use crate::remote::TransferProgress;
 use crate::task::{ProjectMemoryFile, SendsTasksHome, Thread};
 use tokio::sync::mpsc;
 
@@ -37,13 +37,16 @@ pub enum TaskExecutionUpdate {
     HandingBack {
         task_id: String,
         address: String,
-        transfer: Watching,
+        transfer: TransferProgress,
     },
     HandedBack(String, Result<(), String>),
     Created(Result<Task, TaskServiceError>),
     Started(Result<Task, TaskServiceError>),
     Finished(String, Result<Task, TaskServiceError>),
     Removed(String, Result<(), TaskServiceError>),
+    // A reply or a resolution the operator asked for could not be recorded. Nothing
+    // about the task changed, so it carries no task, only what went wrong.
+    ThreadActionFailed(TaskServiceError),
     Output {
         task_id: String,
         stream: OutputStream,
@@ -344,7 +347,7 @@ where
         self.sends_home.lock().ok().and_then(|slot| slot.clone())
     }
 
-    pub fn announce_transfer(&self, task_id: String, address: String, transfer: Watching) {
+    pub fn announce_transfer(&self, task_id: String, address: String, transfer: TransferProgress) {
         let _ = self.events.send(TaskExecutionUpdate::HandingBack {
             task_id,
             address,

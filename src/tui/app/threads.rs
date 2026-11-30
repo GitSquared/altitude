@@ -643,7 +643,8 @@ impl App {
                 self.problem(error.to_string());
             }
             TaskExecutionUpdate::Started(Ok(task)) => self.replace_task(task),
-            TaskExecutionUpdate::Started(Err(error)) => self.problem(error.to_string()),
+            TaskExecutionUpdate::Started(Err(error))
+            | TaskExecutionUpdate::ThreadActionFailed(error) => self.problem(error.to_string()),
             TaskExecutionUpdate::Finished(id, Ok(task)) if !self.is_removing(&id) => {
                 self.activities.remove(&id);
                 if self

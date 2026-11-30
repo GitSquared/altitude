@@ -19,7 +19,7 @@ use super::{
         tilde, tracker_summary,
     },
     panel::{Depth, Panel, Section},
-    rows::{RowKind, TrackerBinding, View, mark, tracker_is_set_up},
+    rows::{RowKind, TrackerSummary, View, mark, tracker_is_set_up},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +188,7 @@ fn draw_empty_detail(frame: &mut Frame, area: Rect, section: Section) {
     empty::draw(frame, area, message);
 }
 
-fn tracker_setting_lines(binding: &TrackerBinding) -> Vec<Line<'static>> {
+fn tracker_setting_lines(binding: &TrackerSummary) -> Vec<Line<'static>> {
     const COLUMN: usize = 10;
     let setting = |label: &str, value: String| {
         Line::from(vec![

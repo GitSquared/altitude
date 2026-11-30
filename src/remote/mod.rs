@@ -35,7 +35,7 @@ pub use {
     },
     server::LinkServer,
     transfer::Transfer,
-    transfer::Watching,
+    transfer::TransferProgress,
 };
 
 pub type LinkError = Box<dyn Error + Send + Sync>;

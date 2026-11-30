@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-use crate::tui::screens::settings::rows::{Credential, CredentialKind, GitIdentity};
+use crate::tui::screens::settings::rows::{CredentialKind, CredentialRow, GitIdentity};
 
 pub(crate) fn profile_connector(
     title: String,
@@ -67,7 +67,7 @@ pub(crate) fn profile_connector(
     }
 }
 
-pub(crate) fn credential_connector(credential: &Credential, expires: Option<&str>) -> Connector {
+pub(crate) fn credential_connector(credential: &CredentialRow, expires: Option<&str>) -> Connector {
     let mut connector = match &credential.kind {
         CredentialKind::Installation {
             hostname,

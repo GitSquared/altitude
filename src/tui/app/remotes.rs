@@ -439,7 +439,7 @@ impl App {
         &mut self,
         title: String,
         label: String,
-        watching: transfer::Watching,
+        watching: transfer::TransferProgress,
     ) {
         let update = watching.updates.borrow().clone();
         self.transfer = Some(TransferView {

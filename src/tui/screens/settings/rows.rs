@@ -20,7 +20,7 @@ pub struct Row {
     pub kind: RowKind,
 }
 
-pub struct TrackerBinding {
+pub struct TrackerSummary {
     pub workspace: Option<String>,
     pub identities: Vec<String>,
     pub teams: Vec<(String, String)>,
@@ -39,14 +39,14 @@ pub enum RowKind {
         project: Project,
     },
     GitIdentity(GitIdentity),
-    Credential(Credential),
+    Credential(CredentialRow),
     Remote {
         address: String,
         remembered: Option<RemoteKey>,
         status: RemoteStatus,
         sync: Sync,
         trackers: Option<Vec<TrackerConnection>>,
-        binding: Option<TrackerBinding>,
+        binding: Option<TrackerSummary>,
     },
     Discovered(DiscoveredRemote),
     HostLogin(HostLogin),
@@ -97,7 +97,7 @@ impl Row {
     pub fn forgets_credentials(&self) -> bool {
         matches!(
             &self.kind,
-            RowKind::Credential(Credential {
+            RowKind::Credential(CredentialRow {
                 kind: CredentialKind::Profile { .. } | CredentialKind::Tracker { .. },
                 ..
             })
@@ -200,13 +200,13 @@ pub struct ProjectDefaults {
     pub commits: Option<ProjectCommits>,
 }
 
-pub struct Credential {
+pub struct CredentialRow {
     pub label: String,
     pub kind: CredentialKind,
     pub used_by: Vec<String>,
 }
 
-impl Credential {
+impl CredentialRow {
     pub(in crate::tui) fn profile(&self) -> Option<&str> {
         match &self.kind {
             CredentialKind::Profile { profile, .. } | CredentialKind::Tracker { profile, .. } => {

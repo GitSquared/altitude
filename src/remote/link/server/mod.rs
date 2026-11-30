@@ -75,7 +75,7 @@ use files::{
     arriving_accounts, is_allowed_profile, remove_missing_profile_files, write_atomically,
 };
 
-pub use hosts::{AgentChannelAccess, BoxFuture, ServerParts, TaskHost, Watching, WorkerHost};
+pub use hosts::{AgentChannelAccess, BoxFuture, ServerParts, TaskFeed, TaskHost, WorkerHost};
 
 fn bind(builder: Builder, listen: SocketAddr) -> LinkResult<Builder> {
     let builder = builder

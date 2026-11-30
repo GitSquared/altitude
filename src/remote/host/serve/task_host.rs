@@ -1,6 +1,6 @@
 use crate::isolation::Unwatched;
 use crate::remote::protocol::{self, ThreadCommand};
-use crate::remote::server::Watching;
+use crate::remote::server::TaskFeed;
 use crate::remote::{
     HISTORY_FILE, HeldConfig, TRANSCRIPT_FILE, TransferPart, WORK_FILE, WatchEvent,
 };
@@ -551,7 +551,7 @@ impl TaskHost for OwnTasks {
         })
     }
 
-    fn watch(&self, peer: EndpointId) -> BoxFuture<Result<Watching, String>> {
+    fn watch(&self, peer: EndpointId) -> BoxFuture<Result<TaskFeed, String>> {
         let tasks = Arc::clone(&self.tasks);
         let watchers = Arc::clone(&self.watchers);
         let readiness = self.readiness.clone();
@@ -573,7 +573,7 @@ impl TaskHost for OwnTasks {
                 .filter(|task| task.operator_id() == Some(owner.as_str()))
                 .map(|task| super::summary_of(task, places.get(&task.id)))
                 .collect();
-            Ok(Watching { snapshot, changes })
+            Ok(TaskFeed { snapshot, changes })
         })
     }
 

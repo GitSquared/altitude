@@ -84,7 +84,7 @@ where
                 .await
             {
                 Ok(()) => event_loop.admit(),
-                Err(error) => event_loop.watch_agent_run(Err(error)),
+                Err(error) => event_loop.thread_action_failed(error),
             }
         });
     }
@@ -97,7 +97,7 @@ where
                 .reply_in_thread(&task_id, &thread_id, body)
                 .await
             {
-                event_loop.watch_agent_run(Err(error));
+                event_loop.thread_action_failed(error);
                 return;
             }
             if let Err(error) = event_loop
@@ -105,11 +105,18 @@ where
                 .resolve_thread(&task_id, &thread_id, true)
                 .await
             {
-                event_loop.watch_agent_run(Err(error));
+                event_loop.thread_action_failed(error);
                 return;
             }
             event_loop.admit();
         });
+    }
+
+    fn thread_action_failed(&self, error: TaskServiceError) {
+        tracing::warn!(%error, "could not record what the operator did in a thread");
+        let _ = self
+            .events
+            .send(TaskExecutionUpdate::ThreadActionFailed(error));
     }
 
     pub(super) fn detach_task(&self, task_id: &str) {
