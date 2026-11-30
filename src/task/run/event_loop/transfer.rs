@@ -70,7 +70,7 @@ where
                 task_id,
                 &[TaskHistoryEvent::TransferStaged {
                     transfer_id: transfer_id.to_owned(),
-                    peer: peer.to_owned(),
+                    destination: peer.to_owned(),
                     execution_status: TaskExecutionStatus::Paused,
                     execution_pause_reason: TaskExecutionPauseReason::Transfer,
                     execution_mode: stopped.facts.execution_mode,
@@ -297,9 +297,9 @@ where
                 self.service
                     .draft(intent, project, agent, conversation, None),
                 Some(&history),
-                &[TaskHistoryEvent::TransferStaged {
+                &[TaskHistoryEvent::TransferArriving {
                     transfer_id: transfer_id.to_owned(),
-                    peer: peer.to_owned(),
+                    source: peer.to_owned(),
                     execution_status: TaskExecutionStatus::Paused,
                     execution_pause_reason: TaskExecutionPauseReason::Transfer,
                     execution_mode: TaskExecutionMode::Operator,

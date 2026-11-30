@@ -129,7 +129,7 @@ impl TaskStore {
             task_id,
             &[TaskHistoryEvent::TransferStaged {
                 transfer_id: transfer_id.to_owned(),
-                peer: peer.to_owned(),
+                destination: peer.to_owned(),
                 execution_status: TaskExecutionStatus::Paused,
                 execution_pause_reason: TaskExecutionPauseReason::Transfer,
                 execution_mode: task.facts.execution_mode,

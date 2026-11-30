@@ -364,7 +364,7 @@ impl TaskStore {
             task_id,
             &[TaskHistoryEvent::TransferCommitted {
                 transfer_id: transfer_id.to_owned(),
-                recipient: recipient.to_owned(),
+                destination: recipient.to_owned(),
             }],
         )
         .await?;

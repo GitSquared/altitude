@@ -82,7 +82,7 @@ where
             .map_err(|e| e.to_string())?;
         let is_arrival = history.iter().any(|(_, event)| {
             matches!(event,
-            TaskHistoryEvent::TransferStaged { transfer_id, peer: source, .. }
+            TaskHistoryEvent::TransferArriving { transfer_id, source, .. }
             if transfer_id == &handover.transfer_id && source == &peer.id.to_string())
         });
         if !is_arrival {

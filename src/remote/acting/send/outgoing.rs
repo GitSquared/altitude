@@ -289,7 +289,7 @@ where
             .map_err(message)?;
         let committed = history.iter().any(|(_, event)| {
             matches!(event,
-                TaskHistoryEvent::TransferCommitted { transfer_id: id, recipient: who }
+                TaskHistoryEvent::TransferCommitted { transfer_id: id, destination: who }
                 if id == transfer_id && who == &recipient)
         });
         if !committed {

@@ -235,7 +235,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
                     'task_handed_back', 'thread_opened', 'thread_resolved', 'thread_reopened',
                     'review_accepted',
                     'code_contribution_linked', 'code_contribution_observed',
-                    'tracker_issue_bound', 'transfer_staged', 'transfer_landed',
+                    'tracker_issue_bound', 'transfer_staged', 'transfer_arriving', 'transfer_landed',
                     'transfer_committed', 'transfer_abandoned',
                     'limit_held', 'agent_usage_reported'
                 )), tasks.created_at_ms) AS shown_updated_at_ms,

@@ -266,7 +266,7 @@ impl TaskHost for OwnTasks {
                 let matches = history.iter().rev().find_map(|(_, event)| match event {
                     TaskHistoryEvent::TransferStaged {
                         transfer_id: current,
-                        peer: recipient,
+                        destination: recipient,
                         ..
                     } => Some(current == &transfer_id && recipient == &peer.to_string()),
                     _ => None,
@@ -330,7 +330,7 @@ impl TaskHost for OwnTasks {
                     .iter()
                     .any(|(_, event)| {
                         matches!(event,
-                            TaskHistoryEvent::TransferStaged { transfer_id: landed, .. }
+                            TaskHistoryEvent::TransferArriving { transfer_id: landed, .. }
                             if landed == &transfer_id)
                     });
                 if landed_here {
@@ -379,7 +379,7 @@ impl TaskHost for OwnTasks {
                 .find_map(|(_, event)| match event {
                     TaskHistoryEvent::TransferStaged {
                         transfer_id: current,
-                        peer: recipient,
+                        destination: recipient,
                         ..
                     } => Some(current == transfer_id && recipient == peer.to_string()),
                     _ => None,

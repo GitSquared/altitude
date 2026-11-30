@@ -287,7 +287,8 @@ impl OwnTasks {
             .into_iter()
             .rev()
             .find_map(|(recorded_at_ms, event)| match event {
-                TaskHistoryEvent::TransferStaged { transfer_id, .. } => {
+                TaskHistoryEvent::TransferStaged { transfer_id, .. }
+                | TaskHistoryEvent::TransferArriving { transfer_id, .. } => {
                     Some((transfer_id, recorded_at_ms))
                 }
                 _ => None,

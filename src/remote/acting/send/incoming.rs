@@ -267,7 +267,7 @@ where
             let history = self.tasks.events(&task.id).await.map_err(message)?;
             let landed = history.iter().any(|(_, event)| {
                 matches!(event,
-                    TaskHistoryEvent::TransferStaged { transfer_id: id, peer: who, .. }
+                    TaskHistoryEvent::TransferArriving { transfer_id: id, source: who, .. }
                     if id == transfer_id && who == peer)
             });
             if landed {

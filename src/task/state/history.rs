@@ -157,9 +157,23 @@ pub enum TaskHistoryEvent {
         execution_status: TaskExecutionStatus,
         error: String,
     },
+    // The sending machine's record of a task leaving for `destination`.
     TransferStaged {
         transfer_id: String,
-        peer: String,
+        destination: String,
+        execution_status: TaskExecutionStatus,
+        execution_pause_reason: TaskExecutionPauseReason,
+        execution_mode: TaskExecutionMode,
+        sandbox_available: bool,
+        snapshot_available: bool,
+        snapshot_path: Option<String>,
+    },
+    // The receiving machine's record of a task coming in from `source`, before it has
+    // landed. Each end names the other by its role, so one history can hold both
+    // ends of a move without a field that means a different machine on each.
+    TransferArriving {
+        transfer_id: String,
+        source: String,
         execution_status: TaskExecutionStatus,
         execution_pause_reason: TaskExecutionPauseReason,
         execution_mode: TaskExecutionMode,
@@ -174,7 +188,7 @@ pub enum TaskHistoryEvent {
     },
     TransferCommitted {
         transfer_id: String,
-        recipient: String,
+        destination: String,
     },
     TransferAbandoned {
         transfer_id: String,

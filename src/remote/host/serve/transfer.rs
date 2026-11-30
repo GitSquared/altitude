@@ -51,8 +51,8 @@ pub(super) async fn transfer_committed(
         .map_err(|e| e.to_string())?;
     Ok(history.iter().any(|(_, event)| {
         matches!(event,
-            TaskHistoryEvent::TransferCommitted { transfer_id, recipient }
-            if transfer_id == &prepared.handover.transfer_id && recipient == &prepared.recipient)
+            TaskHistoryEvent::TransferCommitted { transfer_id, destination }
+            if transfer_id == &prepared.handover.transfer_id && destination == &prepared.recipient)
     }))
 }
 
@@ -64,6 +64,7 @@ fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
             | TaskHistoryEvent::ExecutionRecovered { .. }
             | TaskHistoryEvent::ExecutionPaused { .. }
             | TaskHistoryEvent::TransferStaged { .. }
+            | TaskHistoryEvent::TransferArriving { .. }
             | TaskHistoryEvent::TransferCommitted { .. }
             | TaskHistoryEvent::TransferLanded { .. }
             | TaskHistoryEvent::TransferAbandoned { .. }
@@ -209,8 +210,10 @@ where
         .rev()
         .find_map(|(_, event)| match event {
             TaskHistoryEvent::TransferStaged {
-                transfer_id, peer, ..
-            } => Some((transfer_id, peer)),
+                transfer_id,
+                destination,
+                ..
+            } => Some((transfer_id, destination)),
             _ => None,
         });
     let transfer_id =
