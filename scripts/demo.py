@@ -112,25 +112,6 @@ def thread(task_id, index, kind, title, body):
     )
 
 
-def deferred():
-    """A review the host is holding, which is what keeps a pending task out of
-    the queue: the demo must never be picked up and started."""
-    return (
-        "review_deferred",
-        {
-            "thread": {
-                "id": "held-review",
-                "task_id": "",
-                "kind": "ready_for_review",
-                "title": "held",
-                "body": "held",
-                "raised_at_ms": 0,
-            },
-            "turn_id": str(uuid.uuid4()),
-        },
-    )
-
-
 def limited(window, minutes):
     return (
         "limit_held",
@@ -242,7 +223,7 @@ def observed(reference, failing, passing, summary):
                     "checks_passing": passing,
                     "checks_failing": failing,
                     "checks_pending": 0,
-                    "standing": "unstable" if failing else "clear",
+                    "merge_state": "unstable" if failing else "clear",
                     "checks_settle_by_ms": 0,
                 },
                 "summary": summary,
@@ -412,7 +393,7 @@ def dataset(now_ms):
         "pi",
         "Rename the mirror, then the store",
         12,
-        [("execution_queued", {"execution_status": "pending"}), deferred()],
+        [("execution_queued", {"execution_status": "pending"})],
     )
 
     data.task(
@@ -421,16 +402,16 @@ def dataset(now_ms):
         "claude",
         "Bringing the retry guard home",
         1,
-        [("execution_queued", {"execution_status": "pending"}), deferred()],
+        [("execution_queued", {"execution_status": "pending"})],
     )
 
     data.task(
-        "paused-quiet",
+        "paused-restart",
         altitude,
         "pi",
         "The retry arrives once",
         300,
-        [paused("agent_went_quiet"), spent(0.42, priced=False)],
+        [paused("application_shutdown"), spent(0.42, priced=False)],
     )
 
     data.task(
