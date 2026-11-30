@@ -167,7 +167,7 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
 async fn publish(link: &LinkClient, probe: &Probe) -> Result<String, Boxed> {
     let settings = fs::read_to_string(&probe.settings)
         .map_err(|error| format!("{}: {error}", probe.settings.display()))?;
-    let parsed: Settings = toml::from_str(&settings).map_err(|error| error.to_string())?;
+    let parsed = Settings::from_toml(&settings).map_err(|error| error.to_string())?;
     let project = match &probe.project {
         Some(id) => id.clone(),
         None => parsed

@@ -112,7 +112,7 @@ impl ConfigBundle {
         host: Option<&str>,
         profile_push: ProfilePush,
     ) -> Result<Self, io::Error> {
-        let mut parsed: Settings = toml::from_str(settings).map_err(io::Error::other)?;
+        let mut parsed = Settings::from_toml(settings).map_err(io::Error::other)?;
         // Filtered before `shared()`, which clears the preference: the machine a
         // project runs on is how this decides what to send, then it is no longer
         // the remote's business.

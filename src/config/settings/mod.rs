@@ -97,7 +97,17 @@ impl SettingsFile {
             }
             Err(error) => return Err(SettingsError::Io(error)),
         };
-        let mut settings: Settings = toml::from_str(&source).map_err(SettingsError::Parse)?;
+        let (mut settings, renamed) =
+            Settings::from_table(toml::from_str(&source).map_err(SettingsError::Parse)?)
+                .map_err(SettingsError::Parse)?;
+        // The file as it was before its keys were renamed, kept once beside it: the
+        // rename is one-way, and an older altitude reading the new file drops them.
+        if renamed {
+            let kept = path.with_extension("toml.before-0.10");
+            if !kept.exists() {
+                fs::write(&kept, &source).map_err(SettingsError::Io)?;
+            }
+        }
         settings.normalize(existing);
         settings.validate()?;
         let normalized = toml::to_string_pretty(&settings).map_err(SettingsError::Serialize)?;
@@ -174,6 +184,56 @@ fn write_settings(path: &Path, contents: &str) -> Result<(), SettingsError> {
 
 mod credentials;
 mod validate;
+
+impl Settings {
+    // Settings written before their keys were renamed are read under the new names, so
+    // the first start of a newer altitude carries an operator's settings over instead of
+    // dropping what it no longer recognises. Whatever reads settings reads them here.
+    pub fn from_toml(source: &str) -> Result<Self, ParseError> {
+        Self::from_table(toml::from_str(source)?).map(|(settings, _)| settings)
+    }
+
+    fn from_table(mut table: toml::Table) -> Result<(Self, bool), ParseError> {
+        let renamed = rename_retired_keys(&mut table);
+        let settings = toml::Value::Table(table).try_into()?;
+        Ok((settings, renamed))
+    }
+}
+
+// The keys 0.10 renamed, under the tables that hold them.
+fn rename_retired_keys(table: &mut toml::Table) -> bool {
+    let mut renamed = rename_key(table, "identities", "git_identities");
+    if let Some(toml::Value::Table(interface)) = table.get_mut("interface") {
+        renamed |= rename_key(interface, "animations", "shows_animations");
+        renamed |= rename_key(interface, "keyboard_hints", "shows_keyboard_hints");
+    }
+    for (list, old, new) in [
+        ("projects", "commits", "git_identity"),
+        ("credentials", "label_auto", "is_label_generated"),
+    ] {
+        if let Some(toml::Value::Array(entries)) = table.get_mut(list) {
+            for entry in entries {
+                if let toml::Value::Table(entry) = entry {
+                    renamed |= rename_key(entry, old, new);
+                }
+            }
+        }
+    }
+    renamed
+}
+
+fn rename_key(table: &mut toml::Table, old: &str, new: &str) -> bool {
+    if table.contains_key(new) {
+        return false;
+    }
+    match table.remove(old) {
+        Some(value) => {
+            table.insert(new.to_owned(), value);
+            true
+        }
+        None => false,
+    }
+}
 
 impl Settings {
     pub fn projects(&self) -> &[Project] {

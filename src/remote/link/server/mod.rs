@@ -146,7 +146,7 @@ impl LinkHandler {
             .map_err(|error| io::Error::other(format!("not a configuration: {error}")))?;
         // Parsed before anything is written: a configuration that cannot be read
         // must not leave half a credential on disk for a later run to trust.
-        let _settings: Settings = toml::from_str(&bundle.settings)
+        let _settings = Settings::from_toml(&bundle.settings)
             .map_err(|error| io::Error::other(format!("not a configuration: {error}")))?;
         let mut decoded = Vec::new();
         for profile in &bundle.profiles {
