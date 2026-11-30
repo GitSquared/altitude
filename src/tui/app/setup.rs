@@ -43,7 +43,7 @@ impl App {
                 .and_then(|project| project.host),
             offer,
             tracker: self.tracker_state,
-            commits: self.git_identity.clone(),
+            git_identity: self.git_identity.clone(),
             has_key: self.signing_key_path().is_some(),
         }
     }

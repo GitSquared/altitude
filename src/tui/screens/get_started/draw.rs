@@ -40,7 +40,7 @@ pub fn draw(
     for focus in &row_focuses {
         panel.focus_ring.add(*focus);
     }
-    let detail = if panel.commits.open {
+    let detail = if panel.git_identity_editor.open {
         "Commits carry this name and email, and signing marks them as yours. The key lives in \
          your version-control profile, not in a task. ↩ saves; Esc puts back what is saved."
             .to_owned()
@@ -273,9 +273,9 @@ pub(super) fn checklist(
     // Shown, not gated: the identity is installation-wide and usually already
     // set, and this card has no editor for it. A gate would trap an operator
     // whose profile has no name on a screen that cannot give it one.
-    let commits_value = if setup.commits.is_set() {
-        let name = setup.commits.name.as_deref().unwrap_or_default();
-        if setup.commits.signs_commits {
+    let git_identity_value = if setup.git_identity.is_set() {
+        let name = setup.git_identity.name.as_deref().unwrap_or_default();
+        if setup.git_identity.signs_commits {
             format!("{name} · signed")
         } else {
             format!("{name} · not signed")
@@ -284,20 +284,24 @@ pub(super) fn checklist(
         "not set".to_owned()
     };
     lines.push(row(
-        if setup.commits.is_set() {
+        if setup.git_identity.is_set() {
             Marker::Done
         } else {
             Marker::Unset
         },
-        "Commits",
-        &commits_value,
+        "Git identity",
+        &git_identity_value,
         "↩ edit",
-        focused == Focus::Commits,
+        focused == Focus::GitIdentity,
         width,
     ));
-    focuses.push(Focus::Commits);
-    if panel.commits.open {
-        lines.extend(commits_editor(&panel.commits, setup, width));
+    focuses.push(Focus::GitIdentity);
+    if panel.git_identity_editor.open {
+        lines.extend(git_identity_editor_lines(
+            &panel.git_identity_editor,
+            setup,
+            width,
+        ));
     }
 
     let tracker = setup.tracker;

@@ -220,7 +220,7 @@ impl App {
     }
 
     pub(in crate::tui) fn shell_area(&self, area: Rect) -> Rect {
-        chrome::content_area(area, &self.hints(), self.keyboard_hints())
+        chrome::content_area(area, &self.hints(), self.shows_keyboard_hints())
     }
 
     pub(in crate::tui) fn shell_has_active_notice(&self) -> bool {

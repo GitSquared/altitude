@@ -4,10 +4,10 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 use tokio::process::Command as HostCommand;
 
-use crate::{project::ProjectCommits, tui::popups, tui::screens, tui::widgets::palette};
+use crate::{project::GitIdentity, tui::popups, tui::screens, tui::widgets::palette};
 
 use popups::setup::{Setup, SetupKind};
-use screens::get_started::{CommitsField, GetStarted};
+use screens::get_started::{GetStarted, GitIdentityEditorField};
 
 use super::*;
 
@@ -19,38 +19,39 @@ impl App {
             // an edit with no way out.
             KeyCode::Esc => {
                 self.save_commits(panel).await;
-                panel.commits.reload(&self.git_identity);
+                panel.git_identity_editor.reload(&self.git_identity);
                 false
             }
             KeyCode::Tab | KeyCode::Down => {
-                panel.commits.move_focus(true);
+                panel.git_identity_editor.move_focus(true);
                 false
             }
             KeyCode::BackTab | KeyCode::Up => {
-                panel.commits.move_focus(false);
+                panel.git_identity_editor.move_focus(false);
                 false
             }
-            KeyCode::Enter => match panel.commits.field {
-                CommitsField::Name | CommitsField::Email => {
+            KeyCode::Enter => match panel.git_identity_editor.field {
+                GitIdentityEditorField::Name | GitIdentityEditorField::Email => {
                     if self.save_commits(panel).await {
-                        panel.commits.reload(&self.git_identity);
+                        panel.git_identity_editor.reload(&self.git_identity);
                     }
                     false
                 }
-                CommitsField::Sign => {
-                    if panel.commits.signs_commits {
-                        panel.commits.signs_commits = false;
+                GitIdentityEditorField::Sign => {
+                    if panel.git_identity_editor.signs_commits {
+                        panel.git_identity_editor.signs_commits = false;
                         self.save_commits(panel).await;
                         return false;
                     }
-                    let email = panel.commits.email.value().trim().to_owned();
-                    if email.is_empty() || panel.commits.name.value().trim().is_empty() {
+                    let email = panel.git_identity_editor.email.value().trim().to_owned();
+                    if email.is_empty() || panel.git_identity_editor.name.value().trim().is_empty()
+                    {
                         self.say("A commit needs a name and an email");
                         return false;
                     }
                     match self.make_signing_key(&email, "id_ed25519_signing").await {
                         Ok((pubkey, _)) => {
-                            panel.commits.signs_commits = true;
+                            panel.git_identity_editor.signs_commits = true;
                             if self.save_commits(panel).await {
                                 self.open_signing_key(pubkey);
                                 return true;
@@ -60,20 +61,20 @@ impl App {
                     }
                     false
                 }
-                CommitsField::Key => {
+                GitIdentityEditorField::Key => {
                     // Seeing the key is never refused for want of a name: the
                     // reason to look at it is often that the identity is not
                     // written yet. What is typed is saved on the way out.
                     if let Some(pubkey) = self.signing_key() {
-                        if !panel.commits.name.value().trim().is_empty()
-                            && !panel.commits.email.value().trim().is_empty()
+                        if !panel.git_identity_editor.name.value().trim().is_empty()
+                            && !panel.git_identity_editor.email.value().trim().is_empty()
                         {
                             self.save_commits(panel).await;
                         }
                         self.open_signing_key(pubkey);
                         return true;
                     }
-                    let email = panel.commits.email.value().trim().to_owned();
+                    let email = panel.git_identity_editor.email.value().trim().to_owned();
                     if email.is_empty() {
                         self.say("Add an email first");
                         return false;
@@ -97,9 +98,11 @@ impl App {
                 }
             },
             _ => {
-                match panel.commits.field {
-                    CommitsField::Name => panel.commits.name.handle_key(key),
-                    CommitsField::Email => panel.commits.email.handle_key(key),
+                match panel.git_identity_editor.field {
+                    GitIdentityEditorField::Name => panel.git_identity_editor.name.handle_key(key),
+                    GitIdentityEditorField::Email => {
+                        panel.git_identity_editor.email.handle_key(key)
+                    }
                     _ => {}
                 }
                 false
@@ -108,14 +111,14 @@ impl App {
     }
 
     pub(super) async fn save_commits(&mut self, panel: &mut GetStarted) -> bool {
-        let name = panel.commits.name.value().trim().to_owned();
-        let email = panel.commits.email.value().trim().to_owned();
-        let signs_commits = panel.commits.signs_commits;
-        self.save_commit_identity(&name, &name, &email, signs_commits, true)
+        let name = panel.git_identity_editor.name.value().trim().to_owned();
+        let email = panel.git_identity_editor.email.value().trim().to_owned();
+        let signs_commits = panel.git_identity_editor.signs_commits;
+        self.save_git_identity(&name, &name, &email, signs_commits, true)
             .await
     }
 
-    pub(super) async fn save_commit_identity(
+    pub(super) async fn save_git_identity(
         &mut self,
         label: &str,
         name: &str,
@@ -130,9 +133,9 @@ impl App {
             self.say("An identity needs a name, a commit name, and an email");
             return false;
         }
-        let existing_key = match &self.commit_edit {
-            Some(CommitIdentityEdit::Saved(commits)) => commits.signing_key.clone(),
-            Some(CommitIdentityEdit::Installation) | Some(CommitIdentityEdit::New) | None => None,
+        let existing_key = match &self.git_identity_edit {
+            Some(GitIdentityEdit::Saved(git_identity)) => git_identity.signing_key.clone(),
+            Some(GitIdentityEdit::Installation) | Some(GitIdentityEdit::New) | None => None,
         };
         let signing_key = if signs_commits {
             if write_default {
@@ -157,7 +160,7 @@ impl App {
             None
         };
         if write_default {
-            if let Err(error) = self.write_commits(name, email, signs_commits).await {
+            if let Err(error) = self.write_git_identity(name, email, signs_commits).await {
                 self.problem(error);
                 return false;
             }
@@ -167,17 +170,17 @@ impl App {
             self.problem("Settings are unavailable; fix the file and reopen");
             return false;
         };
-        let commits = ProjectCommits {
+        let git_identity = GitIdentity {
             label: label.to_owned(),
             name: name.to_owned(),
             email: email.to_owned(),
             signing_key,
         };
         let mut proposed = file.settings().clone();
-        if let Some(CommitIdentityEdit::Saved(old)) = self.commit_edit.clone() {
-            proposed.replace_identity(&old, commits);
+        if let Some(GitIdentityEdit::Saved(old)) = self.git_identity_edit.clone() {
+            proposed.replace_git_identity(&old, git_identity);
         } else {
-            proposed.remember_identity(&commits);
+            proposed.remember_git_identity(&git_identity);
         }
         if let Err(error) = file.save(proposed) {
             self.problem(error.to_string());
@@ -186,7 +189,7 @@ impl App {
         true
     }
 
-    pub(super) async fn write_commits(
+    pub(super) async fn write_git_identity(
         &self,
         name: &str,
         email: &str,
@@ -358,15 +361,15 @@ impl App {
         panel.name_editing = false;
     }
 
-    pub(in crate::tui) fn delete_commit_identity(&mut self, commits: &ProjectCommits) {
+    pub(in crate::tui) fn delete_git_identity(&mut self, git_identity: &GitIdentity) {
         let Some(file) = self.settings_file.as_mut() else {
             self.problem("Settings are unavailable; fix the file and reopen");
             return;
         };
         let mut proposed = file.settings().clone();
-        proposed.remove_identity(commits);
+        proposed.remove_git_identity(git_identity);
         match file.save(proposed) {
-            Ok(()) => self.say("Commit identity deleted"),
+            Ok(()) => self.say("Git identity deleted"),
             Err(error) => self.problem(error.to_string()),
         }
     }

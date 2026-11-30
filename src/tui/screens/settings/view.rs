@@ -1,6 +1,6 @@
 use crate::{
     credentials::{Credential as NamedCredential, Service, Slot, host},
-    project::ProjectCommits,
+    project::GitIdentity,
     tui::{
         App,
         app::{CredentialStatus, RemoteStatus},
@@ -11,8 +11,8 @@ use super::{
     pages::{hostname, public_identity, tilde},
     panel::{Section, Setting},
     rows::{
-        CredentialKind, CredentialRow, GitIdentity, ProjectDefaults, Row, RowKind, TrackerSummary,
-        View, switch_row,
+        CredentialKind, CredentialRow, GitIdentityRow, ProjectDefaults, Row, RowKind,
+        TrackerSummary, View, switch_row,
     },
 };
 
@@ -23,8 +23,8 @@ impl App {
                 self.identity_rows(self.panel.section)
             }
             Section::Interface => vec![
-                switch_row(Setting::KeyboardHints, self.keyboard_hints()),
-                switch_row(Setting::Animations, self.animations()),
+                switch_row(Setting::KeyboardHints, self.shows_keyboard_hints()),
+                switch_row(Setting::Animations, self.shows_animations()),
             ],
             Section::Projects => self
                 .projects()
@@ -81,7 +81,7 @@ impl App {
             tracker: settings
                 .and_then(|settings| settings.default_credential(Slot::Tracker))
                 .map(str::to_owned),
-            commits: self.default_commits(),
+            git_identity: self.default_git_identity(),
         }
     }
 
@@ -109,17 +109,17 @@ impl App {
     fn identity_rows(&self, section: Section) -> Vec<Row> {
         let mut rows = Vec::new();
         if section == Section::VersionControl {
-            let default = self.default_commits();
-            let saved = self.saved_identities();
-            if let Some(commits) = default.clone()
+            let default = self.default_git_identity();
+            let saved = self.saved_git_identities();
+            if let Some(git_identity) = default.clone()
                 && !saved
                     .iter()
-                    .any(|known| known.email.eq_ignore_ascii_case(&commits.email))
+                    .any(|known| known.email.eq_ignore_ascii_case(&git_identity.email))
             {
-                rows.push(self.commit_row(&commits, false, default.as_ref()));
+                rows.push(self.git_identity_row(&git_identity, false, default.as_ref()));
             }
-            for commits in &saved {
-                rows.push(self.commit_row(commits, true, default.as_ref()));
+            for git_identity in &saved {
+                rows.push(self.git_identity_row(git_identity, true, default.as_ref()));
             }
         }
         rows.extend(
@@ -156,25 +156,25 @@ impl App {
             .collect()
     }
 
-    fn commit_row(
+    fn git_identity_row(
         &self,
-        commits: &ProjectCommits,
+        git_identity: &GitIdentity,
         saved: bool,
-        default: Option<&ProjectCommits>,
+        default: Option<&GitIdentity>,
     ) -> Row {
-        let label = if commits.label.is_empty() {
-            commits.name.clone()
+        let label = if git_identity.label.is_empty() {
+            git_identity.name.clone()
         } else {
-            commits.label.clone()
+            git_identity.label.clone()
         };
         let is_default =
-            default.is_some_and(|known| known.email.eq_ignore_ascii_case(&commits.email));
+            default.is_some_and(|known| known.email.eq_ignore_ascii_case(&git_identity.email));
         let used_by = self
             .projects()
             .into_iter()
             .filter_map(|project| {
-                let uses = match project.commits.as_ref() {
-                    Some(bound) => bound.email.eq_ignore_ascii_case(&commits.email),
+                let uses = match project.git_identity.as_ref() {
+                    Some(bound) => bound.email.eq_ignore_ascii_case(&git_identity.email),
                     None => is_default,
                 };
                 (uses && !project.name.trim().is_empty()).then_some(project.name)
@@ -182,15 +182,15 @@ impl App {
             .collect();
         Row {
             label,
-            detail: Some(format!("git: {}", commits.email)),
-            kind: RowKind::GitIdentity(GitIdentity {
-                label: commits.label.clone(),
-                name: Some(commits.name.clone()),
-                email: Some(commits.email.clone()),
-                signing_key: commits.signing_key.clone(),
-                signs_commits: commits.signing_key.is_some(),
+            detail: Some(format!("git: {}", git_identity.email)),
+            kind: RowKind::GitIdentity(GitIdentityRow {
+                label: git_identity.label.clone(),
+                name: Some(git_identity.name.clone()),
+                email: Some(git_identity.email.clone()),
+                signing_key: git_identity.signing_key.clone(),
+                signs_commits: git_identity.signing_key.is_some(),
                 used_by,
-                saved: saved.then(|| commits.clone()),
+                saved: saved.then(|| git_identity.clone()),
             }),
         }
     }

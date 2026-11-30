@@ -93,7 +93,7 @@ impl App {
                     .selected_row()
                     .is_some_and(|row| matches!(row.kind, RowKind::GitIdentity(_))) =>
             {
-                self.open_rename_commit_identity()
+                self.open_rename_git_identity()
             }
             KeyCode::Char('e') if self.panel.section.grows() => self.edit_selected(),
             KeyCode::Char('t')
@@ -117,7 +117,7 @@ impl App {
                         &self.scope_label(),
                         &self.remotes(),
                         self.project_defaults(),
-                        self.saved_identities(),
+                        self.saved_git_identities(),
                         self.described_credentials(),
                     ))
                 }
@@ -194,7 +194,7 @@ impl App {
                     Foreground::Confirm(PendingConfirm::importing_host_credential(host_credential));
             }
             Some(RowKind::GitIdentity(identity)) => match identity.saved {
-                Some(commits) => self.open_saved_commit_identity(commits),
+                Some(git_identity) => self.open_saved_git_identity(git_identity),
                 None => self.open_git_identity(),
             },
             Some(RowKind::Credential(credential)) => match credential.kind {

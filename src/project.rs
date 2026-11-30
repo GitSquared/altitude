@@ -36,11 +36,11 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker: Option<TrackerBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commits: Option<ProjectCommits>,
+    pub git_identity: Option<GitIdentity>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ProjectCommits {
+pub struct GitIdentity {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     pub name: String,
@@ -100,7 +100,7 @@ impl Project {
             vcs: None,
             vcs_credential: None,
             tracker: None,
-            commits: None,
+            git_identity: None,
         }
     }
 
@@ -122,7 +122,7 @@ impl Project {
             vcs: None,
             vcs_credential: None,
             tracker: None,
-            commits: None,
+            git_identity: None,
         }
     }
 
@@ -216,7 +216,7 @@ impl Project {
         if let Some(repository) = &self.repository {
             normalize_repository(repository)?;
         }
-        if let Some(commits) = &self.commits {
+        if let Some(git_identity) = &self.git_identity {
             let valid = |value: &str| {
                 let trimmed = value.trim();
                 !trimmed.is_empty()
@@ -224,13 +224,13 @@ impl Project {
                     && value.len() <= 128
                     && !value.chars().any(char::is_control)
             };
-            if !valid(&commits.name) || !valid(&commits.email) {
+            if !valid(&git_identity.name) || !valid(&git_identity.email) {
                 return Err(ProjectError(
                     "a project's commit name and email must be one line each, without leading or trailing space"
                         .to_owned(),
                 ));
             }
-            if let Some(key) = &commits.signing_key
+            if let Some(key) = &git_identity.signing_key
                 && (key.trim().is_empty() || key.chars().any(char::is_control))
             {
                 return Err(ProjectError(

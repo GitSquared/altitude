@@ -254,10 +254,10 @@ impl App {
             return;
         };
         let clicked = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
-        // A shell being prepared and the commits form hold the card the way they
+        // A shell being prepared and the git identity form hold the card the way they
         // hold the keys: what the pointer is over is not what the card shows.
         let held = matches!(self.credential_shell, CredentialShellState::Opening { .. })
-            || panel.commits.open;
+            || panel.git_identity_editor.open;
         if held {
             self.foreground = Foreground::GetStarted(panel);
             return;

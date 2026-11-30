@@ -4,14 +4,14 @@ use tokio::{process::Command as HostCommand, sync::mpsc};
 use crate::{
     credentials::Service,
     isolation::IsolationEngine,
-    project::{Project, ProjectCommits, TrackerBinding, normalize_repository},
+    project::{GitIdentity, Project, TrackerBinding, normalize_repository},
     task::{TaskEventLoop, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus},
     tui::popups,
     tui::screens,
 };
 
 use popups::confirm::PendingConfirm;
-use screens::settings::{Form, GitIdentity, RowKind, Setting, Target};
+use screens::settings::{Form, GitIdentityRow, RowKind, Setting, Target};
 use screens::shell::Shell;
 
 use super::*;
@@ -30,7 +30,7 @@ impl App {
             // terminal to open for it.
             RowKind::GitIdentity(identity) => {
                 match identity.saved {
-                    Some(commits) => self.open_saved_commit_identity(commits),
+                    Some(git_identity) => self.open_saved_git_identity(git_identity),
                     None => self.open_git_identity(),
                 }
                 return;
@@ -47,7 +47,7 @@ impl App {
                 &self.scope_label(),
                 &self.remotes(),
                 self.project_defaults(),
-                self.saved_identities(),
+                self.saved_git_identities(),
                 self.described_credentials(),
             ),
             RowKind::Discovered(_) => return,
@@ -144,9 +144,9 @@ impl App {
                         Service::VersionControl(kind) => Some(kind),
                         _ => None,
                     });
-                project.commits = form.commits();
-                if let Some(commits) = &project.commits {
-                    proposed.remember_identity(commits);
+                project.git_identity = form.git_identity();
+                if let Some(git_identity) = &project.git_identity {
+                    proposed.remember_git_identity(git_identity);
                 }
                 project.setup_command = form.setup.value();
                 project.caches = form.cache_paths();
@@ -275,18 +275,18 @@ impl App {
         // The question is built first: it borrows the name the target then moves.
         let (question, target) = match row.kind {
             RowKind::GitIdentity(identity) => {
-                let Some(commits) = identity.saved else {
+                let Some(git_identity) = identity.saved else {
                     return;
                 };
-                self.foreground = Foreground::Confirm(PendingConfirm::deleting_commit_identity(
-                    commits.clone(),
+                self.foreground = Foreground::Confirm(PendingConfirm::deleting_git_identity(
+                    git_identity.clone(),
                     format!(
-                        "Delete the {} commit identity? Projects using it fall back to \
+                        "Delete the {} git identity? Projects using it fall back to \
                              the installation's identity.",
-                        if commits.label.is_empty() {
-                            commits.name.clone()
+                        if git_identity.label.is_empty() {
+                            git_identity.name.clone()
                         } else {
-                            commits.label.clone()
+                            git_identity.label.clone()
                         }
                     ),
                 ));
@@ -398,12 +398,12 @@ impl App {
         self.foreground = Foreground::Shell(id);
     }
 
-    pub(in crate::tui) fn git_identity(&self) -> GitIdentity {
+    pub(in crate::tui) fn git_identity(&self) -> GitIdentityRow {
         self.git_identity.clone()
     }
 
-    pub(in crate::tui) fn default_commits(&self) -> Option<ProjectCommits> {
-        Some(ProjectCommits {
+    pub(in crate::tui) fn default_git_identity(&self) -> Option<GitIdentity> {
+        Some(GitIdentity {
             label: self
                 .git_identity
                 .name
@@ -419,10 +419,10 @@ impl App {
         })
     }
 
-    pub(in crate::tui) fn saved_identities(&self) -> Vec<ProjectCommits> {
+    pub(in crate::tui) fn saved_git_identities(&self) -> Vec<GitIdentity> {
         self.settings_file
             .as_ref()
-            .map(|file| file.settings().identities().to_vec())
+            .map(|file| file.settings().git_identities().to_vec())
             .unwrap_or_default()
     }
 
@@ -440,7 +440,7 @@ impl App {
             ])
             .output()
             .await;
-        let mut identity = GitIdentity::default();
+        let mut identity = GitIdentityRow::default();
         if let Ok(output) = output {
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let Some((key, value)) = line.split_once(' ') else {

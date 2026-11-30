@@ -28,7 +28,7 @@ pub(crate) use guest::{guest_absolute, run_collecting, shell_quote};
 pub(crate) use plan::{ProvisionRequest, SandboxOrigin, environment_top_layer, provision};
 pub use profile::{DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand};
 pub(crate) use run::{
-    HarnessRun, add_commits_env, create, credential_shell, ensure_project, renew_sign_in,
+    HarnessRun, add_git_identity_env, create, credential_shell, ensure_project, renew_sign_in,
     stop_work, watcher,
 };
 
@@ -97,7 +97,7 @@ impl SandboxPlan {
                 installs,
             ));
         }
-        let commits = project.commits.clone();
+        let git_identity = project.git_identity.clone();
         let env_vars = vec![
             ("HOME".into(), GUEST_HOME.into()),
             ("SHELL".into(), "/bin/bash".into()),
@@ -207,8 +207,8 @@ impl SandboxPlan {
                 plan.options.env_vars.push((name.into(), value.into()));
             }
         }
-        if let Some(commits) = &commits {
-            add_commits_env(&mut plan.options.env_vars, commits);
+        if let Some(git_identity) = &git_identity {
+            add_git_identity_env(&mut plan.options.env_vars, git_identity);
         }
         // Caches are mounts, not build steps: adding or removing one changes what
         // a task finds warm without invalidating a single built image.

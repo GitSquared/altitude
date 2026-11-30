@@ -465,7 +465,7 @@ def build(root):
         for name, project_id in PROJECTS.items()
     )
     (config / "config.toml").write_text(
-        "[interface]\nkeyboard_hints = true\nanimations = true\n\n" + projects
+        "[interface]\nshows_keyboard_hints = true\nshows_animations = true\n\n" + projects
     )
 
     database = data / "altitude.db"

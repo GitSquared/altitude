@@ -264,7 +264,7 @@ impl App {
         // name nobody gave is only the tool's display name, which the tag already
         // says, so it is left out — but an account that named itself is the
         // person rather than the tool, and that is worth printing.
-        let identity = if credential.label_auto {
+        let identity = if credential.is_label_generated {
             account
                 .as_ref()
                 .map(|account| account.display_name.clone())

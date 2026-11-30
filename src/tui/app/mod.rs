@@ -17,7 +17,7 @@ use crate::{
     },
     isolation::Pressure,
     isolation::{EnvironmentDescription, EnvironmentProgress, ProfileSummary},
-    project::ProjectCommits,
+    project::GitIdentity,
     remote::{
         Announcement, Compatibility, ConfigBundle, ConfigPush, DiscoveredRemote, LinkClient, Phase,
         RemoteKey, RemoteKeyStatus, RemoteKeys, TaskOrigin, TaskSummary, TrackerConnection, meet,
@@ -49,7 +49,7 @@ use popups::send_task::SendTask;
 use popups::setup::Setup;
 use popups::sign_in::SignIn;
 use screens::get_started::GetStarted;
-use screens::settings::{GitIdentity, Panel, SettingsHit};
+use screens::settings::{GitIdentityRow, Panel, SettingsHit};
 use screens::shell::{GuestRequest, Shell};
 use screens::tasks::{Menu, TaskControl, TaskFilter, TaskRef, TaskSort};
 use screens::threads::{Composer, ThreadFocus, ThreadHit};
@@ -430,10 +430,10 @@ pub(in crate::tui) enum RemoteThreadAction {
 }
 
 #[derive(Clone)]
-enum CommitIdentityEdit {
+enum GitIdentityEdit {
     Installation,
     New,
-    Saved(ProjectCommits),
+    Saved(GitIdentity),
 }
 
 pub(in crate::tui) enum RemoteThreadsReply {
@@ -484,8 +484,8 @@ pub(in crate::tui) struct TrackerConflict {
 mod actions;
 mod boot;
 mod chrome;
-mod commits;
 mod credentials;
+mod git_identity;
 mod input;
 mod naming;
 mod projects;
@@ -532,8 +532,8 @@ pub struct App {
     pub(in crate::tui) shells: HashMap<ShellId, Shell>,
     pub(in crate::tui) new_task_targets: Targets<NewTaskHit>,
     pub(in crate::tui) credential_shell: CredentialShellState,
-    git_identity: GitIdentity,
-    commit_edit: Option<CommitIdentityEdit>,
+    git_identity: GitIdentityRow,
+    git_identity_edit: Option<GitIdentityEdit>,
     git_identity_over_card: bool,
     pub(in crate::tui) thread_task_id: Option<String>,
     pub(in crate::tui) all_threads: Vec<Thread>,

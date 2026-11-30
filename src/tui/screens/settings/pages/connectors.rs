@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-use crate::tui::screens::settings::rows::{CredentialKind, CredentialRow, GitIdentity};
+use crate::tui::screens::settings::rows::{CredentialKind, CredentialRow, GitIdentityRow};
 
 pub(crate) fn profile_connector(
     title: String,
@@ -124,7 +124,7 @@ pub(crate) fn credential_connector(credential: &CredentialRow, expires: Option<&
     connector
 }
 
-pub(crate) fn git_connector(identity: &GitIdentity) -> Connector {
+pub(crate) fn git_connector(identity: &GitIdentityRow) -> Connector {
     let is_set = identity.is_set();
     let status = match (is_set, identity.signs_commits) {
         (true, true) => "configured · signing enabled",

@@ -6,7 +6,7 @@ use ratatui::{Frame, buffer::Buffer, layout::Rect};
 use crate::{
     agent::AgentKind,
     credentials::{Credential, Service, Slot, agent_of},
-    project::{Project, ProjectCommits},
+    project::{GitIdentity, Project},
     tui::{
         popups::{repositories::Repositories, scopes::Scopes},
         screens::settings::rows::ProjectDefaults,
@@ -24,7 +24,7 @@ use crate::{
 mod choices;
 mod draw;
 
-use choices::{credential_pick, host_pick, identity_pick};
+use choices::{credential_pick, git_identity_pick, host_pick};
 pub use draw::draw_form;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub enum Focus {
     Agent,
     VcsIdentity,
     TrackerIdentity,
-    Identity,
+    GitIdentity,
     Host,
     Accept,
     Cancel,
@@ -97,7 +97,11 @@ impl Focus {
     pub fn is_a_pill(self) -> bool {
         matches!(
             self,
-            Self::Agent | Self::VcsIdentity | Self::TrackerIdentity | Self::Identity | Self::Host
+            Self::Agent
+                | Self::VcsIdentity
+                | Self::TrackerIdentity
+                | Self::GitIdentity
+                | Self::Host
         )
     }
 }
@@ -162,8 +166,8 @@ fn groups(project: bool) -> Vec<Group> {
             kind: Kind::Choice,
         },
         Group {
-            focus: Focus::Identity,
-            label: "Commit identity",
+            focus: Focus::GitIdentity,
+            label: "Git identity",
             kind: Kind::Choice,
         },
         Group {
@@ -212,11 +216,11 @@ pub struct Form {
     pub caches: TextBox,
     pub instructions: TextBox,
     pub scope: Field,
-    identity_choices: Vec<ProjectCommits>,
+    git_identity_choices: Vec<GitIdentity>,
     agent: Select<Option<String>>,
     vcs: Select<Option<String>>,
     tracker: Select<Option<String>>,
-    identity: Select<Option<usize>>,
+    git_identity: Select<Option<usize>>,
     host: Select<Option<String>>,
     pub accepts_delegated_work: bool,
     pub focus: Focus,
@@ -234,7 +238,7 @@ impl Form {
         scope_label: &str,
         remotes: &[String],
         defaults: ProjectDefaults,
-        identities: Vec<ProjectCommits>,
+        git_identities: Vec<GitIdentity>,
         credentials: Vec<Credential>,
     ) -> Self {
         let project = Project::new("");
@@ -244,7 +248,7 @@ impl Form {
             scope_label,
             remotes,
             defaults,
-            identities,
+            git_identities,
             credentials,
         )
     }
@@ -256,18 +260,21 @@ impl Form {
         scope_label: &str,
         remotes: &[String],
         defaults: ProjectDefaults,
-        identities: Vec<ProjectCommits>,
+        git_identities: Vec<GitIdentity>,
         credentials: Vec<Credential>,
     ) -> Self {
-        let mut identities = identities;
-        let selected_commits = project.commits.clone().or(defaults.commits.clone());
-        let identity_at = selected_commits.map(|commits| {
-            identities
+        let mut git_identities = git_identities;
+        let selected_git_identity = project
+            .git_identity
+            .clone()
+            .or(defaults.git_identity.clone());
+        let git_identity_at = selected_git_identity.map(|git_identity| {
+            git_identities
                 .iter()
-                .position(|known| *known == commits)
+                .position(|known| *known == git_identity)
                 .unwrap_or_else(|| {
-                    identities.push(commits);
-                    identities.len() - 1
+                    git_identities.push(git_identity);
+                    git_identities.len() - 1
                 })
         });
         let agent_credential = project.agent_credential.clone().or(defaults.agent.clone());
@@ -325,9 +332,9 @@ impl Form {
                 tracker_credential.as_deref(),
                 Some("none"),
             ),
-            identity: identity_pick(&identities, identity_at),
+            git_identity: git_identity_pick(&git_identities, git_identity_at),
             host: host_pick(&host_choices, project.host.as_deref()),
-            identity_choices: identities,
+            git_identity_choices: git_identities,
             accepts_delegated_work: has_tracker
                 && project
                     .tracker
@@ -353,7 +360,7 @@ impl Form {
             caches: TextBox::new(""),
             instructions: TextBox::new(""),
             scope: Field::with(""),
-            identity_choices: Vec::new(),
+            git_identity_choices: Vec::new(),
             agent: credential_pick("agent", Slot::Agent, &[], None, None),
             vcs: credential_pick(
                 "version control",
@@ -363,7 +370,7 @@ impl Form {
                 Some("none"),
             ),
             tracker: credential_pick("task tracker", Slot::Tracker, &[], None, Some("none")),
-            identity: identity_pick(&[], None),
+            git_identity: git_identity_pick(&[], None),
             host: host_pick(&[], None),
             accepts_delegated_work: false,
             focus: Focus::Primary,
@@ -448,9 +455,9 @@ impl Form {
         self.host.chosen_value().cloned().flatten()
     }
 
-    pub fn commits(&self) -> Option<ProjectCommits> {
-        let at = self.identity.chosen_value().copied().flatten()?;
-        self.identity_choices.get(at).cloned()
+    pub fn git_identity(&self) -> Option<GitIdentity> {
+        let at = self.git_identity.chosen_value().copied().flatten()?;
+        self.git_identity_choices.get(at).cloned()
     }
 
     pub fn agent_credential(&self) -> Option<String> {
@@ -489,7 +496,7 @@ impl Form {
             Focus::Agent => self.agent.is_open(),
             Focus::VcsIdentity => self.vcs.is_open(),
             Focus::TrackerIdentity => self.tracker.is_open(),
-            Focus::Identity => self.identity.is_open(),
+            Focus::GitIdentity => self.git_identity.is_open(),
             Focus::Host => self.host.is_open(),
             _ => false,
         }
@@ -500,7 +507,7 @@ impl Form {
             Focus::Agent => self.agent.open(),
             Focus::VcsIdentity => self.vcs.open(),
             Focus::TrackerIdentity => self.tracker.open(),
-            Focus::Identity => self.identity.open(),
+            Focus::GitIdentity => self.git_identity.open(),
             Focus::Host => self.host.open(),
             _ => {}
         }
@@ -512,7 +519,7 @@ impl Form {
             Focus::Agent => self.agent.handle_key(key),
             Focus::VcsIdentity => self.vcs.handle_key(key),
             Focus::TrackerIdentity => self.tracker.handle_key(key),
-            Focus::Identity => self.identity.handle_key(key),
+            Focus::GitIdentity => self.git_identity.handle_key(key),
             Focus::Host => self.host.handle_key(key),
             _ => false,
         };
@@ -536,7 +543,7 @@ impl Form {
             Focus::Agent if self.agent.is_open() => Some(self.agent.hints()),
             Focus::VcsIdentity if self.vcs.is_open() => Some(self.vcs.hints()),
             Focus::TrackerIdentity if self.tracker.is_open() => Some(self.tracker.hints()),
-            Focus::Identity if self.identity.is_open() => Some(self.identity.hints()),
+            Focus::GitIdentity if self.git_identity.is_open() => Some(self.git_identity.hints()),
             Focus::Host if self.host.is_open() => Some(self.host.hints()),
             _ => None,
         }
@@ -554,7 +561,7 @@ impl Form {
             Focus::Agent => self.agent.pointer(mouse, &rows),
             Focus::VcsIdentity => self.vcs.pointer(mouse, &rows),
             Focus::TrackerIdentity => self.tracker.pointer(mouse, &rows),
-            Focus::Identity => self.identity.pointer(mouse, &rows),
+            Focus::GitIdentity => self.git_identity.pointer(mouse, &rows),
             Focus::Host => self.host.pointer(mouse, &rows),
             _ => Pointer::Away,
         };
@@ -567,7 +574,7 @@ impl Form {
             Focus::Agent => self.agent.draw_list(frame, area, anchor),
             Focus::VcsIdentity => self.vcs.draw_list(frame, area, anchor),
             Focus::TrackerIdentity => self.tracker.draw_list(frame, area, anchor),
-            Focus::Identity => self.identity.draw_list(frame, area, anchor),
+            Focus::GitIdentity => self.git_identity.draw_list(frame, area, anchor),
             Focus::Host => self.host.draw_list(frame, area, anchor),
             _ => Vec::new(),
         }
@@ -578,7 +585,7 @@ impl Form {
             Focus::Agent => self.agent.pill_width(false),
             Focus::VcsIdentity => self.vcs.pill_width(false),
             Focus::TrackerIdentity => self.tracker.pill_width(false),
-            Focus::Identity => self.identity.pill_width(false),
+            Focus::GitIdentity => self.git_identity.pill_width(false),
             Focus::Host => self.host.pill_width(false),
             _ => 0,
         }
@@ -589,7 +596,7 @@ impl Form {
             Focus::Agent => self.agent.draw_pill_in(buffer, area, focused, false),
             Focus::VcsIdentity => self.vcs.draw_pill_in(buffer, area, focused, false),
             Focus::TrackerIdentity => self.tracker.draw_pill_in(buffer, area, focused, false),
-            Focus::Identity => self.identity.draw_pill_in(buffer, area, focused, false),
+            Focus::GitIdentity => self.git_identity.draw_pill_in(buffer, area, focused, false),
             Focus::Host => self.host.draw_pill_in(buffer, area, focused, false),
             _ => {}
         }
@@ -600,7 +607,7 @@ impl Form {
             Focus::Agent => self.agent.label().to_owned(),
             Focus::VcsIdentity => self.vcs.label().to_owned(),
             Focus::TrackerIdentity => self.tracker.label().to_owned(),
-            Focus::Identity => self.identity.label().to_owned(),
+            Focus::GitIdentity => self.git_identity.label().to_owned(),
             Focus::Host => self.host.label().to_owned(),
             _ => String::new(),
         };

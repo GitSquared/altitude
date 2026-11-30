@@ -8,7 +8,7 @@ use ratatui::{
 
 use crate::{
     credentials::Service,
-    project::ProjectCommits,
+    project::GitIdentity,
     tui::widgets::{
         palette,
         text::{Field, FieldStyle},
@@ -241,7 +241,7 @@ impl GitIdentitySetup {
 
 pub struct RenameIdentity {
     pub id: String,
-    pub commits: Option<ProjectCommits>,
+    pub git_identity: Option<GitIdentity>,
     field: Field,
 }
 
@@ -255,15 +255,15 @@ impl RenameIdentity {
     pub fn new(id: String, label: &str) -> Self {
         Self {
             id,
-            commits: None,
+            git_identity: None,
             field: Field::with(label),
         }
     }
 
-    pub fn for_commit(commits: ProjectCommits, label: &str) -> Self {
+    pub fn for_git_identity(git_identity: GitIdentity, label: &str) -> Self {
         Self {
-            id: commits.email.clone(),
-            commits: Some(commits),
+            id: git_identity.email.clone(),
+            git_identity: Some(git_identity),
             field: Field::with(label),
         }
     }

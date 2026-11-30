@@ -110,7 +110,7 @@ pub(super) struct Drawing<'a> {
 impl Drawing<'_> {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let hints = self.app.hints();
-        let content = widgets::chrome::draw(frame, &hints, self.app.keyboard_hints());
+        let content = widgets::chrome::draw(frame, &hints, self.app.shows_keyboard_hints());
         // A screen replaces the grid rather than lying over it, so the grid is
         // not drawn underneath one. The field is one layer under every screen,
         // so moving between screens does not restart it or give it a new
@@ -297,7 +297,7 @@ impl Drawing<'_> {
         }
         // Keep the modal's last frame, ready to draw once more when it
         // leaves. Modals arrive at once; only the panel is drawn in.
-        if self.app.animations()
+        if self.app.shows_animations()
             && let Some(area) = modal
         {
             *self.modal_cells = Some(Leaving::take(frame.buffer_mut(), area));
@@ -307,7 +307,7 @@ impl Drawing<'_> {
         }
         // Off, the manager is emptied rather than left holding effects that
         // would resume mid-flight if it were turned back on.
-        if self.app.animations() {
+        if self.app.shows_animations() {
             self.effects
                 .process_effects(self.elapsed.into(), frame.buffer_mut(), content);
         } else {

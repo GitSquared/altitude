@@ -12,24 +12,24 @@ use screens::threads::{ThreadFocus, primary_action, secondary_action};
 use super::*;
 
 impl App {
-    pub(in crate::tui) fn keyboard_hints(&self) -> bool {
+    pub(in crate::tui) fn shows_keyboard_hints(&self) -> bool {
         self.settings_file
             .as_ref()
-            .is_none_or(|file| file.settings().interface().keyboard_hints)
+            .is_none_or(|file| file.settings().interface().shows_keyboard_hints)
     }
 
-    pub(in crate::tui) fn animations(&self) -> bool {
+    pub(in crate::tui) fn shows_animations(&self) -> bool {
         self.settings_file
             .as_ref()
-            .is_none_or(|file| file.settings().interface().animations)
+            .is_none_or(|file| file.settings().interface().shows_animations)
     }
 
     pub(in crate::tui) fn backdrop_animates(&self) -> bool {
-        self.animations() && self.open_shell().is_none()
+        self.shows_animations() && self.open_shell().is_none()
     }
 
     pub(in crate::tui) fn animation_tick(&self) -> Option<usize> {
-        self.animations().then_some(self.shimmer)
+        self.shows_animations().then_some(self.shimmer)
     }
 
     pub(in crate::tui) fn needs_shimmer(&self) -> bool {

@@ -19,7 +19,7 @@ use crate::{
     vcs::{Repository, VcsProviderKind},
 };
 
-use super::settings::GitIdentity;
+use super::settings::GitIdentityRow;
 
 const CARD_WIDTH: u16 = 80;
 
@@ -59,7 +59,7 @@ pub enum Focus {
     Name,
     Agent,
     VersionControl,
-    Commits,
+    GitIdentity,
     Tracker,
     Remote,
     Ready,
@@ -83,63 +83,66 @@ pub struct SetupState {
     pub host: Option<String>,
     pub offer: Option<RemoteOffer>,
     pub tracker: TrackerState,
-    pub commits: GitIdentity,
+    pub git_identity: GitIdentityRow,
     pub has_key: bool,
 }
 
-pub struct Commits {
+pub struct GitIdentityEditor {
     pub open: bool,
     pub name: Field,
     pub email: Field,
     pub signs_commits: bool,
-    pub field: CommitsField,
+    pub field: GitIdentityEditorField,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CommitsField {
+pub enum GitIdentityEditorField {
     Name,
     Email,
     Sign,
     Key,
 }
 
-const COMMITS_ROWS: [CommitsField; 4] = [
-    CommitsField::Name,
-    CommitsField::Email,
-    CommitsField::Sign,
-    CommitsField::Key,
+const GIT_IDENTITY_EDITOR_FIELDS: [GitIdentityEditorField; 4] = [
+    GitIdentityEditorField::Name,
+    GitIdentityEditorField::Email,
+    GitIdentityEditorField::Sign,
+    GitIdentityEditorField::Key,
 ];
 
-impl Commits {
-    fn from(identity: &GitIdentity) -> Self {
+impl GitIdentityEditor {
+    fn from(identity: &GitIdentityRow) -> Self {
         Self {
             open: false,
             name: Field::with(identity.name.as_deref().unwrap_or_default()),
             email: Field::with(identity.email.as_deref().unwrap_or_default()),
             signs_commits: identity.signs_commits,
-            field: CommitsField::Name,
+            field: GitIdentityEditorField::Name,
         }
     }
 
-    pub fn reload(&mut self, identity: &GitIdentity) {
+    pub fn reload(&mut self, identity: &GitIdentityRow) {
         *self = Self::from(identity);
     }
 
     pub fn move_focus(&mut self, forward: bool) {
-        let at = COMMITS_ROWS
+        let at = GIT_IDENTITY_EDITOR_FIELDS
             .iter()
             .position(|field| *field == self.field)
             .unwrap_or(0);
         let next = if forward {
-            (at + 1) % COMMITS_ROWS.len()
+            (at + 1) % GIT_IDENTITY_EDITOR_FIELDS.len()
         } else {
-            (at + COMMITS_ROWS.len() - 1) % COMMITS_ROWS.len()
+            (at + GIT_IDENTITY_EDITOR_FIELDS.len() - 1) % GIT_IDENTITY_EDITOR_FIELDS.len()
         };
-        self.field = COMMITS_ROWS[next];
+        self.field = GIT_IDENTITY_EDITOR_FIELDS[next];
     }
 
     pub fn takes_text(&self) -> bool {
-        matches!(self.field, CommitsField::Name | CommitsField::Email)
+        matches!(
+            self.field,
+            GitIdentityEditorField::Name | GitIdentityEditorField::Email
+        )
     }
 }
 
@@ -154,7 +157,7 @@ pub struct GetStarted {
     pub vcs: Select<VcsProviderKind>,
     pub tracker: Select<TrackerKind>,
     pub repository: Select<Repository>,
-    pub commits: Commits,
+    pub git_identity_editor: GitIdentityEditor,
     pub repositories: Option<Repositories>,
     // Rebuilt by every draw, so a click lands on the row that was drawn there
     // rather than on the card as it was when a constant beside it last moved.
@@ -168,7 +171,7 @@ impl GetStarted {
         agent: Option<AgentKind>,
         repository: Option<&str>,
         cached_repositories: &[Repository],
-        identity: &GitIdentity,
+        identity: &GitIdentityRow,
         agents: &[AgentKind],
     ) -> Self {
         let chosen = agent
@@ -188,7 +191,7 @@ impl GetStarted {
             focus_ring: FocusRing::default(),
             name: Field::with(name),
             name_editing: false,
-            commits: Commits::from(identity),
+            git_identity_editor: GitIdentityEditor::from(identity),
             repositories: None,
             hits: Vec::new(),
             list_rows: Vec::new(),
@@ -229,7 +232,7 @@ impl GetStarted {
 
     pub fn is_typing(&self) -> bool {
         self.name_editing
-            || (self.commits.open && self.commits.takes_text())
+            || (self.git_identity_editor.open && self.git_identity_editor.takes_text())
             || self.agent.is_filtering()
             || self.vcs.is_filtering()
             || self.tracker.is_filtering()
@@ -281,20 +284,20 @@ impl GetStarted {
     }
 
     pub fn hints(&self, setup: &SetupState) -> Vec<Hint> {
-        if self.commits.open {
-            return match self.commits.field {
-                CommitsField::Name | CommitsField::Email => vec![
+        if self.git_identity_editor.open {
+            return match self.git_identity_editor.field {
+                GitIdentityEditorField::Name | GitIdentityEditorField::Email => vec![
                     Hint::new("type", "the value"),
                     Hint::new("tab", "next"),
                     Hint::new("↩", "save"),
                     Hint::new("esc", "save and leave"),
                 ],
-                CommitsField::Sign => vec![
+                GitIdentityEditorField::Sign => vec![
                     Hint::new("↩", "turn it on or off"),
                     Hint::new("tab", "next"),
                     Hint::new("esc", "save and leave"),
                 ],
-                CommitsField::Key => vec![
+                GitIdentityEditorField::Key => vec![
                     Hint::new("↩", "show or make the key"),
                     Hint::new("tab", "next"),
                     Hint::new("esc", "save and leave"),
@@ -345,7 +348,7 @@ impl GetStarted {
                     ),
                 );
             }
-            Focus::Commits => hints.insert(0, Hint::new("↩", "edit")),
+            Focus::GitIdentity => hints.insert(0, Hint::new("↩", "edit")),
             Focus::Tracker => hints.insert(
                 0,
                 Hint::new(
@@ -386,7 +389,7 @@ pub fn ready(setup: &SetupState, name: &Field) -> bool {
         && signed_in(&setup.agent_status)
         && setup.repository.is_some()
         && signed_in(&setup.vcs_status)
-        && setup.commits.is_set()
+        && setup.git_identity.is_set()
 }
 
 pub fn signed_in(status: &CredentialStatus) -> bool {

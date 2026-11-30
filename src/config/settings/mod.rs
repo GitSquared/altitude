@@ -1,7 +1,7 @@
 use crate::{
     agent::AgentKind,
     credentials::{Credential, Service, Slot, agent_of},
-    project::{Project, ProjectCommits},
+    project::{GitIdentity, Project},
     tracker::TrackerKind,
     vcs::VcsProviderKind,
 };
@@ -27,7 +27,7 @@ pub struct Settings {
     #[serde(default)]
     projects: Vec<Project>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    identities: Vec<ProjectCommits>,
+    git_identities: Vec<GitIdentity>,
     #[serde(default)]
     credentials: Vec<Credential>,
 }
@@ -39,7 +39,7 @@ impl Default for Settings {
             defaults: Defaults::default(),
             interface: Interface::default(),
             projects: vec![Project::new(String::new())],
-            identities: Vec::new(),
+            git_identities: Vec::new(),
             credentials: Vec::new(),
         }
     }
@@ -60,15 +60,15 @@ pub struct Defaults {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Interface {
-    pub keyboard_hints: bool,
-    pub animations: bool,
+    pub shows_keyboard_hints: bool,
+    pub shows_animations: bool,
 }
 
 impl Default for Interface {
     fn default() -> Self {
         Self {
-            keyboard_hints: true,
-            animations: true,
+            shows_keyboard_hints: true,
+            shows_animations: true,
         }
     }
 }
@@ -213,42 +213,42 @@ impl Settings {
         self.defaults.agent = Some(agent);
     }
 
-    pub fn identities(&self) -> &[ProjectCommits] {
-        &self.identities
+    pub fn git_identities(&self) -> &[GitIdentity] {
+        &self.git_identities
     }
 
-    pub fn remember_identity(&mut self, commits: &ProjectCommits) {
+    pub fn remember_git_identity(&mut self, git_identity: &GitIdentity) {
         if let Some(known) = self
-            .identities
+            .git_identities
             .iter_mut()
-            .find(|known| known.email.eq_ignore_ascii_case(&commits.email))
+            .find(|known| known.email.eq_ignore_ascii_case(&git_identity.email))
         {
-            *known = commits.clone();
+            *known = git_identity.clone();
         } else {
-            self.identities.push(commits.clone());
+            self.git_identities.push(git_identity.clone());
         }
     }
 
-    pub fn remove_identity(&mut self, commits: &ProjectCommits) {
-        let matches = |known: &ProjectCommits| {
-            known == commits || known.email.eq_ignore_ascii_case(&commits.email)
+    pub fn remove_git_identity(&mut self, git_identity: &GitIdentity) {
+        let matches = |known: &GitIdentity| {
+            known == git_identity || known.email.eq_ignore_ascii_case(&git_identity.email)
         };
-        self.identities.retain(|known| !matches(known));
+        self.git_identities.retain(|known| !matches(known));
         for project in &mut self.projects {
-            if project.commits.as_ref().is_some_and(matches) {
-                project.commits = None;
+            if project.git_identity.as_ref().is_some_and(matches) {
+                project.git_identity = None;
             }
         }
     }
 
-    pub fn replace_identity(&mut self, old: &ProjectCommits, new: ProjectCommits) {
+    pub fn replace_git_identity(&mut self, old: &GitIdentity, new: GitIdentity) {
         let matches =
-            |known: &ProjectCommits| known == old || known.email.eq_ignore_ascii_case(&old.email);
-        self.identities.retain(|known| !matches(known));
-        self.remember_identity(&new);
+            |known: &GitIdentity| known == old || known.email.eq_ignore_ascii_case(&old.email);
+        self.git_identities.retain(|known| !matches(known));
+        self.remember_git_identity(&new);
         for project in &mut self.projects {
-            if project.commits.as_ref().is_some_and(matches) {
-                project.commits = Some(new.clone());
+            if project.git_identity.as_ref().is_some_and(matches) {
+                project.git_identity = Some(new.clone());
             }
         }
     }
@@ -258,11 +258,11 @@ impl Settings {
     }
 
     pub fn show_keyboard_hints(&mut self, on: bool) {
-        self.interface.keyboard_hints = on;
+        self.interface.shows_keyboard_hints = on;
     }
 
     pub fn animate_interface(&mut self, on: bool) {
-        self.interface.animations = on;
+        self.interface.shows_animations = on;
     }
 
     pub fn add_project(&mut self, mut project: Project) {

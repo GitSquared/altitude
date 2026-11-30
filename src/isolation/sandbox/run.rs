@@ -9,7 +9,7 @@ use crate::isolation::{SandboxBind, install_script, with_port_relay};
 
 use crate::{
     config::Config,
-    project::{Project, ProjectCommits},
+    project::{GitIdentity, Project},
 };
 
 use std::path::PathBuf;
@@ -250,9 +250,12 @@ fn project_commands(
     Ok(project_scripts(project)? + &project_setup(project)?)
 }
 
-pub(crate) fn add_commits_env(environment: &mut Vec<(String, String)>, commits: &ProjectCommits) {
-    let name = commits.name.trim();
-    let email = commits.email.trim();
+pub(crate) fn add_git_identity_env(
+    environment: &mut Vec<(String, String)>,
+    git_identity: &GitIdentity,
+) {
+    let name = git_identity.name.trim();
+    let email = git_identity.email.trim();
     if name.is_empty() || email.is_empty() {
         return;
     }
@@ -263,7 +266,7 @@ pub(crate) fn add_commits_env(environment: &mut Vec<(String, String)>, commits: 
         environment.push((variable.to_owned(), email.to_owned()));
     }
     let mut pairs = vec![("user.name", name), ("user.email", email)];
-    if let Some(key) = commits
+    if let Some(key) = git_identity
         .signing_key
         .as_deref()
         .map(str::trim)

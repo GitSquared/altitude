@@ -12,7 +12,7 @@ use ratatui::{
 use crate::{
     credentials::host::HostCredential,
     isolation::IsolationEngine,
-    project::ProjectCommits,
+    project::GitIdentity,
     task::TaskEventLoop,
     tui::{
         App,
@@ -156,13 +156,13 @@ impl PendingConfirm {
         }
     }
 
-    pub(in crate::tui) fn deleting_commit_identity(
-        commits: ProjectCommits,
+    pub(in crate::tui) fn deleting_git_identity(
+        git_identity: GitIdentity,
         question: String,
     ) -> Self {
         Self {
             dialog: Confirm::new(question, "delete"),
-            action: ConfirmAction::DeleteCommitIdentity(commits),
+            action: ConfirmAction::DeleteGitIdentity(git_identity),
         }
     }
 
@@ -213,7 +213,7 @@ impl PendingConfirm {
         matches!(
             self.action,
             ConfirmAction::DeleteSetting(_)
-                | ConfirmAction::DeleteCommitIdentity(_)
+                | ConfirmAction::DeleteGitIdentity(_)
                 | ConfirmAction::ForgetCredentials(_)
         )
     }
@@ -237,7 +237,7 @@ enum ConfirmAction {
     ReplaceKey { address: String },
     TakeOver { id: String },
     DeleteSetting(Target),
-    DeleteCommitIdentity(ProjectCommits),
+    DeleteGitIdentity(GitIdentity),
     ForgetCredentials(String),
     AcceptReview { task_id: String, thread_id: String },
     ImportHostCredential(HostCredential),
@@ -287,8 +287,8 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
             ConfirmAction::ReplaceKey { address } => app.accept_remote_key(&address).await,
             ConfirmAction::TakeOver { id } => app.take_over(&id, terminal, event_loop, landings),
             ConfirmAction::DeleteSetting(target) => app.delete(target).await,
-            ConfirmAction::DeleteCommitIdentity(commits) => {
-                app.delete_commit_identity(&commits);
+            ConfirmAction::DeleteGitIdentity(git_identity) => {
+                app.delete_git_identity(&git_identity);
             }
             ConfirmAction::ForgetCredentials(target) => {
                 app.forget_credentials(target, event_loop.service()).await

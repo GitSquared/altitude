@@ -159,17 +159,20 @@ pub(crate) fn project_lines(
             .repository_display()
             .unwrap_or_else(|| "not set".to_owned()),
     ));
-    let commits = project.commits.as_ref().or(defaults.commits.as_ref());
+    let git_identity = project
+        .git_identity
+        .as_ref()
+        .or(defaults.git_identity.as_ref());
     lines.push(tag(
-        "commits",
-        commits.map_or_else(
+        "git identity",
+        git_identity.map_or_else(
             || "not set".to_owned(),
-            |commits| {
+            |git_identity| {
                 format!(
                     "{} <{}>{}",
-                    commits.name,
-                    commits.email,
-                    if commits.signing_key.is_some() {
+                    git_identity.name,
+                    git_identity.email,
+                    if git_identity.signing_key.is_some() {
                         " · signed"
                     } else {
                         ""

@@ -310,7 +310,7 @@ where
         // be animated out after the screen behind it has taken the foreground.
         let is_modal = app.has_modal();
         let is_panel = app.foreground.is_screen();
-        if !app.animations() {
+        if !app.shows_animations() {
             leaving = None;
         } else if was_modal && !is_modal {
             if let Some(cells) = modal_cells.take() {
@@ -325,7 +325,7 @@ where
         }
         was_modal = is_modal;
         was_panel = is_panel;
-        let can_patch = app.animations()
+        let can_patch = app.shows_animations()
             && app.open_shell().is_none()
             && !app.needs_shimmer()
             && !effects.is_running()
@@ -506,7 +506,7 @@ where
                 app.terrain.advance();
                 backdrop_moved = true;
             }
-            _ = shimmer.tick(), if app.animations()
+            _ = shimmer.tick(), if app.shows_animations()
                 && app.open_shell().is_none()
                 && app.needs_shimmer() =>
             {

@@ -45,7 +45,7 @@ impl App {
         else {
             return id.to_owned();
         };
-        if !credential.label_auto {
+        if !credential.is_label_generated {
             return id.to_owned();
         }
         let target = new_id(service, label, |candidate| {

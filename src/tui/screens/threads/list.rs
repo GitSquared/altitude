@@ -43,7 +43,7 @@ pub(super) fn draw_threads(frame: &mut Frame, area: Rect, app: &mut App) {
                     format!("{who}: {}", one_line(&message.body))
                 })
                 .unwrap_or_else(|| view.label.to_owned());
-            let arriving = app.animations()
+            let arriving = app.shows_animations()
                 && !resolved
                 && app
                     .thread_arrivals

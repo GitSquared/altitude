@@ -28,7 +28,7 @@ pub async fn database<T, E>(
     terminal: &mut DefaultTerminal,
     terminate: &mut Signal,
     interrupt: &mut Signal,
-    animations: bool,
+    shows_animations: bool,
     initialize: impl Future<Output = Result<T, E>>,
 ) -> io::Result<Option<T>>
 where
@@ -38,7 +38,7 @@ where
         terminal,
         terminate,
         interrupt,
-        animations,
+        shows_animations,
         || BootStatus::Working("migrating tasks database…"),
         async { initialize.await.map_err(io::Error::other) },
     )
@@ -50,7 +50,7 @@ pub async fn isolation(
     terminate: &mut Signal,
     interrupt: &mut Signal,
     status: watch::Receiver<IsolationStatus>,
-    animations: bool,
+    shows_animations: bool,
 ) -> io::Result<Option<watch::Receiver<IsolationStatus>>> {
     // Two handles: one reports what is happening, the other waits for it to
     // change. The label is read every frame, so it follows the status.
@@ -60,7 +60,7 @@ pub async fn isolation(
         terminal,
         terminate,
         interrupt,
-        animations,
+        shows_animations,
         || isolation_status(&shown.borrow()),
         async move {
             loop {
@@ -85,14 +85,14 @@ pub async fn task_resume<T>(
     terminal: &mut DefaultTerminal,
     terminate: &mut Signal,
     interrupt: &mut Signal,
-    animations: bool,
+    shows_animations: bool,
     resume: impl Future<Output = T>,
 ) -> io::Result<Option<T>> {
     wait_for(
         terminal,
         terminate,
         interrupt,
-        animations,
+        shows_animations,
         || BootStatus::Working("resuming tasks…"),
         async { Ok(resume.await) },
     )
@@ -103,7 +103,7 @@ async fn wait_for<T>(
     terminal: &mut DefaultTerminal,
     terminate: &mut Signal,
     interrupt: &mut Signal,
-    animations: bool,
+    shows_animations: bool,
     label: impl Fn() -> BootStatus,
     operation: impl Future<Output = io::Result<T>>,
 ) -> io::Result<Option<T>> {
@@ -124,8 +124,8 @@ async fn wait_for<T>(
                 frame,
                 &status,
                 rate,
-                animations.then_some(shimmer),
-                animations.then_some(&mut terrain),
+                shows_animations.then_some(shimmer),
+                shows_animations.then_some(&mut terrain),
             )
         })?;
         tokio::select! {
@@ -135,11 +135,11 @@ async fn wait_for<T>(
             _ = repaint.tick() => {
                 // The clock repaints the screen so progress keeps moving even
                 // when animations are off; only the shimmer is animation.
-                if animations {
+                if shows_animations {
                     shimmer = shimmer.wrapping_add(1);
                 }
             },
-            _ = backdrop.tick(), if animations => terrain.advance(),
+            _ = backdrop.tick(), if shows_animations => terrain.advance(),
             event = events.next() => {
                 let Some(event) = event else { return Ok(None) };
                 if let Some(key) = event?.as_key_press_event()
@@ -157,7 +157,7 @@ pub async fn confirm(
     terminal: &mut DefaultTerminal,
     terminate: &mut Signal,
     interrupt: &mut Signal,
-    animations: bool,
+    shows_animations: bool,
     title: &str,
     question: &str,
     answers: &[&str],
@@ -175,13 +175,13 @@ pub async fn confirm(
                 question,
                 answers,
                 chosen,
-                animations.then_some(&mut terrain),
+                shows_animations.then_some(&mut terrain),
             );
         })?;
         tokio::select! {
             _ = terminate.recv() => return Ok(None),
             _ = interrupt.recv() => return Ok(None),
-            _ = backdrop.tick(), if animations => terrain.advance(),
+            _ = backdrop.tick(), if shows_animations => terrain.advance(),
             event = events.next() => {
                 let Some(event) = event else { return Ok(None) };
                 let Some(key) = event?.as_key_press_event() else { continue };

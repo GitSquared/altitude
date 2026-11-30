@@ -4,7 +4,7 @@ use crate::isolation::ProfileSummary;
 use crate::{
     credentials::{Credential as NamedCredential, host::HostCredential},
     isolation::EnvironmentDescription,
-    project::{Project, ProjectCommits},
+    project::{GitIdentity, Project},
     remote::{DiscoveredRemote, RemoteKey, TrackerConnection, TrackerReadiness},
     tui::{
         app::{CredentialStatus, RemoteStatus, Sync, TrackerState},
@@ -38,7 +38,7 @@ pub enum RowKind {
     Project {
         project: Project,
     },
-    GitIdentity(GitIdentity),
+    GitIdentity(GitIdentityRow),
     Credential(CredentialRow),
     Remote {
         address: String,
@@ -90,7 +90,7 @@ impl Row {
             self.kind,
             RowKind::Project { .. }
                 | RowKind::Remote { .. }
-                | RowKind::GitIdentity(GitIdentity { saved: Some(_), .. })
+                | RowKind::GitIdentity(GitIdentityRow { saved: Some(_), .. })
         )
     }
 
@@ -197,7 +197,7 @@ pub struct ProjectDefaults {
     pub agent: Option<String>,
     pub vcs: Option<String>,
     pub tracker: Option<String>,
-    pub commits: Option<ProjectCommits>,
+    pub git_identity: Option<GitIdentity>,
 }
 
 pub struct CredentialRow {
@@ -266,17 +266,17 @@ pub enum CredentialKind {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct GitIdentity {
+pub struct GitIdentityRow {
     pub label: String,
     pub name: Option<String>,
     pub email: Option<String>,
     pub signing_key: Option<String>,
     pub signs_commits: bool,
     pub used_by: Vec<String>,
-    pub saved: Option<ProjectCommits>,
+    pub saved: Option<GitIdentity>,
 }
 
-impl GitIdentity {
+impl GitIdentityRow {
     pub(in crate::tui) fn is_set(&self) -> bool {
         self.name.is_some() && self.email.is_some()
     }

@@ -163,7 +163,7 @@ impl Settings {
             return Err(SettingsError::Invalid(format!("no credential {id:?}")));
         };
         credential.label = label.to_owned();
-        credential.label_auto = false;
+        credential.is_label_generated = false;
         Ok(())
     }
 
@@ -229,7 +229,7 @@ impl Settings {
             .credentials
             .iter_mut()
             .find(|credential| credential.id == id)
-            && credential.label_auto
+            && credential.is_label_generated
         {
             credential.label = label.to_owned();
         }

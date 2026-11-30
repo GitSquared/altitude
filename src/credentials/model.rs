@@ -111,7 +111,7 @@ pub struct Credential {
     pub id: String,
     pub label: String,
     #[serde(default = "default_true")]
-    pub label_auto: bool,
+    pub is_label_generated: bool,
 }
 
 fn default_true() -> bool {
@@ -123,7 +123,7 @@ impl Credential {
         Self {
             id: id.into(),
             label: label.into(),
-            label_auto: true,
+            is_label_generated: true,
         }
     }
 

@@ -22,7 +22,7 @@ use crate::tui::Pictures;
 
 use crate::tui::background::terrain::Terrain;
 use crate::tui::widgets::{alert::Alert, list};
-use screens::settings::{GitIdentity, Panel};
+use screens::settings::{GitIdentityRow, Panel};
 use screens::threads::ThreadFocus;
 
 use super::*;
@@ -85,8 +85,8 @@ impl App {
             new_task_targets: Targets::default(),
             project_targets: Targets::default(),
             credential_shell: CredentialShellState::Idle,
-            git_identity: GitIdentity::default(),
-            commit_edit: None,
+            git_identity: GitIdentityRow::default(),
+            git_identity_edit: None,
             git_identity_over_card: false,
             pictures,
             thread_task_id: None,

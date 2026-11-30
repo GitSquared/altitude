@@ -92,7 +92,7 @@ fn draw_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         // shimmer, and the field drifting on its own slower clock.
         if animate && elapsed >= Duration::from_millis(80) {
             drawn_at = Instant::now();
-            if app.animations() {
+            if app.shows_animations() {
                 app.shimmer = app.shimmer.wrapping_add(1);
             }
             if app.backdrop_animates() {
@@ -106,7 +106,7 @@ fn draw_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         redraw = false;
         terminal.draw(|frame| {
             let hints = app.hints();
-            let content = widgets::chrome::draw(frame, &hints, app.keyboard_hints());
+            let content = widgets::chrome::draw(frame, &hints, app.shows_keyboard_hints());
             if app.backdrop_animates() {
                 app.terrain.mark(frame.buffer_mut(), content);
             }

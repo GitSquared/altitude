@@ -118,9 +118,9 @@ where
     // Boot happens before the interface does, so the preference is read here
     // rather than reached for from inside it. Unreadable settings animate, which
     // is what the rest of the interface does when it has none.
-    let animations = settings
+    let shows_animations = settings
         .as_ref()
-        .map(|file| file.settings().interface().animations)
+        .map(|file| file.settings().interface().shows_animations)
         .unwrap_or(true);
     let _log_guard = logging::init(&config)?;
     tracing::info!("starting altitude");
@@ -138,7 +138,7 @@ where
             &mut terminal,
             &mut terminate,
             &mut interrupt,
-            animations,
+            shows_animations,
             Database::open(&config),
         )
         .await?
@@ -156,7 +156,7 @@ where
                 &mut terminal,
                 &mut terminate,
                 &mut interrupt,
-                animations,
+                shows_animations,
                 "Lost identity",
                 "altitude's local configuration seems corrupted. Remotes might not \
                  recognize this host anymore. Reset configuration to start from a clean \
@@ -184,7 +184,7 @@ where
             &mut terminate,
             &mut interrupt,
             isolation_status,
-            animations,
+            shows_animations,
         )
         .await?
         else {
@@ -229,7 +229,7 @@ where
             &mut terminal,
             &mut terminate,
             &mut interrupt,
-            animations,
+            shows_animations,
             tasks.recover_all(),
         )
         .await?

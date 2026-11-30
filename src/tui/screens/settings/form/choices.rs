@@ -1,6 +1,6 @@
 use crate::{
     credentials::{Credential, Slot},
-    project::ProjectCommits,
+    project::GitIdentity,
     tui::widgets::select::{Offer, Select},
 };
 
@@ -33,27 +33,27 @@ pub(super) fn credential_pick(
     Select::new(name, offers, at)
 }
 
-pub(super) fn identity_pick(
-    identities: &[ProjectCommits],
+pub(super) fn git_identity_pick(
+    git_identities: &[GitIdentity],
     chosen: Option<usize>,
 ) -> Select<Option<usize>> {
     let mut offers = vec![Offer::new(None, "the installation's".to_owned())];
-    for (index, commits) in identities.iter().enumerate() {
-        let label = if commits.label.is_empty() {
-            commits.name.clone()
+    for (index, git_identity) in git_identities.iter().enumerate() {
+        let label = if git_identity.label.is_empty() {
+            git_identity.name.clone()
         } else {
-            commits.label.clone()
+            git_identity.label.clone()
         };
         offers.push(Offer::new(
             Some(index),
-            format!("{label} <{}>", commits.email),
+            format!("{label} <{}>", git_identity.email),
         ));
     }
     let at = offers
         .iter()
         .position(|offer| offer.value == chosen)
         .unwrap_or(0);
-    Select::new("commit identity", offers, at)
+    Select::new("git identity", offers, at)
 }
 
 pub(super) fn host_pick(hosts: &[String], chosen: Option<&str>) -> Select<Option<String>> {

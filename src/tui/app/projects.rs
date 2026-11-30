@@ -327,7 +327,7 @@ impl App {
         } else if self.active_repository().is_none() {
             Some("choose a repository")
         } else if !self.git_identity.is_set() {
-            Some("set the commit identity")
+            Some("set the git identity")
         } else if self.signed_out_vcs() {
             Some("sign in to version control")
         } else {
@@ -373,7 +373,7 @@ impl App {
             self.foreground = Foreground::GetStarted(panel);
             return false;
         }
-        if panel.commits.open {
+        if panel.git_identity_editor.open {
             let left = self.commits_key(&mut panel, key).await;
             if !left {
                 self.foreground = Foreground::GetStarted(panel);
@@ -538,7 +538,7 @@ impl App {
                     }
                     panel.vcs.open();
                 }
-                SetupFocus::Commits => {
+                SetupFocus::GitIdentity => {
                     self.open_onboarding_identity();
                     return false;
                 }

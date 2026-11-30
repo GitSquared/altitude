@@ -122,23 +122,23 @@ pub(super) fn row(
     ])
 }
 
-pub(super) fn commits_editor(
-    commits: &Commits,
+pub(super) fn git_identity_editor_lines(
+    editor: &GitIdentityEditor,
     setup: &SetupState,
     width: u16,
 ) -> Vec<Line<'static>> {
     let indent = " ".repeat(LABEL_WIDTH + 7);
-    let name = if commits.field == CommitsField::Name {
-        commits.name.marked()
+    let name = if editor.field == GitIdentityEditorField::Name {
+        editor.name.marked()
     } else {
-        commits.name.value().to_owned()
+        editor.name.value().to_owned()
     };
-    let email = if commits.field == CommitsField::Email {
-        commits.email.marked()
+    let email = if editor.field == GitIdentityEditorField::Email {
+        editor.email.marked()
     } else {
-        commits.email.value().to_owned()
+        editor.email.value().to_owned()
     };
-    let sign = if commits.signs_commits {
+    let sign = if editor.signs_commits {
         "● on".to_owned()
     } else {
         "○ off".to_owned()
@@ -153,28 +153,28 @@ pub(super) fn commits_editor(
             &indent,
             "Name",
             &name,
-            commits.field == CommitsField::Name,
+            editor.field == GitIdentityEditorField::Name,
             width,
         ),
         editor_line(
             &indent,
             "Email",
             &email,
-            commits.field == CommitsField::Email,
+            editor.field == GitIdentityEditorField::Email,
             width,
         ),
         editor_line(
             &indent,
             "Sign commits",
             &sign,
-            commits.field == CommitsField::Sign,
+            editor.field == GitIdentityEditorField::Sign,
             width,
         ),
         editor_line(
             &indent,
             "Key",
             &key,
-            commits.field == CommitsField::Key,
+            editor.field == GitIdentityEditorField::Key,
             width,
         ),
     ]
@@ -258,13 +258,13 @@ pub(super) fn detail_text(focus: Focus, setup: &SetupState) -> String {
              next task's work goes."
                 .to_owned()
         }
-        Focus::Commits if setup.commits.is_set() => {
+        Focus::GitIdentity if setup.git_identity.is_set() => {
             "Commits carry your name and email, and a signature proves they came from you. ↩ edits \
              them here; the key is made once and stays in your version-control profile, so \
              every task commits the same way."
                 .to_owned()
         }
-        Focus::Commits => {
+        Focus::GitIdentity => {
             "A commit needs a name and an email before a task can deliver its work. ↩ edits \
              them here; signing is set up from the same place, with a key that stays in your \
              version-control profile."
