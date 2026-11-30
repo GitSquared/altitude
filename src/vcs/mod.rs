@@ -220,7 +220,6 @@ impl ContributionState {
             // are still doing: it can start while they finish.
             MergeStanding::Draft
             | MergeStanding::ChangesRequested
-            | MergeStanding::Blocked
             | MergeStanding::Behind
             | MergeStanding::Conflicting => ContributionReadiness::NeedsAction,
             // A failing check is the agent's too, whichever standing names it.
@@ -249,6 +248,9 @@ impl ContributionState {
             {
                 ContributionReadiness::NeedsAction
             }
+            // GitHub says BLOCKED while required checks run, whatever the review says,
+            // so a block it does not name is only the agent's once the waits above end.
+            MergeStanding::Blocked => ContributionReadiness::NeedsAction,
             // Nothing is outstanding but a review, so the operator is the next step.
             MergeStanding::Approved | MergeStanding::Clear | MergeStanding::AwaitingReview => {
                 ContributionReadiness::Ready

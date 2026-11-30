@@ -407,6 +407,11 @@ fn checks_wait_ends(
         ContributionReadiness::NeedsAction => wake_prompt(&news(&outlook.needing_action)),
         ContributionReadiness::Ready => settled_prompt(&news(&observations)),
     };
+    // The agent was woken with exactly this and stopped without changing it: the same
+    // wake again is a turn that has nothing new to start from, so the operator hears.
+    if last_wake_since_a_person(history) == Some(prompt.as_str()) {
+        return handed_to_operator(task, &unchanged_since_woken(task, &outlook));
+    }
     // The agent keeps stopping on what its pull requests say and nobody else has spoken:
     // waking it again is the loop this wait exists to break.
     if wakes_since_a_person(history) >= WAKES_BEFORE_THE_OPERATOR {
@@ -494,10 +499,35 @@ const WAKES_BEFORE_THE_OPERATOR: usize = 6;
 // Anything a person does is new direction and starts the count again: a message, a
 // thread they settled or accepted, a turn they took at the terminal or a take over.
 fn wakes_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
+    since_a_person(history)
+        .filter(|event| matches!(event, TaskHistoryEvent::WokenByPullRequests))
+        .count()
+}
+
+// What the pull requests last woke the agent with, if nobody has spoken since.
+fn last_wake_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> Option<&str> {
+    let mut newest_first = since_a_person(history);
+    while let Some(event) = newest_first.next() {
+        if let TaskHistoryEvent::ExecutionQueued {
+            wake: Some(wake), ..
+        } = event
+        {
+            return matches!(
+                newest_first.next(),
+                Some(TaskHistoryEvent::WokenByPullRequests)
+            )
+            .then_some(wake.as_str());
+        }
+    }
+    None
+}
+
+fn since_a_person(history: &[(i64, TaskHistoryEvent)]) -> impl Iterator<Item = &TaskHistoryEvent> {
     history
         .iter()
         .rev()
-        .take_while(|(_, event)| match event {
+        .map(|(_, event)| event)
+        .take_while(|event| match event {
             TaskHistoryEvent::TaskInputExpressed { input } => {
                 matches!(input.source, TaskInputSource::Notice)
             }
@@ -513,8 +543,19 @@ fn wakes_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
             | TaskHistoryEvent::TaskHandedBack => false,
             _ => true,
         })
-        .filter(|(_, event)| matches!(event, TaskHistoryEvent::WokenByPullRequests))
-        .count()
+}
+
+fn unchanged_since_woken(task: &Task, outlook: &ContributionOutlook) -> String {
+    let said = outstanding(task, outlook);
+    format!(
+        "altitude stopped waking the agent: its pull requests say what they said when it \
+         was last woken, and it stopped without changing them. Still outstanding: {}.",
+        if said.is_empty() {
+            "nothing, they have settled"
+        } else {
+            &said
+        }
+    )
 }
 
 // The operator is being asked to review work whose pull requests are not ready, and
@@ -522,7 +563,16 @@ fn wakes_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
 // machine's to say, because only it looked. It says what the provider said rather
 // than judging it again, so the two accounts cannot disagree.
 fn still_outstanding(task: &Task, outlook: &ContributionOutlook) -> String {
-    let said: Vec<String> = outlook
+    let said = outstanding(task, outlook);
+    format!(
+        "altitude put this task's review in front of the operator with its pull requests as they \
+         are: {}. Nothing here is waiting on the agent.",
+        if said.is_empty() { "never read" } else { &said }
+    )
+}
+
+fn outstanding(task: &Task, outlook: &ContributionOutlook) -> String {
+    outlook
         .needing_action
         .iter()
         .map(|observation| {
@@ -538,16 +588,8 @@ fn still_outstanding(task: &Task, outlook: &ContributionOutlook) -> String {
             }
             format!("{reference} — {}", facts.join(", "))
         })
-        .collect();
-    format!(
-        "altitude put this task's review in front of the operator with its pull requests as they \
-         are: {}. Nothing here is waiting on the agent.",
-        if said.is_empty() {
-            "never read".to_owned()
-        } else {
-            said.join("; ")
-        }
-    )
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn who_wrote(comment: &LatestComment) -> String {
