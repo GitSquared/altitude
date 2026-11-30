@@ -177,7 +177,7 @@ where
     ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
         let resume = task.facts.snapshot_available;
         let task = self.provision(task).await?;
-        let command = match task.agent_kind {
+        match task.agent_kind {
             Some(kind) => {
                 let engine = self.agents.engine(kind);
                 let asking = Instant::now();
@@ -188,31 +188,46 @@ where
                     resumed = resume,
                     "the agent's conversation is ready"
                 );
-                // Whatever woke this task says what the turn opens with. Anything else
-                // is a paused capsule coming back, whose last turn may be days old, so
-                // the agent is told what happened to it rather than asked to resume.
-                let prompt = task.facts.wake_news.clone().unwrap_or_else(|| {
-                    if resume {
-                        "altitude paused this task and restored its sandbox from a snapshot. You \
-                         are continuing the same conversation, and the current time is in the \
-                         context below. Review the conversation and workspace state, then continue \
-                         the task where it left off."
-                            .to_owned()
-                    } else {
-                        task.facts.intent.clone()
-                    }
-                });
-                engine.autopilot_command(
-                    &conversation_id,
-                    &prompt,
-                    &self.turn_context(&task, TaskExecutionMode::Autopilot),
-                    resume,
+                self.launch(
+                    task,
+                    |snapshot| {
+                        // Whatever woke this task says what the turn opens with. Anything
+                        // else is a paused capsule coming back, whose last turn may be
+                        // days old, so the agent is told what happened to it rather than
+                        // asked to resume.
+                        let prompt = snapshot.facts.wake_news.clone().unwrap_or_else(|| {
+                            if resume {
+                                "altitude paused this task and restored its sandbox from a snapshot. You \
+                                 are continuing the same conversation, and the current time is in the \
+                                 context below. Review the conversation and workspace state, then continue \
+                                 the task where it left off."
+                                    .to_owned()
+                            } else {
+                                snapshot.facts.intent.clone()
+                            }
+                        });
+                        engine.autopilot_command(
+                            &conversation_id,
+                            &prompt,
+                            &self.turn_context(snapshot, TaskExecutionMode::Autopilot),
+                            resume,
+                        )
+                    },
+                    TaskExecutionMode::Autopilot,
+                    None,
                 )
+                .await
             }
-            None => task.facts.intent.clone(),
-        };
-        self.launch(task, command, TaskExecutionMode::Autopilot, None)
-            .await
+            None => {
+                self.launch(
+                    task,
+                    |snapshot| snapshot.facts.intent.clone(),
+                    TaskExecutionMode::Autopilot,
+                    None,
+                )
+                .await
+            }
+        }
     }
     pub(crate) fn arrivals_dir(&self, task_id: &str) -> PathBuf {
         self.credentials
