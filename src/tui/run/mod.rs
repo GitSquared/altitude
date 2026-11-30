@@ -31,7 +31,7 @@ use crate::{
 use super::App;
 use super::app::{
     ANNOUNCE_REFRESH, ConfigPushReply, Foreground, IssueReadReply, IssueSearchReply, NO_TRACKER,
-    RemoteThreadsReply, RemoveTaskReply, RepositoryListReply, SendTaskReply, TaskDelegationReply,
+    RemoteTaskCreated, RemoteThreadsReply, RemoveTaskReply, RepositoryListReply, SendTaskReply,
     TrackerConnectReply, TrackerScopesReply, WatchedTasks,
 };
 use super::background::terrain;
@@ -200,7 +200,7 @@ where
     let (remote_threads, mut remote_threads_replied) = mpsc::channel::<RemoteThreadsReply>(8);
     // Sending a task to a remote is a dial too. Bounded, and each reply names the
     // machine, so the message says which one answered.
-    let (delegations, mut delegated) = mpsc::channel::<TaskDelegationReply>(8);
+    let (delegations, mut delegated) = mpsc::channel::<RemoteTaskCreated>(8);
     // Sending an existing task is a dial, a transfer and a boot. Bounded, and the
     // reply names the machine so the message can.
     let (sends, mut sent) = mpsc::channel::<SendTaskReply>(8);
@@ -579,7 +579,7 @@ where
                 redraw = true;
             }
             Some(reply) = delegated.recv() => {
-                app.task_delegation_resolved(reply);
+                app.remote_task_created(reply);
                 redraw = true;
             }
             Some(reply) = removed.recv() => {

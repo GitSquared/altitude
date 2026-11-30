@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    App, Foreground, HeldTask, PendingTask, RemoteStatus, RemoveTaskReply, SendTaskReply, Sync,
-    TaskDelegationReply, TransferView, WATCH_RETRY, WATCH_RETRY_MAX, WATCH_SETTLED, WatchEnd,
+    App, Foreground, HeldTask, PendingTask, RemoteStatus, RemoteTaskCreated, RemoveTaskReply,
+    SendTaskReply, Sync, TransferView, WATCH_RETRY, WATCH_RETRY_MAX, WATCH_SETTLED, WatchEnd,
     WatchedTasks, is_listed_summary, mem, open_panel, origin_label,
     popups::confirm::PendingConfirm, popups::new_task::Host,
     popups::send_task::Decision as SendDecision, screens::settings::Section, transfer,
@@ -498,13 +498,13 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn begin_delegation(
+    pub(in crate::tui) fn begin_remote_task(
         &mut self,
         address: &str,
         origin: TaskOrigin,
         project_id: &str,
         agent: AgentKind,
-        replies: &mpsc::Sender<TaskDelegationReply>,
+        replies: &mpsc::Sender<RemoteTaskCreated>,
     ) {
         let identity = match self.config.identity() {
             Ok(identity) => identity,
@@ -524,7 +524,7 @@ impl App {
         let client = self.link.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
-            let result = Self::send_task(
+            let result = Self::create_remote_task(
                 &address,
                 origin,
                 &project_id,
@@ -534,11 +534,11 @@ impl App {
                 &client,
             )
             .await;
-            let _ = replies.send(TaskDelegationReply { address, result }).await;
+            let _ = replies.send(RemoteTaskCreated { address, result }).await;
         });
     }
 
-    pub(in crate::tui) async fn send_task(
+    pub(in crate::tui) async fn create_remote_task(
         address: &str,
         origin: TaskOrigin,
         project_id: &str,
@@ -579,7 +579,7 @@ impl App {
             .map_err(|error| error.to_string())
     }
 
-    pub(in crate::tui) fn task_delegation_resolved(&mut self, reply: TaskDelegationReply) {
+    pub(in crate::tui) fn remote_task_created(&mut self, reply: RemoteTaskCreated) {
         // The machine has taken it, so the row that stood in for the task has done
         // its job: the task itself arrives in the list it was sent to.
         let machine = self.remote_name(&reply.address);

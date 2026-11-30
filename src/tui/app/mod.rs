@@ -453,7 +453,7 @@ pub(in crate::tui) enum RemoteThreadsReply {
     },
 }
 
-pub(in crate::tui) struct TaskDelegationReply {
+pub(in crate::tui) struct RemoteTaskCreated {
     pub(in crate::tui) address: String,
     pub(in crate::tui) result: Result<(), String>,
 }

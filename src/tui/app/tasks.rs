@@ -25,7 +25,7 @@ impl App {
         event_loop: &TaskEventLoop<E>,
         task_service: &TaskService<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
-        delegations: &mpsc::Sender<TaskDelegationReply>,
+        delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -46,7 +46,7 @@ impl App {
                     // A task for a remote is founded there, off this loop. Nothing
                     // is copied: the machine that runs it owns it.
                     Ok(Some(address)) => {
-                        self.begin_delegation(
+                        self.begin_remote_task(
                             &address,
                             TaskOrigin::Intent(task),
                             &project.id,
@@ -122,7 +122,7 @@ impl App {
         &mut self,
         reply: IssueReadReply,
         event_loop: &TaskEventLoop<E>,
-        delegations: &mpsc::Sender<TaskDelegationReply>,
+        delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -140,7 +140,7 @@ impl App {
                 self.focus_project(&submission.project.id);
                 match self.project_machine(&submission.project) {
                     Ok(Some(address)) => {
-                        self.begin_delegation(
+                        self.begin_remote_task(
                             &address,
                             TaskOrigin::Issue(Box::new(issue_copy)),
                             &submission.project.id,

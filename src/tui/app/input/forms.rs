@@ -18,7 +18,7 @@ impl App {
         event_loop: &TaskEventLoop<E>,
         task_service: &TaskService<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
-        delegations: &mpsc::Sender<TaskDelegationReply>,
+        delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
@@ -43,7 +43,7 @@ impl App {
         event_loop: &TaskEventLoop<E>,
         task_service: &TaskService<E>,
         issue_reads: &mpsc::UnboundedSender<IssueReadReply>,
-        delegations: &mpsc::Sender<TaskDelegationReply>,
+        delegations: &mpsc::Sender<RemoteTaskCreated>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {

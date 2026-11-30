@@ -273,7 +273,7 @@ pub(super) struct EventReplies<'a> {
     pub(super) issues: &'a mpsc::UnboundedSender<IssueReadReply>,
     pub(super) tracker_connects: &'a mpsc::UnboundedSender<TrackerConnectReply>,
     pub(super) remote_threads: &'a mpsc::Sender<RemoteThreadsReply>,
-    pub(super) delegations: &'a mpsc::Sender<TaskDelegationReply>,
+    pub(super) delegations: &'a mpsc::Sender<RemoteTaskCreated>,
     pub(super) sends: &'a mpsc::Sender<SendTaskReply>,
     pub(super) removals: &'a mpsc::Sender<RemoveTaskReply>,
     pub(super) repositories: &'a mpsc::UnboundedSender<RepositoryListReply>,
