@@ -16,7 +16,7 @@ impl TaskStore {
     // task's log is mostly agent and run events the prompt never mentions, and a stopped
     // task's message holds the writer while it is rendered: naming the three kinds it
     // uses keeps that hold to the facts the prompt is made of.
-    async fn inputs_in(
+    pub(super) async fn inputs_in(
         transaction: &mut Transaction<'_, Sqlite>,
         task: &Task,
     ) -> Result<Vec<TaskInput>, TaskError> {
@@ -112,17 +112,13 @@ impl TaskStore {
         if !awake {
             let mut intends = Self::inputs_in(&mut transaction, &task).await?;
             intends.push(input);
-            let prompt = format!(
-                "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
-                render_inputs(&intends)
-            );
             events.extend(TaskHistoryEvent::held_review_cleared(
                 &task,
                 "the operator asked this task to continue while its review was held",
             ));
             events.push(TaskHistoryEvent::ExecutionQueued {
                 execution_status: TaskExecutionStatus::Pending,
-                wake: Some(prompt),
+                wake: Some(instruction_wake(&intends)),
             });
         } else if task.facts.execution_status == TaskExecutionStatus::Pending {
             events.extend(TaskHistoryEvent::held_review_cleared(
@@ -579,12 +575,23 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
     inputs
 }
 
+// What a plain operator message opens the turn it queues with, in one place: a
+// message arriving after a pause and a pause that finds one unread must wake the
+// next run with the same words.
+pub(super) fn instruction_wake(inputs: &[TaskInput]) -> String {
+    format!(
+        "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
+        render_inputs(inputs)
+    )
+}
+
 fn render_inputs(inputs: &[TaskInput]) -> String {
     let mut text = String::new();
     for input in inputs {
         let source = match &input.source {
             TaskInputSource::TaskCreated => "task created".to_owned(),
             TaskInputSource::Altitude | TaskInputSource::Notice => "altitude".to_owned(),
+            TaskInputSource::Reaction => "operator reaction".to_owned(),
             TaskInputSource::TrackerComment { provider, .. } => {
                 format!("{} comment", provider.label())
             }

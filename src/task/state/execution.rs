@@ -11,6 +11,15 @@ pub struct TaskInput {
     pub external_id: Option<String>,
 }
 
+impl TaskInput {
+    // Whether this is the operator asking the task to carry on. A notice is altitude
+    // explaining itself and a reaction is not an instruction, so neither queues a
+    // turn of its own; the founding intent is what the task already is.
+    pub fn is_instruction(&self) -> bool {
+        matches!(self.source, TaskInputSource::Altitude)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum TaskInputAuthor {
@@ -26,6 +35,9 @@ pub enum TaskInputSource {
     // altitude's own news rather than something the operator said: a machine that
     // restarted under the work, a pull request that needs attention.
     Notice,
+    // An emoji or a note the operator added without saying anything to the task: it
+    // is read by a run that is already going and starts none of its own.
+    Reaction,
     TrackerComment {
         provider: TrackerKind,
         issue_id: String,

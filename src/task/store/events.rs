@@ -1,9 +1,10 @@
 use super::*;
 
+use super::signals::instruction_wake;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
-use crate::task::{Task, TaskError, TaskHistoryEvent};
+use crate::task::{Task, TaskError, TaskHistoryEvent, TaskInput};
 
 impl TaskStore {
     pub async fn append_events(
@@ -42,7 +43,35 @@ impl TaskStore {
             transaction.rollback().await.map_err(TaskError::Database)?;
             return Ok(None);
         }
-        Self::write_events(&mut transaction, task_id, events).await?;
+        let mut events = events.to_vec();
+        // An instruction a run never read has no turn left to read it in, so a pause
+        // that ends the turn would record it and leave nothing to wake the task for
+        // it. The instruction a run has not seen is exactly the one in
+        // `pending_inputs`, and the one write that records the pause reads it here,
+        // under the same lock, and queues the next turn instead. A notice or a
+        // reaction is not an instruction and waits for a turn that starts for another
+        // reason. A limit, a shutdown, a transfer and a deliberate stop are waits
+        // something else owns, so they keep their outcome.
+        if has_yielding_pause(&events) {
+            let task = Self::read_task(&mut transaction, task_id).await?;
+            if task
+                .facts
+                .pending_inputs
+                .iter()
+                .any(TaskInput::is_instruction)
+            {
+                let inputs = Self::inputs_in(&mut transaction, &task).await?;
+                events.extend(TaskHistoryEvent::held_review_cleared(
+                    &task,
+                    "the operator asked this task to continue while its review was held",
+                ));
+                events.push(TaskHistoryEvent::ExecutionQueued {
+                    execution_status: TaskExecutionStatus::Pending,
+                    wake: Some(instruction_wake(&inputs)),
+                });
+            }
+        }
+        Self::write_events(&mut transaction, task_id, &events).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(Some(task))
@@ -217,4 +246,22 @@ async fn run_can_settle(
     .await
     .map_err(TaskError::Database)?;
     Ok(already_ended.is_none())
+}
+
+// The endings an operator's message already wakes after the fact: an unanswered
+// question, an agent that went quiet, and a review the machine is holding. They are
+// the pauses that stop the task on something the operator can act on, so an input
+// that reached the task mid-turn takes the place of that second action.
+fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            TaskHistoryEvent::ExecutionPaused {
+                execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator
+                    | TaskExecutionPauseReason::AgentWentQuiet
+                    | TaskExecutionPauseReason::AwaitingReviewChecks,
+                ..
+            }
+        )
+    })
 }
