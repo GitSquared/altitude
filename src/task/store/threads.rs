@@ -498,16 +498,16 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
         match event {
             TaskHistoryEvent::IntentExpressed {
                 intent,
-                identity_id,
-                identity_label,
+                operator_id,
+                operator_label,
                 ..
             } if inputs.is_empty() => {
                 inputs.push(TaskInput {
                     id: format!("founding:{task_id}"),
                     at_ms: *at_ms,
                     author: TaskInputAuthor::Operator {
-                        id: identity_id.clone(),
-                        label: identity_label.clone(),
+                        id: operator_id.clone(),
+                        label: operator_label.clone(),
                     },
                     source: TaskInputSource::TaskCreated,
                     body: intent.clone(),

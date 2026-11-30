@@ -543,7 +543,7 @@ impl App {
         origin: TaskOrigin,
         project_id: &str,
         agent: AgentKind,
-        identity_label: String,
+        operator_label: String,
         keys: &RemoteKeys,
         client: &LinkClient,
     ) -> Result<(), String> {
@@ -572,7 +572,7 @@ impl App {
                     origin,
                     project_id: project_id.to_owned(),
                     agent,
-                    identity_label,
+                    operator_label,
                 },
             )
             .await

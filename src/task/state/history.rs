@@ -24,8 +24,8 @@ pub enum TaskHistoryEvent {
         has_capsule: bool,
         intent: String,
         project: Project,
-        identity_id: String,
-        identity_label: String,
+        operator_id: String,
+        operator_label: String,
         agent_conversation_id: Option<String>,
     },
     // A task chosen for a start is claimed before any sandbox work begins. The task

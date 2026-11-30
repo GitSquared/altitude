@@ -521,7 +521,7 @@ impl TaskHost for OwnTasks {
                 .map_err(|e| e.to_string())?;
             let operator = InstallationIdentity {
                 id: owner,
-                label: request.identity_label,
+                label: request.operator_label,
             };
             match request.origin {
                 protocol::TaskOrigin::Intent(intent) => {

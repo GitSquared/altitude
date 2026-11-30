@@ -82,7 +82,7 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
             origin: TaskOrigin::Intent(probe.prompt.clone()),
             project_id: project.clone(),
             agent: probe.agent,
-            identity_label: "probe".to_string(),
+            operator_label: "probe".to_string(),
         },
     )
     .await

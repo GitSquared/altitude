@@ -77,8 +77,8 @@ class Dataset:
                 "has_capsule": False,
                 "intent": title,
                 "project": project,
-                "identity_id": "demo-operator",
-                "identity_label": "demo",
+                "operator_id": "demo-operator",
+                "operator_label": "demo",
                 "agent_conversation_id": None,
             },
         )

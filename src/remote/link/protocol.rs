@@ -277,7 +277,7 @@ pub struct TaskRequest {
     pub origin: TaskOrigin,
     pub project_id: String,
     pub agent: AgentKind,
-    pub identity_label: String,
+    pub operator_label: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

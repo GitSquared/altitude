@@ -12,12 +12,12 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      WHERE task_id = tasks.id
        AND json_type(payload, '$.data.title') IS NOT NULL
      ORDER BY sequence DESC LIMIT 1) AS title,
-    (SELECT payload ->> '$.data.identity_id'
+    (SELECT payload ->> '$.data.operator_id'
      FROM task_event_logs
      WHERE task_id = tasks.id
        AND event_type = 'intent_expressed'
      ORDER BY sequence ASC LIMIT 1) AS operator_id,
-    (SELECT payload ->> '$.data.identity_label'
+    (SELECT payload ->> '$.data.operator_label'
      FROM task_event_logs
      WHERE task_id = tasks.id
        AND event_type = 'intent_expressed'

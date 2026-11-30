@@ -319,7 +319,7 @@ async fn unpack_task_files(
 
 fn refuse_foreign_founder(history: &[(i64, TaskHistoryEvent)], peer: &str) -> Result<(), String> {
     let founder = history.iter().find_map(|(_, event)| match event {
-        TaskHistoryEvent::IntentExpressed { identity_id, .. } => Some(identity_id.as_str()),
+        TaskHistoryEvent::IntentExpressed { operator_id, .. } => Some(operator_id.as_str()),
         _ => None,
     });
     match founder {

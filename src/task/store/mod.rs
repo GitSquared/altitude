@@ -48,8 +48,8 @@ impl From<TaskRow> for Task {
 pub struct TaskDraft {
     pub intent: String,
     pub project: Project,
-    pub identity_id: String,
-    pub identity_label: String,
+    pub operator_id: String,
+    pub operator_label: String,
     pub host: String,
     pub agent_kind: Option<AgentKind>,
     pub agent_conversation_id: Option<String>,
@@ -177,8 +177,8 @@ impl TaskStore {
         let TaskDraft {
             intent,
             project,
-            identity_id,
-            identity_label,
+            operator_id,
+            operator_label,
             host,
             agent_kind,
             agent_conversation_id,
@@ -222,8 +222,8 @@ impl TaskStore {
                         has_capsule: false,
                         intent,
                         project,
-                        identity_id,
-                        identity_label,
+                        operator_id,
+                        operator_label,
                         agent_conversation_id,
                     }],
                 )

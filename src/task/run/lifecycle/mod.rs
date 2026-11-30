@@ -44,8 +44,8 @@ where
         TaskDraft {
             intent,
             project,
-            identity_id: requester.id,
-            identity_label: requester.label,
+            operator_id: requester.id,
+            operator_label: requester.label,
             host: self.identity.label.clone(),
             agent_kind: Some(agent),
             agent_conversation_id: conversation
