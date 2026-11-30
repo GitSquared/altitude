@@ -136,6 +136,8 @@ pub struct TaskFacts {
     pub opening: Option<String>,
     #[sqlx(json)]
     pub pending_inputs: Vec<TaskInput>,
+    #[sqlx(json)]
+    pub pending_replies: Vec<PendingReply>,
 }
 
 impl TaskFacts {
@@ -171,6 +173,7 @@ pub struct TaskAgentTurnContext {
     pub latest_operator_message: Option<ThreadMessage>,
     pub code_contribution_observations: Vec<ContributionObservation>,
     pub pending_inputs: Vec<TaskInput>,
+    pub pending_replies: Vec<PendingReply>,
     // The login this project's work is contributed as, which is the one person
     // whose review the agent may answer.
     pub vcs_identity: Option<String>,
@@ -313,6 +316,7 @@ impl Task {
             latest_operator_message: self.facts.latest_operator_message.clone(),
             code_contribution_observations: self.code_contribution_observations.clone(),
             pending_inputs: self.facts.pending_inputs.clone(),
+            pending_replies: self.facts.pending_replies.clone(),
             vcs_identity: None,
             title_missing: self.facts.title.is_none(),
         }

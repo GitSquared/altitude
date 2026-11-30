@@ -162,7 +162,7 @@ fn system_prompt(base: &str, context: &TaskAgentTurnContext) -> String {
              before anything else: at most six words for what this task is.\n",
         );
     }
-    if !context.pending_inputs.is_empty() {
+    if !context.pending_inputs.is_empty() || !context.pending_replies.is_empty() {
         prompt.push_str(
             "\n## What arrived while you were working\n\n\
              These came after your last turn began. They are the newest instructions you \
@@ -189,6 +189,13 @@ fn system_prompt(base: &str, context: &TaskAgentTurnContext) -> String {
                 },
             };
             prompt.push_str(&format!("\n- {source}: {}", input.body.trim()));
+        }
+        for reply in &context.pending_replies {
+            prompt.push_str(&format!(
+                "\n- the operator, in thread {}: {}",
+                reply.thread_id,
+                reply.body.trim()
+            ));
         }
         prompt.push('\n');
     }

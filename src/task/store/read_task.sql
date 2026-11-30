@@ -204,6 +204,22 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
               WHERE task_id = tasks.id AND event_type = 'turn_started'), 0)
          ORDER BY expressed.sequence
      )), '[]') AS pending_inputs,
+    -- What the operator wrote in a thread while the agent was working: a reply is a
+    -- message in its thread, and the next turn reads it from there.
+    COALESCE((SELECT json_group_array(json(reply))
+     FROM (
+         SELECT json_object(
+             'thread_id', json_extract(posted.payload, '$.data.thread_id'),
+             'body', json_extract(posted.payload, '$.data.body')) AS reply
+         FROM task_event_logs AS posted
+         WHERE posted.task_id = tasks.id
+           AND posted.event_type = 'thread_message_posted'
+           AND json_extract(posted.payload, '$.data.author') = 'operator'
+           AND posted.sequence > COALESCE(
+             (SELECT MAX(sequence) FROM task_event_logs
+              WHERE task_id = tasks.id AND event_type = 'turn_started'), 0)
+         ORDER BY posted.sequence
+     )), '[]') AS pending_replies,
     tasks.created_at_ms AS created_at_ms,
     -- The age a list shows: when one of the facts it prints last moved. The log
     -- has plenty of events that change nothing on a row — a plan refreshed every

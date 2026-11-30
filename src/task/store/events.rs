@@ -122,9 +122,11 @@ impl TaskStore {
                 .collect();
             // The operator's words open the turn when there are any; pull requests that
             // changed alone open it with what changed, which is what that input says.
-            let wake = if unread
-                .iter()
-                .any(|input| !matches!(input.source, TaskInputSource::PullRequests { .. }))
+            // A reply in a thread is the operator's words too, read from the thread.
+            let wake = if !task.facts.pending_replies.is_empty()
+                || unread
+                    .iter()
+                    .any(|input| !matches!(input.source, TaskInputSource::PullRequests { .. }))
             {
                 Some(instruction_wake(
                     &Self::inputs_in(&mut transaction, &task).await?,

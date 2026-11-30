@@ -111,6 +111,14 @@ impl Thread {
 
 // What a task is in the middle of asking, without the thread: enough for a row, a
 // summary and a pause, and no second opinion about whether it is waiting.
+// What the operator wrote in a thread after the agent's latest turn began: words the
+// turn that was running could not see, read from the thread rather than kept twice.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingReply {
+    pub thread_id: String,
+    pub body: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadingThread {
     pub kind: ThreadKind,
