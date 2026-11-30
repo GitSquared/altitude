@@ -177,6 +177,7 @@ fn system_prompt(base: &str, context: &TaskAgentTurnContext) -> String {
                     format!("a {} comment", provider.label())
                 }
                 TaskInputSource::Notice => "altitude".to_owned(),
+                TaskInputSource::PullRequests => "altitude, watching your pull requests".to_owned(),
                 TaskInputSource::Reaction => "the operator reacted".to_owned(),
                 _ => match &input.author {
                     TaskInputAuthor::Operator { label, .. } if !label.trim().is_empty() => {

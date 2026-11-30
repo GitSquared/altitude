@@ -109,12 +109,13 @@ impl TaskStore {
     // Every task that may be waiting on its pull requests: one holding a review for
     // them, and one whose turn ended on them with nothing asked. The second is only a
     // pause, so it is read from the pause rather than kept as a fact of its own.
-    pub async fn list_pull_request_waits(&self) -> Result<Vec<Task>, TaskError> {
+    pub async fn list_watching_pull_requests(&self) -> Result<Vec<Task>, TaskError> {
         sqlx::query_as::<_, TaskRow>(concat!(
             include_str!("read_task.sql"),
             " WHERE tasks.removed_at_ms IS NULL",
-            " AND execution_status = 'paused'",
-            " AND execution_pause_reason IN ('awaiting_review_checks', 'awaiting_operator')",
+            " AND (execution_status IN ('running', 'pending')",
+            " OR (execution_status = 'paused'",
+            " AND execution_pause_reason IN ('awaiting_review_checks', 'awaiting_operator')))",
             " ORDER BY last_event_sequence DESC"
         ))
         .fetch_all(&self.pool)

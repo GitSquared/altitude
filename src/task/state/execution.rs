@@ -12,11 +12,15 @@ pub struct TaskInput {
 }
 
 impl TaskInput {
-    // Whether this is the operator asking the task to carry on. A notice is altitude
-    // explaining itself and a reaction is not an instruction, so neither queues a
-    // turn of its own; the founding intent is what the task already is.
+    // Whether this asks the task to carry on: the operator's words, or its pull requests
+    // changing. A notice is altitude explaining itself and a reaction is not an
+    // instruction, so neither queues a turn of its own; the founding intent is what the
+    // task already is.
     pub fn is_instruction(&self) -> bool {
-        matches!(self.source, TaskInputSource::Altitude)
+        matches!(
+            self.source,
+            TaskInputSource::Altitude | TaskInputSource::PullRequests
+        )
     }
 }
 
@@ -38,6 +42,9 @@ pub enum TaskInputSource {
     // An emoji or a note the operator added without saying anything to the task: it
     // is read by a run that is already going and starts none of its own.
     Reaction,
+    // The task's pull requests changed since the agent was last shown them. It reaches
+    // the agent the way the operator's words do, and is state rather than intent.
+    PullRequests,
     TrackerComment {
         provider: TrackerKind,
         issue_id: String,

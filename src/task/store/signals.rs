@@ -26,7 +26,9 @@ impl TaskStore {
             FROM task_event_logs
             WHERE task_id = ?1
               AND (
-                event_type IN ('intent_expressed', 'task_input_expressed')
+                event_type = 'intent_expressed'
+                OR (event_type = 'task_input_expressed'
+                    AND json_extract(payload, '$.data.input.source.kind') IS NOT 'pull_requests')
                 OR (event_type = 'operator_signal_message'
                     AND json_extract(payload, '$.data.author') = 'operator')
               )
@@ -89,29 +91,16 @@ impl TaskStore {
             body,
             external_id: None,
         };
-        let awake = matches!(
-            task.facts.execution_status,
-            TaskExecutionStatus::Running | TaskExecutionStatus::Pending
-        );
-        let taken = if awake {
-            TaskHistoryEvent::Steer
+        let intends = if task.facts.is_awake() {
+            Vec::new()
         } else {
-            TaskHistoryEvent::Wake
+            Self::inputs_in(&mut transaction, &task).await?
         };
-        let mut events = vec![
-            TaskHistoryEvent::TaskInputExpressed {
-                input: input.clone(),
-            },
-            taken,
-        ];
-        if !awake {
-            let mut intends = Self::inputs_in(&mut transaction, &task).await?;
-            intends.push(input);
-            events.push(TaskHistoryEvent::ExecutionQueued {
-                execution_status: TaskExecutionStatus::Pending,
-                wake: Some(instruction_wake(&intends)),
-            });
-        }
+        let events = TaskHistoryEvent::input_taken(&task, input, |input| {
+            let mut intends = intends;
+            intends.push(input.clone());
+            instruction_wake(&intends)
+        });
         Self::write_events(&mut transaction, task_id, &events).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
@@ -547,6 +536,7 @@ fn render_inputs(inputs: &[TaskInput]) -> String {
             TaskInputSource::TaskCreated => "task created".to_owned(),
             TaskInputSource::Altitude | TaskInputSource::Notice => "altitude".to_owned(),
             TaskInputSource::Reaction => "operator reaction".to_owned(),
+            TaskInputSource::PullRequests => "pull requests".to_owned(),
             TaskInputSource::TrackerComment { provider, .. } => {
                 format!("{} comment", provider.label())
             }

@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::task::{
     Task, TaskError, TaskExecutionMode, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
+    TaskInputSource,
 };
 
 // A run's start, and the task as it was read under the lock that wrote it: `before`
@@ -113,16 +114,28 @@ impl TaskStore {
         // something else owns, so they keep their outcome.
         if has_yielding_pause(&events) {
             let task = Self::read_task(&mut transaction, task_id).await?;
-            if task
+            let unread: Vec<&TaskInput> = task
                 .facts
                 .pending_inputs
                 .iter()
-                .any(TaskInput::is_instruction)
+                .filter(|input| input.is_instruction())
+                .collect();
+            // The operator's words open the turn when there are any; pull requests that
+            // changed alone open it with what changed, which is what that input says.
+            let wake = if unread
+                .iter()
+                .any(|input| !matches!(input.source, TaskInputSource::PullRequests))
             {
-                let inputs = Self::inputs_in(&mut transaction, &task).await?;
+                Some(instruction_wake(
+                    &Self::inputs_in(&mut transaction, &task).await?,
+                ))
+            } else {
+                unread.last().map(|input| input.body.clone())
+            };
+            if let Some(wake) = wake {
                 events.push(TaskHistoryEvent::ExecutionQueued {
                     execution_status: TaskExecutionStatus::Pending,
-                    wake: Some(instruction_wake(&inputs)),
+                    wake: Some(wake),
                 });
             }
         }
@@ -156,7 +169,7 @@ impl TaskStore {
     // `decide` sees the task and its history as they are now, and says whether it is
     // still the wait it was asked about; nothing is written unless the task is still
     // stopped on its pull requests.
-    pub async fn end_pull_request_wait(
+    pub async fn decide_on_pull_requests(
         &self,
         task_id: &str,
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,

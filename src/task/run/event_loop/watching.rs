@@ -383,7 +383,7 @@ where
                     // A message that landed after the ending was read is still unread,
                     // and the wait would sit on it until the checks move: it wakes the
                     // task now, under the same lock any other ending of the wait takes.
-                    self.end_pull_request_wait(&task, |task, _| unread_messages(task))
+                    self.decide_on_pull_requests(&task, |task, _| unread_messages(task))
                         .await;
                     return Ok(());
                 }

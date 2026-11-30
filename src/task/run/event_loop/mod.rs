@@ -154,7 +154,7 @@ where
             return;
         }
         self.watch_pressure();
-        self.watch_pull_request_waits();
+        self.watch_pull_requests();
     }
 
     pub async fn task(&self, task_id: &str) -> Result<Option<Task>, TaskServiceError> {

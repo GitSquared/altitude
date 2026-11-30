@@ -6,7 +6,9 @@ use tokio::time;
 use crate::{
     isolation::IsolationEngine,
     task::mirror::review::{REVIEW_POLL_INTERVAL, snapshot, unreadable_snapshot},
-    task::{Task, TaskExecutionStatus, TaskHistoryEvent, TaskInput},
+    task::{
+        Task, TaskExecutionStatus, TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource,
+    },
     vcs::{ContributionObservation, now_ms},
 };
 
@@ -16,7 +18,7 @@ impl<E> TaskEventLoop<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub(super) fn watch_pull_request_waits(&self) {
+    pub(super) fn watch_pull_requests(&self) {
         let event_loop = self.clone();
         tokio::spawn(async move {
             let mut tick = time::interval(REVIEW_POLL_INTERVAL);
@@ -32,16 +34,16 @@ where
                 if !event_loop.admission_enabled.load(Ordering::Acquire) {
                     continue;
                 }
-                event_loop.observe_pull_request_waits().await;
+                event_loop.observe_pull_requests().await;
             }
         });
     }
 
-    pub(super) async fn observe_pull_request_waits(&self) {
-        let tasks = match self.service.store.list_pull_request_waits().await {
+    pub(super) async fn observe_pull_requests(&self) {
+        let tasks = match self.service.store.list_watching_pull_requests().await {
             Ok(tasks) => tasks,
             Err(error) => {
-                tracing::warn!(%error, "could not read the tasks waiting on pull requests");
+                tracing::warn!(%error, "could not read the tasks whose pull requests are watched");
                 return;
             }
         };
@@ -106,7 +108,7 @@ where
             .iter()
             .any(|observation| observation.state.has_checks_running(now));
         let current = snapshot(&task.code_contributions, &read, now);
-        self.end_pull_request_wait(&task, |task, history| {
+        self.decide_on_pull_requests(&task, |task, history| {
             pull_requests_seen(task, history, now, &current, checks_running)
         })
         .await;
@@ -115,7 +117,7 @@ where
     pub(super) async fn show_unreadable_pull_requests(&self, task: &Task, reason: &str) {
         let current = unreadable_snapshot(reason);
         let now = now_ms();
-        self.end_pull_request_wait(task, |task, history| {
+        self.decide_on_pull_requests(task, |task, history| {
             pull_requests_seen(task, history, now, &current, false)
         })
         .await;
@@ -123,7 +125,7 @@ where
 
     // Every ending of a wait on pull requests goes through the one transaction, and what
     // it wrote is what happens next: a queued task is admission's.
-    pub(super) async fn end_pull_request_wait(
+    pub(super) async fn decide_on_pull_requests(
         &self,
         task: &Task,
         decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
@@ -131,22 +133,27 @@ where
         match self
             .service
             .store
-            .end_pull_request_wait(&task.id, decide)
+            .decide_on_pull_requests(&task.id, decide)
             .await
         {
             Ok(None) => {}
             Ok(Some(ended)) => {
                 let queued = ended.facts.execution_status == TaskExecutionStatus::Pending;
-                tracing::info!(task_id = %task.id, queued, "a wait on pull requests ended");
-                let _ = self
-                    .events
-                    .send(TaskExecutionUpdate::Finished(task.id.clone(), Ok(ended)));
+                tracing::info!(task_id = %task.id, queued, "a task was told its pull requests changed");
+                // A turn that was already running reads what was recorded when it next
+                // starts, as an operator's message to it does; saying it finished would
+                // close the shell of an operator working in it.
+                if task.facts.execution_status == TaskExecutionStatus::Paused {
+                    let _ = self
+                        .events
+                        .send(TaskExecutionUpdate::Finished(task.id.clone(), Ok(ended)));
+                }
                 if queued {
                     self.admit();
                 }
             }
             Err(error) => {
-                tracing::warn!(task_id = %task.id, %error, "could not end a wait on pull requests")
+                tracing::warn!(task_id = %task.id, %error, "could not tell a task its pull requests changed")
             }
         }
     }
@@ -166,24 +173,49 @@ fn pull_requests_seen(
     current: &str,
     checks_running: bool,
 ) -> Vec<TaskHistoryEvent> {
-    let woken = unread_messages(task);
-    if !woken.is_empty() {
-        return woken;
+    if !task.facts.is_awake() {
+        let woken = unread_messages(task);
+        if !woken.is_empty() {
+            return woken;
+        }
     }
-    what_to_show(
+    let Some((nudge, prompt)) = what_to_show(
         history,
         now_ms,
         current,
         !checks_running && task.waits_on_pull_requests(),
-    )
+    ) else {
+        return Vec::new();
+    };
+    let input = TaskInput {
+        id: uuid::Uuid::new_v4().to_string(),
+        at_ms: now_ms,
+        author: TaskInputAuthor::Operator {
+            id: task.facts.operator_id.clone().unwrap_or_default(),
+            label: task.facts.operator_label.clone().unwrap_or_default(),
+        },
+        source: TaskInputSource::PullRequests,
+        body: prompt,
+        external_id: None,
+    };
+    let mut events = vec![TaskHistoryEvent::PullRequestsShown {
+        snapshot: current.to_owned(),
+        nudge,
+    }];
+    events.extend(TaskHistoryEvent::input_taken(task, input, |input| {
+        input.body.clone()
+    }));
+    events
 }
 
+// Whether the agent is shown its pull requests now, and whether as a nudge: shown when
+// they differ from what it was last shown, nudged once when they have sat still.
 fn what_to_show(
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
     current: &str,
     may_nudge: bool,
-) -> Vec<TaskHistoryEvent> {
+) -> Option<(bool, String)> {
     let last_shown = history.iter().rev().find_map(|(at_ms, event)| match event {
         TaskHistoryEvent::PullRequestsShown { snapshot, nudge } => {
             Some((*at_ms, snapshot.as_str(), *nudge))
@@ -191,28 +223,18 @@ fn what_to_show(
         _ => None,
     });
     match last_shown {
-        None => shown(current, false, changed_prompt(None, current)),
+        None => Some((false, changed_prompt(None, current))),
         Some((_, previous, _)) if previous != current => {
-            shown(current, false, changed_prompt(Some(previous), current))
+            Some((false, changed_prompt(Some(previous), current)))
         }
         Some((shown_at, _, false))
             if may_nudge
                 && now_ms - shown_at.max(stopped_at(history)) >= QUIET_BEFORE_A_NUDGE_MS =>
         {
-            shown(current, true, nudge_prompt(current))
+            Some((true, nudge_prompt(current)))
         }
-        Some(_) => Vec::new(),
+        Some(_) => None,
     }
-}
-
-fn shown(snapshot: &str, nudge: bool, prompt: String) -> Vec<TaskHistoryEvent> {
-    vec![
-        TaskHistoryEvent::PullRequestsShown {
-            snapshot: snapshot.to_owned(),
-            nudge,
-        },
-        queued(Some(prompt)),
-    ]
 }
 
 // A message the turn ended without reading is the operator's, and it comes before

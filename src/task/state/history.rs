@@ -216,6 +216,31 @@ impl From<&AgentUsage> for TaskHistoryEvent {
     }
 }
 
+impl TaskHistoryEvent {
+    // How anything that asks a task to carry on reaches it: a turn that is running or
+    // queued reads it when it next starts, and a stopped task is queued with the wake
+    // it opens with. The operator's words and the pull requests changing take the same
+    // path, so neither can reach the agent where the other would not.
+    pub(crate) fn input_taken(
+        task: &Task,
+        input: TaskInput,
+        wake: impl FnOnce(&TaskInput) -> String,
+    ) -> Vec<Self> {
+        if task.facts.is_awake() {
+            return vec![Self::TaskInputExpressed { input }, Self::Steer];
+        }
+        let wake = wake(&input);
+        vec![
+            Self::TaskInputExpressed { input },
+            Self::Wake,
+            Self::ExecutionQueued {
+                execution_status: TaskExecutionStatus::Pending,
+                wake: Some(wake),
+            },
+        ]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskPlanStep {
     pub content: String,

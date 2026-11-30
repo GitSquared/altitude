@@ -6,6 +6,15 @@ impl TaskFacts {
             .as_ref()
             .is_some_and(LeadingAsk::waits_on_operator)
     }
+
+    // A task whose turn is running or about to: what reaches it now is read by that
+    // turn rather than starting one of its own.
+    pub fn is_awake(&self) -> bool {
+        matches!(
+            self.execution_status,
+            TaskExecutionStatus::Running | TaskExecutionStatus::Pending
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -27,17 +36,19 @@ impl Task {
                 == Some(TaskExecutionPauseReason::AwaitingReviewChecks)
     }
 
-    // A stopped task's pull requests are watched for its agent whether it stopped on
-    // them or on the operator: what they say next is the agent's to act on either way.
+    // A task's pull requests are watched for its agent while it works, while it waits on
+    // them and while it waits on the operator: what they say next is the agent's to act
+    // on in every case.
     pub fn watches_pull_requests(&self) -> bool {
-        self.facts.execution_status == TaskExecutionStatus::Paused
-            && matches!(
-                self.facts.execution_pause_reason,
-                Some(
-                    TaskExecutionPauseReason::AwaitingReviewChecks
-                        | TaskExecutionPauseReason::AwaitingOperator
-                )
-            )
+        (self.facts.is_awake()
+            || self.facts.execution_status == TaskExecutionStatus::Paused
+                && matches!(
+                    self.facts.execution_pause_reason,
+                    Some(
+                        TaskExecutionPauseReason::AwaitingReviewChecks
+                            | TaskExecutionPauseReason::AwaitingOperator
+                    )
+                ))
             && !self.facts.accepted
             && !self.facts.is_borrowed()
             && !self.code_contributions.is_empty()
