@@ -3,7 +3,7 @@ use super::*;
 use sqlx::types::Json;
 
 use crate::task::{Task, TaskError, TaskHistoryEvent};
-use crate::vcs::{CodeContribution, ContributionObservation, ContributionState, MergeStanding};
+use crate::vcs::{CodeContribution, ContributionObservation, ContributionState, MergeState};
 
 impl TaskStore {
     pub async fn link_code_contribution(
@@ -99,9 +99,9 @@ fn still_computing(
     previous: &ContributionObservation,
     observation: &ContributionObservation,
 ) -> bool {
-    observation.state.standing == MergeStanding::Unknown
+    observation.state.merge_state == MergeState::Unknown
         && ContributionState {
-            standing: previous.state.standing,
+            merge_state: previous.state.merge_state,
             ..observation.state.clone()
         } == previous.state
 }

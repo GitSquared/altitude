@@ -16,7 +16,7 @@ use crate::task::{
 use crate::tracker::{IssueReference, IssueSnapshot, TrackerKind, TrackerStatus};
 use crate::vcs::ContributionState;
 use crate::{
-    agent::{AgentKind, AgentStanding, AgentWindow, TaskUsage},
+    agent::{AgentKind, AgentWindow, TaskUsage, UsageLimits},
     isolation::Pressure,
     project::Project,
 };
@@ -339,7 +339,7 @@ pub struct TaskSummary {
     pub usage: TaskUsage,
     // The account the task's credential runs on, as of the last run that looked.
     #[serde(default)]
-    pub standing: Option<AgentStanding>,
+    pub usage_limits: Option<UsageLimits>,
     // What the agent is doing right now. Live only: it is replaced by the next
     // line, and a summary that has none describes a task that is not working.
     #[serde(default)]
@@ -406,7 +406,7 @@ impl TaskSummary {
             resumes_at_ms: task.facts.resumes_at_ms,
             limit_window: task.facts.limit_window.clone(),
             usage: task.facts.usage.clone(),
-            standing: task.facts.standing.clone(),
+            usage_limits: task.facts.usage_limits.clone(),
             activity: None,
             leading_thread: task.facts.leading_thread.clone(),
             ahead: None,

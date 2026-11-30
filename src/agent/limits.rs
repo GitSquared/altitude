@@ -44,7 +44,7 @@ pub struct AgentWindowReading {
 // reports this on its own stream; pi reports nothing of the kind, and a harness that
 // says nothing says nothing here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AgentStanding {
+pub struct UsageLimits {
     pub observed_at_ms: i64,
     #[serde(default)]
     pub windows: Vec<AgentWindowReading>,

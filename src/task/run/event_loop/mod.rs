@@ -15,7 +15,7 @@ use crate::{
     isolation::{Command, IsolationEngine, OutputStream},
     task::mirror::pull_requests::PullRequestWatchers,
     task::{
-        QueueStanding, Start, Task, TaskError, TaskExecutionMode, TaskHistoryEvent, TaskService,
+        QueuePlace, Start, Task, TaskError, TaskExecutionMode, TaskHistoryEvent, TaskService,
         TaskServiceError, tasks_waiting_for_room,
     },
 };
@@ -164,7 +164,7 @@ where
     // Where every task waiting for room stands, read once for the whole queue. A
     // client cannot number the queue a machine is serving: the order is the order the
     // machine takes them in, so the machine is where the answer comes from.
-    pub fn standings(&self, tasks: &[Task]) -> HashMap<String, QueueStanding> {
+    pub fn places(&self, tasks: &[Task]) -> HashMap<String, QueuePlace> {
         let holding = self.pressure();
         let on_machine = tasks
             .iter()
@@ -182,7 +182,7 @@ where
                 });
                 (
                     task.id.clone(),
-                    QueueStanding {
+                    QueuePlace {
                         ahead,
                         on_machine,
                         holding,
@@ -193,11 +193,9 @@ where
             .collect()
     }
 
-    pub async fn queue_standings(
-        &self,
-    ) -> Result<HashMap<String, QueueStanding>, TaskServiceError> {
+    pub async fn queue_places(&self) -> Result<HashMap<String, QueuePlace>, TaskServiceError> {
         let tasks = self.service.list_in_play().await?;
-        Ok(self.standings(&tasks))
+        Ok(self.places(&tasks))
     }
 
     pub async fn list(&self) -> Result<Vec<Task>, TaskServiceError> {

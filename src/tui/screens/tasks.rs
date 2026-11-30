@@ -31,7 +31,7 @@ use crate::{
             thread_kind,
         },
     },
-    vcs::{MergeStanding, now_ms},
+    vcs::{MergeState, now_ms},
 };
 
 // One column of air between the list and the pane's frame, on both sides.
@@ -41,7 +41,7 @@ const LIST_PADDING: u16 = 1;
 // what wants reading, then the work in flight, then what is only waiting. The
 // order of the variants is the order of the sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Standing {
+pub enum RowState {
     Failed,
     NeedsYou,
     ReadyToReview,
@@ -52,7 +52,7 @@ pub enum Standing {
     Done,
 }
 
-impl Standing {
+impl RowState {
     pub(in crate::tui) fn of(summary: &TaskSummary) -> Self {
         match summary.status {
             TaskExecutionStatus::Failed => return Self::Failed,
@@ -145,18 +145,18 @@ pub enum TaskFilter {
 }
 
 impl TaskFilter {
-    fn matches(self, standing: Standing) -> bool {
+    fn matches(self, row_state: RowState) -> bool {
         match self {
             Self::All => true,
-            Self::Active => standing != Standing::Done,
-            Self::NeedsYou => standing == Standing::NeedsYou,
-            Self::ReadyToReview => standing == Standing::ReadyToReview,
-            Self::Working => standing == Standing::Working,
-            Self::Queued => standing == Standing::Queued,
-            Self::Limited => standing == Standing::Limited,
-            Self::Paused => standing == Standing::Paused,
-            Self::Failed => standing == Standing::Failed,
-            Self::Done => standing == Standing::Done,
+            Self::Active => row_state != RowState::Done,
+            Self::NeedsYou => row_state == RowState::NeedsYou,
+            Self::ReadyToReview => row_state == RowState::ReadyToReview,
+            Self::Working => row_state == RowState::Working,
+            Self::Queued => row_state == RowState::Queued,
+            Self::Limited => row_state == RowState::Limited,
+            Self::Paused => row_state == RowState::Paused,
+            Self::Failed => row_state == RowState::Failed,
+            Self::Done => row_state == RowState::Done,
         }
     }
 
@@ -389,7 +389,7 @@ struct Built {
 }
 
 struct Held {
-    standing: Standing,
+    row_state: RowState,
     changed_at_ms: i64,
     created_at_ms: i64,
     row: Row,
@@ -407,9 +407,9 @@ fn rows(app: &App) -> Built {
     let mut entries: Vec<Held> = Vec::new();
     for task in app.tasks_in(&project) {
         let summary = TaskSummary::of(task);
-        let standing = Standing::of(&summary);
-        if !filter.matches(standing) {
-            done_hidden += usize::from(standing == Standing::Done);
+        let row_state = RowState::of(&summary);
+        if !filter.matches(row_state) {
+            done_hidden += usize::from(row_state == RowState::Done);
             continue;
         }
         let live = app
@@ -418,7 +418,7 @@ fn rows(app: &App) -> Built {
             .is_some_and(|moving| moving.task_id == task.id);
         let row = row_of(
             &summary,
-            standing,
+            row_state,
             live,
             detail_of(
                 app,
@@ -428,7 +428,7 @@ fn rows(app: &App) -> Built {
             ),
         );
         entries.push(Held {
-            standing,
+            row_state,
             changed_at_ms: summary.shown_updated_at_ms,
             created_at_ms: summary.created_at_ms,
             row,
@@ -437,14 +437,14 @@ fn rows(app: &App) -> Built {
     }
     for held in app.remote_tasks_in(&project) {
         let summary = &held.summary;
-        let standing = Standing::of(summary);
-        if !filter.matches(standing) {
-            done_hidden += usize::from(standing == Standing::Done);
+        let row_state = RowState::of(summary);
+        if !filter.matches(row_state) {
+            done_hidden += usize::from(row_state == RowState::Done);
             continue;
         }
         let mut row = row_of(
             summary,
-            standing,
+            row_state,
             false,
             detail_of(app, summary, summary.ahead, summary.holding),
         );
@@ -453,7 +453,7 @@ fn rows(app: &App) -> Built {
             row = row.reference(format!("on {}", summary.host));
         }
         entries.push(Held {
-            standing,
+            row_state,
             changed_at_ms: summary.shown_updated_at_ms,
             created_at_ms: summary.created_at_ms,
             row,
@@ -469,33 +469,35 @@ fn rows(app: &App) -> Built {
         .copied()
         .unwrap_or(TaskSort::Recent);
     entries.sort_by(|left, right| {
-        left.standing.cmp(&right.standing).then_with(|| match sort {
-            TaskSort::Recent => right.changed_at_ms.cmp(&left.changed_at_ms),
-            TaskSort::Newest => right.created_at_ms.cmp(&left.created_at_ms),
-            TaskSort::Oldest => left.created_at_ms.cmp(&right.created_at_ms),
-        })
+        left.row_state
+            .cmp(&right.row_state)
+            .then_with(|| match sort {
+                TaskSort::Recent => right.changed_at_ms.cmp(&left.changed_at_ms),
+                TaskSort::Newest => right.created_at_ms.cmp(&left.created_at_ms),
+                TaskSort::Oldest => left.created_at_ms.cmp(&right.created_at_ms),
+            })
     });
 
-    let mut counts: HashMap<Standing, usize> = HashMap::new();
+    let mut counts: HashMap<RowState, usize> = HashMap::new();
     for held in &entries {
-        *counts.entry(held.standing).or_default() += 1;
+        *counts.entry(held.row_state).or_default() += 1;
     }
     // A heading says which section a row is in, which is the only thing saying it
     // under a filter that names no section.
     let sectioned = filter.wants_sections();
     let mut rows = Vec::with_capacity(entries.len());
     let mut order = Vec::with_capacity(entries.len());
-    let mut previous: Option<Standing> = None;
+    let mut previous: Option<RowState> = None;
     for held in entries {
         let mut row = held.row;
-        if sectioned && previous != Some(held.standing) {
-            previous = Some(held.standing);
-            let count = counts.get(&held.standing).copied().unwrap_or(0);
+        if sectioned && previous != Some(held.row_state) {
+            previous = Some(held.row_state);
+            let count = counts.get(&held.row_state).copied().unwrap_or(0);
             row = row.heading(
-                held.standing.title(),
+                held.row_state.title(),
                 count.to_string(),
-                held.standing.mark(),
-                held.standing.tone(),
+                held.row_state.mark(),
+                held.row_state.tone(),
             );
         }
         rows.push(row);
@@ -508,7 +510,7 @@ fn rows(app: &App) -> Built {
     }
 }
 
-fn row_of(summary: &TaskSummary, standing: Standing, live: bool, detail: String) -> Row {
+fn row_of(summary: &TaskSummary, row_state: RowState, live: bool, detail: String) -> Row {
     let mut row = Row::new(summary.title.clone()).detail(detail);
     if summary.shown_updated_at_ms > 0 {
         row = row.age(ago(summary.shown_updated_at_ms, now_ms()));
@@ -527,16 +529,16 @@ fn row_of(summary: &TaskSummary, standing: Standing, live: bool, detail: String)
             .join(", ");
         row = row.link(pulls, first.url.clone());
     }
-    match standing {
+    match row_state {
         // Nothing is asked of the operator by work that is only waiting, so it
         // leans back; so does a title the agent has not written yet.
-        Standing::Queued | Standing::Paused if !live => row = row.tone(palette::muted()),
+        RowState::Queued | RowState::Paused if !live => row = row.tone(palette::muted()),
         // A title the agent has not written yet is the task's id, and it is set
         // back so it does not read as a name.
         _ if summary.title_generated => row = row.tone(palette::muted()),
         _ => {}
     }
-    if live || standing == Standing::Working {
+    if live || row_state == RowState::Working {
         row = row.shimmer();
     }
     row
@@ -593,7 +595,7 @@ fn detail_of(
     }
     let needing_action = summary.contributions.iter().find(|contribution| {
         contribution.state.as_ref().is_some_and(|state| {
-            state.checks_failing > 0 || state.standing == MergeStanding::Conflicting
+            state.checks_failing > 0 || state.merge_state == MergeState::Conflicting
         })
     });
     if let Some(contribution) = needing_action {

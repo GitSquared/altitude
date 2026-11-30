@@ -5,7 +5,7 @@ use crate::{
     isolation::{GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand, shell_quote},
     vcs::{
         CodeContribution, ContributionObservation, ContributionState, LatestComment, LatestReview,
-        MergeStanding, Repository, VcsProvider, VcsProviderKind,
+        MergeState, Repository, VcsProvider, VcsProviderKind,
     },
 };
 
@@ -374,7 +374,7 @@ fn observation_of(
             _ => checks_pending += 1,
         }
     }
-    let standing = merge_standing(view);
+    let merge_state = merge_state(view);
     let latest_review = view.latest_review();
     // Both waits run from when the head reached GitHub, read once and by GitHub's
     // clock: a commit's own date is its author's, and can be hours early or skewed
@@ -390,7 +390,7 @@ fn observation_of(
     let mut summary = format!(
         "{} · {}",
         check_summary(checks_failing, checks_pending, checks_passing),
-        standing.label(),
+        merge_state.label(),
     );
     if let Some(review) = &latest_review {
         summary.push_str(&format!(" · {}", review.label()));
@@ -403,7 +403,7 @@ fn observation_of(
             checks_passing,
             checks_failing,
             checks_pending,
-            standing,
+            merge_state,
             checks_settle_by_ms: head_at
                 .map(|arrived| arrived + CHECKS_APPEAR_WITHIN_MS)
                 .unwrap_or_default(),
@@ -654,22 +654,22 @@ fn created_at_ms(created_at: &str) -> Option<i64> {
         .map(|created| created.timestamp_millis())
 }
 
-fn merge_standing(view: &PullRequestView) -> MergeStanding {
+fn merge_state(view: &PullRequestView) -> MergeState {
     match view.state.as_deref() {
-        Some("MERGED") => return MergeStanding::Merged,
-        Some("CLOSED") => return MergeStanding::Closed,
+        Some("MERGED") => return MergeState::Merged,
+        Some("CLOSED") => return MergeState::Closed,
         _ => {}
     }
     if view.is_draft == Some(true) {
-        return MergeStanding::Draft;
+        return MergeState::Draft;
     }
     let mergeable = view.mergeable.as_deref();
     let review = view.review_decision.as_deref();
     if mergeable == Some("CONFLICTING") || view.merge_state_status.as_deref() == Some("DIRTY") {
-        return MergeStanding::Conflicting;
+        return MergeState::Conflicting;
     }
     if review == Some("CHANGES_REQUESTED") {
-        return MergeStanding::ChangesRequested;
+        return MergeState::ChangesRequested;
     }
     match view.merge_state_status.as_deref() {
         // BLOCKED is GitHub saying something is unsatisfied without saying what. A
@@ -677,18 +677,18 @@ fn merge_standing(view: &PullRequestView) -> MergeStanding {
         // be named when the branch is otherwise mergeable. A block this provider
         // cannot attribute is the agent's rather than guessed away.
         Some("BLOCKED") if review == Some("REVIEW_REQUIRED") && mergeable == Some("MERGEABLE") => {
-            MergeStanding::AwaitingReview
+            MergeState::AwaitingReview
         }
-        Some("BLOCKED") => MergeStanding::Blocked,
-        Some("BEHIND") => MergeStanding::Behind,
-        Some("UNSTABLE") => MergeStanding::Unstable,
+        Some("BLOCKED") => MergeState::Blocked,
+        Some("BEHIND") => MergeState::Behind,
+        Some("UNSTABLE") => MergeState::Unstable,
         // GitHub calls a merge unblocked CLEAN whether or not anyone reviewed it,
         // so the verdict is what tells the two apart.
         Some("CLEAN" | "HAS_HOOKS") if mergeable == Some("MERGEABLE") => match review {
-            Some("APPROVED") => MergeStanding::Approved,
-            _ => MergeStanding::Clear,
+            Some("APPROVED") => MergeState::Approved,
+            _ => MergeState::Clear,
         },
-        _ => MergeStanding::Unknown,
+        _ => MergeState::Unknown,
     }
 }
 

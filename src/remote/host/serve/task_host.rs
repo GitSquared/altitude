@@ -542,11 +542,11 @@ impl TaskHost for OwnTasks {
         Box::pin(async move {
             let owner = peer.to_string();
             let all = tasks.list().await.map_err(|e| e.to_string())?;
-            let standings = tasks.standings(&all);
+            let places = tasks.places(&all);
             Ok(all
                 .iter()
                 .filter(|task| task.operator_id() == Some(owner.as_str()))
-                .map(|task| super::summary_of(task, standings.get(&task.id)))
+                .map(|task| super::summary_of(task, places.get(&task.id)))
                 .collect())
         })
     }
@@ -567,11 +567,11 @@ impl TaskHost for OwnTasks {
             }
             let owner = peer.to_string();
             let all = tasks.list().await.map_err(|error| error.to_string())?;
-            let standings = tasks.standings(&all);
+            let places = tasks.places(&all);
             let snapshot = all
                 .iter()
                 .filter(|task| task.operator_id() == Some(owner.as_str()))
-                .map(|task| super::summary_of(task, standings.get(&task.id)))
+                .map(|task| super::summary_of(task, places.get(&task.id)))
                 .collect();
             Ok(Watching { snapshot, changes })
         })

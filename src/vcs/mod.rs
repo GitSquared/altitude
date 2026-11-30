@@ -96,7 +96,7 @@ pub trait VcsProvider: Send + Sync {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum MergeStanding {
+pub enum MergeState {
     Merged,
     Closed,
     Draft,
@@ -111,7 +111,7 @@ pub enum MergeStanding {
     Unknown,
 }
 
-impl MergeStanding {
+impl MergeState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Merged => "merged",
@@ -136,7 +136,7 @@ pub struct ContributionState {
     pub checks_passing: u32,
     pub checks_failing: u32,
     pub checks_pending: u32,
-    pub standing: MergeStanding,
+    pub merge_state: MergeState,
     pub checks_settle_by_ms: i64,
     // The jobs that are not passing, by name: a count tells the agent something is
     // wrong, a name tells it where to look.

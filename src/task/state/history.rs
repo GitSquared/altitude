@@ -134,8 +134,8 @@ pub enum TaskHistoryEvent {
         cost_from_provider: bool,
         is_charged: bool,
     },
-    AgentStandingReported {
-        standing: AgentStanding,
+    UsageLimitsReported {
+        usage_limits: UsageLimits,
     },
     ExecutionRecovered {
         execution_status: TaskExecutionStatus,

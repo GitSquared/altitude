@@ -1,4 +1,4 @@
-use crate::{remote::TaskSummary, task::Task, tracker::TrackerKind, tui::screens::tasks::Standing};
+use crate::{remote::TaskSummary, task::Task, tracker::TrackerKind, tui::screens::tasks::RowState};
 
 use super::*;
 
@@ -72,13 +72,13 @@ impl App {
     pub(in crate::tui) fn attention_in_project(&self, project: &str) -> usize {
         let local = self
             .tasks_in(project)
-            .map(|task| Standing::of(&TaskSummary::of(task)));
+            .map(|task| RowState::of(&TaskSummary::of(task)));
         let remote = self
             .remote_tasks_in(project)
-            .map(|held| Standing::of(&held.summary));
+            .map(|held| RowState::of(&held.summary));
         local
             .chain(remote)
-            .filter(|standing| standing.wants_a_person())
+            .filter(|row_state| row_state.wants_a_person())
             .count()
     }
 

@@ -8,11 +8,11 @@ pub const RENEW_WITHIN_MS: i64 = 15 * 60 * 1000;
 // session into a named state — every question asked of it is a comparison, so a provider
 // that reports different facts gets sensible answers without this layer learning about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Standing {
+pub struct Expiry {
     pub expires_at_ms: i64,
 }
 
-impl Standing {
+impl Expiry {
     pub fn new(expires_at_ms: i64) -> Self {
         Self { expires_at_ms }
     }

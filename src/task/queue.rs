@@ -7,7 +7,7 @@ use crate::{
 // machine already has on it, and what is being done to this task if the machine has
 // picked it up. One answer, because a queue number alone cannot say whether a wait is
 // a queue, a machine with no room, or a start under way.
-pub struct QueueStanding {
+pub struct QueuePlace {
     pub ahead: usize,
     pub on_machine: usize,
     pub holding: Option<Pressure>,

@@ -14,7 +14,7 @@ pub mod mcp;
 mod providers;
 pub mod tool;
 mod usage;
-pub use limits::{AgentRefusal, AgentStanding, AgentWindow, AgentWindowReading};
+pub use limits::{AgentRefusal, AgentWindow, AgentWindowReading, UsageLimits};
 use providers::{ClaudeCode, PiCode};
 pub use usage::{AgentUsage, TaskUsage};
 
@@ -238,7 +238,7 @@ pub trait TaskStreamDecoder: Send {
     }
     // The account the run spent, as the harness described it. One shape, whatever a
     // harness has to do to fill it.
-    fn take_standing(&mut self) -> Option<AgentStanding> {
+    fn take_usage_limits(&mut self) -> Option<UsageLimits> {
         None
     }
 }

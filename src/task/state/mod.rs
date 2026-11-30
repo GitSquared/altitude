@@ -2,11 +2,11 @@ use chrono::{Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::agent::{AgentKind, AgentStanding, AgentUsage, AgentWindow, TaskUsage};
+use crate::agent::{AgentKind, AgentUsage, AgentWindow, TaskUsage, UsageLimits};
 use crate::id;
 use crate::project::Project;
 use crate::tracker::{IssueReference, IssueSnapshot, TrackerKind, TrackerStatus};
-use crate::vcs::{CodeContribution, ContributionObservation, MergeStanding};
+use crate::vcs::{CodeContribution, ContributionObservation, MergeState};
 
 mod ask;
 mod execution;

@@ -4,7 +4,7 @@ use ratatui::DefaultTerminal;
 use tokio::sync::mpsc;
 
 use crate::{
-    agent::{AgentStanding, AgentWindow},
+    agent::{AgentWindow, UsageLimits},
     isolation::IsolationEngine,
     project::Project,
     task::{
@@ -147,12 +147,12 @@ impl App {
 
     // The account the task's credential runs on: how much of each window is gone, and
     // how long ago that was true. A reading, not a state, so the age travels with it.
-    pub(in crate::tui) fn thread_task_standing(&self) -> Option<&AgentStanding> {
-        let standing = match self.thread_task() {
-            Some(task) => task.facts.standing.as_ref(),
-            None => self.thread_held()?.summary.standing.as_ref(),
+    pub(in crate::tui) fn thread_task_usage_limits(&self) -> Option<&UsageLimits> {
+        let usage_limits = match self.thread_task() {
+            Some(task) => task.facts.usage_limits.as_ref(),
+            None => self.thread_held()?.summary.usage_limits.as_ref(),
         }?;
-        (!standing.windows.is_empty()).then_some(standing)
+        (!usage_limits.windows.is_empty()).then_some(usage_limits)
     }
 
     // The account's limit, when one is holding this task: which of its windows ran

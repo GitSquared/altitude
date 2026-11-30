@@ -21,7 +21,7 @@ use crate::{
     isolation::IsolationStatus,
     remote::announce::Phase,
     remote::protocol::{self, TaskSummary},
-    task::{QueueStanding, Task, TaskEventLoop, TaskHistoryEvent, waits_for_room},
+    task::{QueuePlace, Task, TaskEventLoop, TaskHistoryEvent, waits_for_room},
 };
 
 use crate::tracker::TrackerIntegration;
@@ -195,10 +195,10 @@ impl Watchers {
 
 // What a client is told about one task: the task itself, and where it stands when it is
 // waiting for room. The numbering is the machine's, so a client cannot work it out.
-fn summary_of(task: &Task, standing: Option<&QueueStanding>) -> protocol::TaskSummary {
+fn summary_of(task: &Task, place: Option<&QueuePlace>) -> protocol::TaskSummary {
     let mut summary = protocol::TaskSummary::of(task);
-    summary.ahead = standing.map(|standing| standing.ahead);
-    summary.holding = standing.and_then(|standing| standing.holding);
+    summary.ahead = place.map(|place| place.ahead);
+    summary.holding = place.and_then(|place| place.holding);
     summary
 }
 
@@ -217,12 +217,12 @@ async fn publish_queue(watchers: &Watchers, tasks: &TaskEventLoop<ServeIsolation
     let Ok(all) = tasks.service().list_in_play().await else {
         return;
     };
-    let standings = tasks.standings(&all);
+    let places = tasks.places(&all);
     for task in all.iter().filter(|task| waits_for_room(task)) {
         let Some(operator) = task.operator_id() else {
             continue;
         };
-        watchers.publish(operator, summary_of(task, standings.get(&task.id)));
+        watchers.publish(operator, summary_of(task, places.get(&task.id)));
     }
 }
 

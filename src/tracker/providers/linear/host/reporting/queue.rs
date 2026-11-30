@@ -4,7 +4,7 @@ impl RemoteTracker {
     // Answers when a line that says nothing new becomes worth saying again, which is
     // the only clock this pass keeps: a task waiting in a queue would otherwise say
     // nothing at all until it moved.
-    pub(in crate::tracker::providers::linear::host) async fn report_queue_standing(
+    pub(in crate::tracker::providers::linear::host) async fn report_queue_place(
         &self,
         host: &dyn DelegatedWork,
     ) -> Option<Instant> {
@@ -12,7 +12,7 @@ impl RemoteTracker {
         let bound = match host.bound_tasks().await {
             Ok(bound) => bound,
             Err(error) => {
-                tracing::debug!(%error, "could not read bound tasks to report queue standing");
+                tracing::debug!(%error, "could not read bound tasks to report queue place");
                 return None;
             }
         };
@@ -20,8 +20,8 @@ impl RemoteTracker {
         if bound.is_empty() {
             return None;
         }
-        let standings = match host.queue_standings().await {
-            Ok(standings) => standings,
+        let places = match host.queue_places().await {
+            Ok(places) => places,
             Err(error) => {
                 tracing::debug!(%error, "could not read the queue to report where tasks stand");
                 return None;
@@ -31,27 +31,24 @@ impl RemoteTracker {
             let Some(report) = self.report_for_task(&task.task_id) else {
                 continue;
             };
-            let Some(standing) = standings.get(&task.task_id) else {
+            let Some(place) = places.get(&task.task_id) else {
                 self.queue_notices
                     .lock()
                     .expect("queue notices lock poisoned")
                     .remove(&task.task_id);
                 continue;
             };
-            let since = self.queue_state_since(&task.task_id, standing);
-            let state = queue_notice_state(standing);
+            let since = self.queue_state_since(&task.task_id, place);
+            let state = queue_notice_state(place);
             let body = queue_notice_line(&state, since);
-            if !self.queue_notice_is_due(&task.task_id, standing.ahead, &state) {
-                if let Some(at) = self.queue_notice_due_at(&task.task_id, standing.ahead, &state) {
+            if !self.queue_notice_is_due(&task.task_id, place.ahead, &state) {
+                if let Some(at) = self.queue_notice_due_at(&task.task_id, place.ahead, &state) {
                     next = Some(next.map_or(at, |held: Instant| held.min(at)));
                 }
                 continue;
             }
             let stamp = now_ms();
-            let activity_id = stable_id(
-                &report.session,
-                &format!("queue-{stamp}-{}", standing.ahead),
-            );
+            let activity_id = stable_id(&report.session, &format!("queue-{stamp}-{}", place.ahead));
             if let Err(error) = self
                 .say_system_ephemerally(&report, &activity_id, body)
                 .await
@@ -65,7 +62,7 @@ impl RemoteTracker {
                 .insert(
                     task.task_id.clone(),
                     QueueNotice {
-                        starting: standing.start.is_some(),
+                        starting: place.start.is_some(),
                         state,
                         since,
                         at: Instant::now(),
@@ -81,14 +78,14 @@ impl RemoteTracker {
     pub(in crate::tracker::providers::linear::host) fn queue_state_since(
         &self,
         task_id: &str,
-        standing: &QueueStanding,
+        place: &QueuePlace,
     ) -> Instant {
         let notices = self
             .queue_notices
             .lock()
             .expect("queue notices lock poisoned");
         match notices.get(task_id) {
-            Some(notice) if notice.starting == standing.start.is_some() => notice.since,
+            Some(notice) if notice.starting == place.start.is_some() => notice.since,
             _ => Instant::now(),
         }
     }
@@ -148,11 +145,11 @@ fn queue_notice_line(state: &str, since: Instant) -> String {
     }
 }
 
-fn queue_notice_state(standing: &QueueStanding) -> String {
+fn queue_notice_state(place: &QueuePlace) -> String {
     // A task the machine has picked up is not waiting on the queue any more. The
     // minutes it spends starting are the ones an operator is most likely to be
     // watching, so they say what is being done rather than what is being waited for.
-    match &standing.start {
+    match &place.start {
         // Nothing has said what it is doing yet: claiming to be launching a sandbox
         // would be a guess, and a wrong one while a worker is still being fetched.
         Some(Start::Provisioning) => return "Starting on the remote".to_owned(),
@@ -163,19 +160,19 @@ fn queue_notice_state(standing: &QueueStanding) -> String {
         }
         None => {}
     }
-    let place = match standing.ahead {
+    let line = match place.ahead {
         0 => "Next up on the remote".to_owned(),
         1 => "Queued on the remote · 1 task ahead".to_owned(),
         ahead => format!("Queued on the remote · {ahead} tasks ahead"),
     };
     // What is in the way, when something is: the machine's own reason if it has one,
     // and otherwise the work it is already carrying.
-    match standing.holding {
-        Some(pressure) => format!("{place} · {}", pressure_words(pressure)),
-        None => match standing.on_machine {
-            0 => place,
-            1 => format!("{place} · 1 task is on the machine"),
-            on_machine => format!("{place} · {on_machine} tasks are on the machine"),
+    match place.holding {
+        Some(pressure) => format!("{line} · {}", pressure_words(pressure)),
+        None => match place.on_machine {
+            0 => line,
+            1 => format!("{line} · 1 task is on the machine"),
+            on_machine => format!("{line} · {on_machine} tasks are on the machine"),
         },
     }
 }

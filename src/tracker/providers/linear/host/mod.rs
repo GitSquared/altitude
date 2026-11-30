@@ -9,7 +9,7 @@ use std::{
 
 use crate::remote::identity::write_private;
 use crate::task::TaskExecutionStatus;
-use crate::task::{QueueStanding, Start};
+use crate::task::{QueuePlace, Start};
 use crate::task::{TaskExecutionPauseReason, TaskHistoryEvent, Thread, ThreadKind};
 use crate::tracker::host::{BoundTask, DelegatedWork};
 use crate::tracker::providers::linear::automation::{LinearAutomation, is_absence};
@@ -330,7 +330,7 @@ impl RemoteTracker {
     async fn pass(&self, host: &dyn DelegatedWork) -> Option<Instant> {
         let retry = self.process_deliveries(host).await;
         self.adopt_bound_tasks(host).await;
-        let notice = self.report_queue_standing(host).await;
+        let notice = self.report_queue_place(host).await;
         self.report_activity(host).await;
         self.poll_reports(host).await;
         [retry, notice].into_iter().flatten().min()

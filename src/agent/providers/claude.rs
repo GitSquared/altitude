@@ -1,7 +1,7 @@
 use crate::agent::{
-    AUTOPILOT_SYSTEM_PROMPT, Activity, AgentEngine, AgentKind, AgentRefusal, AgentStanding,
-    AgentUsage, AgentWindow, AgentWindowReading, TaskProgressDecoder, TaskStreamDecoder, TaskUsage,
-    activity, system_prompt,
+    AUTOPILOT_SYSTEM_PROMPT, Activity, AgentEngine, AgentKind, AgentRefusal, AgentUsage,
+    AgentWindow, AgentWindowReading, TaskProgressDecoder, TaskStreamDecoder, TaskUsage,
+    UsageLimits, activity, system_prompt,
 };
 use crate::isolation::{
     DefaultFile, GUEST_PATH, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand,
@@ -174,7 +174,7 @@ impl TaskStreamDecoder for ClaudeStream {
     // Every window Claude tracks, on every observation, not only the one that is
     // limiting: `unifiedWindows` is the account's standing and the top-level fields
     // are only whichever window is currently the tightest.
-    fn take_standing(&mut self) -> Option<AgentStanding> {
+    fn take_usage_limits(&mut self) -> Option<UsageLimits> {
         if !self.pending.is_empty() {
             let line = mem::take(&mut self.pending);
             self.process_line(&line);
@@ -198,7 +198,7 @@ impl TaskStreamDecoder for ClaudeStream {
                     .collect()
             })
             .unwrap_or_default();
-        Some(AgentStanding {
+        Some(UsageLimits {
             observed_at_ms: now_ms(),
             windows,
         })

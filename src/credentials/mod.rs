@@ -257,10 +257,10 @@ where
         }
         let guard = self.renewals.for_profile(profile);
         let _held = guard.lock().await;
-        let Some(standing) = self.session_expiry(profile).map(freshness::Standing::new) else {
+        let Some(expiry) = self.session_expiry(profile).map(freshness::Expiry::new) else {
             return Ok(Renewal::NoSession);
         };
-        if !standing.is_due() {
+        if !expiry.is_due() {
             return Ok(Renewal::NotDue);
         }
         self.renew_now(profile).await
@@ -420,21 +420,21 @@ pub fn freshness_of(
     profile: &str,
     agents: &AgentEngines,
     files: &[(String, String)],
-) -> Option<freshness::Standing> {
+) -> Option<freshness::Expiry> {
     let recipe = profile_recipe(profile, agents).ok()?;
     let file = recipe.session_file?;
     let contents = files
         .iter()
         .find(|(path, _)| path.ends_with(file))
         .map(|(_, contents)| contents.as_str())?;
-    (recipe.session_deadline?)(contents).map(freshness::Standing::new)
+    (recipe.session_deadline?)(contents).map(freshness::Expiry::new)
 }
 
 fn expiry_of(credentials: &Credentials<impl IsolationEngine>, profile: &str) -> Option<String> {
     credentials
         .session_expiry(profile)
-        .map(freshness::Standing::new)
-        .map(|standing| standing.describe(can_renew(profile, credentials.agents())))
+        .map(freshness::Expiry::new)
+        .map(|expiry| expiry.describe(can_renew(profile, credentials.agents())))
 }
 
 // Whether a profile's provider can renew its session at all: asked of the provider, which

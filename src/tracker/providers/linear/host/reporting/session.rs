@@ -38,8 +38,8 @@ impl RemoteTracker {
             // One the operator or Linear has finished with takes nothing more: asking
             // first is the only way to know, because Linear accepts the activity and
             // then shows it nowhere.
-            Some(candidate) => match self.config.automation.session_standing(&candidate).await {
-                Ok(standing) if standing.can_receive => candidate,
+            Some(candidate) => match self.config.automation.session_state(&candidate).await {
+                Ok(session) if session.can_receive => candidate,
                 Ok(_) => self.open_session(&issue.id).await?,
                 // A tracker that cannot be asked is not a reason to report nowhere, and
                 // the session is as likely to be usable as not.
@@ -201,18 +201,13 @@ impl RemoteTracker {
             .into_iter()
             .filter(|report| !report.finished && in_play.contains(&report.task_id))
         {
-            match self
-                .config
-                .automation
-                .session_standing(&report.session)
-                .await
-            {
-                Ok(standing) if !standing.can_receive => {
+            match self.config.automation.session_state(&report.session).await {
+                Ok(session) if !session.can_receive => {
                     if !self.delegation_lapsed(host, &report).await {
                         self.replace_session(host, &report).await;
                     }
                 }
-                Ok(standing) if standing.never_answered => {
+                Ok(session) if session.never_answered => {
                     self.introduce(host, &report).await;
                 }
                 Ok(_) => {}

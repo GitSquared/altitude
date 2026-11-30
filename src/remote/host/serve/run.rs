@@ -334,13 +334,11 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     | TaskExecutionUpdate::Started(Err(_))
                     | TaskExecutionUpdate::Finished(_, Err(_)) => {
                         if let Ok(all) = tasks.list().await {
-                            let standings = tasks.standings(&all);
+                            let places = tasks.places(&all);
                             for task in &all {
                                 if let Some(operator) = task.operator_id() {
-                                    watchers.publish(
-                                        operator,
-                                        summary_of(task, standings.get(&task.id)),
-                                    );
+                                    watchers
+                                        .publish(operator, summary_of(task, places.get(&task.id)));
                                 }
                             }
                         }

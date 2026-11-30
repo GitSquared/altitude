@@ -144,9 +144,9 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" \u{b7} ");
-    let mut standing = vec![app.thread_agent_label()];
-    standing.extend(app.thread_task_spend());
-    let note = standing.join(" \u{b7} ");
+    let mut parts = vec![app.thread_agent_label()];
+    parts.extend(app.thread_task_spend());
+    let note = parts.join(" \u{b7} ");
     header::draw(
         frame,
         header_area,

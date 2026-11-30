@@ -117,7 +117,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
     // What the account running this task has spent, and when one of its windows is
     // holding the work, when that window lets go: one row, and it says nothing at all
     // about a plain task.
-    if let Some(account) = app.thread_task_standing() {
+    if let Some(account) = app.thread_task_usage_limits() {
         let windows: Vec<String> = account
             .windows
             .iter()

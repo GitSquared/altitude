@@ -4,7 +4,7 @@ use crate::{
     agent::Activity,
     remote::StartFuture,
     task::{
-        QueueStanding, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, Thread,
+        QueuePlace, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, Thread,
         ThreadKind,
     },
     tracker::{IssueReader, IssueReference, IssueSnapshot, TrackerStatus},
@@ -94,7 +94,7 @@ pub trait DelegatedWork: Send + Sync + 'static {
     ) -> DelegatedWorkFuture<'_, Option<BoundTask>>;
     fn session_agent(&self, task_id: String) -> DelegatedWorkFuture<'_, Option<String>>;
 
-    fn queue_standings(&self) -> DelegatedWorkFuture<'_, HashMap<String, QueueStanding>>;
+    fn queue_places(&self) -> DelegatedWorkFuture<'_, HashMap<String, QueuePlace>>;
     fn current_activity(&self, task_id: String) -> DelegatedWorkFuture<'_, Option<Activity>>;
 }
 

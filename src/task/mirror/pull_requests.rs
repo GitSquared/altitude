@@ -226,7 +226,7 @@ pub(crate) fn shown_pull_requests(
             json!({
                 "pull_request": reference,
                 "head": state.head_sha.chars().take(7).collect::<String>(),
-                "merge_state": state.standing.label(),
+                "merge_state": state.merge_state.label(),
                 "checks": {
                     "running": state.has_checks_running(now_ms),
                     "failing": state.failing_checks,

@@ -6,7 +6,7 @@ use std::{
 
 use crate::agent::Activity;
 use crate::remote::{StartFuture, StartRefusal};
-use crate::task::{QueueStanding, TaskExecutionPauseReason, TaskExecutionStatus};
+use crate::task::{QueuePlace, TaskExecutionPauseReason, TaskExecutionStatus};
 use iroh::EndpointId;
 
 use crate::{
@@ -298,10 +298,10 @@ impl DelegatedWork for OwnTasks {
         Box::pin(async move { Ok(self.tasks.current_activity(&task_id)) })
     }
 
-    fn queue_standings(&self) -> DelegatedWorkFuture<'_, HashMap<String, QueueStanding>> {
+    fn queue_places(&self) -> DelegatedWorkFuture<'_, HashMap<String, QueuePlace>> {
         Box::pin(async move {
             self.tasks
-                .queue_standings()
+                .queue_places()
                 .await
                 .map_err(|error| error.to_string())
         })

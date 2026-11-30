@@ -234,12 +234,15 @@ where
         self.service.release_ports(&task);
         // What the account looks like is recorded before the run is judged, because
         // the judgement reads it: a refusal is a spent window, not a sentence.
-        let task = match stream.as_mut().and_then(|decoder| decoder.take_standing()) {
-            Some(standing) => match self
+        let task = match stream
+            .as_mut()
+            .and_then(|decoder| decoder.take_usage_limits())
+        {
+            Some(usage_limits) => match self
                 .service
                 .record(
                     &task.id,
-                    &[TaskHistoryEvent::AgentStandingReported { standing }],
+                    &[TaskHistoryEvent::UsageLimitsReported { usage_limits }],
                 )
                 .await
             {

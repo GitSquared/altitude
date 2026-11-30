@@ -65,8 +65,8 @@ impl Task {
                 .any(|observation| {
                     observation.contribution_id == contribution.id
                         && matches!(
-                            observation.state.standing,
-                            MergeStanding::Merged | MergeStanding::Closed
+                            observation.state.merge_state,
+                            MergeState::Merged | MergeState::Closed
                         )
                 })
         })
@@ -108,7 +108,7 @@ pub struct TaskFacts {
     // The account this task's credential runs on, as its harness last said. A reading
     // and not a state: it is as old as the run that took it, and the interface says so.
     #[sqlx(json(nullable))]
-    pub standing: Option<AgentStanding>,
+    pub usage_limits: Option<UsageLimits>,
     pub last_error: Option<String>,
     #[sqlx(json(nullable))]
     pub latest_operator_message: Option<ThreadMessage>,

@@ -8,7 +8,7 @@ use super::issues::mutation_succeeded;
 use super::queries::*;
 use super::*;
 
-pub struct SessionStanding {
+pub struct SessionState {
     pub can_receive: bool,
     pub never_answered: bool,
     // When the operator made the session. A tracker retries a delivery its endpoint
@@ -89,10 +89,7 @@ impl LinearAutomation {
     // for a session that is complete or dismissed and shows it nowhere, so asking is the
     // only way to know; and one this machine has never answered sits in Linear as
     // "thinking", which is a claim about work rather than a fact about it.
-    pub async fn session_standing(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionStanding, TrackerError> {
+    pub async fn session_state(&self, session_id: &str) -> Result<SessionState, TrackerError> {
         let data = self
             .graphql(SESSION_STATE_QUERY, json!({ "id": session_id }))
             .await?;
@@ -107,7 +104,7 @@ impl LinearAutomation {
         // `complete` is where a session rests once its last prompt has been answered, and
         // it takes the next activity like any other: what cannot be spoken in is a session
         // the operator dismissed, and the states Linear gives one that stopped working.
-        Ok(SessionStanding {
+        Ok(SessionState {
             can_receive: !dismissed && !matches!(status, "stopping" | "error" | "stale"),
             never_answered: session.get("lastAgentReplyAt").is_none_or(Value::is_null),
             made_at_ms: session
