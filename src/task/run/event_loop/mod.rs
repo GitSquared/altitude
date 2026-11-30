@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::{
     agent::Activity,
     isolation::{Command, IsolationEngine, OutputStream},
-    task::mirror::review::{ReviewWaits, Watchers},
+    task::mirror::review::Watchers,
     task::{
         QueueStanding, Start, Task, TaskError, TaskExecutionMode, TaskHistoryEvent, TaskService,
         TaskServiceError, tasks_waiting_for_room,
@@ -88,7 +88,6 @@ pub struct TaskEventLoop<E> {
     // lets a claim left behind be attributed to the run that made it.
     start_owner: Arc<str>,
     watchers: Arc<Watchers<E>>,
-    review_waits: Arc<ReviewWaits>,
     sends_home: Arc<Mutex<Option<Arc<dyn SendsTasksHome>>>>,
 }
 
@@ -142,7 +141,6 @@ where
             current_activity: Arc::new(Mutex::new(HashMap::new())),
             start_owner: Arc::from(Uuid::new_v4().to_string()),
             watchers,
-            review_waits: Arc::new(ReviewWaits::default()),
             sends_home: Arc::new(Mutex::new(None)),
         };
         (event_loop, receiver)

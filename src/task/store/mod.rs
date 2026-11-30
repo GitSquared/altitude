@@ -114,7 +114,7 @@ impl TaskStore {
             include_str!("read_task.sql"),
             " WHERE tasks.removed_at_ms IS NULL",
             " AND execution_status = 'paused'",
-            " AND execution_pause_reason = 'awaiting_review_checks'",
+            " AND execution_pause_reason IN ('awaiting_review_checks', 'awaiting_operator')",
             " ORDER BY last_event_sequence DESC"
         ))
         .fetch_all(&self.pool)

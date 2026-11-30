@@ -31,7 +31,7 @@ use crate::{
             tabs::{self, Tab},
         },
     },
-    vcs::{ContributionReadiness, now_ms},
+    vcs::{MergeStanding, now_ms},
 };
 
 // One column of air between the list and the pane's frame, on both sides.
@@ -589,10 +589,9 @@ fn detail_of(
             .unwrap_or_else(|| "the run ended in an error".to_owned());
     }
     let needing_action = summary.contributions.iter().find(|contribution| {
-        contribution
-            .state
-            .as_ref()
-            .is_some_and(|state| state.readiness(now_ms()) == ContributionReadiness::NeedsAction)
+        contribution.state.as_ref().is_some_and(|state| {
+            state.checks_failing > 0 || state.standing == MergeStanding::Conflicting
+        })
     });
     if let Some(contribution) = needing_action {
         let status = contribution.summary.as_deref().unwrap_or("needs action");
@@ -639,7 +638,6 @@ fn detail_of(
             Some(TaskExecutionPauseReason::ApplicationShutdown) => {
                 "the machine restarted".to_owned()
             }
-            Some(TaskExecutionPauseReason::AgentWentQuiet) => "the agent went quiet".to_owned(),
             Some(TaskExecutionPauseReason::Transfer) => "transferring".to_owned(),
             _ => "paused".to_owned(),
         },

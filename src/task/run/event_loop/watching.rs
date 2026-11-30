@@ -137,7 +137,7 @@ where
         // watching never competes with running work.
         let mut watching = Vec::with_capacity(tasks.len());
         for task in tasks {
-            if !task.facts.sandbox_available {
+            if !task.facts.sandbox_available || !task.waits_on_pull_requests() {
                 watching.push((*task).clone());
                 continue;
             }
@@ -165,22 +165,17 @@ where
             // be mistaken for a finished check, and the owner's backoff decides
             // when either is tried again.
             Look::Unreadable | Look::NotAsked => return,
-            // Only the operator can sign a provider in again, so the reviews this
-            // owner is holding become theirs.
-            Look::GivenUp => {
-                let reason = self
-                    .watchers
-                    .last_failure(owner)
-                    .await
-                    .unwrap_or_else(|| "it did not say".to_owned());
+            // The agent is told, because asking the operator to sign the provider in
+            // again is a call only it can make about its own work.
+            Look::GivenUp(reason) => {
                 for task in &watching {
-                    self.abandon_pull_request_wait(task, &reason).await;
+                    self.show_unreadable_pull_requests(task, &reason).await;
                 }
                 return;
             }
         };
         for task in &watching {
-            self.decide_pull_request_wait(task, &observations).await;
+            self.show_pull_requests(task, &observations).await;
         }
     }
 
@@ -379,9 +374,7 @@ where
                 }
                 // A turn that ends with nothing asked while its pull requests are
                 // still open has nothing to start the next one from but those pull
-                // requests, so the next one waits for them to say something. Taking it
-                // now is an agent reading the same checks over and over until the
-                // count below gives up on it.
+                // requests, so the next one waits for them to say something.
                 if task.facts.pending_inputs.is_empty() && task.has_open_contributions() {
                     let result = self.service.hold_review_checks(&task, Some(run)).await;
                     let _ = self
@@ -392,19 +385,6 @@ where
                     // task now, under the same lock any other ending of the wait takes.
                     self.end_pull_request_wait(&task, |task, _| unread_messages(task))
                         .await;
-                    return Ok(());
-                }
-                // A run of turns that each take one and say nothing between them
-                // starts the next from the same state, so the operator is asked
-                // instead of being left with an agent going in circles.
-                if self.service.went_quiet(&task).await? {
-                    let result = self
-                        .service
-                        .await_operator(&task, run, TaskExecutionPauseReason::AgentWentQuiet)
-                        .await;
-                    let _ = self
-                        .events
-                        .send(TaskExecutionUpdate::Finished(task.id, result));
                     return Ok(());
                 }
                 if !task.facts.pending_inputs.is_empty() {

@@ -167,7 +167,7 @@ impl TaskStore {
             .await
             .map_err(TaskError::Database)?;
         let events = match Self::read_task_if_kept(&mut transaction, task_id).await? {
-            Some(task) if task.waits_on_pull_requests() => {
+            Some(task) if task.watches_pull_requests() => {
                 decide(&task, &read_history(&mut *transaction, task_id).await?)
             }
             _ => Vec::new(),
@@ -304,7 +304,7 @@ async fn run_can_settle(
 }
 
 // The endings an operator's message already wakes after the fact: an unanswered
-// question, an agent that went quiet, and a review the machine is holding. They are
+// question, and a wait on pull requests. They are
 // the pauses that stop the task on something the operator can act on, so an input
 // that reached the task mid-turn takes the place of that second action.
 fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
@@ -313,7 +313,6 @@ fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
             event,
             TaskHistoryEvent::ExecutionPaused {
                 execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator
-                    | TaskExecutionPauseReason::AgentWentQuiet
                     | TaskExecutionPauseReason::AwaitingReviewChecks,
                 ..
             }

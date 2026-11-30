@@ -17,8 +17,6 @@ use crate::task::{TaskError, TaskService, TaskServiceError};
 
 pub(crate) const REVIEW_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-const REVIEW_POLL_CEILING: Duration = Duration::from_secs(600);
-
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) const OBSERVATION_ATTEMPTS: u32 = 5;
@@ -27,7 +25,7 @@ pub(crate) enum Look {
     Read(Vec<ContributionObservation>),
     Unreadable,
     NotAsked,
-    GivenUp,
+    GivenUp(String),
 }
 
 pub(crate) struct Watchers<E> {
@@ -41,7 +39,6 @@ struct Owner {
     sandbox: Option<String>,
     failures: u32,
     retry_at: Option<Instant>,
-    last_failure: Option<String>,
 }
 
 impl<E> Watchers<E>
@@ -66,9 +63,6 @@ where
             return Look::NotAsked;
         }
         let entry = owners.entry(owner.to_owned()).or_default();
-        if entry.failures >= OBSERVATION_ATTEMPTS {
-            return Look::GivenUp;
-        }
         if entry.retry_at.is_some_and(|at| at > Instant::now()) {
             return Look::NotAsked;
         }
@@ -98,18 +92,16 @@ where
                 Look::Read(observations)
             }
             Err(reason) => {
-                self.failed(owner, entry, reason).await;
-                Look::Unreadable
+                self.failed(owner, entry, reason.clone()).await;
+                // A failure or two is the provider being slow; past that it is the
+                // agent's to hear about, and the reads go on so it hears when they work.
+                if entry.failures >= OBSERVATION_ATTEMPTS {
+                    Look::GivenUp(reason)
+                } else {
+                    Look::Unreadable
+                }
             }
         }
-    }
-
-    pub(crate) async fn last_failure(&self, owner: &str) -> Option<String> {
-        self.owners
-            .lock()
-            .await
-            .get(owner)
-            .and_then(|entry| entry.last_failure.clone())
     }
 
     pub(crate) async fn retain(&self, owners: &HashSet<String>) {
@@ -143,7 +135,6 @@ where
     async fn failed(&self, owner: &str, entry: &mut Owner, reason: String) {
         entry.failures += 1;
         entry.retry_at = Some(Instant::now() + backoff(entry.failures));
-        entry.last_failure = Some(reason.clone());
         tracing::warn!(
             %owner,
             failures = entry.failures,
@@ -211,102 +202,48 @@ fn backoff(failures: u32) -> Duration {
     REVIEW_POLL_INTERVAL * 2u32.pow(steps)
 }
 
-#[derive(Default)]
-pub(crate) struct ReviewWaits {
-    waits: Mutex<HashMap<String, ReviewWait>>,
-}
-
-impl ReviewWaits {
-    pub(crate) async fn due(&self, watched: &HashSet<String>) -> HashSet<String> {
-        let now = Instant::now();
-        let mut waits = self.waits.lock().await;
-        waits.retain(|task_id, _| watched.contains(task_id));
-        watched
-            .iter()
-            .filter(|task_id| {
-                waits
-                    .entry((*task_id).clone())
-                    .or_insert_with(ReviewWait::first_look)
-                    .is_due(now)
-            })
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) async fn looked(&self, task_id: &str, moved: bool) {
-        if let Some(wait) = self.waits.lock().await.get_mut(task_id) {
-            if moved {
-                wait.moved();
-            } else {
-                wait.unchanged();
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ReviewWait {
-    next_at: Instant,
-    interval: Duration,
-}
-
-impl ReviewWait {
-    fn first_look() -> Self {
-        Self {
-            next_at: Instant::now(),
-            interval: REVIEW_POLL_INTERVAL,
-        }
-    }
-
-    fn is_due(&self, now: Instant) -> bool {
-        now >= self.next_at
-    }
-
-    fn moved(&mut self) {
-        self.interval = REVIEW_POLL_INTERVAL;
-        self.next_at = Instant::now() + self.interval;
-    }
-
-    fn unchanged(&mut self) {
-        self.interval = (self.interval * 2).min(REVIEW_POLL_CEILING);
-        self.next_at = Instant::now() + self.interval;
-    }
-}
-
-// What the agent is told when its pull requests are not ready: the state of each
-// one that needs something, as data. Prose would have to pick what matters and the
-// agent would have to parse it back; this says everything the provider said, in the
-// shape the provider said it, and the agent reads what it needs. It is also exactly
-// what the machine compares to know whether it is repeating itself, so two equal
-// messages mean two equal states.
-pub(crate) fn news(needing_action: &[ContributionObservation]) -> String {
-    let pull_requests: Vec<Value> = needing_action
+// What the agent is shown of its pull requests, as data: everything the provider said
+// that is the agent's to act on, in the shape the provider said it. It is also what the
+// next look is compared with, so it holds what moves when something happened and not
+// what moves while nothing does: a check finishing is in it, a count of checks still
+// running is not.
+pub(crate) fn snapshot(
+    contributions: &[CodeContribution],
+    observations: &[ContributionObservation],
+    now_ms: i64,
+) -> String {
+    let pull_requests: Vec<Value> = contributions
         .iter()
-        .map(|observation| {
-            let state = &observation.state;
+        .map(|contribution| {
+            let reference = format!("#{}", contribution.reference);
+            let Some(state) = observations
+                .iter()
+                .find(|observation| observation.contribution_id == contribution.id)
+                .map(|observation| &observation.state)
+            else {
+                return json!({ "pull_request": reference, "read": false });
+            };
             json!({
-                "pull_request": observation.contribution_id,
+                "pull_request": reference,
                 "head": state.head_sha.chars().take(7).collect::<String>(),
                 "merge_state": state.standing.label(),
                 "checks": {
+                    "running": state.has_checks_running(now_ms),
                     "failing": state.failing_checks,
-                    "pending": state.pending_checks,
-                    "passing": state.checks_passing,
                 },
                 "last_review": state.latest_review.as_ref().map(|review| json!({
                     "state": review.verdict,
                     "author": review.author,
                     "bot": review.is_bot,
+                    "at": review.at,
+                    "commit": review.commit.as_deref().map(|commit| commit.chars().take(7).collect::<String>()),
                 })),
-                "comments": {
-                    "total": state.comment_count,
-                    "newest": state.latest_comment.as_ref().map(|comment| json!({
-                        "id": comment.id,
-                        "author": comment.author,
-                        "bot": comment.is_bot,
-                        "at": comment.at,
-                    })),
-                },
+                "newest_comment": state.latest_comment.as_ref().map(|comment| json!({
+                    "id": comment.id,
+                    "author": comment.author,
+                    "bot": comment.is_bot,
+                    "at": comment.at,
+                })),
             })
         })
         .collect();
@@ -314,6 +251,16 @@ pub(crate) fn news(needing_action: &[ContributionObservation]) -> String {
     // history afterwards, and neither is helped by one long line.
     serde_json::to_string_pretty(&json!({ "pull_requests": pull_requests }))
         .unwrap_or_else(|_| "{}".to_owned())
+}
+
+pub(crate) fn unreadable_snapshot(reason: &str) -> String {
+    serde_json::to_string_pretty(&json!({
+        "unreadable": format!(
+            "altitude could not read these pull requests after {OBSERVATION_ATTEMPTS} attempts \
+             and keeps trying. What the provider said: {reason}"
+        ),
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn tail(text: &str, limit: usize) -> String {

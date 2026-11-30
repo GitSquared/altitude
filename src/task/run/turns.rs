@@ -9,10 +9,6 @@ use crate::{
 use std::time::Instant;
 use uuid::Uuid;
 
-// Generous on purpose: silent turns are a normal way to work, and this is the
-// backstop for an agent out of things to do, not a step limit.
-const TURNS_BEFORE_THE_OPERATOR: usize = 12;
-
 use crate::{
     agent::AgentWindow,
     task::{
@@ -339,49 +335,6 @@ where
             }
         }
     }
-    pub async fn went_quiet(&self, task: &Task) -> Result<bool, TaskServiceError> {
-        let events = self.events(&task.id).await?;
-        let mut turns = 0;
-        for (_, event) in events.iter().rev() {
-            match event {
-                TaskHistoryEvent::AgentRunEnded {
-                    outcome: TaskAgentRunOutcome::Continued,
-                    ..
-                } => turns += 1,
-                // An update or a decision is the agent talking, not the task moving,
-                // and it stops nothing: an agent that raises one every turn is
-                // circling exactly like one that says nothing at all.
-                TaskHistoryEvent::OperatorSignalRaised { signal }
-                    if !matches!(
-                        signal.kind,
-                        TaskAskKind::BlockingQuestion | TaskAskKind::ReadyForReview
-                    ) =>
-                {
-                    continue;
-                }
-                // A message is not a step: what an agent says in a thread it already
-                // asked in leaves the task where it was, so a run of them is still a run
-                // of nothing.
-                TaskHistoryEvent::OperatorSignalMessage { .. } => continue,
-                // The bookkeeping a turn leaves whether or not it did anything is
-                // skipped; anything else is the task changing, which is what makes
-                // the next turn a step rather than a repeat.
-                TaskHistoryEvent::AgentRunStarted { .. }
-                | TaskHistoryEvent::AgentRunEnded { .. }
-                | TaskHistoryEvent::AgentModelObserved { .. }
-                | TaskHistoryEvent::AgentUsageReported { .. }
-                | TaskHistoryEvent::AgentStandingReported { .. }
-                | TaskHistoryEvent::TrackerSynced { .. }
-                | TaskHistoryEvent::ExecutionRecovered { .. } => continue,
-                _ => break,
-            }
-            if turns >= TURNS_BEFORE_THE_OPERATOR {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     pub async fn await_operator(
         &self,
         task: &Task,

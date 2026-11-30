@@ -105,10 +105,14 @@ pub enum TaskHistoryEvent {
     CodeContributionObserved {
         observation: ContributionObservation,
     },
-    // altitude woke the task on what its pull requests said, with nobody asking it to.
-    // Kept so the pull requests alone cannot keep a task going: how many of these
-    // follow the last thing a person did is what bounds them.
-    WokenByPullRequests,
+    // What the agent was last told its pull requests look like. The next look is
+    // compared with this and not with the last observation, because a change that
+    // landed between the agent's own look and altitude's is one it has not seen.
+    PullRequestsShown {
+        snapshot: String,
+        #[serde(default)]
+        nudge: bool,
+    },
     ExecutionPaused {
         execution_status: TaskExecutionStatus,
         sandbox_available: bool,

@@ -407,10 +407,6 @@ fn observation_of(
             checks_settle_by_ms: head_at
                 .map(|arrived| arrived + CHECKS_APPEAR_WITHIN_MS)
                 .unwrap_or_default(),
-            bots_behind: view.bots_behind(),
-            bot_review_by_ms: head_at
-                .map(|arrived| arrived + BOT_REVIEW_WITHIN_MS)
-                .unwrap_or_default(),
             failing_checks,
             pending_checks,
             latest_review,
@@ -455,39 +451,9 @@ impl PullRequestView {
                 .as_ref()
                 .and_then(|author| author.login.clone()),
             is_bot: is_bot(newest.author.as_ref()),
+            at: newest.submitted_at.clone(),
+            commit: newest.commit.as_ref().map(|commit| commit.oid.clone()),
         })
-    }
-
-    // Each robot answers for itself: one that reviewed the head says nothing about
-    // another still to come. A review that names no commit is one whose code cannot
-    // be told, and it holds nothing.
-    fn bots_behind(&self) -> Vec<String> {
-        let mut newest: HashMap<&str, (&str, Option<&str>)> = HashMap::new();
-        for review in self.reviews.iter().flat_map(|reviews| &reviews.nodes) {
-            let (Some(submitted), Some(login)) = (
-                review.submitted_at.as_deref(),
-                review
-                    .author
-                    .as_ref()
-                    .and_then(|author| author.login.as_deref()),
-            ) else {
-                continue;
-            };
-            if !is_bot(review.author.as_ref()) {
-                continue;
-            }
-            let commit = review.commit.as_ref().map(|commit| commit.oid.as_str());
-            if newest.get(login).is_none_or(|(at, _)| *at < submitted) {
-                newest.insert(login, (submitted, commit));
-            }
-        }
-        let mut behind: Vec<String> = newest
-            .into_iter()
-            .filter(|(_, (_, commit))| commit.is_some_and(|commit| commit != self.head_ref_oid))
-            .map(|(login, _)| login.to_owned())
-            .collect();
-        behind.sort();
-        behind
     }
 
     // A comment on the pull request itself rather than on a line of it. Both kinds
@@ -681,10 +647,6 @@ impl PullRequestView {
 }
 
 const CHECKS_APPEAR_WITHIN_MS: i64 = 60_000;
-
-// A review robot answers a push in minutes; half an hour is long enough to say it
-// is not coming.
-const BOT_REVIEW_WITHIN_MS: i64 = 30 * 60_000;
 
 fn created_at_ms(created_at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(created_at)

@@ -138,19 +138,6 @@ pub struct ContributionState {
     pub checks_pending: u32,
     pub standing: MergeStanding,
     pub checks_settle_by_ms: i64,
-    // The review robots whose own newest review is of an earlier commit. A push
-    // answers a robot's review by asking it again, and until it has looked at what
-    // is there now its last verdict is about code that is gone: neither work for
-    // the agent nor a review the operator can be asked to finish. Each robot's own
-    // newest review counts, not the newest review, because a reply in its threads
-    // is a review too.
-    #[serde(default)]
-    pub bots_behind: Vec<String>,
-    // How long they are given to review the head, from when it was pushed. The wait
-    // is bounded, because a robot that never comes back must not hold the review for
-    // ever: past this, the operator decides.
-    #[serde(default)]
-    pub bot_review_by_ms: i64,
     // The jobs that are not passing, by name: a count tells the agent something is
     // wrong, a name tells it where to look.
     #[serde(default)]
@@ -180,17 +167,16 @@ pub struct LatestComment {
 pub struct LatestReview {
     pub verdict: String,
     pub author: Option<String>,
-    // Whether a robot wrote it. A robot's review is addressed to the agent; a
-    // person's is the operator's to read and answer, so the two are not the same
-    // kind of news and only one of them is work.
     pub is_bot: bool,
+    // When it was submitted and which commit it read: a second review from the same
+    // reviewer with the same verdict is still a review that was not there before.
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 impl LatestReview {
-    pub fn needs_a_reply(&self) -> bool {
-        self.is_bot && matches!(self.verdict.as_str(), "commented" | "changes requested")
-    }
-
     pub fn label(&self) -> String {
         let who = match (&self.author, self.is_bot) {
             (Some(author), true) => format!(" by {author}, a bot"),
@@ -202,96 +188,11 @@ impl LatestReview {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContributionReadiness {
-    Pending,
-    Ready,
-    NeedsAction,
-}
-
 impl ContributionState {
-    pub fn readiness(&self, now_ms: i64) -> ContributionReadiness {
-        match self.standing {
-            // A contribution a person merged or closed is not the agent's to fix:
-            // the operator ended it deliberately, and only they know why. It goes
-            // to them rather than back to the agent, whatever the checks say.
-            MergeStanding::Merged | MergeStanding::Closed => ContributionReadiness::Ready,
-            // What the agent has to fix is the agent's now, whatever the checks
-            // are still doing: it can start while they finish.
-            MergeStanding::Draft
-            | MergeStanding::ChangesRequested
-            | MergeStanding::Blocked
-            | MergeStanding::Behind
-            | MergeStanding::Conflicting => ContributionReadiness::NeedsAction,
-            // A failing check is the agent's too, whichever standing names it.
-            _ if self.checks_failing > 0 => ContributionReadiness::NeedsAction,
-            // Checks that are running, or that the provider has not had time to
-            // start, are not checks that passed.
-            _ if self.checks_pending > 0 || now_ms < self.checks_settle_by_ms => {
-                ContributionReadiness::Pending
-            }
-            // A robot that reviewed an earlier commit has a review of this one
-            // coming: its old feedback was answered by the push, and nothing is the
-            // operator's until it has said what it thinks of the new code.
-            _ if !self.bots_behind.is_empty() && now_ms < self.bot_review_by_ms => {
-                ContributionReadiness::Pending
-            }
-            // A robot's review or comment is feedback the agent is supposed to act
-            // on, and it asks for nothing from the operator.
-            _ if self
-                .latest_review
-                .as_ref()
-                .is_some_and(LatestReview::needs_a_reply)
-                || self
-                    .latest_comment
-                    .as_ref()
-                    .is_some_and(|comment| comment.is_bot) =>
-            {
-                ContributionReadiness::NeedsAction
-            }
-            // Nothing is outstanding but a review, so the operator is the next step.
-            MergeStanding::Approved | MergeStanding::Clear | MergeStanding::AwaitingReview => {
-                ContributionReadiness::Ready
-            }
-            // A provider that cannot say is a wait, not a yes: it computes
-            // mergeability asynchronously and a repository rule may block what it
-            // does not name. So is a merge state that says "not clean" while the
-            // checks are the thing making it so — GitHub calls a pull request with
-            // checks still running unstable, which is a run in progress and not
-            // work the agent has been given.
-            MergeStanding::Unknown | MergeStanding::Unstable => ContributionReadiness::Pending,
-        }
-    }
-}
-
-pub struct ContributionOutlook {
-    pub readiness: ContributionReadiness,
-    // The ones the agent is told about, in the order they were linked.
-    pub needing_action: Vec<ContributionObservation>,
-}
-
-impl ContributionOutlook {
-    pub fn of(observations: &[ContributionObservation], now_ms: i64) -> Self {
-        let mut readiness = ContributionReadiness::Ready;
-        let mut needing_action = Vec::new();
-        for observation in observations {
-            match observation.state.readiness(now_ms) {
-                ContributionReadiness::Pending => {
-                    if readiness == ContributionReadiness::Ready {
-                        readiness = ContributionReadiness::Pending;
-                    }
-                }
-                ContributionReadiness::NeedsAction => {
-                    readiness = ContributionReadiness::NeedsAction;
-                    needing_action.push(observation.clone());
-                }
-                ContributionReadiness::Ready => {}
-            }
-        }
-        Self {
-            readiness,
-            needing_action,
-        }
+    // Checks that are running, or that the provider has not had time to start, are not
+    // checks that finished.
+    pub fn has_checks_running(&self, now_ms: i64) -> bool {
+        self.checks_pending > 0 || now_ms < self.checks_settle_by_ms
     }
 }
 

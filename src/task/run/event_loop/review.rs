@@ -1,18 +1,15 @@
 use std::{collections::HashSet, sync::atomic::Ordering};
 
+use serde_json::Value;
 use tokio::time;
 
 use crate::{
     isolation::IsolationEngine,
-    task::mirror::review::{OBSERVATION_ATTEMPTS, REVIEW_POLL_INTERVAL, news},
-    task::{
-        Task, TaskAskAuthor, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
-        TaskHistoryEvent, TaskInputSource,
-    },
-    vcs::{ContributionObservation, ContributionOutlook, ContributionReadiness, now_ms},
+    task::mirror::review::{REVIEW_POLL_INTERVAL, snapshot, unreadable_snapshot},
+    task::{Task, TaskExecutionStatus, TaskHistoryEvent, TaskInput},
+    vcs::{ContributionObservation, now_ms},
 };
 
-use super::super::lifecycle::notice_event;
 use super::{TaskEventLoop, TaskExecutionUpdate, watcher_key};
 
 impl<E> TaskEventLoop<E>
@@ -48,43 +45,26 @@ where
                 return;
             }
         };
-        // Only a task that has actually stopped for its review is watched: the hold is
-        // recorded the moment the agent asks, and the turn that asked it may still be
-        // running when the next look comes round.
+        // A pull request that merged or closed was reported when it did, and has nothing
+        // more to say: a task whose pull requests have all ended is not looked at again.
         let watching: Vec<&Task> = tasks
             .iter()
-            .filter(|task| {
-                task.facts.execution_status == TaskExecutionStatus::Paused
-                    && task.facts.execution_pause_reason
-                        == Some(TaskExecutionPauseReason::AwaitingReviewChecks)
-            })
+            .filter(|task| task.watches_pull_requests() && task.has_open_contributions())
             .collect();
         let owners: HashSet<String> = watching
             .iter()
             .filter_map(|task| watcher_key(task))
             .collect();
         self.watchers.retain(&owners).await;
-
-        let watched: HashSet<String> = watching.iter().map(|task| task.id.clone()).collect();
-        let due = self.review_waits.due(&watched).await;
-        let waiting: Vec<&Task> = watching
-            .into_iter()
-            .filter(|task| due.contains(&task.id))
-            .collect();
-        // One request per owner covers every review that owner is waiting on, so
-        // there is no per-review budget to keep: the pass is bounded by how many
-        // owners have something due, and each of those is asked once.
-        let mut owner_names: Vec<String> = waiting
-            .iter()
-            .filter_map(|task| watcher_key(task))
-            .collect();
+        // One request per owner covers every pull request that owner's tasks wait on,
+        // so the pass is bounded by how many owners there are, each asked once.
+        let mut owner_names: Vec<String> = owners.into_iter().collect();
         owner_names.sort();
-        owner_names.dedup();
         for owner in owner_names {
             if self.watchers.is_stopped() {
                 return;
             }
-            let theirs: Vec<&Task> = waiting
+            let theirs: Vec<&Task> = watching
                 .iter()
                 .copied()
                 .filter(|task| watcher_key(task).as_deref() == Some(owner.as_str()))
@@ -93,7 +73,7 @@ where
         }
     }
 
-    pub(super) async fn decide_pull_request_wait(
+    pub(super) async fn show_pull_requests(
         &self,
         task: &Task,
         observations: &[ContributionObservation],
@@ -107,26 +87,42 @@ where
             })
             .cloned()
             .collect();
-        let Some((task, moved)) = self.record_observations(task, &mine).await else {
+        let Some((task, _)) = self.record_observations(task, &mine).await else {
             return;
         };
-        self.review_waits.looked(&task.id, moved).await;
-        // A linked pull request this pass could not read is one nobody has seen settle:
-        // a pass that saw none of them has not seen them all pass.
-        let unread = task.code_contributions.iter().any(|contribution| {
-            !mine
-                .iter()
-                .any(|observation| observation.contribution_id == contribution.id)
-        });
         let now = now_ms();
+        // What was recorded, not what was read: an unknown merge state over a known
+        // one is the provider thinking, and the record keeps what it last knew.
+        let read: Vec<ContributionObservation> = task
+            .code_contribution_observations
+            .iter()
+            .filter(|observation| {
+                mine.iter()
+                    .any(|seen| seen.contribution_id == observation.contribution_id)
+            })
+            .cloned()
+            .collect();
+        let checks_running = read
+            .iter()
+            .any(|observation| observation.state.has_checks_running(now));
+        let current = snapshot(&task.code_contributions, &read, now);
         self.end_pull_request_wait(&task, |task, history| {
-            checks_wait_ends(task, history, now, unread, &mine)
+            pull_requests_seen(task, history, now, &current, checks_running)
+        })
+        .await;
+    }
+
+    pub(super) async fn show_unreadable_pull_requests(&self, task: &Task, reason: &str) {
+        let current = unreadable_snapshot(reason);
+        let now = now_ms();
+        self.end_pull_request_wait(task, |task, history| {
+            pull_requests_seen(task, history, now, &current, false)
         })
         .await;
     }
 
     // Every ending of a wait on pull requests goes through the one transaction, and what
-    // it wrote is what happens next: a queued task is admission's, a stopped one is news.
+    // it wrote is what happens next: a queued task is admission's.
     pub(super) async fn end_pull_request_wait(
         &self,
         task: &Task,
@@ -154,99 +150,84 @@ where
             }
         }
     }
-
-    // Only the operator can sign a provider in again, so a wait on pull requests nobody
-    // can read becomes theirs.
-    pub(super) async fn abandon_pull_request_wait(&self, task: &Task, reason: &str) {
-        tracing::warn!(
-            task_id = %task.id,
-            attempts = OBSERVATION_ATTEMPTS,
-            %reason,
-            "giving up on a task's pull requests"
-        );
-        let notice = format!(
-            "altitude could not read this task's pull requests after {OBSERVATION_ATTEMPTS} \
-             attempts, so it has stopped waiting on them. What the provider said: {reason}"
-        );
-        self.end_pull_request_wait(task, |task, _| handed_to_operator(task, &notice))
-            .await;
-    }
 }
 
-// Framed once, because the wake this pass would record and the wake the last pass
-// recorded have to be the same words for the comparison to mean anything.
-fn wake_prompt(news: &str) -> String {
-    format!("altitude checked the pull requests linked to this task:\n\n{news}")
-}
+// How long pull requests may sit with nothing running and nothing new before the agent
+// hears that nothing seems to be happening. Said once: what the agent does with it is
+// its own, and the next word from altitude is the next change.
+const QUIET_BEFORE_A_NUDGE_MS: i64 = 30 * 60 * 1000;
 
-// What a wait on checks ends with, decided from the task and its history as the write
-// lock reads them. Nothing is the wait going on.
-fn checks_wait_ends(
+// What a look at a stopped task's pull requests ends with, decided from the task and its
+// history as the write lock reads them. Nothing is the watch going on.
+fn pull_requests_seen(
     task: &Task,
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
-    unread: bool,
-    read: &[ContributionObservation],
+    current: &str,
+    checks_running: bool,
 ) -> Vec<TaskHistoryEvent> {
     let woken = unread_messages(task);
     if !woken.is_empty() {
         return woken;
     }
-    // What the pull requests this pass read say, as recorded. One it could not read
-    // hides nothing the others need fixing; it only keeps them from all having settled.
-    let observations: Vec<ContributionObservation> = task
-        .code_contribution_observations
-        .iter()
-        .filter(|observation| {
-            read.iter()
-                .any(|seen| seen.contribution_id == observation.contribution_id)
-        })
-        .cloned()
-        .collect();
-    let outlook = ContributionOutlook::of(&observations, now_ms);
-    let readiness = match outlook.readiness {
-        ContributionReadiness::Ready if unread => ContributionReadiness::Pending,
-        readiness => readiness,
-    };
-    let prompt = match readiness {
-        // Checks that never finish are a wait nobody else will end: one stuck expected,
-        // or held for a workflow approval only a person can give.
-        ContributionReadiness::Pending
-            if paused_since(history).is_some_and(|at| now_ms - at > CHECKS_WAIT_LIMIT_MS) =>
-        {
-            return handed_to_operator(task, CHECKS_NEVER_SETTLED);
+    what_to_show(
+        history,
+        now_ms,
+        current,
+        !checks_running && task.waits_on_pull_requests(),
+    )
+}
+
+fn what_to_show(
+    history: &[(i64, TaskHistoryEvent)],
+    now_ms: i64,
+    current: &str,
+    may_nudge: bool,
+) -> Vec<TaskHistoryEvent> {
+    let last_shown = history.iter().rev().find_map(|(at_ms, event)| match event {
+        TaskHistoryEvent::PullRequestsShown { snapshot, nudge } => {
+            Some((*at_ms, snapshot.as_str(), *nudge))
         }
-        ContributionReadiness::Pending => return Vec::new(),
-        ContributionReadiness::NeedsAction => wake_prompt(&news(&outlook.needing_action)),
-        ContributionReadiness::Ready => settled_prompt(&news(&observations)),
-    };
-    // The agent keeps stopping on what its pull requests say and nobody else has spoken:
-    // waking it again is the loop this wait exists to break.
-    if wakes_since_a_person(history) >= WAKES_BEFORE_THE_OPERATOR {
-        return vec![paused(task, TaskExecutionPauseReason::AgentWentQuiet)];
+        _ => None,
+    });
+    match last_shown {
+        None => shown(current, false, changed_prompt(None, current)),
+        Some((_, previous, _)) if previous != current => {
+            shown(current, false, changed_prompt(Some(previous), current))
+        }
+        Some((shown_at, _, false))
+            if may_nudge
+                && now_ms - shown_at.max(stopped_at(history)) >= QUIET_BEFORE_A_NUDGE_MS =>
+        {
+            shown(current, true, nudge_prompt(current))
+        }
+        Some(_) => Vec::new(),
     }
-    vec![TaskHistoryEvent::WokenByPullRequests, queued(Some(prompt))]
+}
+
+fn shown(snapshot: &str, nudge: bool, prompt: String) -> Vec<TaskHistoryEvent> {
+    vec![
+        TaskHistoryEvent::PullRequestsShown {
+            snapshot: snapshot.to_owned(),
+            nudge,
+        },
+        queued(Some(prompt)),
+    ]
 }
 
 // A message the turn ended without reading is the operator's, and it comes before
-// anything the pull requests say: the turn it wakes reads them too. One sent while the
-// turn was still running only steered it, so a review that turn asked for is still
-// held; the message answers it, so the hold ends with the wake, the way it does for a
-// message sent to a task already stopped. It is the operator moving the task, not the
-// pull requests, so it is not counted against them.
+// anything the pull requests say: the turn it wakes reads them too. A notice or a
+// reaction waits for a turn that starts for another reason, as it does everywhere.
 pub(super) fn unread_messages(task: &Task) -> Vec<TaskHistoryEvent> {
-    if task.facts.pending_inputs.is_empty() {
+    if !task
+        .facts
+        .pending_inputs
+        .iter()
+        .any(TaskInput::is_instruction)
+    {
         return Vec::new();
     }
     vec![queued(None)]
-}
-
-// Only the operator can move a wait nobody else will: what stopped it is said first,
-// so the pause reads as that rather than as a question left unasked.
-fn handed_to_operator(task: &Task, notice: &str) -> Vec<TaskHistoryEvent> {
-    let mut events = notice_event(task, notice);
-    events.push(paused(task, TaskExecutionPauseReason::AwaitingOperator));
-    events
 }
 
 fn queued(wake: Option<String>) -> TaskHistoryEvent {
@@ -256,71 +237,79 @@ fn queued(wake: Option<String>) -> TaskHistoryEvent {
     }
 }
 
-// The capsule is where the wait left it: read, not assumed.
-fn paused(task: &Task, reason: TaskExecutionPauseReason) -> TaskHistoryEvent {
-    TaskHistoryEvent::ExecutionPaused {
-        execution_status: TaskExecutionStatus::Paused,
-        sandbox_available: task.facts.sandbox_available,
-        snapshot_available: task.facts.snapshot_available,
-        execution_pause_reason: reason,
-        snapshot_path: task.facts.snapshot_path.clone().unwrap_or_default(),
-    }
-}
-
-// Nothing in these needs fixing, which is news too: the agent stopped to wait for
-// them, and only it knows whether the work is finished or has a next step.
-fn settled_prompt(news: &str) -> String {
-    format!(
-        "The pull requests linked to this task have settled and need nothing from you:\n\n{news}"
-    )
-}
-
-const CHECKS_WAIT_LIMIT_MS: i64 = 2 * 60 * 60 * 1000;
-
-const CHECKS_NEVER_SETTLED: &str = "altitude stopped waiting on this task's pull requests: \
-their checks have not settled in two hours. One may be stuck, or waiting for an approval \
-only a person can give.";
-
-// When the task stopped to wait on its pull requests: the newest such stop, because a
-// wake and another stop is a new wait with its own clock.
-fn paused_since(history: &[(i64, TaskHistoryEvent)]) -> Option<i64> {
-    history.iter().rev().find_map(|(at_ms, event)| match event {
-        TaskHistoryEvent::ExecutionPaused {
-            execution_pause_reason: TaskExecutionPauseReason::AwaitingReviewChecks,
-            ..
-        } => Some(*at_ms),
-        _ => None,
-    })
-}
-
-// How often the pull requests alone may wake the agent before the operator hears of
-// it: room for a fix, a re-run and a re-review, and an end to a bot answering every
-// push or a merge state flipping back and forth.
-const WAKES_BEFORE_THE_OPERATOR: usize = 6;
-
-// The wakes altitude issued on its own since a person last did anything with the task.
-// Anything a person does is new direction and starts the count again: a message, a
-// thread they settled or accepted, a turn they took at the terminal or a take over.
-fn wakes_since_a_person(history: &[(i64, TaskHistoryEvent)]) -> usize {
+fn stopped_at(history: &[(i64, TaskHistoryEvent)]) -> i64 {
     history
         .iter()
         .rev()
-        .take_while(|(_, event)| match event {
-            TaskHistoryEvent::TaskInputExpressed { input } => {
-                matches!(input.source, TaskInputSource::Notice)
-            }
-            TaskHistoryEvent::OperatorSignalMessage { author, .. }
-            | TaskHistoryEvent::OperatorSignalResolved { by: author, .. } => {
-                *author != TaskAskAuthor::Operator
-            }
-            TaskHistoryEvent::AgentRunStarted { execution_mode, .. } => {
-                *execution_mode != TaskExecutionMode::Operator
-            }
-            TaskHistoryEvent::OperatorSignalConfirmed { .. }
-            | TaskHistoryEvent::ControlRequested { .. }
-            | TaskHistoryEvent::TaskHandedBack => false,
-            _ => true,
+        .find_map(|(at_ms, event)| {
+            matches!(event, TaskHistoryEvent::ExecutionPaused { .. }).then_some(*at_ms)
         })
-        .filter(|(_, event)| matches!(event, TaskHistoryEvent::WokenByPullRequests))
-        .count()
+        .unwrap_or_default()
+}
+
+fn changed_prompt(previous: Option<&str>, current: &str) -> String {
+    let opening = match previous.map(|previous| what_changed(previous, current)) {
+        Some(changed) if !changed.is_empty() => format!(
+            "The pull requests linked to this task changed since altitude last showed them \
+             to you: {}.",
+            changed.join("; ")
+        ),
+        Some(_) => "The pull requests linked to this task changed since altitude last showed \
+                    them to you."
+            .to_owned(),
+        None => "This is where the pull requests linked to this task stand.".to_owned(),
+    };
+    format!(
+        "{opening}\n\n{current}\n\nDo what they need. If what is left is waiting on something \
+         still to come, such as checks, a review or a reply, end your turn: altitude is \
+         watching them and wakes you as soon as they change."
+    )
+}
+
+fn nudge_prompt(current: &str) -> String {
+    format!(
+        "altitude has been watching the pull requests linked to this task for you. Nothing \
+         about them has changed in {} minutes, no checks are running, and you ended your \
+         turn without asking the operator anything. If you are expecting something to be \
+         in progress, such as a review, a re-run or a reply, it does not look like it is \
+         happening.\n\n{current}\n\naltitude says this once; the next time it wakes you is \
+         the next time they change.",
+        QUIET_BEFORE_A_NUDGE_MS / 60_000
+    )
+}
+
+// Which parts of which pull requests moved, named by the field the agent will read
+// them under, so it starts from what happened rather than from a diff of its own.
+fn what_changed(previous: &str, current: &str) -> Vec<String> {
+    let pull_requests = |snapshot: &str| -> Vec<Value> {
+        serde_json::from_str::<Value>(snapshot)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("pull_requests")
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
+            .unwrap_or_default()
+    };
+    let before = pull_requests(previous);
+    pull_requests(current)
+        .iter()
+        .filter_map(|now| {
+            let reference = now.get("pull_request")?.as_str()?.to_owned();
+            let Some(then) = before
+                .iter()
+                .find(|then| then.get("pull_request") == now.get("pull_request"))
+            else {
+                return Some(format!("PR {reference} is new"));
+            };
+            let fields: Vec<&str> = now
+                .as_object()?
+                .iter()
+                .filter(|(field, value)| then.get(field.as_str()) != Some(*value))
+                .map(|(field, _)| field.as_str())
+                .collect();
+            (!fields.is_empty()).then(|| format!("PR {reference}: {}", fields.join(", ")))
+        })
+        .collect()
 }

@@ -54,9 +54,6 @@ impl TaskExecutionPauseReason {
         match self {
             Self::AwaitingOperator => "Waiting for a reply on this task.",
             Self::AwaitingReviewChecks => "Waiting for the pull request checks to settle.",
-            Self::AgentWentQuiet => {
-                "The agent kept taking turns without anything to report, so the task stopped here."
-            }
             // What happened, not what will happen: a pause that is over by the time it
             // is read must not promise a resume the line under it contradicts.
             Self::ApplicationShutdown => "The machine running this task restarted.",
@@ -96,9 +93,6 @@ pub enum TaskExecutionPauseReason {
     AwaitingOperator,
     AwaitingReviewChecks,
     ApplicationShutdown,
-    // A turn that ends by asking for another one and leaves nothing behind would say the
-    // same thing again from the same state.
-    AgentWentQuiet,
     // The only pause nobody is waiting on: the account's limit clears by itself, so
     // the task comes back without the operator doing anything.
     AwaitingLimit,

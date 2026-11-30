@@ -27,6 +27,22 @@ impl Task {
                 == Some(TaskExecutionPauseReason::AwaitingReviewChecks)
     }
 
+    // A stopped task's pull requests are watched for its agent whether it stopped on
+    // them or on the operator: what they say next is the agent's to act on either way.
+    pub fn watches_pull_requests(&self) -> bool {
+        self.facts.execution_status == TaskExecutionStatus::Paused
+            && matches!(
+                self.facts.execution_pause_reason,
+                Some(
+                    TaskExecutionPauseReason::AwaitingReviewChecks
+                        | TaskExecutionPauseReason::AwaitingOperator
+                )
+            )
+            && !self.facts.accepted
+            && !self.facts.is_borrowed()
+            && !self.code_contributions.is_empty()
+    }
+
     // Whether a linked pull request is still somewhere the agent's work can land. One
     // never looked at counts: a pull request pushed in the turn that just ended is
     // exactly the one whose checks have not been read yet.
