@@ -58,7 +58,7 @@ pub fn scripted_vcs_recipe() -> ProfileRecipe {
         label: "the scripted version control",
         setup_command: "",
         directories: Vec::new(),
-        environment: Vec::new(),
+        env_vars: Vec::new(),
     }
 }
 
@@ -86,7 +86,7 @@ impl AgentEngine for ScriptedAgent {
                 "The scripted agent's profile.",
                 Vec::<DefaultFile>::new(),
             )],
-            environment: Vec::new(),
+            env_vars: Vec::new(),
         }
     }
 
@@ -257,7 +257,7 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
                 "",
                 Vec::<DefaultFile>::new(),
             )],
-            environment: Vec::new(),
+            env_vars: Vec::new(),
         }
     }
 

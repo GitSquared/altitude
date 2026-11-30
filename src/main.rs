@@ -85,7 +85,7 @@ async fn main() -> ExitCode {
 
 async fn client() -> Result<(), Box<dyn Error>> {
     let config = Config::load()?;
-    match IsolationBackend::from_environment() {
+    match IsolationBackend::from_env_var() {
         IsolationBackend::Microsandbox => {
             client_with(MicrosandboxIsolation::new(&config), config).await
         }

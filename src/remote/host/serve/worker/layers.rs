@@ -12,7 +12,7 @@ use crate::isolation::HostLayers;
 use crate::remote::LinkClient;
 use crate::remote::layers::{ArchiveKind, ArchiveOp, ArchiveRequest};
 
-// What a host that declares no environment calls itself. Hosts that declare nothing
+// What a host that declares no image calls itself. Hosts that declare nothing
 // share one key, which the 72-hour window bounds: an image that changes without
 // saying so is restored the old software until that window passes.
 pub(super) const UNDECLARED: &str = "undeclared";
@@ -28,7 +28,7 @@ pub(super) struct LinkLayers {
     token: String,
     // What this host is, as the image declares it. A layer built on one image is not
     // the software another image's hosts expect, so the store keys on this.
-    environment: String,
+    host_image: String,
 }
 
 impl LinkLayers {
@@ -36,13 +36,13 @@ impl LinkLayers {
         client: LinkClient,
         master: EndpointAddr,
         token: String,
-        environment: String,
+        host_image: String,
     ) -> Self {
         Self {
             client,
             master,
             token,
-            environment,
+            host_image,
         }
     }
 
@@ -50,7 +50,7 @@ impl LinkLayers {
         ArchiveRequest {
             token: self.token.clone(),
             kind,
-            environment: self.environment.clone(),
+            host_image: self.host_image.clone(),
             tag: tag.to_owned(),
             op,
         }

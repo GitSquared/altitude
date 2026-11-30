@@ -104,7 +104,7 @@ pub(crate) struct ArchiveRequest {
     pub kind: ArchiveKind,
     // What the host is: the image's own name, as the host declares it. A layer built
     // on one image is not the software another image's hosts expect to find.
-    pub environment: String,
+    pub host_image: String,
     // The archive's name for itself: the digest of the commands that build a layer, the
     // project's id for a cache.
     pub tag: String,
@@ -180,7 +180,7 @@ impl ArchiveStore {
     fn staging_path(&self, request: &ArchiveRequest) -> PathBuf {
         self.staging.join(format!(
             "{}.{}.incoming",
-            self.key(request.kind, &request.environment, &request.tag),
+            self.key(request.kind, &request.host_image, &request.tag),
             uuid::Uuid::new_v4()
         ))
     }
@@ -231,7 +231,7 @@ impl ArchiveStore {
     }
 
     fn adopt(&self, request: &ArchiveRequest, received: PathBuf) -> io::Result<u64> {
-        let path = self.archive_path(request.kind, &request.environment, &request.tag);
+        let path = self.archive_path(request.kind, &request.host_image, &request.tag);
         // The path matters as much as the reason: a store that refuses says which file
         // it refused, because the host that sent it can do nothing with "denied".
         fs::rename(&received, &path).map_err(|error| {
@@ -339,7 +339,7 @@ impl ArchiveHandler {
             ArchiveOp::Fetch => {
                 match self
                     .store
-                    .fresh_archive(request.kind, &request.environment, &request.tag)
+                    .fresh_archive(request.kind, &request.host_image, &request.tag)
                 {
                     Some((path, len)) => {
                         let Ok(mut archive) = AsyncFile::open(&path).await else {
@@ -378,7 +378,7 @@ impl ArchiveHandler {
                             Ok(len) => {
                                 tracing::info!(
                                     kind = request.kind.name(),
-                                    environment = %request.environment,
+                                    host_image = %request.host_image,
                                     tag = %request.tag,
                                     bytes = len,
                                     "a host left an archive for the next one"

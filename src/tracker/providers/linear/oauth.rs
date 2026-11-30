@@ -42,19 +42,19 @@ pub struct AppCredentials {
     pub app_user_id: String,
 }
 
-pub struct Installed {
+pub struct AppInstalled {
     pub credentials: AppCredentials,
     pub installed_at: Option<SystemTime>,
 }
 
-pub fn installed(path: &Path) -> Option<Installed> {
+pub fn installed(path: &Path) -> Option<AppInstalled> {
     let credentials = fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())?;
     let installed_at = fs::metadata(path)
         .ok()
         .and_then(|metadata| metadata.modified().ok());
-    Some(Installed {
+    Some(AppInstalled {
         credentials,
         installed_at,
     })
@@ -198,7 +198,7 @@ async fn exchange(fields: &[(&str, &str)]) -> Result<TokenResponse, String> {
     Ok(token)
 }
 
-struct Installation {
+struct AppInstall {
     settings: LinearSettings,
     state: String,
     result: Mutex<Option<mpsc::Sender<Result<AppCredentials, String>>>>,
@@ -212,7 +212,7 @@ struct Callback {
 }
 
 async fn callback(
-    State(installation): State<Arc<Installation>>,
+    State(installation): State<Arc<AppInstall>>,
     Query(query): Query<Callback>,
 ) -> (StatusCode, &'static str) {
     if query.state.as_deref() != Some(&installation.state) {
@@ -341,7 +341,7 @@ pub async fn connect(settings: LinearSettings, path: &Path) -> Result<AppCredent
         .append_pair("scope", "read,write,app:assignable,app:mentionable")
         .append_pair("state", &state);
     let (result, mut received) = mpsc::channel(1);
-    let installation = Arc::new(Installation {
+    let installation = Arc::new(AppInstall {
         settings,
         state,
         result: Mutex::new(Some(result)),

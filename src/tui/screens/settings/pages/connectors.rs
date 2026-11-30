@@ -219,7 +219,7 @@ pub(crate) fn starting_up(phase: Option<&Phase>) -> String {
         Some(Phase::BaseImage { .. }) => "Downloading the base image. A first start does this \
              once, and every task after it starts quicker."
             .to_owned(),
-        Some(Phase::BaseTools) => {
+        Some(Phase::BasePackages) => {
             "Installing the base tools. A first start installs them once.".to_owned()
         }
         Some(Phase::Project { .. }) => {

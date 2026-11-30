@@ -24,7 +24,7 @@ use crate::{
     cli::{WORKER_GUIDE, WorkerArgs},
     config::Config,
     isolation::{
-        IsolationStatus, TestbedIsolation, environment_identity, prepare,
+        IsolationStatus, TestbedIsolation, host_image, prepare,
         worker_protocol::{WORKER_ALPN, WorkerCall, WorkerReply, WorkerRequest},
     },
     logging,
@@ -79,7 +79,7 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
         client.clone(),
         peer.clone(),
         args.token.clone(),
-        environment_identity().unwrap_or_else(|| layers::UNDECLARED.to_owned()),
+        host_image().unwrap_or_else(|| layers::UNDECLARED.to_owned()),
     );
     let engine = TestbedIsolation::new(&base).with_host_layers(Arc::new(layers.clone()));
     // Preparing is quick for a host engine, but it can still fail (no unprivileged

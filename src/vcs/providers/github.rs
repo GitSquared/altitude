@@ -74,7 +74,7 @@ impl VcsProvider for GitHub {
                     include_str!("assets/gnupg.md"),
                 ),
             ],
-            environment: vec![
+            env_vars: vec![
                 // A directory mount lets `git config --global` atomically replace its file.
                 ("GIT_CONFIG_GLOBAL", "/altitude/git/config"),
                 // A sandbox has a terminal, so a credential git does not have is a

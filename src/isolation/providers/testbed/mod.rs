@@ -72,7 +72,7 @@ pub(super) struct MountRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct SandboxRecord {
     pub mounts: Vec<MountRecord>,
-    pub environment: Vec<(String, String)>,
+    pub env_vars: Vec<(String, String)>,
     // The guest paths of the mounts that are project caches, which a checkpoint carries
     // under their own keys because their contents live outside the sandbox's tree.
     pub caches: Vec<String>,
@@ -268,7 +268,7 @@ impl TestbedIsolation {
                     readonly: mount.readonly,
                 })
                 .collect(),
-            environment: view.environment.clone(),
+            env_vars: view.env_vars.clone(),
         };
         for (completed, step) in steps.iter().enumerate() {
             tracing::info!(

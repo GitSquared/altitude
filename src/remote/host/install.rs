@@ -57,11 +57,11 @@ pub async fn uninstall(_args: &ServeArgs, _base: &Config) -> Result<(), Box<dyn 
         )
         .into());
     }
-    let installations = Installation::find();
+    let installations = ServiceInstall::find();
     if installations.is_empty() {
         println!("\nNo altitude service on this machine.\n");
         for scope in [Scope::User, Scope::Machine] {
-            field("looked", Installation::path(scope).display());
+            field("looked", ServiceInstall::path(scope).display());
         }
         return Ok(());
     }
@@ -103,13 +103,13 @@ pub async fn uninstall(_args: &ServeArgs, _base: &Config) -> Result<(), Box<dyn 
     Ok(())
 }
 
-struct Installation {
+struct ServiceInstall {
     path: PathBuf,
     scope: Scope,
     steps: Vec<Step>,
 }
 
-impl Installation {
+impl ServiceInstall {
     fn find() -> Vec<Self> {
         let uid = uid();
         [Scope::User, Scope::Machine]
@@ -194,7 +194,7 @@ fn homebrew_opt_executable(executable: &Path) -> Option<PathBuf> {
 struct Service {
     exe: PathBuf,
     arguments: Vec<String>,
-    environment: Vec<(String, String)>,
+    env_vars: Vec<(String, String)>,
     user: String,
     uid: String,
     home: PathBuf,
@@ -235,19 +235,19 @@ impl Service {
             arguments.push(listen.clone());
         }
 
-        let mut environment = vec![(
+        let mut env_vars = vec![(
             "ALTITUDE_DATA_DIR".to_owned(),
             base.data_dir().display().to_string(),
         )];
         if args.config.is_none() {
-            environment.push((
+            env_vars.push((
                 "ALTITUDE_CONFIG_DIR".to_owned(),
                 config_dir.display().to_string(),
             ));
         }
         // The sandbox runtime is found on this process's PATH, wherever it was
         // installed; a service manager's own PATH would not find it.
-        environment.push((
+        env_vars.push((
             "PATH".to_owned(),
             env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_owned()),
         ));
@@ -255,7 +255,7 @@ impl Service {
         Ok(Self {
             exe,
             arguments,
-            environment,
+            env_vars,
             user: whoami::username().map_err(io::Error::other)?,
             uid: uid(),
             home,
@@ -397,7 +397,7 @@ impl Service {
         if scope == Scope::Machine {
             unit.push_str(&format!("User={}\n", self.user));
         }
-        for (key, value) in self.environment_for(scope) {
+        for (key, value) in self.env_vars_for(scope) {
             unit.push_str(&format!("Environment={key}={value}\n"));
         }
         unit.push_str(
@@ -426,7 +426,7 @@ impl Service {
         }
         job.push_str("  </array>\n");
         job.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
-        for (key, value) in self.environment_for(scope) {
+        for (key, value) in self.env_vars_for(scope) {
             job.push_str(&format!(
                 "    <key>{}</key><string>{}</string>\n",
                 xml(&key),
@@ -456,12 +456,12 @@ impl Service {
         job
     }
 
-    fn environment_for(&self, scope: Scope) -> Vec<(String, String)> {
-        let mut environment = self.environment.clone();
+    fn env_vars_for(&self, scope: Scope) -> Vec<(String, String)> {
+        let mut env_vars = self.env_vars.clone();
         if scope == Scope::Machine {
-            environment.push(("HOME".to_owned(), self.home.display().to_string()));
+            env_vars.push(("HOME".to_owned(), self.home.display().to_string()));
         }
-        environment
+        env_vars
     }
 
     fn command_parts(&self) -> Vec<String> {

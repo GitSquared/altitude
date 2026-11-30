@@ -17,7 +17,7 @@ pub enum IsolationBackend {
 }
 
 impl IsolationBackend {
-    pub fn from_environment() -> Self {
+    pub fn from_env_var() -> Self {
         match env::var("ALTITUDE_ISOLATION").as_deref() {
             Ok("testbed") => Self::Testbed,
             _ => Self::Microsandbox,

@@ -97,7 +97,7 @@ pub(super) fn run_command(
     // The guest's own search path, not the machine's: the command is chrooted, so a
     // path naming the account's home is a path that does not exist inside it.
     builder.env("PATH", GUEST_PATH);
-    for (key, value) in &record.environment {
+    for (key, value) in &record.env_vars {
         builder.env(key, value);
     }
 
@@ -213,7 +213,7 @@ pub(super) async fn run_step(
     builder.arg(command);
     builder.current_dir(root);
     builder.env("PATH", GUEST_PATH);
-    for (key, value) in &record.environment {
+    for (key, value) in &record.env_vars {
         builder.env(key, value);
     }
     // A step that installs a project's dependencies is minutes of other people's

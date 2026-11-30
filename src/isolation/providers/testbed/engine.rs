@@ -94,7 +94,7 @@ impl IsolationEngine for TestbedIsolation {
             .collect();
         let mut record = SandboxRecord {
             mounts,
-            environment: options.environment,
+            env_vars: options.env_vars,
             caches: options.caches,
             checkout: None,
         };

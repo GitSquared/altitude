@@ -71,11 +71,11 @@ impl MicrosandboxIsolation {
                     restore = restore.vsock(route.host_socket, route.guest_port);
                 }
                 match restore.restore().await {
-                    Ok(_) if options.environment.is_empty() => Ok(()),
+                    Ok(_) if options.env_vars.is_empty() => Ok(()),
                     Ok(sandbox) => {
                         // Restore preserves captured env; supply this environment's values for future execs.
                         let mut modification = sandbox.modify().restart();
-                        for (key, value) in options.environment {
+                        for (key, value) in options.env_vars {
                             modification = modification.env(key, value);
                         }
                         modification.apply().await.map(|_| ())
@@ -111,7 +111,7 @@ impl MicrosandboxIsolation {
                 for route in options.vsock {
                     builder = builder.vsock(route.host_socket, route.guest_port);
                 }
-                for (key, value) in options.environment {
+                for (key, value) in options.env_vars {
                     builder = builder.env(key, value);
                 }
                 builder.create_detached().await.map(|_| ())

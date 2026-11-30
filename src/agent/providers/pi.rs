@@ -312,7 +312,7 @@ impl AgentEngine for PiCode {
                 // capsule; the rest of the profile is shared across tasks.
                 .with_task_local_subdirectories(&["sessions"]),
             ],
-            environment: vec![
+            env_vars: vec![
                 ("PI_CODING_AGENT_DIR", "/altitude/pi"),
                 ("PI_SKIP_VERSION_CHECK", "1"),
                 ("PI_TELEMETRY", "0"),

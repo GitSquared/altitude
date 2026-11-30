@@ -48,11 +48,11 @@ USER altitude
 # host must carry, and how to bake the layers a start would otherwise rebuild, is in
 # `altitude serve worker --help`.
 #
-# ALTITUDE_WORKER_ENVIRONMENT has to name the image, and the value it names is the one
+# ALTITUDE_WORKER_IMAGE has to name the image, and the value it names is the one
 # the layers were baked under: build with the same value you passed to
 # `altitude serve environment`, or the markers will not be found.
 FROM node:22-bookworm-slim AS worker
-ARG ALTITUDE_WORKER_ENVIRONMENT
+ARG ALTITUDE_WORKER_IMAGE
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash build-essential ca-certificates clang cmake curl gh git gnupg \
@@ -60,7 +60,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g --no-fund --no-audit --no-progress @tobilu/qmd@2 \
     && (useradd --uid 1000 --create-home altitude || useradd --create-home altitude)
-ENV ALTITUDE_WORKER_ENVIRONMENT=${ALTITUDE_WORKER_ENVIRONMENT}
+ENV ALTITUDE_WORKER_IMAGE=${ALTITUDE_WORKER_IMAGE}
 ENV HOME=/home/altitude
 WORKDIR /home/altitude
 COPY --from=download /out/altitude /usr/local/bin/altitude

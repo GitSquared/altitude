@@ -168,7 +168,7 @@ To set workers up on a remote:
       the agent harness         or the network to fetch it
     The Dockerfile's worker target and compose.worker.example.yaml are a starting
     point.
- 6. Say what the image is. Set ALTITUDE_WORKER_ENVIRONMENT to the image's own name.
+ 6. Say what the image is. Set ALTITUDE_WORKER_IMAGE to the image's own name.
     A host builds the installs layer - the agent harness, git and gh - the first time
     one runs it, and leaves it on its master; the next host of that image restores it
     instead of building it. The name is part of what that layer is called, so a

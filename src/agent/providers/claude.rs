@@ -479,7 +479,7 @@ impl AgentEngine for ClaudeCode {
                     "todos",
                 ]),
             ],
-            environment: vec![
+            env_vars: vec![
                 ("CLAUDE_CONFIG_DIR", "/altitude/claude"),
                 ("DISABLE_AUTOUPDATER", "1"),
                 ("PATH", GUEST_PATH),

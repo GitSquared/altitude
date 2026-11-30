@@ -223,7 +223,7 @@ pub struct SandboxOptions {
     // The guest paths of the mounts that are the project's caches, so a provider that
     // checkpoints a workspace off the machine that holds them can carry their contents.
     pub caches: Vec<String>,
-    pub environment: Vec<(String, String)>,
+    pub env_vars: Vec<(String, String)>,
     pub vsock: Vec<VsockRoute>,
 }
 
@@ -272,7 +272,7 @@ pub(crate) fn mount_git_cache(options: &mut SandboxOptions, cache_dir: &Path) {
                 noexec: false,
                 quota_mib: git_cache::GUEST_QUOTA_MIB,
             });
-            options.environment.push((
+            options.env_vars.push((
                 git_cache::ENVIRONMENT.to_owned(),
                 git_cache::GUEST_PATH.to_owned(),
             ));
@@ -330,11 +330,11 @@ pub(crate) fn trust_host_roots(options: &mut SandboxOptions, data_dir: &Path) ->
         quota_mib: STORE_QUOTA_MIB,
     });
     options
-        .environment
+        .env_vars
         .push(("NODE_EXTRA_CA_CERTS".to_owned(), guest.to_owned()));
     // For the tools that read the system store, and for scripts that only look here.
     options
-        .environment
+        .env_vars
         .push(("ALTITUDE_HOST_ROOTS".to_owned(), guest.to_owned()));
     true
 }
@@ -347,7 +347,7 @@ impl SandboxOptions {
             mounts: Vec::new(),
             binds: Vec::new(),
             caches: Vec::new(),
-            environment: Vec::new(),
+            env_vars: Vec::new(),
             vsock: Vec::new(),
         }
     }
@@ -373,7 +373,7 @@ pub struct SandboxMount {
 // cannot fill.
 pub struct LayerView {
     pub mounts: Vec<SandboxMount>,
-    pub environment: Vec<(String, String)>,
+    pub env_vars: Vec<(String, String)>,
 }
 
 // Where a machine that is its own base records that a layer's steps have already run
@@ -401,8 +401,8 @@ pub trait HostLayers: Send + Sync {
 // machine and is only valid for that machine, so the tag it is stored under has to
 // name what the machine is: an image that changes invalidates it by construction,
 // and a host that declares nothing keeps the tags it already has.
-pub(crate) fn environment_identity() -> Option<String> {
-    env::var("ALTITUDE_WORKER_ENVIRONMENT")
+pub(crate) fn host_image() -> Option<String> {
+    env::var("ALTITUDE_WORKER_IMAGE")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())

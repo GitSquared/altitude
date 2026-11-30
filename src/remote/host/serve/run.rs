@@ -472,7 +472,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                         current = install.current.as_deref().unwrap_or(""),
                         "Installing base tools"
                     );
-                    Phase::BaseTools
+                    Phase::BasePackages
                 }
                 IsolationStatus::Failed(error) => return Err(io::Error::other(error)),
                 IsolationStatus::Ready => break,

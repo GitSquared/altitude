@@ -13,7 +13,7 @@ use super::{
     BaseSandboxRecipe, CommandEvent, CredentialSandbox, EnvironmentProgressSink, IsolationEngine,
     IsolationError, LayerImage, LayerView, OutputStream, PORT_RELAY_GUEST_PORT,
     PROJECT_CACHE_QUOTA_MIB, STORE_QUOTA_MIB, SandboxKind, SandboxMount, SandboxOptions, SetupStep,
-    VsockRoute, environment_identity,
+    VsockRoute, host_image,
 };
 
 mod guest;
@@ -65,9 +65,9 @@ fn tag_of(steps: &[SetupStep]) -> String {
         .map(|step| step.command.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    if let Some(environment) = environment_identity() {
+    if let Some(image) = host_image() {
         layer.push('\n');
-        layer.push_str(&environment);
+        layer.push_str(&image);
     }
     blake3::hash(layer.as_bytes()).to_hex()[..12].to_owned()
 }
@@ -98,7 +98,7 @@ impl SandboxPlan {
             ));
         }
         let commits = project.commits.clone();
-        let environment = vec![
+        let env_vars = vec![
             ("HOME".into(), GUEST_HOME.into()),
             ("SHELL".into(), "/bin/bash".into()),
             // So that a tool which asks a browser to open something uses the
@@ -114,7 +114,7 @@ impl SandboxPlan {
                 mounts: Vec::new(),
                 binds: Vec::new(),
                 caches: Vec::new(),
-                environment,
+                env_vars,
                 vsock: Vec::new(),
             },
             defaults: Vec::new(),
@@ -193,10 +193,10 @@ impl SandboxPlan {
                     quota_mib: STORE_QUOTA_MIB,
                 });
             }
-            for (name, value) in recipe.environment {
+            for (name, value) in recipe.env_vars {
                 if plan
                     .options
-                    .environment
+                    .env_vars
                     .iter()
                     .any(|(existing, _)| existing == name)
                 {
@@ -204,11 +204,11 @@ impl SandboxPlan {
                         "duplicate environment variable: {name}"
                     )));
                 }
-                plan.options.environment.push((name.into(), value.into()));
+                plan.options.env_vars.push((name.into(), value.into()));
             }
         }
         if let Some(commits) = &commits {
-            add_commits_env(&mut plan.options.environment, commits);
+            add_commits_env(&mut plan.options.env_vars, commits);
         }
         // Caches are mounts, not build steps: adding or removing one changes what
         // a task finds warm without invalidating a single built image.
@@ -409,7 +409,7 @@ impl SandboxPlan {
     fn layer_view(&self) -> LayerView {
         LayerView {
             mounts: self.options.mounts.clone(),
-            environment: self.options.environment.clone(),
+            env_vars: self.options.env_vars.clone(),
         }
     }
 }

@@ -81,10 +81,10 @@ fn secret(inline: Option<&str>, environment: &str) -> Result<String, String> {
     if let Some(secret) = inline.map(str::trim).filter(|secret| !secret.is_empty()) {
         return Ok(secret.to_owned());
     }
-    secret_from_environment(environment)
+    secret_from_env_var(environment)
 }
 
-fn secret_from_environment(name: &str) -> Result<String, String> {
+fn secret_from_env_var(name: &str) -> Result<String, String> {
     env::var(name)
         .ok()
         .map(|value| value.trim().to_owned())

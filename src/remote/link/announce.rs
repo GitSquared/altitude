@@ -70,7 +70,7 @@ pub enum Phase {
         total_bytes: u64,
     },
     // The tools the base image's own recipes install.
-    BaseTools,
+    BasePackages,
     // One project's environment, which a first push builds from nothing.
     Project {
         name: String,

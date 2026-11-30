@@ -106,7 +106,7 @@ fn print_report(linear: &LinearSettings, settings_path: &Path) -> Result<(), Box
 async fn replace(
     linear: &LinearSettings,
     credentials_path: &Path,
-    installed: &oauth::Installed,
+    installed: &oauth::AppInstalled,
 ) -> Result<(), Box<dyn Error>> {
     println!("{}", bold("Already installed on this machine:"));
     field("workspace", workspace(&installed.credentials));

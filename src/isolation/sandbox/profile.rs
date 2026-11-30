@@ -33,7 +33,7 @@ pub struct ProfileRecipe {
     pub label: &'static str,
     pub setup_command: &'static str,
     pub directories: Vec<PersistentDirectory>,
-    pub environment: Vec<(&'static str, &'static str)>,
+    pub env_vars: Vec<(&'static str, &'static str)>,
 }
 
 #[derive(Clone)]
