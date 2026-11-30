@@ -30,7 +30,7 @@ pub struct InputFacts {
     pub is_mention: bool,
     pub is_agent_thread: bool,
     pub is_agent_document_comment: bool,
-    pub is_tracked_signal: bool,
+    pub is_tracked_thread: bool,
     pub is_task_issue: bool,
     pub has_other_humans: bool,
 }
@@ -48,7 +48,7 @@ pub fn decide(facts: &InputFacts) -> Admission {
         };
     }
 
-    if facts.is_tracked_signal && facts.actor == Actor::Operator {
+    if facts.is_tracked_thread && facts.actor == Actor::Operator {
         return Admission::Wake;
     }
 

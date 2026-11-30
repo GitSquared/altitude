@@ -1,7 +1,7 @@
 use super::ledger::Cursor;
-use crate::tracker::{AskSurface, ask_marker};
+use crate::tracker::{ThreadSurface, thread_marker};
 use crate::{
-    task::{TaskAsk, TaskAskAuthor, TaskAskKind, TaskAskMessage, TaskHistoryEvent, picture},
+    task::{TaskHistoryEvent, Thread, ThreadAuthor, ThreadKind, ThreadMessage, picture},
     tracker::{IssueReference, TrackerStatus, providers::linear::automation::AgentActivityContent},
 };
 use futures_util::future::join_all;
@@ -30,5 +30,5 @@ pub(super) struct QueueNotice {
 mod activity;
 mod queue;
 mod session;
-mod signals;
 mod status;
+mod threads;

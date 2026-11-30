@@ -12,7 +12,7 @@ use crate::{
     isolation::{EnvironmentProgress, Pressure},
     remote::TaskSummary,
     task::{
-        TaskAskKind, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
+        TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus, ThreadKind,
         place_in_queue,
     },
     tui::{
@@ -26,9 +26,9 @@ use crate::{
             pointer::Targets,
             select::Select,
             shimmer::shimmer,
-            signal,
             surface::{self, Surface},
             tabs::{self, Tab},
+            thread_kind,
         },
     },
     vcs::{MergeStanding, now_ms},
@@ -59,12 +59,12 @@ impl Standing {
             TaskExecutionStatus::Completed => return Self::Done,
             _ => {}
         }
-        match summary.leading_ask.as_ref().map(|ask| ask.kind) {
-            Some(TaskAskKind::BlockingQuestion) => return Self::NeedsYou,
-            Some(TaskAskKind::ReadyForReview) => return Self::ReadyToReview,
+        match summary.leading_thread.as_ref().map(|ask| ask.kind) {
+            Some(ThreadKind::BlockingQuestion) => return Self::NeedsYou,
+            Some(ThreadKind::ReadyForReview) => return Self::ReadyToReview,
             None => {}
         }
-        // A question that came through the pause rather than a signal is the same
+        // A question that came through the pause rather than a thread is the same
         // thing to the person reading the list; a limit is the one pause that lets
         // go on its own, so it is the one that is not a wait on anybody.
         match summary.pause_reason {
@@ -93,11 +93,11 @@ impl Standing {
             Self::Limited => "LIMITED".to_owned(),
             Self::Paused => "PAUSED".to_owned(),
             Self::Done => "DONE".to_owned(),
-            // The signals' own words, in the case a heading is written in.
-            Self::NeedsYou => signal::view(TaskAskKind::BlockingQuestion)
+            // The threads' own words, in the case a heading is written in.
+            Self::NeedsYou => thread_kind::view(ThreadKind::BlockingQuestion)
                 .task_label
                 .to_uppercase(),
-            Self::ReadyToReview => signal::view(TaskAskKind::ReadyForReview)
+            Self::ReadyToReview => thread_kind::view(ThreadKind::ReadyForReview)
                 .task_label
                 .to_uppercase(),
         }
@@ -106,8 +106,8 @@ impl Standing {
     fn mark(self) -> char {
         match self {
             Self::Failed => '✕',
-            Self::NeedsYou => signal::view(TaskAskKind::BlockingQuestion).symbol,
-            Self::ReadyToReview => signal::view(TaskAskKind::ReadyForReview).symbol,
+            Self::NeedsYou => thread_kind::view(ThreadKind::BlockingQuestion).symbol,
+            Self::ReadyToReview => thread_kind::view(ThreadKind::ReadyForReview).symbol,
             Self::Working => '●',
             Self::Queued => '◔',
             Self::Limited => '◷',
@@ -552,7 +552,10 @@ fn detail_of(
     // model is saying this second changes faster than a list is read, so it is the
     // activity pane's line rather than the row's.
     // A question is worth reading as itself rather than as a count of questions.
-    if let Some(question) = summary.leading_ask.as_ref().map(|ask| ask.title.as_str())
+    if let Some(question) = summary
+        .leading_thread
+        .as_ref()
+        .map(|ask| ask.title.as_str())
         && summary.status != TaskExecutionStatus::Failed
     {
         return question.to_owned();
@@ -597,13 +600,13 @@ fn detail_of(
         let status = contribution.summary.as_deref().unwrap_or("needs action");
         return format!("PR #{} · {status}", contribution.reference);
     }
-    if let Some(ask) = &summary.leading_ask {
+    if let Some(ask) = &summary.leading_thread {
         // The operator answered a question and the task has not picked it up: the
         // line should not still read as the question it asked.
         if ask.waits_on_operator() {
             return format!(
                 "{} {}",
-                signal::view(ask.kind).symbol,
+                thread_kind::view(ask.kind).symbol,
                 truncate(&ask.title, 48)
             );
         }

@@ -7,7 +7,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::remote::Watching;
-use crate::task::{ProjectMemoryFile, SendsTasksHome, TaskAsk};
+use crate::task::{ProjectMemoryFile, SendsTasksHome, Thread};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -229,18 +229,18 @@ where
             .await
     }
 
-    pub async fn signal_threads(&self, task_id: &str) -> Result<Vec<TaskAsk>, TaskServiceError> {
-        self.service.signal_threads(task_id).await
+    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskServiceError> {
+        self.service.threads(task_id).await
     }
 
     pub async fn reply(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         answer: String,
     ) -> Result<(), TaskServiceError> {
         self.service
-            .reply_operator_signal(task_id, signal_id, answer)
+            .reply_in_thread(task_id, thread_id, answer)
             .await?;
         self.admit();
         Ok(())
@@ -252,26 +252,25 @@ where
         &self,
         operator: &str,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         answer: String,
     ) -> Result<(), TaskServiceError> {
-        self.task_for_operator_signal(operator, task_id, signal_id)
-            .await?;
-        self.reply(task_id, signal_id, answer).await
+        self.task_for_thread(operator, task_id, thread_id).await?;
+        self.reply(task_id, thread_id, answer).await
     }
 
-    // The task a signal belongs to, proven to be the operator's and still in play. A
-    // removed task keeps its signals readable, so being in the list is the check that
+    // The task a thread belongs to, proven to be the operator's and still in play. A
+    // removed task keeps its threads readable, so being in the list is the check that
     // it is still active.
-    pub async fn task_for_operator_signal(
+    pub async fn task_for_thread(
         &self,
         operator: &str,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
     ) -> Result<Task, TaskServiceError> {
         let task = self
             .service
-            .task_for_signal(task_id, signal_id)
+            .task_for_thread(task_id, thread_id)
             .await?
             .ok_or(TaskServiceError::Task(TaskError::OperationRejected(
                 "this task is no longer active",
@@ -291,14 +290,14 @@ where
 
     // Closing or reopening a thread is the same act whether it frees the task to work
     // or takes the question back from it, so there is one way in.
-    pub async fn close_signal(
+    pub async fn close_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         resolved: bool,
     ) -> Result<(), TaskServiceError> {
         self.service
-            .close_signal(task_id, signal_id, resolved)
+            .close_thread(task_id, thread_id, resolved)
             .await?;
         self.admit();
         Ok(())
@@ -313,12 +312,9 @@ where
     // Accepting is the end of a task whichever door it came through, and the ending is
     // announced here rather than by whoever asked for it: every surface watching learns
     // that the task finished, rather than reading a card until something refreshes.
-    pub async fn accept(&self, task_id: &str, signal_id: &str) -> Result<(), TaskServiceError> {
-        let task = self
-            .service
-            .confirm_operator_signal(task_id, signal_id)
-            .await?;
-        tracing::debug!(task = %task.id, signal = %signal_id, "a task was accepted");
+    pub async fn accept(&self, task_id: &str, thread_id: &str) -> Result<(), TaskServiceError> {
+        let task = self.service.accept_review(task_id, thread_id).await?;
+        tracing::debug!(task = %task.id, thread = %thread_id, "a task was accepted");
         let _ = self
             .events
             .send(TaskExecutionUpdate::Finished(task.id.clone(), Ok(task)));

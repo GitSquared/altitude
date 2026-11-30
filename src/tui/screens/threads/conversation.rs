@@ -12,7 +12,7 @@ use ratatui::{
 
 use crate::{
     project::Project,
-    task::{AskTransition, ProjectProposal, TaskAsk, TaskAskAuthor},
+    task::{ProjectProposal, Thread, ThreadAuthor, ThreadTransition},
     tui::{
         App, Pictures,
         widgets::{
@@ -20,14 +20,14 @@ use crate::{
             format::{ago, clock},
             markdown, palette,
             shimmer::shimmer,
-            signal,
             surface::{self},
+            thread_kind,
         },
     },
 };
 
 pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
-    app.signal_targets.add(area, SignalHit::Detail);
+    app.thread_targets.add(area, ThreadHit::Detail);
     // Opaque by construction: the field is never drawn on this side.
     let padded = Rect {
         x: area.x.saturating_add(1),
@@ -48,18 +48,18 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         frame,
         title,
         "THREAD",
-        match app.signal_thread() {
+        match app.thread() {
             Some(thread) => format!("  {}", thread.title),
             None => String::new(),
         },
     );
-    let Some(thread) = app.signal_thread().cloned() else {
+    let Some(thread) = app.thread().cloned() else {
         draw_empty(frame, rest, app);
         return;
     };
-    let agent = app.signal_agent_label();
+    let agent = app.thread_agent_label();
     let now = Utc::now().timestamp_millis();
-    let view = signal::view(thread.kind);
+    let view = thread_kind::view(thread.kind);
     let meta_tone = if thread.is_resolved() {
         palette::muted()
     } else {
@@ -104,7 +104,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
                         .messages
                         .iter()
                         .rev()
-                        .find(|message| message.author == TaskAskAuthor::Operator)
+                        .find(|message| message.author == ThreadAuthor::Operator)
                         .map(|message| message.at_ms)
                         .unwrap_or(thread.last_raised_at_ms),
                     now
@@ -117,7 +117,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
     // What the account running this task has spent, and when one of its windows is
     // holding the work, when that window lets go: one row, and it says nothing at all
     // about a plain task.
-    if let Some(account) = app.signal_task_standing() {
+    if let Some(account) = app.thread_task_standing() {
         let windows: Vec<String> = account
             .windows
             .iter()
@@ -135,7 +135,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
             palette::muted(),
         ));
     }
-    if let Some((window, clears_at_ms)) = app.signal_task_limit() {
+    if let Some((window, clears_at_ms)) = app.thread_task_limit() {
         meta_line.push(Span::styled(
             format!(
                 " · {} limit · resumes {}",
@@ -146,17 +146,17 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(meta_line)), meta);
-    let composing = app.signal_composer.is_some();
+    let composing = app.thread_composer.is_some();
     let tail_height = if composing { COMPOSER_HEIGHT + 2 } else { 2 };
     let [cards, tail] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(tail_height)]).areas(rest);
-    let mut scroll = app.signal_scroll;
-    let selected_message = (app.signal_focus == SignalFocus::Detail).then_some(
-        app.signal_message_cursor
+    let mut scroll = app.thread_scroll;
+    let selected_message = (app.thread_focus == ThreadFocus::Detail).then_some(
+        app.thread_message_cursor
             .min(thread.messages.len().saturating_sub(1)),
     );
-    let working = app.signal_agent_working();
-    let project = app.signal_task_project();
+    let working = app.thread_agent_working();
+    let project = app.thread_task_project();
     let conversation = draw_messages(
         frame,
         cards,
@@ -166,7 +166,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
             agent: &agent,
             selected: selected_message,
             flashing: app
-                .signal_message_flash
+                .thread_message_flash
                 .filter(|_| app.message_flash_is_lit()),
             working,
             tick: app.animation_tick(),
@@ -174,11 +174,11 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut scroll,
         &mut app.pictures,
     );
-    app.signal_message_rows = conversation.rows;
-    app.signal_scroll_max = conversation.scroll_max;
-    app.signal_viewport_rows = cards.height;
+    app.thread_message_rows = conversation.rows;
+    app.thread_scroll_max = conversation.scroll_max;
+    app.thread_viewport_rows = cards.height;
     for (rect, index) in conversation.hitboxes {
-        app.signal_targets.add(rect, SignalHit::Message(index));
+        app.thread_targets.add(rect, ThreadHit::Message(index));
     }
     if composing {
         let [box_area, actions_area] =
@@ -198,10 +198,10 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
             None,
         );
         if let Some(rect) = buttons.first() {
-            app.signal_targets.add(*rect, SignalHit::ComposerCancel);
+            app.thread_targets.add(*rect, ThreadHit::ComposerCancel);
         }
         if let Some(rect) = buttons.get(1) {
-            app.signal_targets.add(*rect, SignalHit::ComposerSend);
+            app.thread_targets.add(*rect, ThreadHit::ComposerSend);
         }
     } else {
         let actions = actions(&thread);
@@ -211,7 +211,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
             .enumerate()
             .map(|(index, action)| {
                 let label = action.label();
-                let focused = app.signal_focus == SignalFocus::Action(index);
+                let focused = app.thread_focus == ThreadFocus::Action(index);
                 if Some(*action) == primary {
                     button::Action::primary(label).focused(focused)
                 } else {
@@ -230,15 +230,15 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         });
         let rects = draw_buttons(frame, area, tail, &buttons, status.as_deref());
         for (index, rect) in rects.into_iter().enumerate() {
-            app.signal_targets.add(rect, SignalHit::Action(index));
-            app.signal_focus_ring.add(SignalFocus::Action(index));
+            app.thread_targets.add(rect, ThreadHit::Action(index));
+            app.thread_focus_ring.add(ThreadFocus::Action(index));
         }
     }
-    app.signal_scroll = scroll;
+    app.thread_scroll = scroll;
 }
 
 pub(super) struct Conversation<'a> {
-    thread: &'a TaskAsk,
+    thread: &'a Thread,
     project: Option<&'a Project>,
     agent: &'a str,
     selected: Option<usize>,
@@ -356,11 +356,11 @@ fn draw_messages(
     let last_operator = thread
         .messages
         .iter()
-        .rposition(|message| message.author == TaskAskAuthor::Operator);
+        .rposition(|message| message.author == ThreadAuthor::Operator);
     let last_agent = thread
         .messages
         .iter()
-        .rposition(|message| message.author == TaskAskAuthor::Agent);
+        .rposition(|message| message.author == ThreadAuthor::Agent);
     let proposed = thread.proposal.as_ref().map(|proposal| card::Nested {
         title: "proposed change",
         lines: proposal_lines(proposal, project, usize::from(width.saturating_sub(6))),
@@ -436,7 +436,7 @@ fn draw_messages(
             Entry::Message(index) => index,
         };
         let message = &thread.messages[index];
-        let from_operator = message.author == TaskAskAuthor::Operator;
+        let from_operator = message.author == ThreadAuthor::Operator;
         let tick = from_operator.then(|| {
             if last_agent.is_some_and(|agent| agent > index) {
                 card::Tick::Read
@@ -512,7 +512,7 @@ fn draw_messages(
 #[derive(Clone, Copy)]
 pub(super) enum Entry {
     Message(usize),
-    Transition(AskTransition),
+    Transition(ThreadTransition),
 }
 
 pub(super) struct Body {
@@ -548,7 +548,7 @@ impl Body {
     }
 }
 
-fn conversation_entries(thread: &TaskAsk) -> Vec<Entry> {
+fn conversation_entries(thread: &Thread) -> Vec<Entry> {
     let mut entries: Vec<(i64, Entry)> = thread
         .messages
         .iter()
@@ -565,7 +565,7 @@ fn conversation_entries(thread: &TaskAsk) -> Vec<Entry> {
     entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
-fn transition_line(transition: AskTransition, agent: &str, now: i64) -> Line<'static> {
+fn transition_line(transition: ThreadTransition, agent: &str, now: i64) -> Line<'static> {
     let who = who(Some(transition.by), agent);
     let what = if transition.resolved {
         format!("✓ resolved by {who}")
@@ -579,7 +579,7 @@ fn transition_line(transition: AskTransition, agent: &str, now: i64) -> Line<'st
 }
 
 fn draw_composer(frame: &mut Frame, box_area: Rect, app: &App, agent: &str) {
-    let Some(composer) = &app.signal_composer else {
+    let Some(composer) = &app.thread_composer else {
         return;
     };
     composer
@@ -623,9 +623,9 @@ fn draw_buttons(
 }
 
 fn draw_empty(frame: &mut Frame, area: Rect, app: &App) {
-    if app.remote_signals_loading {
+    if app.remote_threads_loading {
         let asking = app
-            .remote_signals
+            .remote_threads
             .as_ref()
             .map(|remote| format!("asking {}…", remote.address))
             .unwrap_or_default();

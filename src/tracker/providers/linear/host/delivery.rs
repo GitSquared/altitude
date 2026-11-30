@@ -1,7 +1,7 @@
 use super::ledger::{Cursor, Delivery, StoredEvent};
-use crate::tracker::ask_marker;
+use crate::tracker::thread_marker;
 use crate::{
-    task::{TaskAsk, TaskAskAuthor, TaskExecutionPauseReason, TaskHistoryEvent, TaskInputSource},
+    task::{TaskExecutionPauseReason, TaskHistoryEvent, TaskInputSource, Thread, ThreadAuthor},
     tracker::{
         TrackerStatus,
         providers::linear::automation::{AgentActivityContent, CommentSite},
@@ -139,25 +139,25 @@ impl RemoteTracker {
         host: &dyn DelegatedWork,
     ) {
         let root = site.root_comment_id.as_str();
-        let Ok(threads) = host.signal_threads(task_id.to_owned()).await else {
+        let Ok(threads) = host.threads(task_id.to_owned()).await else {
             return;
         };
         let Some(thread) = threads
             .iter()
-            .find(|thread| thread.is_resolved() && ask_marker(task_id, &thread.id) == root)
+            .find(|thread| thread.is_resolved() && thread_marker(task_id, &thread.id) == root)
         else {
             return;
         };
         if let Err(error) = host
-            .set_signal_resolved(task_id.to_owned(), thread.id.clone(), false)
+            .mark_thread_resolved(task_id.to_owned(), thread.id.clone(), false)
             .await
         {
-            tracing::warn!(task = task_id, signal = %thread.id, %error, "could not reopen a closed thread");
+            tracing::warn!(task = task_id, thread = %thread.id, %error, "could not reopen a closed thread");
             return;
         }
         tracing::info!(
             task = task_id,
-            signal = %thread.id,
+            thread = %thread.id,
             "a reply reopened a closed thread"
         );
     }
@@ -211,7 +211,7 @@ impl RemoteTracker {
         report: &Cursor,
         events: &[(i64, TaskHistoryEvent)],
         index: usize,
-        threads: &[TaskAsk],
+        threads: &[Thread],
         status: &mut Option<TrackerStatus>,
     ) -> Result<Option<()>, String> {
         let (_, event) = &events[index];
@@ -245,10 +245,10 @@ impl RemoteTracker {
                         .iter()
                         .rev()
                         .find_map(|(_, event)| match event {
-                            TaskHistoryEvent::OperatorSignalRaised { signal }
-                                if open_in(threads, &signal.id) =>
+                            TaskHistoryEvent::ThreadOpened { thread }
+                                if open_in(threads, &thread.id) =>
                             {
-                                Some(signal.kind)
+                                Some(thread.kind)
                             }
                             _ => None,
                         })
@@ -278,7 +278,7 @@ impl RemoteTracker {
                 // the issue said In Progress because the run that just ended put it
                 // there. Leaving it says the agent is still busy when the only thing
                 // busy is the operator's attention.
-                if asking == Some(TaskAskKind::ReadyForReview) && !self.is_settled(&report.issue_id)
+                if asking == Some(ThreadKind::ReadyForReview) && !self.is_settled(&report.issue_id)
                 {
                     *status = Some(TrackerStatus::InReview);
                 }
@@ -394,8 +394,8 @@ impl RemoteTracker {
                         if events[previous_run + 1..index].iter().any(|(_, event)| {
                             matches!(
                                 event,
-                                TaskHistoryEvent::OperatorSignalMessage {
-                                    author: TaskAskAuthor::Operator,
+                                TaskHistoryEvent::ThreadMessagePosted {
+                                    author: ThreadAuthor::Operator,
                                     ..
                                 }
                             )
@@ -418,23 +418,23 @@ impl RemoteTracker {
             // What the agent says in a thread belongs to the thread. Until this, a reply
             // lived only in the task's history: whoever read the issue saw the question
             // and never the answer.
-            TaskHistoryEvent::OperatorSignalMessage {
-                signal_id,
-                author: TaskAskAuthor::Agent,
+            TaskHistoryEvent::ThreadMessagePosted {
+                thread_id,
+                author: ThreadAuthor::Agent,
                 body,
             } => {
-                self.post_signal_reply(report, signal_id, body).await;
+                self.post_thread_reply(report, thread_id, body).await;
             }
-            TaskHistoryEvent::OperatorSignalRaised { signal } => {
-                if open_in(threads, &signal.id) {
+            TaskHistoryEvent::ThreadOpened { thread } => {
+                if open_in(threads, &thread.id) {
                     let contributions = contribution_details(&events[..=index]);
                     if let Some(published) = self
-                        .publish_signal(
+                        .publish_thread(
                             report,
-                            &signal.id,
-                            signal.kind,
-                            &signal.title,
-                            &signal.body,
+                            &thread.id,
+                            thread.kind,
+                            &thread.title,
+                            &thread.body,
                             &contributions,
                         )
                         .await?
@@ -443,21 +443,21 @@ impl RemoteTracker {
                     }
                 }
             }
-            TaskHistoryEvent::OperatorSignalResolved {
-                signal_id,
+            TaskHistoryEvent::ThreadResolved {
+                thread_id,
                 resolved: true,
                 resolving_message_id,
                 ..
             } => {
                 let settled = threads
                     .iter()
-                    .find(|thread| &thread.id == signal_id)
+                    .find(|thread| &thread.id == thread_id)
                     .and_then(|thread| {
                         resolving_message_id
                             .as_deref()
                             .and_then(|id| thread.messages.iter().find(|message| message.id == id))
                     });
-                self.follow_signal_thread(report, signal_id, true, settled)
+                self.follow_comment_thread(report, thread_id, true, settled)
                     .await;
                 // Answering a question puts the work back in progress: the issue
                 // said In Review while the task was waiting, and it is not waiting
@@ -467,28 +467,28 @@ impl RemoteTracker {
                     *status = Some(TrackerStatus::InProgress);
                 }
             }
-            TaskHistoryEvent::OperatorSignalResolved {
-                signal_id,
+            TaskHistoryEvent::ThreadResolved {
+                thread_id,
                 resolved: false,
                 ..
             } => {
                 // Reopening a thread says the question is live again, so the
                 // tracker shows it open and the issue is waiting on the operator.
-                self.follow_signal_thread(report, signal_id, false, None)
+                self.follow_comment_thread(report, thread_id, false, None)
                     .await;
                 if !self.is_settled(&report.issue_id) {
                     *status = Some(TrackerStatus::InReview);
                 }
             }
-            TaskHistoryEvent::OperatorSignalConfirmed { signal_id } => {
-                self.follow_signal_thread(report, signal_id, true, None)
+            TaskHistoryEvent::ReviewAccepted { thread_id } => {
+                self.follow_comment_thread(report, thread_id, true, None)
                     .await;
                 self.finish_accepted(host, report, &events[..=index])
                     .await?;
                 return Ok(Some(()));
             }
             TaskHistoryEvent::TaskCompleted { .. } => {
-                self.resolve_signal_comments(report, &events[..=index])
+                self.resolve_thread_comments(report, &events[..=index])
                     .await;
                 self.finish_accepted(host, report, &events[..=index])
                     .await?;
@@ -514,7 +514,7 @@ impl RemoteTracker {
         }
         // What the task is waiting on, read once: publishing an ask and repairing
         // one that never landed both need the same list.
-        let threads = host.signal_threads(report.task_id.clone()).await?;
+        let threads = host.threads(report.task_id.clone()).await?;
         // A report says what happens from when it existed. A task can be older than
         // the report watching it — adopted after a restart, or moved here — and the
         // turn it took before then is not news now: replaying it says this week what

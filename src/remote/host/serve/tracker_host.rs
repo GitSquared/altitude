@@ -12,7 +12,7 @@ use iroh::EndpointId;
 use crate::{
     config::{Config, InstallationIdentity},
     credentials::Service,
-    task::{TaskAsk, TaskHistoryEvent, TrackerHost},
+    task::{TaskHistoryEvent, Thread, TrackerHost},
     tracker::{
         self, BoundTask, DelegatedWork, DelegatedWorkFuture, IssueSnapshot, TrackerProvider,
         TrackerStatus,
@@ -163,25 +163,25 @@ impl DelegatedWork for OwnTasks {
         })
     }
 
-    fn signal_threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<TaskAsk>> {
+    fn threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<Thread>> {
         Box::pin(async move {
             self.tasks
                 .service()
-                .signal_threads(&task_id)
+                .threads(&task_id)
                 .await
                 .map_err(|error| error.to_string())
         })
     }
 
-    fn set_signal_resolved(
+    fn mark_thread_resolved(
         &self,
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         resolved: bool,
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.tasks
-                .close_signal(&task_id, &signal_id, resolved)
+                .close_thread(&task_id, &thread_id, resolved)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -213,21 +213,21 @@ impl DelegatedWork for OwnTasks {
     fn reply(
         &self,
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         answer: String,
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.tasks
-                .reply(&task_id, &signal_id, answer)
+                .reply(&task_id, &thread_id, answer)
                 .await
                 .map_err(|error| error.to_string())
         })
     }
 
-    fn accept(&self, task_id: String, signal_id: String) -> DelegatedWorkFuture<'_, ()> {
+    fn accept(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.tasks
-                .accept(&task_id, &signal_id)
+                .accept(&task_id, &thread_id)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -275,7 +275,7 @@ impl DelegatedWork for OwnTasks {
                     session_agent: task.session_agent(),
                     status: task.facts.execution_status,
                     pause_reason: task.facts.execution_pause_reason.clone(),
-                    ask: task.facts.leading_ask.as_ref().map(|ask| ask.kind),
+                    ask: task.facts.leading_thread.as_ref().map(|ask| ask.kind),
                 })
             }))
         })
@@ -346,7 +346,7 @@ impl DelegatedWork for OwnTasks {
                         session_agent: task.session_agent(),
                         status: task.facts.execution_status,
                         pause_reason: task.facts.execution_pause_reason.clone(),
-                        ask: task.facts.leading_ask.as_ref().map(|ask| ask.kind),
+                        ask: task.facts.leading_thread.as_ref().map(|ask| ask.kind),
                     })
                 })
                 .collect())

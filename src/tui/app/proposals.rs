@@ -2,7 +2,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     isolation::IsolationEngine,
-    task::{TaskAsk, TaskEventLoop},
+    task::{TaskEventLoop, Thread},
 };
 
 use super::*;
@@ -10,8 +10,8 @@ use super::*;
 impl App {
     pub(super) async fn apply_project_proposal<E>(
         &mut self,
-        thread: &TaskAsk,
-        remote_signals: &mpsc::Sender<RemoteSignalsReply>,
+        thread: &Thread,
+        remote_threads: &mpsc::Sender<RemoteThreadsReply>,
         event_loop: &TaskEventLoop<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
@@ -55,22 +55,22 @@ impl App {
         }
         self.say("Applied the project change · the environment rebuilds on the next task");
         let answer = "Applied the change to the project's setup here.".to_owned();
-        if self.remote_signals.is_some() {
-            self.act_on_remote_signal(
+        if self.remote_threads.is_some() {
+            self.act_on_remote_thread(
                 thread.id.clone(),
-                RemoteSignalAction::Reply,
+                RemoteThreadAction::Reply,
                 Some(answer),
-                remote_signals,
+                remote_threads,
             );
-            self.act_on_remote_signal(
+            self.act_on_remote_thread(
                 thread.id.clone(),
-                RemoteSignalAction::Resolve(true),
+                RemoteThreadAction::Resolve(true),
                 None,
-                remote_signals,
+                remote_threads,
             );
         } else {
-            event_loop.settle_signal(thread.task_id.clone(), thread.id.clone(), answer);
-            self.resolve_signal_locally(&thread.id, true);
+            event_loop.settle_thread(thread.task_id.clone(), thread.id.clone(), answer);
+            self.resolve_thread_locally(&thread.id, true);
         }
     }
 }

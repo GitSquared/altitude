@@ -16,7 +16,7 @@ use crate::{
     task::TaskEventLoop,
     tui::{
         App,
-        app::{Foreground, RemoteSignalAction, RemoteSignalsReply, RemoveTaskReply},
+        app::{Foreground, RemoteThreadAction, RemoteThreadsReply, RemoveTaskReply},
         keys,
         screens::settings::{Target, hostname},
         widgets::{button, chrome},
@@ -198,14 +198,14 @@ impl PendingConfirm {
         }
     }
 
-    pub(in crate::tui) fn confirming_signal(
+    pub(in crate::tui) fn accepting_review(
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         question: String,
     ) -> Self {
         Self {
             dialog: Confirm::new(question, "accept"),
-            action: ConfirmAction::ConfirmSignal { task_id, signal_id },
+            action: ConfirmAction::AcceptReview { task_id, thread_id },
         }
     }
 
@@ -218,8 +218,8 @@ impl PendingConfirm {
         )
     }
 
-    pub(in crate::tui) fn is_signal(&self) -> bool {
-        matches!(self.action, ConfirmAction::ConfirmSignal { .. })
+    pub(in crate::tui) fn is_thread(&self) -> bool {
+        matches!(self.action, ConfirmAction::AcceptReview { .. })
     }
 
     pub(in crate::tui) fn draw(&self, frame: &mut Frame, area: Rect) -> Rect {
@@ -239,7 +239,7 @@ enum ConfirmAction {
     DeleteSetting(Target),
     DeleteCommitIdentity(ProjectCommits),
     ForgetCredentials(String),
-    ConfirmSignal { task_id: String, signal_id: String },
+    AcceptReview { task_id: String, thread_id: String },
     ImportHostLogin(HostLogin),
 }
 
@@ -250,7 +250,7 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
     key: KeyEvent,
     landings: &mpsc::UnboundedSender<Result<String, String>>,
     removals: &mpsc::Sender<RemoveTaskReply>,
-    remote_signals: &mpsc::Sender<RemoteSignalsReply>,
+    remote_threads: &mpsc::Sender<RemoteThreadsReply>,
 ) where
     E: IsolationEngine + Clone + 'static,
 {
@@ -264,8 +264,8 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
     // An action that means to go somewhere sets the foreground itself.
     app.foreground = if pending.is_settings() {
         Foreground::Panel
-    } else if pending.is_signal() {
-        Foreground::Signals
+    } else if pending.is_thread() {
+        Foreground::Threads
     } else {
         Foreground::Tasks
     };
@@ -293,27 +293,27 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
             ConfirmAction::ForgetCredentials(target) => {
                 app.forget_credentials(target, event_loop.service()).await
             }
-            ConfirmAction::ConfirmSignal { task_id, signal_id } => {
-                if app.remote_signals.is_some() {
-                    app.foreground = Foreground::Signals;
-                    app.act_on_remote_signal(
-                        signal_id,
-                        RemoteSignalAction::Accept,
+            ConfirmAction::AcceptReview { task_id, thread_id } => {
+                if app.remote_threads.is_some() {
+                    app.foreground = Foreground::Threads;
+                    app.act_on_remote_thread(
+                        thread_id,
+                        RemoteThreadAction::Accept,
                         None,
-                        remote_signals,
+                        remote_threads,
                     );
                     return;
                 }
                 // Accepting is the end of the task, and the ending is the loop's to
                 // record and announce: the card goes to done here the way it does when
                 // the same acceptance arrives from the tracker.
-                match event_loop.accept(&task_id, &signal_id).await {
+                match event_loop.accept(&task_id, &thread_id).await {
                     Ok(()) => {
-                        app.reload_signals(event_loop.service()).await;
+                        app.reload_threads(event_loop.service()).await;
                         app.foreground = Foreground::Tasks;
                     }
                     Err(error) => {
-                        app.foreground = Foreground::Signals;
+                        app.foreground = Foreground::Threads;
                         app.problem(error.to_string());
                     }
                 }

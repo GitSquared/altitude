@@ -13,8 +13,8 @@ use crate::{
 };
 
 use crate::task::{
-    Task, TaskAskKind, TaskError, TaskExecutionPauseReason, TaskHistoryEvent, TaskService,
-    TaskServiceError,
+    Task, TaskError, TaskExecutionPauseReason, TaskHistoryEvent, TaskService, TaskServiceError,
+    ThreadKind,
 };
 
 pub trait TrackerHost: Send + Sync + 'static {
@@ -360,21 +360,21 @@ fn latest_status(events: &[(i64, TaskHistoryEvent)]) -> Option<TrackerStatus> {
     let mut status = None;
     // The asks raised so far and the ones since settled: the newest open one is what a
     // pause waiting on the operator is waiting for.
-    let mut raised: Vec<(&str, TaskAskKind)> = Vec::new();
+    let mut raised: Vec<(&str, ThreadKind)> = Vec::new();
     let mut settled: Vec<&str> = Vec::new();
     for (_, event) in events {
         match event {
-            TaskHistoryEvent::OperatorSignalRaised { signal } => {
-                raised.push((&signal.id, signal.kind));
+            TaskHistoryEvent::ThreadOpened { thread } => {
+                raised.push((&thread.id, thread.kind));
             }
-            TaskHistoryEvent::OperatorSignalResolved {
-                signal_id,
+            TaskHistoryEvent::ThreadResolved {
+                thread_id,
                 resolved,
                 ..
             } => {
-                settled.retain(|id| id != signal_id);
+                settled.retain(|id| id != thread_id);
                 if *resolved {
-                    settled.push(signal_id);
+                    settled.push(thread_id);
                 }
             }
             TaskHistoryEvent::AgentRunStarted { .. } => {
@@ -395,13 +395,14 @@ fn latest_status(events: &[(i64, TaskHistoryEvent)]) -> Option<TrackerStatus> {
                     .find(|(id, _)| !settled.contains(id))
                     .map(|(_, kind)| *kind);
                 if status != Some(TrackerStatus::Done)
-                    && leading == Some(TaskAskKind::ReadyForReview)
+                    && leading == Some(ThreadKind::ReadyForReview)
                 {
                     status = Some(TrackerStatus::InReview);
                 }
             }
-            TaskHistoryEvent::OperatorSignalConfirmed { .. }
-            | TaskHistoryEvent::TaskCompleted { .. } => status = Some(TrackerStatus::Done),
+            TaskHistoryEvent::ReviewAccepted { .. } | TaskHistoryEvent::TaskCompleted { .. } => {
+                status = Some(TrackerStatus::Done)
+            }
             _ => {}
         }
     }

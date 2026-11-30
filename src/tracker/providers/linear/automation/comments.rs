@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::tracker::{AskSurface, IssueReference, TrackerError, TrackerFuture};
+use crate::tracker::{IssueReference, ThreadSurface, TrackerError, TrackerFuture};
 
 use super::agent_sessions::CommentSite;
 use super::issues::mutation_succeeded;
@@ -176,7 +176,7 @@ impl LinearAutomation {
             return Ok(());
         }
         // The comment may already exist from a lost response or a re-raised
-        // signal. Update it and make sure it is open before treating it as sent.
+        // thread. Update it and make sure it is open before treating it as sent.
         let existing = self
             .graphql(COMMENT_EXISTS_QUERY, json!({ "id": id }))
             .await?;
@@ -273,8 +273,8 @@ impl LinearAutomation {
     }
 }
 
-impl AskSurface for LinearAutomation {
-    fn open_ask<'a>(
+impl ThreadSurface for LinearAutomation {
+    fn open_thread<'a>(
         &'a self,
         issue: &'a IssueReference,
         marker: &'a str,
@@ -283,7 +283,7 @@ impl AskSurface for LinearAutomation {
         Box::pin(async move { self.comment_on_issue(&issue.id, body, marker).await })
     }
 
-    fn answer_ask<'a>(
+    fn answer_thread<'a>(
         &'a self,
         issue: &'a IssueReference,
         marker: &'a str,
@@ -296,7 +296,7 @@ impl AskSurface for LinearAutomation {
         })
     }
 
-    fn close_ask<'a>(
+    fn close_thread<'a>(
         &'a self,
         marker: &'a str,
         closed: bool,
@@ -311,7 +311,7 @@ impl AskSurface for LinearAutomation {
         })
     }
 
-    fn has_ask<'a>(&'a self, marker: &'a str) -> TrackerFuture<'a, bool> {
+    fn has_thread<'a>(&'a self, marker: &'a str) -> TrackerFuture<'a, bool> {
         Box::pin(async move { self.comment(marker).await.map(|comment| comment.is_some()) })
     }
 }

@@ -288,7 +288,7 @@ where
                 return Ok(());
             }
             // Handing control back ends the take over: the terminal closes before the
-            // next run starts, so what the agent says next goes to the signals rather
+            // next run starts, so what the agent says next goes to the threads rather
             // than into a terminal the operator has already left.
             let _ = self.events.send(TaskExecutionUpdate::Finished(
                 task.id.clone(),
@@ -356,7 +356,7 @@ where
                 // What a turn decided is what it said. A turn that left something
                 // for the operator waits for them; one that left nothing is resumed,
                 // because altitude keeps a task going until the agent can say why it
-                // should stop. Nothing is asked again: the signals are the answer,
+                // should stop. Nothing is asked again: the threads are the answer,
                 // and the ending each of these paths records is the run's own.
                 let task = match self.service.store.get(&task.id).await {
                     Ok(Some(moved)) => moved,

@@ -217,7 +217,7 @@ fn describe(summary: &TaskSummary) -> String {
     {
         parts.push(activity.clone());
     }
-    if let Some(ask) = &summary.leading_ask
+    if let Some(ask) = &summary.leading_thread
         && ask.waits_on_operator()
     {
         parts.push(format!("asked: {}", ask.title));

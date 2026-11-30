@@ -2,9 +2,9 @@ use super::*;
 
 impl TaskFacts {
     pub fn waits_on_operator(&self) -> bool {
-        self.leading_ask
+        self.leading_thread
             .as_ref()
-            .is_some_and(LeadingAsk::waits_on_operator)
+            .is_some_and(LeadingThread::waits_on_operator)
     }
 
     // A task whose turn is running or about to: what reaches it now is read by that
@@ -111,7 +111,7 @@ pub struct TaskFacts {
     pub standing: Option<AgentStanding>,
     pub last_error: Option<String>,
     #[sqlx(json(nullable))]
-    pub latest_operator_message: Option<TaskAskMessage>,
+    pub latest_operator_message: Option<ThreadMessage>,
     #[sqlx(json(nullable))]
     pub tracker_issue: Option<IssueReference>,
     // None means no delegation asked for this task, never one that is unknown: it is
@@ -126,7 +126,7 @@ pub struct TaskFacts {
     // The ask the task is in the middle of, read once from the threads so the row, the
     // pause and the agent all read the same answer to "does this wait on them?".
     #[sqlx(json(nullable))]
-    pub leading_ask: Option<LeadingAsk>,
+    pub leading_thread: Option<LeadingThread>,
     // The start claim a task is holding while its sandbox is prepared. A task that is
     // not Pending holds no claim even when one is recorded, because the run that
     // claim produced is what moved it on.
@@ -165,10 +165,10 @@ pub struct TaskAgentTurnContext {
     pub plan: Vec<TaskPlanStep>,
     pub execution_status: TaskExecutionStatus,
     pub execution_mode: TaskExecutionMode,
-    pub leading_ask: Option<LeadingAsk>,
+    pub leading_thread: Option<LeadingThread>,
     pub last_error: Option<String>,
     pub datetime: String,
-    pub latest_operator_message: Option<TaskAskMessage>,
+    pub latest_operator_message: Option<ThreadMessage>,
     pub code_contribution_observations: Vec<ContributionObservation>,
     pub pending_inputs: Vec<TaskInput>,
     // The login this project's work is contributed as, which is the one person
@@ -213,7 +213,7 @@ impl fmt::Display for TaskAgentTurnContext {
             "execution_status={:?}; execution_mode={:?}; ask={:?}; last_error={}",
             self.execution_status,
             self.execution_mode,
-            self.leading_ask,
+            self.leading_thread,
             self.last_error.as_deref().unwrap_or("none"),
         )?;
         write!(formatter, "current_datetime={}", self.datetime)?;
@@ -307,7 +307,7 @@ impl Task {
             plan: self.facts.plan.clone().unwrap_or_default(),
             execution_status: TaskExecutionStatus::Running,
             execution_mode,
-            leading_ask: self.facts.leading_ask.clone(),
+            leading_thread: self.facts.leading_thread.clone(),
             last_error: self.facts.last_error.clone(),
             datetime: Local::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             latest_operator_message: self.facts.latest_operator_message.clone(),

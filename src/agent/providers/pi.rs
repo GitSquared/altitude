@@ -37,7 +37,7 @@ const DEFAULT_MCP: &str = r#"{
       "command": "python3",
       "args": ["/altitude/pi/altitude-bridge.py"],
       "exposure": "direct",
-      "description": "altitude's control plane for this task: its title, and the signals it and the operator exchange."
+      "description": "altitude's control plane for this task: its title, and the threads it and the operator exchange."
     }
   }
 }

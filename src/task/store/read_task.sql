@@ -132,7 +132,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
            (e.event_type IN ('steer', 'wake')
                AND json_type(e.payload, '$.data.input') IS NOT NULL
                AND json_extract(e.payload, '$.data.input.source.kind') IS NOT 'pull_requests')
-           OR (e.event_type = 'operator_signal_message'
+           OR (e.event_type = 'thread_message_posted'
                AND json_extract(e.payload, '$.data.author') = 'operator')
        )
      ORDER BY e.sequence DESC LIMIT 1) AS latest_operator_message,
@@ -160,9 +160,9 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
          'kind', kind,
          'title', title,
          'wants_a_person', CASE WHEN wants_a_person THEN json('true') ELSE json('false') END)
-     FROM task_operator_signals
+     FROM task_threads
      WHERE task_id = tasks.id AND resolved = 0
-     ORDER BY raised_at_ms DESC LIMIT 1) AS leading_ask,
+     ORDER BY raised_at_ms DESC LIMIT 1) AS leading_thread,
     -- The claim a task holds while its sandbox is prepared. It is superseded by the
     -- run it produces and by a deliberate release, and a newer claim replaces an
     -- older one; what a task that is not Pending holds is decided when this is read,
@@ -216,8 +216,8 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
                     'agent_run_started', 'agent_run_ended',
                     'control_requested', 'execution_queued', 'execution_paused',
                     'execution_recovered', 'execution_failed', 'task_completed',
-                    'task_handed_back', 'operator_signal_raised', 'operator_signal_resolved',
-                    'operator_signal_confirmed',
+                    'task_handed_back', 'thread_opened', 'thread_resolved',
+                    'review_accepted',
                     'code_contribution_linked', 'code_contribution_observed',
                     'tracker_issue_bound', 'transfer_staged', 'transfer_landed',
                     'transfer_committed', 'transfer_abandoned',

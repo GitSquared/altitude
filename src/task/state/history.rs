@@ -51,7 +51,7 @@ pub enum TaskHistoryEvent {
         sandbox_id: String,
         execution_mode: TaskExecutionMode,
         #[serde(default)]
-        answering_signal_id: Option<String>,
+        answering_thread_id: Option<String>,
     },
     ControlRequested {
         requested_mode: TaskExecutionMode,
@@ -81,26 +81,26 @@ pub enum TaskHistoryEvent {
     PlanUpdated {
         steps: Vec<TaskPlanStep>,
     },
-    OperatorSignalRaised {
-        signal: TaskAskQuestion,
+    ThreadOpened {
+        thread: NewThread,
     },
-    OperatorSignalMessage {
-        signal_id: String,
-        author: TaskAskAuthor,
+    ThreadMessagePosted {
+        thread_id: String,
+        author: ThreadAuthor,
         body: String,
     },
-    OperatorSignalResolved {
-        signal_id: String,
+    ThreadResolved {
+        thread_id: String,
         resolved: bool,
-        by: TaskAskAuthor,
+        by: ThreadAuthor,
         // The message that settled the thread, when the agent named one. A tracker
         // reads a closed thread as answered by whatever closed it, and only the agent
         // knows which of its own words closed a thread it withdrew unanswered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolving_message_id: Option<String>,
     },
-    OperatorSignalConfirmed {
-        signal_id: String,
+    ReviewAccepted {
+        thread_id: String,
     },
     CodeContributionLinked {
         contribution: CodeContribution,
@@ -250,7 +250,7 @@ impl TaskHistoryEvent {
 #[serde(untagged)]
 pub enum Cue {
     Input { input: TaskInput },
-    Reply { signal_id: String },
+    Reply { thread_id: String },
 }
 
 impl Cue {

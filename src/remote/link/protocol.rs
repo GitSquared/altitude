@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
 use crate::task::{
-    LeadingAsk, Task, TaskAsk, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
-    TaskHistoryEvent, TaskPlanStep,
+    LeadingThread, Task, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
+    TaskHistoryEvent, TaskPlanStep, Thread,
 };
 use crate::tracker::{IssueReference, IssueSnapshot, TrackerKind, TrackerStatus};
 use crate::vcs::ContributionState;
@@ -103,11 +103,11 @@ pub enum LinkRequest {
     },
     ListTasks,
     WatchTasks,
-    ListSignals {
+    ListThreads {
         task_id: String,
     },
     // A picture is named by the digest of its bytes everywhere, so a machine that
-    // reads one in a signal can ask whoever raised it for the bytes.
+    // reads one in a thread can ask whoever raised it for the bytes.
     ReadPicture {
         id: String,
     },
@@ -116,8 +116,8 @@ pub enum LinkRequest {
     ReadSession {
         profile: String,
     },
-    Signal {
-        command: SignalCommand,
+    Thread {
+        command: ThreadCommand,
     },
     Input {
         task_id: String,
@@ -236,8 +236,8 @@ pub enum LinkResponse {
         id: String,
     },
     Ready,
-    Signals {
-        signals: Vec<TaskAsk>,
+    Threads {
+        threads: Vec<Thread>,
     },
     Picture {
         id: String,
@@ -287,20 +287,20 @@ pub enum TaskOrigin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum SignalCommand {
+pub enum ThreadCommand {
     Reply {
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         body: String,
     },
     Resolve {
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         resolved: bool,
     },
     Accept {
         task_id: String,
-        signal_id: String,
+        thread_id: String,
     },
 }
 
@@ -347,7 +347,7 @@ pub struct TaskSummary {
     // The ask a task is in the middle of, with the thread's own answer to whether it
     // is waiting: a row can say what the agent asked and whether it needs them.
     #[serde(default)]
-    pub leading_ask: Option<LeadingAsk>,
+    pub leading_thread: Option<LeadingThread>,
     // Where the task stands on the machine holding it, for a task waiting for room:
     // the numbering is the machine's, so a client cannot work it out.
     #[serde(default)]
@@ -408,7 +408,7 @@ impl TaskSummary {
             usage: task.facts.usage.clone(),
             standing: task.facts.standing.clone(),
             activity: None,
-            leading_ask: task.facts.leading_ask.clone(),
+            leading_thread: task.facts.leading_thread.clone(),
             ahead: None,
             holding: None,
             last_error: task.facts.last_error.clone(),

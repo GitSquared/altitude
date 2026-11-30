@@ -1,6 +1,6 @@
 use super::*;
 
-use super::signals::instruction_wake;
+use super::threads::instruction_wake;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
@@ -39,7 +39,7 @@ impl TaskStore {
     // and the next turn's pending inputs. The run starts only on the task the command
     // was prepared for -- still in play and on the same sandbox the caller prepared --
     // and the command is rendered from `before` after the lock is gone. An accepted
-    // task cannot reach here: `confirm_operator_signal` requires the task to be
+    // task cannot reach here: `accept_review` requires the task to be
     // stopped, and `start_operator` resolves its review threads before provisioning.
     pub async fn record_run_start(
         &self,
@@ -47,7 +47,7 @@ impl TaskStore {
         agent_run_id: &str,
         sandbox_id: &str,
         execution_mode: TaskExecutionMode,
-        answering_signal_id: Option<String>,
+        answering_thread_id: Option<String>,
     ) -> Result<RunStart, TaskError> {
         let mut transaction = self
             .pool
@@ -74,7 +74,7 @@ impl TaskStore {
                 agent_run_id: agent_run_id.to_owned(),
                 sandbox_id: sandbox_id.to_owned(),
                 execution_mode,
-                answering_signal_id,
+                answering_thread_id,
             }],
         )
         .await?;

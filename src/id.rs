@@ -3,14 +3,14 @@ use rand::RngExt;
 use bip39::Language;
 
 const TASK_WORDS: usize = 3;
-const SIGNAL_WORDS: usize = 2;
+const THREAD_WORDS: usize = 2;
 
 pub fn task() -> String {
     words("task", TASK_WORDS)
 }
 
-pub fn signal() -> String {
-    words("signal", SIGNAL_WORDS)
+pub fn thread() -> String {
+    words("thread", THREAD_WORDS)
 }
 
 pub fn name(id: &str) -> &str {

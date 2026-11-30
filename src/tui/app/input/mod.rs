@@ -9,7 +9,7 @@ use super::*;
 mod forms;
 mod list;
 mod panel;
-mod signals;
+mod threads;
 
 impl App {
     pub(in crate::tui) fn dismiss_keys(&mut self) {
@@ -42,7 +42,7 @@ impl App {
         // by what it was on rather than by where it was.
         match self.foreground {
             Foreground::Tasks => self.apply_task_view(),
-            Foreground::Signals => self.apply_signal_view(),
+            Foreground::Threads => self.apply_thread_view(),
             _ => {}
         }
         true

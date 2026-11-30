@@ -4,13 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// A picture in a signal body is named by the digest of its bytes, so the body means
+// A picture in a thread body is named by the digest of its bytes, so the body means
 // the same picture on every machine that holds them. This module is the only place
 // that knows that: the interface draws them, the tool layer stores them, a remote
 // fetches them, and a tracker uploads them — all through these five calls.
 pub const PREFIX: &str = "altitude-image:";
 
-// A picture is read whole into memory, so there is a ceiling: a signal is not a way to
+// A picture is read whole into memory, so there is a ceiling: a thread is not a way to
 // move a video.
 pub const LARGEST: u64 = 8 * 1024 * 1024;
 

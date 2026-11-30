@@ -348,7 +348,7 @@ impl RemoteTracker {
         host: &dyn DelegatedWork,
         report: &Cursor,
         events: &[(i64, TaskHistoryEvent)],
-        threads: &[TaskAsk],
+        threads: &[Thread],
     ) -> Result<(), String> {
         if let Some(steps) = events.iter().rev().find_map(|(_, event)| match event {
             TaskHistoryEvent::PlanUpdated { steps } => Some(steps),
@@ -375,11 +375,11 @@ impl RemoteTracker {
             // A review thread left open is not a review being asked for while the task
             // waits on something else: one stopped to watch its checks still has the
             // agent's turn to come, so the issue stays where its last run put it.
-            Some((
-                TaskExecutionStatus::Paused,
-                Some(reason),
-                Some(TaskAskKind::ReadyForReview),
-            )) if waits_on_a_person(reason) => Some(TrackerStatus::InReview),
+            Some((TaskExecutionStatus::Paused, Some(reason), Some(ThreadKind::ReadyForReview)))
+                if waits_on_a_person(reason) =>
+            {
+                Some(TrackerStatus::InReview)
+            }
             Some((TaskExecutionStatus::Completed, _, _)) if !self.is_settled(&report.issue_id) => {
                 Some(TrackerStatus::Done)
             }

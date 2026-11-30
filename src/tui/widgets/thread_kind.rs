@@ -1,24 +1,24 @@
 use ratatui::style::Style;
 
 use super::palette;
-use crate::task::TaskAskKind;
+use crate::task::ThreadKind;
 
-pub struct SignalView {
+pub struct ThreadView {
     pub label: &'static str,
     pub task_label: &'static str,
     pub symbol: char,
     pub tone: Style,
 }
 
-pub fn view(kind: TaskAskKind) -> SignalView {
+pub fn view(kind: ThreadKind) -> ThreadView {
     match kind {
-        TaskAskKind::ReadyForReview => SignalView {
+        ThreadKind::ReadyForReview => ThreadView {
             label: "Ready to review",
             task_label: "Ready to review",
             symbol: '◆',
             tone: palette::good(),
         },
-        TaskAskKind::BlockingQuestion => SignalView {
+        ThreadKind::BlockingQuestion => ThreadView {
             label: "Blocked",
             task_label: "Needs you",
             symbol: '?',

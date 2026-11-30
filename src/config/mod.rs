@@ -30,7 +30,7 @@ struct RecordedLabel {
     label: String,
 }
 
-// Pictures a signal carries, by content: the digest in the signal is the whole
+// Pictures a thread carries, by content: the digest in the thread is the whole
 // reference, so the same picture sent twice is one file, and a machine that holds the
 // digest needs nothing else to name it. The layout is named once here for the parts
 // of the system that hold a data directory but no config.

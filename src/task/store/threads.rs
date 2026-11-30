@@ -7,9 +7,9 @@ use sqlx::types::Json;
 
 use crate::id;
 use crate::task::{
-    AskTransition, ProjectProposal, Task, TaskAsk, TaskAskAuthor, TaskAskKind, TaskAskMessage,
-    TaskAskQuestion, TaskError, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent,
-    TaskInput, TaskInputAuthor, TaskInputSource, TaskPlanStep,
+    NewThread, ProjectProposal, Task, TaskError, TaskExecutionPauseReason, TaskExecutionStatus,
+    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskPlanStep, Thread,
+    ThreadAuthor, ThreadKind, ThreadMessage, ThreadTransition,
 };
 
 impl TaskStore {
@@ -31,7 +31,7 @@ impl TaskStore {
                 OR (event_type IN ('steer', 'wake')
                     AND json_type(payload, '$.data.input') IS NOT NULL
                     AND json_extract(payload, '$.data.input.source.kind') IS NOT 'pull_requests')
-                OR (event_type = 'operator_signal_message'
+                OR (event_type = 'thread_message_posted'
                     AND json_extract(payload, '$.data.author') = 'operator')
               )
             ORDER BY sequence
@@ -109,50 +109,47 @@ impl TaskStore {
         Ok(task)
     }
 
-    pub async fn unresolved_signal_threads(
-        &self,
-        task_id: &str,
-    ) -> Result<Vec<TaskAsk>, TaskError> {
+    pub async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
         Ok(self
-            .signal_threads(task_id)
+            .threads(task_id)
             .await?
             .into_iter()
-            .filter(TaskAsk::is_unresolved)
+            .filter(Thread::is_unresolved)
             .collect())
     }
 
-    pub async fn signal_threads(&self, task_id: &str) -> Result<Vec<TaskAsk>, TaskError> {
-        let mut threads: Vec<TaskAsk> = Vec::new();
+    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
+        let mut threads: Vec<Thread> = Vec::new();
         for (at_ms, event) in self.events(task_id).await? {
             match event {
-                TaskHistoryEvent::OperatorSignalRaised { signal } => {
-                    match threads.iter_mut().find(|thread| thread.id == signal.id) {
+                TaskHistoryEvent::ThreadOpened { thread: opened } => {
+                    match threads.iter_mut().find(|thread| thread.id == opened.id) {
                         Some(thread) => {
-                            thread.kind = signal.kind;
-                            thread.title = signal.title.clone();
+                            thread.kind = opened.kind;
+                            thread.title = opened.title.clone();
                             thread.last_raised_at_ms = at_ms;
-                            thread.proposal = signal.proposal.clone();
+                            thread.proposal = opened.proposal.clone();
                             thread.resolved = false;
                             thread.resolved_by = None;
                             thread.resolved_at_ms = None;
-                            thread.messages.push(TaskAskMessage {
+                            thread.messages.push(ThreadMessage {
                                 id: format!("m{}", thread.messages.len() + 1),
-                                author: TaskAskAuthor::Agent,
-                                body: signal.body,
+                                author: ThreadAuthor::Agent,
+                                body: opened.body,
                                 at_ms,
                             });
                         }
-                        None => threads.push(TaskAsk {
-                            id: signal.id,
-                            task_id: signal.task_id,
-                            kind: signal.kind,
-                            title: signal.title,
-                            opened_at_ms: signal.raised_at_ms,
+                        None => threads.push(Thread {
+                            id: opened.id,
+                            task_id: opened.task_id,
+                            kind: opened.kind,
+                            title: opened.title,
+                            opened_at_ms: opened.raised_at_ms,
                             last_raised_at_ms: at_ms,
-                            messages: vec![TaskAskMessage {
+                            messages: vec![ThreadMessage {
                                 id: "m1".to_owned(),
-                                author: TaskAskAuthor::Agent,
-                                body: signal.body,
+                                author: ThreadAuthor::Agent,
+                                body: opened.body,
                                 at_ms,
                             }],
                             resolved: false,
@@ -160,20 +157,20 @@ impl TaskStore {
                             resolving_message_id: None,
                             resolved_at_ms: None,
                             transitions: Vec::new(),
-                            proposal: signal.proposal,
+                            proposal: opened.proposal,
                         }),
                     }
                 }
                 // Talking in a thread is talking, not asking: a message joins the
                 // conversation and leaves the thread as open or as closed as it was.
                 // Reopening is the separate act it sounds like.
-                TaskHistoryEvent::OperatorSignalMessage {
-                    signal_id,
+                TaskHistoryEvent::ThreadMessagePosted {
+                    thread_id,
                     author,
                     body,
                 } => {
-                    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == signal_id) {
-                        thread.messages.push(TaskAskMessage {
+                    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
+                        thread.messages.push(ThreadMessage {
                             id: format!("m{}", thread.messages.len() + 1),
                             author,
                             body,
@@ -181,29 +178,29 @@ impl TaskStore {
                         });
                     }
                 }
-                TaskHistoryEvent::OperatorSignalResolved {
-                    signal_id,
+                TaskHistoryEvent::ThreadResolved {
+                    thread_id,
                     resolved,
                     by,
                     resolving_message_id,
                 } => {
-                    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == signal_id) {
+                    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
                         thread.resolved = resolved;
                         thread.resolved_by = resolved.then_some(by);
                         thread.resolving_message_id =
                             resolved.then_some(resolving_message_id).flatten();
                         thread.resolved_at_ms = resolved.then_some(at_ms);
-                        thread.transitions.push(AskTransition {
+                        thread.transitions.push(ThreadTransition {
                             at_ms,
                             resolved,
                             by,
                         });
                     }
                 }
-                TaskHistoryEvent::OperatorSignalConfirmed { signal_id } => {
-                    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == signal_id) {
+                TaskHistoryEvent::ReviewAccepted { thread_id } => {
+                    if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
                         thread.resolved = true;
-                        thread.resolved_by = Some(TaskAskAuthor::Operator);
+                        thread.resolved_by = Some(ThreadAuthor::Operator);
                         thread.resolved_at_ms = Some(at_ms);
                     }
                 }
@@ -224,25 +221,25 @@ impl TaskStore {
         Ok(threads)
     }
 
-    pub async fn signal_thread(
+    pub async fn thread(
         &self,
         task_id: &str,
-        signal_id: &str,
-    ) -> Result<Option<TaskAsk>, TaskError> {
+        thread_id: &str,
+    ) -> Result<Option<Thread>, TaskError> {
         Ok(self
-            .signal_threads(task_id)
+            .threads(task_id)
             .await?
             .into_iter()
-            .find(|thread| thread.id == signal_id))
+            .find(|thread| thread.id == thread_id))
     }
 
-    pub async fn message_signal(
+    pub async fn message_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         body: &str,
     ) -> Result<Task, TaskError> {
-        self.message_signal_as(task_id, signal_id, TaskAskAuthor::Agent, body)
+        self.message_thread_as(task_id, thread_id, ThreadAuthor::Agent, body)
             .await
     }
 
@@ -264,23 +261,23 @@ impl TaskStore {
     // nothing to wake it. Whether the reply steers a run that is going or queues the
     // turn that is not is decided from the state read under the same lock that records
     // it.
-    pub async fn reply_operator_signal(
+    pub async fn reply_in_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         body: &str,
         wake_news: String,
     ) -> Result<Task, TaskError> {
-        self.thread_of(task_id, signal_id).await?;
+        self.thread_of(task_id, thread_id).await?;
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(TaskError::Database)?;
         let task = Self::read_task(&mut transaction, task_id).await?;
-        let mut events = vec![TaskHistoryEvent::OperatorSignalMessage {
-            signal_id: signal_id.to_owned(),
-            author: TaskAskAuthor::Operator,
+        let mut events = vec![TaskHistoryEvent::ThreadMessagePosted {
+            thread_id: thread_id.to_owned(),
+            author: ThreadAuthor::Operator,
             body: body.to_owned(),
         }];
         // An accepted task and one being handed to another machine still show the
@@ -291,7 +288,7 @@ impl TaskStore {
             events.extend(TaskHistoryEvent::steer_or_wake(
                 &task,
                 Cue::Reply {
-                    signal_id: signal_id.to_owned(),
+                    thread_id: thread_id.to_owned(),
                 },
                 |_| wake_news,
             ));
@@ -302,18 +299,18 @@ impl TaskStore {
         Ok(task)
     }
 
-    pub(super) async fn message_signal_as(
+    pub(super) async fn message_thread_as(
         &self,
         task_id: &str,
-        signal_id: &str,
-        author: TaskAskAuthor,
+        thread_id: &str,
+        author: ThreadAuthor,
         body: &str,
     ) -> Result<Task, TaskError> {
-        self.thread_of(task_id, signal_id).await?;
+        self.thread_of(task_id, thread_id).await?;
         self.append_events(
             task_id,
-            &[TaskHistoryEvent::OperatorSignalMessage {
-                signal_id: signal_id.to_owned(),
+            &[TaskHistoryEvent::ThreadMessagePosted {
+                thread_id: thread_id.to_owned(),
                 author,
                 body: body.to_owned(),
             }],
@@ -321,19 +318,19 @@ impl TaskStore {
         .await
     }
 
-    pub async fn resolve_signal(
+    pub async fn resolve_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         resolved: bool,
-        by: TaskAskAuthor,
+        by: ThreadAuthor,
         resolving_message_id: Option<String>,
     ) -> Result<Task, TaskError> {
-        self.thread_of(task_id, signal_id).await?;
+        self.thread_of(task_id, thread_id).await?;
         self.append_events(
             task_id,
-            &[TaskHistoryEvent::OperatorSignalResolved {
-                signal_id: signal_id.to_owned(),
+            &[TaskHistoryEvent::ThreadResolved {
+                thread_id: thread_id.to_owned(),
                 resolved,
                 by,
                 resolving_message_id,
@@ -342,12 +339,12 @@ impl TaskStore {
         .await
     }
 
-    pub(crate) async fn next_signal_id(&self, task_id: &str) -> Result<String, TaskError> {
+    pub(crate) async fn next_thread_id(&self, task_id: &str) -> Result<String, TaskError> {
         loop {
-            let candidate = id::signal();
+            let candidate = id::thread();
             let exists: Option<i64> = sqlx::query_scalar(
                 r#"
-                SELECT 1 FROM task_operator_signals WHERE task_id = ?1 AND id = ?2
+                SELECT 1 FROM task_threads WHERE task_id = ?1 AND id = ?2
                 "#,
             )
             .bind(task_id)
@@ -361,10 +358,10 @@ impl TaskStore {
         }
     }
 
-    pub async fn open_signal(
+    pub async fn open_thread(
         &self,
         task_id: &str,
-        kind: TaskAskKind,
+        kind: ThreadKind,
         title: &str,
         body: &str,
         proposal: Option<ProjectProposal>,
@@ -384,15 +381,15 @@ impl TaskStore {
         // operator wanted an answer to the first. An answered thread is not a wait:
         // closing it is the agent's to do before the next question, and this is what
         // makes doing it first the only way to ask again.
-        if !self.unresolved_signal_threads(task_id).await?.is_empty() {
+        if !self.unresolved_threads(task_id).await?.is_empty() {
             return Err(TaskError::OperationRejected(
                 "this task is already asking something: if their answer has ended that
                  question, resolve it first and then open this one; if it has not, reply
                  in that thread with what changed",
             ));
         }
-        let signal = TaskAskQuestion {
-            id: self.next_signal_id(task_id).await?,
+        let thread = NewThread {
+            id: self.next_thread_id(task_id).await?,
             task_id: task_id.to_owned(),
             kind,
             title: title.to_owned(),
@@ -400,8 +397,8 @@ impl TaskStore {
             raised_at_ms: now_ms(),
             proposal,
         };
-        let id = signal.id.clone();
-        let event = TaskHistoryEvent::OperatorSignalRaised { signal };
+        let id = thread.id.clone();
+        let event = TaskHistoryEvent::ThreadOpened { thread };
         let task = self.append_events(task_id, &[event]).await?;
         Ok((task, id))
     }
@@ -409,40 +406,34 @@ impl TaskStore {
     pub(super) async fn thread_of(
         &self,
         task_id: &str,
-        signal_id: &str,
-    ) -> Result<TaskAsk, TaskError> {
-        self.signal_thread(task_id, signal_id)
+        thread_id: &str,
+    ) -> Result<Thread, TaskError> {
+        self.thread(task_id, thread_id)
             .await?
-            .ok_or(TaskError::OperationRejected(
-                "no such signal thread on this task",
-            ))
+            .ok_or(TaskError::OperationRejected("no such thread on this task"))
     }
 
-    pub async fn confirm_operator_signal(
-        &self,
-        task_id: &str,
-        signal_id: &str,
-    ) -> Result<Task, TaskError> {
+    pub async fn accept_review(&self, task_id: &str, thread_id: &str) -> Result<Task, TaskError> {
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(TaskError::Database)?;
-        let (task_id, kind): (String, Json<TaskAskKind>) = sqlx::query_as(
+        let (task_id, kind): (String, Json<ThreadKind>) = sqlx::query_as(
             r#"
             SELECT task_id, json_quote(kind)
-            FROM task_operator_signals
+            FROM task_threads
             WHERE task_id = ?1 AND id = ?2 AND resolved = 0
-              AND EXISTS (SELECT 1 FROM tasks WHERE tasks.id = task_operator_signals.task_id AND removed_at_ms IS NULL)
-              AND NOT EXISTS (SELECT 1 FROM task_event_logs WHERE task_id = task_operator_signals.task_id AND event_type IN ('operator_signal_confirmed', 'task_completed'))
+              AND EXISTS (SELECT 1 FROM tasks WHERE tasks.id = task_threads.task_id AND removed_at_ms IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM task_event_logs WHERE task_id = task_threads.task_id AND event_type IN ('review_accepted', 'task_completed'))
         "#,
         )
         .bind(task_id)
-        .bind(signal_id)
+        .bind(thread_id)
         .fetch_one(&mut *transaction)
         .await
         .map_err(TaskError::Database)?;
-        if kind.0 != TaskAskKind::ReadyForReview {
+        if kind.0 != ThreadKind::ReadyForReview {
             return Err(TaskError::OperationRejected(
                 "only a review request can be accepted",
             ));
@@ -456,8 +447,8 @@ impl TaskStore {
         Self::write_events(
             &mut transaction,
             &task_id,
-            &[TaskHistoryEvent::OperatorSignalConfirmed {
-                signal_id: signal_id.to_owned(),
+            &[TaskHistoryEvent::ReviewAccepted {
+                thread_id: thread_id.to_owned(),
             }],
         )
         .await?;
@@ -495,13 +486,13 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
             TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => {
                 inputs.extend(cue.input().cloned())
             }
-            TaskHistoryEvent::OperatorSignalMessage {
-                signal_id,
-                author: TaskAskAuthor::Operator,
+            TaskHistoryEvent::ThreadMessagePosted {
+                thread_id,
+                author: ThreadAuthor::Operator,
                 body,
             } => {
                 inputs.push(TaskInput {
-                    id: format!("signal:{task_id}:{signal_id}:{at_ms}"),
+                    id: format!("thread:{task_id}:{thread_id}:{at_ms}"),
                     at_ms: *at_ms,
                     author: TaskInputAuthor::Operator {
                         id: task.facts.operator_id.clone().unwrap_or_default(),
@@ -523,7 +514,7 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
 // next run with the same words.
 pub(super) fn instruction_wake(inputs: &[TaskInput]) -> String {
     format!(
-        "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
+        "The operator sent a new message. Read it and the task, answer through a thread              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
         render_inputs(inputs)
     )
 }

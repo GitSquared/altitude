@@ -11,13 +11,13 @@ use tokio::sync::mpsc;
 
 use crate::remote::layers::{ArchiveReply, ArchiveRequest};
 use crate::remote::protocol::Conversation;
-use crate::task::TaskAsk;
+use crate::task::Thread;
 use crate::task::picture;
 
 use crate::isolation::worker_protocol::{CommandFrame, WorkerReply, WorkerRequest};
 use crate::isolation::{CommandEvent, CommandSession};
 
-use crate::remote::protocol::SignalCommand;
+use crate::remote::protocol::ThreadCommand;
 use crate::remote::protocol::{
     BlobHash, CHUNK_BYTES, ConfigPush, Handover, LinkRequest, LinkResponse, TRANSFER_PIECE_BYTES,
     TaskRequest, TransferArchive, WatchEvent, WorkerReport, builder, read_body, read_frame,
@@ -31,8 +31,8 @@ use crate::remote::{
 };
 
 mod path;
-mod signals;
 mod tasks;
+mod threads;
 mod workers;
 
 use path::LinkPath;

@@ -10,7 +10,7 @@ use std::{
 use crate::remote::identity::write_private;
 use crate::task::TaskExecutionStatus;
 use crate::task::{QueueStanding, Start};
-use crate::task::{TaskAsk, TaskAskKind, TaskExecutionPauseReason, TaskHistoryEvent};
+use crate::task::{TaskExecutionPauseReason, TaskHistoryEvent, Thread, ThreadKind};
 use crate::tracker::host::{BoundTask, DelegatedWork};
 use crate::tracker::providers::linear::automation::{LinearAutomation, is_absence};
 use axum::{Router, extract::DefaultBodyLimit, routing::post};
@@ -134,13 +134,13 @@ fn waits_on_a_person(reason: &TaskExecutionPauseReason) -> bool {
 fn pause_message(
     reason: &TaskExecutionPauseReason,
     operator: &str,
-    asking: Option<TaskAskKind>,
+    asking: Option<ThreadKind>,
 ) -> String {
     match (reason, asking) {
-        (TaskExecutionPauseReason::AwaitingOperator, Some(TaskAskKind::BlockingQuestion)) => {
+        (TaskExecutionPauseReason::AwaitingOperator, Some(ThreadKind::BlockingQuestion)) => {
             format!("Waiting for {operator} on the question.")
         }
-        (TaskExecutionPauseReason::AwaitingOperator, Some(TaskAskKind::ReadyForReview)) => {
+        (TaskExecutionPauseReason::AwaitingOperator, Some(ThreadKind::ReadyForReview)) => {
             format!("Waiting for {operator} on the review.")
         }
         (TaskExecutionPauseReason::AwaitingOperator, None) => format!("Waiting for {operator}."),
@@ -148,10 +148,10 @@ fn pause_message(
     }
 }
 
-fn open_in(threads: &[TaskAsk], signal_id: &str) -> bool {
+fn open_in(threads: &[Thread], thread_id: &str) -> bool {
     threads
         .iter()
-        .any(|thread| thread.id == signal_id && thread.is_unresolved())
+        .any(|thread| thread.id == thread_id && thread.is_unresolved())
 }
 
 fn picking_up(operator: Option<&str>, agent: Option<&str>) -> String {
@@ -203,8 +203,8 @@ fn stable_id(namespace: &str, discriminator: &str) -> String {
 // The id a thread's reply is published under. Whoever publishes it and whoever closes
 // the thread behind it have to name the same comment, and neither keeps the other's
 // ids, so both derive it from the reply itself.
-fn ask_reply_id(task_id: &str, signal_id: &str, body: &str) -> String {
-    stable_id("reply", &format!("{task_id}:{signal_id}:{body}"))
+fn thread_reply_id(task_id: &str, thread_id: &str, body: &str) -> String {
+    stable_id("reply", &format!("{task_id}:{thread_id}:{body}"))
 }
 
 fn contribution_urls(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {

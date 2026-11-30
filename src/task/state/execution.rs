@@ -135,7 +135,7 @@ pub enum TaskExecutionMode {
 pub struct TaskAgentRun {
     pub id: String,
     pub task_id: String,
-    pub answering_signal_id: Option<String>,
+    pub answering_thread_id: Option<String>,
 }
 
 // The durable fact that a start is in flight. It is read from the record rather than

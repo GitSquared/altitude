@@ -45,12 +45,8 @@ pub trait WorkerHost: Send + Sync + 'static {
 }
 
 pub trait TaskHost: Send + Sync + 'static {
-    fn signal_threads(
-        &self,
-        peer: EndpointId,
-        task_id: String,
-    ) -> BoxFuture<Result<Vec<TaskAsk>, String>>;
-    fn signal(&self, peer: EndpointId, command: SignalCommand) -> BoxFuture<Result<(), String>>;
+    fn threads(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<Vec<Thread>, String>>;
+    fn thread(&self, peer: EndpointId, command: ThreadCommand) -> BoxFuture<Result<(), String>>;
     fn input(
         &self,
         peer: EndpointId,

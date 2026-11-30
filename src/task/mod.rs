@@ -78,7 +78,7 @@ pub struct TaskService<E> {
     credentials: Credentials<E>,
     trackers: Option<Arc<dyn TrackerHost>>,
     issue_reader: Option<Arc<dyn IssueReader>>,
-    signal_changes: broadcast::Sender<String>,
+    thread_changes: broadcast::Sender<String>,
     refused_status_syncs: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -223,13 +223,13 @@ where
             issue_reader: None,
             // Small on purpose: a receiver that falls behind more than this has
             // missed changes it can read from the store anyway.
-            signal_changes: broadcast::channel(32).0,
+            thread_changes: broadcast::channel(32).0,
             refused_status_syncs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn subscribe_signals(&self) -> broadcast::Receiver<String> {
-        self.signal_changes.subscribe()
+    pub fn subscribe_thread_changes(&self) -> broadcast::Receiver<String> {
+        self.thread_changes.subscribe()
     }
 
     pub async fn task(&self, id: &str) -> Result<Option<Task>, TaskServiceError> {
@@ -285,7 +285,7 @@ where
             self.store.clone(),
             task_id.to_owned(),
             self.issue_reader.clone(),
-            self.signal_changes.clone(),
+            self.thread_changes.clone(),
             Some(Arc::new(self.isolation.clone())),
             self.attachments_dir.clone(),
         ));
@@ -296,7 +296,7 @@ where
     // Pictures are named by the bodies that carry them, so what nothing names is
     // nothing. Run when the application starts: it is the only moment every body is
     // known and none is being written. Every recorded body is asked, because a deferred
-    // review holds the same body a signal does, and a picture named by either is live.
+    // review holds the same body a thread does, and a picture named by either is live.
     pub async fn sweep_pictures(&self) -> Result<usize, TaskServiceError> {
         let mut keep = HashSet::new();
         for payload in self

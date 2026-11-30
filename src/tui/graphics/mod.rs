@@ -35,7 +35,7 @@ pub struct Pictures {
     is_dark: bool,
     // A diagram is laid out, drawn and encoded off this thread: the interface is
     // waiting for the answer, and nothing about drawing one needs to happen in front
-    // of the operator. The cell size it measures with, and where the pictures a signal
+    // of the operator. The cell size it measures with, and where the pictures a thread
     // carries are kept, go with it.
     drawing: Sender<Job>,
     finished: Receiver<Answer>,

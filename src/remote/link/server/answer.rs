@@ -122,15 +122,15 @@ pub(super) async fn answer(
             };
             write_frame(&mut send, &response).await?;
         }
-        LinkRequest::ListSignals { task_id } => {
-            let response = match handler.tasks.signal_threads(peer, task_id).await {
-                Ok(signals) => LinkResponse::Signals { signals },
+        LinkRequest::ListThreads { task_id } => {
+            let response = match handler.tasks.threads(peer, task_id).await {
+                Ok(threads) => LinkResponse::Threads { threads },
                 Err(reason) => LinkResponse::Rejected { reason },
             };
             write_frame(&mut send, &response).await?;
         }
-        LinkRequest::Signal { command } => {
-            let response = match handler.tasks.signal(peer, command).await {
+        LinkRequest::Thread { command } => {
+            let response = match handler.tasks.thread(peer, command).await {
                 Ok(()) => LinkResponse::Accepted,
                 Err(reason) => LinkResponse::Rejected { reason },
             };

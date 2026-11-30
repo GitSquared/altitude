@@ -5,16 +5,16 @@ use super::*;
 #[sqlx(rename_all = "snake_case")]
 // What a thread wants from a person: an answer the work cannot go on without, or work
 // that is ready for them to review.
-pub enum TaskAskKind {
+pub enum ThreadKind {
     BlockingQuestion,
     ReadyForReview,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TaskAskQuestion {
+pub struct NewThread {
     pub id: String,
     pub task_id: String,
-    pub kind: TaskAskKind,
+    pub kind: ThreadKind,
     pub title: String,
     pub body: String,
     pub raised_at_ms: i64,
@@ -37,50 +37,50 @@ impl ProjectProposal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TaskAsk {
+pub struct Thread {
     pub id: String,
     pub task_id: String,
-    pub kind: TaskAskKind,
+    pub kind: ThreadKind,
     pub title: String,
     pub opened_at_ms: i64,
     pub last_raised_at_ms: i64,
-    pub messages: Vec<TaskAskMessage>,
+    pub messages: Vec<ThreadMessage>,
     pub resolved: bool,
-    pub resolved_by: Option<TaskAskAuthor>,
+    pub resolved_by: Option<ThreadAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolving_message_id: Option<String>,
     pub resolved_at_ms: Option<i64>,
     #[serde(default)]
-    pub transitions: Vec<AskTransition>,
+    pub transitions: Vec<ThreadTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<ProjectProposal>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct AskTransition {
+pub struct ThreadTransition {
     pub at_ms: i64,
     pub resolved: bool,
-    pub by: TaskAskAuthor,
+    pub by: ThreadAuthor,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TaskAskMessage {
+pub struct ThreadMessage {
     #[serde(default)]
     pub id: String,
-    pub author: TaskAskAuthor,
+    pub author: ThreadAuthor,
     pub body: String,
     pub at_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskAskAuthor {
+pub enum ThreadAuthor {
     #[default]
     Agent,
     Operator,
 }
 
-impl TaskAsk {
+impl Thread {
     pub fn is_resolved(&self) -> bool {
         self.resolved
     }
@@ -89,11 +89,11 @@ impl TaskAsk {
         !self.resolved
     }
 
-    pub fn latest_agent_message(&self) -> Option<&TaskAskMessage> {
+    pub fn latest_agent_message(&self) -> Option<&ThreadMessage> {
         self.messages
             .iter()
             .rev()
-            .find(|message| message.author == TaskAskAuthor::Agent)
+            .find(|message| message.author == ThreadAuthor::Agent)
     }
 
     // An open thread wants a person until the operator speaks in it after it was asked.
@@ -105,7 +105,7 @@ impl TaskAsk {
     pub fn waits_on_operator(&self) -> bool {
         self.is_unresolved()
             && self.messages.iter().all(|message| {
-                message.author != TaskAskAuthor::Operator || message.at_ms <= self.last_raised_at_ms
+                message.author != ThreadAuthor::Operator || message.at_ms <= self.last_raised_at_ms
             })
     }
 }
@@ -113,14 +113,14 @@ impl TaskAsk {
 // What a task is in the middle of asking, without the thread: enough for a row, a
 // summary and a pause, and no second opinion about whether it is waiting.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LeadingAsk {
-    pub kind: TaskAskKind,
+pub struct LeadingThread {
+    pub kind: ThreadKind,
     pub title: String,
     #[serde(default)]
     pub wants_a_person: bool,
 }
 
-impl LeadingAsk {
+impl LeadingThread {
     pub fn waits_on_operator(&self) -> bool {
         self.wants_a_person
     }

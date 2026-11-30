@@ -23,7 +23,7 @@ use crate::{
         RemoteKey, RemoteKeyStatus, RemoteKeys, TaskOrigin, TaskSummary, TrackerConnection, meet,
         transfer, transfer::TransferUpdate,
     },
-    task::{Task, TaskAsk, TaskExecutionPauseReason, TaskServiceError},
+    task::{Task, TaskExecutionPauseReason, TaskServiceError, Thread},
     tracker::{IssueSnapshot, IssueSummary, ScopeSummary, TrackerKind},
     tui::keys::{is_dismiss, is_remove},
     tui::popups,
@@ -51,8 +51,8 @@ use popups::sign_in::SignIn;
 use screens::get_started::GetStarted;
 use screens::settings::{GitIdentity, Panel, SettingsHit};
 use screens::shell::{GuestRequest, Shell};
-use screens::signals::{Composer, SignalFocus, SignalHit};
 use screens::tasks::{Menu, TaskControl, TaskFilter, TaskRef, TaskSort};
+use screens::threads::{Composer, ThreadFocus, ThreadHit};
 
 #[derive(Default)]
 pub(in crate::tui) enum Foreground {
@@ -69,7 +69,7 @@ pub(in crate::tui) enum Foreground {
     SignIn(Box<SignIn>),
     GetStarted(Box<GetStarted>),
     ImportLogins(Box<ImportLogins>),
-    Signals,
+    Threads,
     Shell(ShellId),
     #[default]
     Tasks,
@@ -85,18 +85,18 @@ mod remotes;
 impl Foreground {
     pub(in crate::tui) fn is_screen(&self) -> bool {
         match self {
-            Self::Panel | Self::Signals | Self::GetStarted(_) => true,
+            Self::Panel | Self::Threads | Self::GetStarted(_) => true,
             Self::Keys(behind) => behind.is_screen(),
             _ => false,
         }
     }
 
-    pub(in crate::tui) fn shows_signals(&self) -> bool {
+    pub(in crate::tui) fn shows_threads(&self) -> bool {
         match self {
-            Self::Signals => true,
+            Self::Threads => true,
             Self::Message(_) => true,
-            Self::Confirm(confirm) => confirm.is_signal(),
-            Self::Keys(behind) => behind.shows_signals(),
+            Self::Confirm(confirm) => confirm.is_thread(),
+            Self::Keys(behind) => behind.shows_threads(),
             _ => false,
         }
     }
@@ -415,14 +415,14 @@ pub(in crate::tui) struct HeldTask {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::tui) struct RemoteSignals {
+pub(in crate::tui) struct RemoteThreads {
     pub(in crate::tui) address: String,
     pub(in crate::tui) task_id: String,
     pub(in crate::tui) attempt: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum RemoteSignalAction {
+pub(in crate::tui) enum RemoteThreadAction {
     Reply,
     Resolve(bool),
     Accept,
@@ -435,19 +435,19 @@ enum CommitIdentityEdit {
     Saved(ProjectCommits),
 }
 
-pub(in crate::tui) enum RemoteSignalsReply {
+pub(in crate::tui) enum RemoteThreadsReply {
     Opened {
-        remote: RemoteSignals,
-        signals: Result<Vec<TaskAsk>, String>,
+        remote: RemoteThreads,
+        threads: Result<Vec<Thread>, String>,
     },
     Resolved {
-        remote: RemoteSignals,
-        signal_id: String,
-        action: RemoteSignalAction,
+        remote: RemoteThreads,
+        thread_id: String,
+        action: RemoteThreadAction,
         result: Result<(), String>,
     },
     Sent {
-        remote: RemoteSignals,
+        remote: RemoteThreads,
         result: Result<(), String>,
     },
 }
@@ -489,14 +489,14 @@ mod input;
 mod naming;
 mod projects;
 mod proposals;
-mod remote_signals;
 mod remote_sync;
+mod remote_threads;
 mod selection;
 mod setup;
-mod signals;
 mod state;
 mod tabs;
 mod tasks;
+mod threads;
 mod tracker;
 
 pub struct App {
@@ -516,12 +516,12 @@ pub struct App {
     // What this terminal can draw, and the diagrams it has been asked for. Owned
     // here so a picture outlives the frame that first wanted it.
     pub(in crate::tui) pictures: Pictures,
-    pub(in crate::tui) signal_activity_scroll: u16,
-    pub(in crate::tui) signal_activity_scroll_max: u16,
-    pub(in crate::tui) signal_activity_rows: u16,
-    pub(in crate::tui) signal_plan_scroll: u16,
-    pub(in crate::tui) signal_plan_scroll_max: u16,
-    pub(in crate::tui) signal_plan_rows: u16,
+    pub(in crate::tui) thread_activity_scroll: u16,
+    pub(in crate::tui) thread_activity_scroll_max: u16,
+    pub(in crate::tui) thread_activity_rows: u16,
+    pub(in crate::tui) thread_plan_scroll: u16,
+    pub(in crate::tui) thread_plan_scroll_max: u16,
+    pub(in crate::tui) thread_plan_rows: u16,
     pub(in crate::tui) shimmer: usize,
     pub(in crate::tui) terrain: Terrain,
     pub(in crate::tui) help_scroll: u16,
@@ -534,32 +534,32 @@ pub struct App {
     git_identity: GitIdentity,
     commit_edit: Option<CommitIdentityEdit>,
     git_identity_over_card: bool,
-    pub(in crate::tui) signal_task_id: Option<String>,
-    pub(in crate::tui) signal_all_threads: Vec<TaskAsk>,
-    pub(in crate::tui) signal_threads: Vec<TaskAsk>,
-    pub(in crate::tui) signals_list: list::List,
-    pub(in crate::tui) signal_scroll: u16,
-    pub(in crate::tui) signal_message_rows: Vec<(u16, u16)>,
-    pub(in crate::tui) signal_scroll_max: u16,
-    pub(in crate::tui) signal_viewport_rows: u16,
-    pub(in crate::tui) signal_composer: Option<Composer>,
-    pub(in crate::tui) signal_plan_open: bool,
-    pub(in crate::tui) signal_plan_tabs: bool,
-    pub(in crate::tui) signal_focus: SignalFocus,
-    pub(in crate::tui) signal_message_cursor: usize,
-    pub(in crate::tui) signal_message_flash: Option<usize>,
-    signal_flash_started: Option<Instant>,
-    pub(in crate::tui) signal_targets: Targets<SignalHit>,
+    pub(in crate::tui) thread_task_id: Option<String>,
+    pub(in crate::tui) all_threads: Vec<Thread>,
+    pub(in crate::tui) threads: Vec<Thread>,
+    pub(in crate::tui) threads_list: list::List,
+    pub(in crate::tui) thread_scroll: u16,
+    pub(in crate::tui) thread_message_rows: Vec<(u16, u16)>,
+    pub(in crate::tui) thread_scroll_max: u16,
+    pub(in crate::tui) thread_viewport_rows: u16,
+    pub(in crate::tui) thread_composer: Option<Composer>,
+    pub(in crate::tui) thread_plan_open: bool,
+    pub(in crate::tui) thread_plan_tabs: bool,
+    pub(in crate::tui) thread_focus: ThreadFocus,
+    pub(in crate::tui) thread_message_cursor: usize,
+    pub(in crate::tui) thread_message_flash: Option<usize>,
+    thread_flash_started: Option<Instant>,
+    pub(in crate::tui) thread_targets: Targets<ThreadHit>,
     // Rebuilt by every draw of the task screen, so it cannot describe a screen
     // that is no longer on it.
-    pub(in crate::tui) signal_focus_ring: FocusRing<SignalFocus>,
+    pub(in crate::tui) thread_focus_ring: FocusRing<ThreadFocus>,
     pub(in crate::tui) task_targets: Targets<list::Hit>,
     pub(in crate::tui) project_targets: Targets<usize>,
     pub(in crate::tui) settings_targets: Targets<SettingsHit>,
-    pub(in crate::tui) signal_arrivals: HashMap<String, Instant>,
-    pub(in crate::tui) remote_signals: Option<RemoteSignals>,
-    pub(in crate::tui) remote_signals_loading: bool,
-    remote_signals_attempt: u64,
+    pub(in crate::tui) thread_arrivals: HashMap<String, Instant>,
+    pub(in crate::tui) remote_threads: Option<RemoteThreads>,
+    pub(in crate::tui) remote_threads_loading: bool,
+    remote_threads_attempt: u64,
     pub(in crate::tui) config: Config,
     pub(in crate::tui) settings_file: Option<SettingsFile>,
     pub(in crate::tui) link: Arc<LinkClient>,

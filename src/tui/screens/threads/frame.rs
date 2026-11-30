@@ -29,7 +29,7 @@ pub(super) fn draw_plan_tabs(frame: &mut Frame, area: Rect, app: &App) {
     // and the separators between tabs are drawn onto it.
     surface::cover(frame, Rect { height: 1, ..area });
     let tabs = [Tab::new("Threads"), Tab::new("Plan")];
-    let selected = usize::from(app.signal_plan_open);
+    let selected = usize::from(app.thread_plan_open);
     tabs::draw(frame, area, &tabs, selected);
 }
 
@@ -44,8 +44,8 @@ pub(super) fn split_plan_and_activity(frame: &mut Frame, area: Rect, app: &mut A
     if area.height < PANE_TITLE_ROWS * 2 + 4 {
         // Not enough height for two titles and a line each: what is happening beats
         // how far along it is, and the plan is one key away.
-        app.signal_plan_scroll_max = 0;
-        app.signal_plan_scroll = u16::MAX;
+        app.thread_plan_scroll_max = 0;
+        app.thread_plan_scroll = u16::MAX;
         draw_activity(frame, area, app);
         return;
     }
@@ -55,8 +55,8 @@ pub(super) fn split_plan_and_activity(frame: &mut Frame, area: Rect, app: &mut A
     // plan keeps a floor so a single step is not a sliver. An empty plan keeps a row
     // of padding past its line as well, because a line with nothing under it is
     // written on the frame's border and reads as cut off.
-    let nothing_planned = usize::from(app.signal_plan().is_empty());
-    let steps = app.signal_plan().len().max(1) + PANE_TITLE_ROWS as usize + nothing_planned;
+    let nothing_planned = usize::from(app.thread_plan().is_empty());
+    let steps = app.thread_plan().len().max(1) + PANE_TITLE_ROWS as usize + nothing_planned;
     let plan_height = u16::try_from(steps)
         .unwrap_or(u16::MAX)
         .min(PLAN_MAX_HEIGHT);

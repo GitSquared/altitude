@@ -75,12 +75,12 @@ where
         });
     }
 
-    pub fn reply_signal(&self, task_id: String, signal_id: String, body: String) {
+    pub fn reply_thread(&self, task_id: String, thread_id: String, body: String) {
         let event_loop = self.clone();
         tokio::spawn(async move {
             match event_loop
                 .service
-                .reply_operator_signal(&task_id, &signal_id, body)
+                .reply_in_thread(&task_id, &thread_id, body)
                 .await
             {
                 Ok(()) => event_loop.admit(),
@@ -89,12 +89,12 @@ where
         });
     }
 
-    pub fn settle_signal(&self, task_id: String, signal_id: String, body: String) {
+    pub fn settle_thread(&self, task_id: String, thread_id: String, body: String) {
         let event_loop = self.clone();
         tokio::spawn(async move {
             if let Err(error) = event_loop
                 .service
-                .reply_operator_signal(&task_id, &signal_id, body)
+                .reply_in_thread(&task_id, &thread_id, body)
                 .await
             {
                 event_loop.watch_agent_run(Err(error));
@@ -102,7 +102,7 @@ where
             }
             if let Err(error) = event_loop
                 .service
-                .resolve_signal(&task_id, &signal_id, true)
+                .resolve_thread(&task_id, &thread_id, true)
                 .await
             {
                 event_loop.watch_agent_run(Err(error));

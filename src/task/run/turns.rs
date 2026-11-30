@@ -12,9 +12,9 @@ use uuid::Uuid;
 use crate::{
     agent::AgentWindow,
     task::{
-        IsolationError, Task, TaskAgentRun, TaskAgentRunOutcome, TaskAskAuthor, TaskAskKind,
-        TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent, TaskService,
-        TaskServiceError, run_ended,
+        IsolationError, Task, TaskAgentRun, TaskAgentRunOutcome, TaskError, TaskExecutionMode,
+        TaskExecutionPauseReason, TaskHistoryEvent, TaskService, TaskServiceError, ThreadAuthor,
+        ThreadKind, run_ended,
     },
 };
 
@@ -179,7 +179,7 @@ where
         &self,
         task: Task,
         prompt: &str,
-        // The signal thread this turn answers, when the operator started it by
+        // The thread this turn answers, when the operator started it by
         // replying to one.
         answering: Option<String>,
     ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
@@ -223,19 +223,19 @@ where
         // stop the very next report as though nothing had been answered. An agent
         // that is still stuck asks again, with what it has learned from them.
         let mut answered = Vec::new();
-        for thread in self.signal_threads(&task.id).await? {
+        for thread in self.threads(&task.id).await? {
             if !thread.is_unresolved()
                 || !matches!(
                     thread.kind,
-                    TaskAskKind::BlockingQuestion | TaskAskKind::ReadyForReview
+                    ThreadKind::BlockingQuestion | ThreadKind::ReadyForReview
                 )
             {
                 continue;
             }
-            answered.push(TaskHistoryEvent::OperatorSignalResolved {
-                signal_id: thread.id,
+            answered.push(TaskHistoryEvent::ThreadResolved {
+                thread_id: thread.id,
                 resolved: true,
-                by: TaskAskAuthor::Operator,
+                by: ThreadAuthor::Operator,
                 resolving_message_id: None,
             });
         }
@@ -281,7 +281,7 @@ where
         task: Task,
         command: impl FnOnce(&Task) -> String,
         mode: TaskExecutionMode,
-        answering_signal_id: Option<String>,
+        answering_thread_id: Option<String>,
     ) -> Result<(Task, TaskAgentRun, CommandSession), TaskServiceError> {
         if task.facts.accepted {
             return Err(TaskServiceError::Task(TaskError::OperationRejected(
@@ -296,7 +296,7 @@ where
         let agent_run = TaskAgentRun {
             id: Uuid::new_v4().to_string(),
             task_id: task.id.clone(),
-            answering_signal_id,
+            answering_thread_id,
         };
         let run_start = self
             .store
@@ -305,7 +305,7 @@ where
                 &agent_run.id,
                 &sandbox_id,
                 mode,
-                agent_run.answering_signal_id.clone(),
+                agent_run.answering_thread_id.clone(),
             )
             .await
             .map_err(TaskServiceError::Task)?;

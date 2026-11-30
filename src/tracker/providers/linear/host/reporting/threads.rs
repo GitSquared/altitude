@@ -1,19 +1,19 @@
 use super::*;
 
 impl RemoteTracker {
-    pub(in crate::tracker::providers::linear::host) async fn publish_signal(
+    pub(in crate::tracker::providers::linear::host) async fn publish_thread(
         &self,
         report: &Cursor,
-        signal_id: &str,
-        kind: TaskAskKind,
+        thread_id: &str,
+        kind: ThreadKind,
         title: &str,
         body: &str,
         contributions: &[String],
     ) -> Result<Option<TrackerStatus>, String> {
-        let marker = ask_marker(&report.task_id, signal_id);
+        let marker = thread_marker(&report.task_id, thread_id);
         let body = self.hosted_body(body).await;
         let (body, status) = match kind {
-            TaskAskKind::BlockingQuestion => {
+            ThreadKind::BlockingQuestion => {
                 // A question is not a review: the work is still in progress, and
                 // moving the issue would tell a reader the milestone is finished.
                 // The ask is what asks for attention.
@@ -23,7 +23,7 @@ impl RemoteTracker {
                     None,
                 )
             }
-            TaskAskKind::ReadyForReview => {
+            ThreadKind::ReadyForReview => {
                 let who = self.operator_mention(&report.tracker_user_id);
                 let mut body = format!(
                     "**◆ Ready to review:** {}\n\n{who} {}",
@@ -36,7 +36,7 @@ impl RemoteTracker {
         };
         self.config
             .automation
-            .open_ask(&self.issue_reference(&report.issue_id), &marker, &body)
+            .open_thread(&self.issue_reference(&report.issue_id), &marker, &body)
             .await
             .map_err(|error| error.to_string())?;
         Ok(status)
@@ -45,54 +45,54 @@ impl RemoteTracker {
     // A reply is posted into the discussion it answers, idempotently: a cursor can
     // replay an event it never managed to finish, and a second copy of a sentence is
     // the one thing a conversation cannot recover from.
-    pub(in crate::tracker::providers::linear::host) async fn post_signal_reply(
+    pub(in crate::tracker::providers::linear::host) async fn post_thread_reply(
         &self,
         report: &Cursor,
-        signal_id: &str,
+        thread_id: &str,
         body: &str,
     ) {
-        let marker = ask_marker(&report.task_id, signal_id);
-        match self.config.automation.has_ask(&marker).await {
+        let marker = thread_marker(&report.task_id, thread_id);
+        match self.config.automation.has_thread(&marker).await {
             Ok(true) => {}
             // A discussion this machine never opened has nowhere to put a reply.
             Ok(false) => return,
             Err(error) => {
-                tracing::warn!(task = %report.task_id, signal = signal_id, %error, "could not read a signal's discussion");
+                tracing::warn!(task = %report.task_id, thread = thread_id, %error, "could not read a thread's discussion");
                 return;
             }
         }
-        let id = ask_reply_id(&report.task_id, signal_id, body);
+        let id = thread_reply_id(&report.task_id, thread_id, body);
         if let Err(error) = self
             .config
             .automation
-            .answer_ask(&self.issue_reference(&report.issue_id), &marker, &id, body)
+            .answer_thread(&self.issue_reference(&report.issue_id), &marker, &id, body)
             .await
         {
             tracing::warn!(
                 task = %report.task_id,
-                signal = signal_id,
+                thread = thread_id,
                 %error,
                 "could not post the agent's reply to a discussion"
             );
         }
     }
 
-    pub(in crate::tracker::providers::linear::host) async fn follow_signal_thread(
+    pub(in crate::tracker::providers::linear::host) async fn follow_comment_thread(
         &self,
         report: &Cursor,
-        signal_id: &str,
+        thread_id: &str,
         resolved: bool,
-        settled: Option<&TaskAskMessage>,
+        settled: Option<&ThreadMessage>,
     ) {
-        let marker = ask_marker(&report.task_id, signal_id);
-        // A signal resolved before this machine could report it has no discussion to
+        let marker = thread_marker(&report.task_id, thread_id);
+        // A thread resolved before this machine could report it has no discussion to
         // close: asking first is how that stays a fact rather than an error the
         // provider might also be giving for a real failure.
-        match self.config.automation.has_ask(&marker).await {
+        match self.config.automation.has_thread(&marker).await {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
-                tracing::warn!(task = %report.task_id, signal = signal_id, %error, "could not read a signal's discussion");
+                tracing::warn!(task = %report.task_id, thread = thread_id, %error, "could not read a thread's discussion");
                 return;
             }
         }
@@ -100,46 +100,46 @@ impl RemoteTracker {
         let resolving = settled.and_then(|message| match message.author {
             // A reply this machine published has an id only this side derives, and it
             // was published under exactly that id.
-            TaskAskAuthor::Agent => Some(ask_reply_id(&report.task_id, signal_id, &message.body)),
+            ThreadAuthor::Agent => Some(thread_reply_id(&report.task_id, thread_id, &message.body)),
             // A person's comment has an id in the tracker already, and this machine
             // never kept it: the provider names their last word in the thread itself.
-            TaskAskAuthor::Operator => None,
+            ThreadAuthor::Operator => None,
         });
         if let Err(error) = self
             .config
             .automation
-            .close_ask(&marker, resolved, resolving.as_deref())
+            .close_thread(&marker, resolved, resolving.as_deref())
             .await
         {
             tracing::warn!(
                 task = %report.task_id,
-                signal = signal_id,
+                thread = thread_id,
                 resolved,
                 %error,
-                "could not follow a signal's discussion in the tracker"
+                "could not follow a thread's discussion in the tracker"
             );
         }
     }
 
-    pub(in crate::tracker::providers::linear::host) async fn resolve_signal_comments(
+    pub(in crate::tracker::providers::linear::host) async fn resolve_thread_comments(
         &self,
         report: &Cursor,
         events: &[(i64, TaskHistoryEvent)],
     ) {
         let mut seen = HashSet::new();
         for (_, event) in events {
-            let TaskHistoryEvent::OperatorSignalRaised { signal } = event else {
+            let TaskHistoryEvent::ThreadOpened { thread } = event else {
                 continue;
             };
-            if !seen.insert(signal.id.clone()) {
+            if !seen.insert(thread.id.clone()) {
                 continue;
             }
-            self.follow_signal_thread(report, &signal.id, true, None)
+            self.follow_comment_thread(report, &thread.id, true, None)
                 .await;
         }
     }
 
-    // A picture in a signal becomes a picture in Linear's storage, which is the only
+    // A picture in a thread becomes a picture in Linear's storage, which is the only
     // form an issue comment can show. The bytes were vetted when they entered
     // altitude, so nothing is checked again here.
     pub(in crate::tracker::providers::linear::host) async fn hosted_body(
@@ -182,7 +182,7 @@ impl RemoteTracker {
 
     // What the tracker says a task is waiting on is the only record of whether the
     // question reached the operator. A pass that failed to publish an ask leaves a
-    // signal nobody has seen and a thread that does not exist, which then reads as an
+    // thread nobody has seen and a thread that does not exist, which then reads as an
     // error for as long as the task lives; asking the tracker where each open question
     // stands is cheaper than keeping a second copy of the answer here. The marker is
     // the comment's own id, so publishing one twice says the same thing once.
@@ -190,34 +190,34 @@ impl RemoteTracker {
         &self,
         host: &dyn DelegatedWork,
         report: &Cursor,
-        threads: &[TaskAsk],
+        threads: &[Thread],
         events: &[(i64, TaskHistoryEvent)],
     ) -> Result<(), String> {
         let contributions = contribution_details(events);
-        for signal in threads.iter().filter(|signal| signal.is_unresolved()) {
-            let marker = ask_marker(&report.task_id, &signal.id);
-            match self.config.automation.has_ask(&marker).await {
+        for thread in threads.iter().filter(|thread| thread.is_unresolved()) {
+            let marker = thread_marker(&report.task_id, &thread.id);
+            match self.config.automation.has_thread(&marker).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::debug!(task = %report.task_id, signal = %signal.id, %error, "could not ask the tracker about an open question");
+                    tracing::debug!(task = %report.task_id, thread = %thread.id, %error, "could not ask the tracker about an open question");
                     continue;
                 }
             }
-            let Some(message) = signal.latest_agent_message() else {
+            let Some(message) = thread.latest_agent_message() else {
                 continue;
             };
             tracing::info!(
                 task = %report.task_id,
-                signal = %signal.id,
+                thread = %thread.id,
                 "a question never reached the issue, so it is asked again"
             );
             if let Some(status) = self
-                .publish_signal(
+                .publish_thread(
                     report,
-                    &signal.id,
-                    signal.kind,
-                    &signal.title,
+                    &thread.id,
+                    thread.kind,
+                    &thread.title,
                     &message.body,
                     &contributions,
                 )

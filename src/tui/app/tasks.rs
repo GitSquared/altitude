@@ -6,7 +6,7 @@ use crate::{
     agent::Activity,
     isolation::IsolationEngine,
     remote::TaskOrigin,
-    task::{Task, TaskAsk, TaskAskAuthor, TaskEventLoop, TaskService},
+    task::{Task, TaskEventLoop, TaskService, Thread, ThreadAuthor},
     tracker::IssueReference,
     tui::popups,
     tui::screens,
@@ -230,55 +230,55 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn signal_thread(&self) -> Option<&TaskAsk> {
-        self.signal_threads.get(self.signals_list.selected())
+    pub(in crate::tui) fn thread(&self) -> Option<&Thread> {
+        self.threads.get(self.threads_list.selected())
     }
 
-    pub(in crate::tui) fn signal_task(&self) -> Option<&Task> {
-        let id = self.signal_task_id.as_deref()?;
+    pub(in crate::tui) fn thread_task(&self) -> Option<&Task> {
+        let id = self.thread_task_id.as_deref()?;
         self.tasks.iter().find(|task| task.id == id)
     }
 
-    pub(in crate::tui) fn signal_agent_working(&self) -> bool {
-        let Some(thread) = self.signal_thread() else {
+    pub(in crate::tui) fn thread_agent_working(&self) -> bool {
+        let Some(thread) = self.thread() else {
             return false;
         };
         if thread.is_resolved()
-            || thread.messages.last().map(|message| message.author) != Some(TaskAskAuthor::Operator)
+            || thread.messages.last().map(|message| message.author) != Some(ThreadAuthor::Operator)
         {
             return false;
         }
-        self.signal_task_running()
+        self.thread_task_running()
     }
 
     // How much of an agent's own stream is worth keeping: enough to read back
     // through, little enough that a task left running for hours stays cheap.
     pub(super) const ACTIVITY_LINES: usize = 200;
 
-    pub(in crate::tui) fn signal_activity(&self) -> Option<&Vec<Activity>> {
-        let task_id = self.signal_task_id.as_deref()?;
+    pub(in crate::tui) fn thread_activity(&self) -> Option<&Vec<Activity>> {
+        let task_id = self.thread_task_id.as_deref()?;
         self.activities.get(task_id)
     }
 
-    pub(in crate::tui) async fn refresh_signal_threads<E>(&mut self, event_loop: &TaskEventLoop<E>)
+    pub(in crate::tui) async fn refresh_threads<E>(&mut self, event_loop: &TaskEventLoop<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
-        if self.remote_signals.is_some() {
+        if self.remote_threads.is_some() {
             return;
         }
-        let Some(task_id) = self.signal_task_id.clone() else {
+        let Some(task_id) = self.thread_task_id.clone() else {
             return;
         };
-        let selected = self.signal_thread().map(|thread| thread.id.clone());
+        let selected = self.thread().map(|thread| thread.id.clone());
         // What each thread looked like before this read, so a new message or a
         // new ending can be the one that moves on screen.
         let previous: HashMap<String, (usize, bool)> = self
-            .signal_all_threads
+            .all_threads
             .iter()
             .map(|thread| (thread.id.clone(), (thread.messages.len(), thread.resolved)))
             .collect();
-        let Ok(threads) = event_loop.signal_threads(&task_id).await else {
+        let Ok(threads) = event_loop.threads(&task_id).await else {
             return;
         };
         let grown = selected.as_ref().is_some_and(|id| {
@@ -295,19 +295,19 @@ impl App {
                 before.0 != thread.messages.len() || before.1 != thread.resolved
             });
             if changed {
-                self.signal_arrivals.insert(thread.id.clone(), now);
+                self.thread_arrivals.insert(thread.id.clone(), now);
             }
         }
-        self.signal_arrivals
+        self.thread_arrivals
             .retain(|id, _| threads.iter().any(|thread| &thread.id == id));
-        self.signal_all_threads = threads;
-        self.apply_signal_view();
+        self.all_threads = threads;
+        self.apply_thread_view();
         if grown {
-            self.reset_signal_message();
+            self.reset_thread_message();
         }
     }
 
-    pub(in crate::tui) async fn signal_changed<E>(
+    pub(in crate::tui) async fn thread_changed<E>(
         &mut self,
         task_id: &str,
         event_loop: &TaskEventLoop<E>,
@@ -319,33 +319,33 @@ impl App {
         {
             self.replace_task(task);
         }
-        if matches!(self.foreground, Foreground::Signals)
-            && self.signal_task_id.as_deref() == Some(task_id)
+        if matches!(self.foreground, Foreground::Threads)
+            && self.thread_task_id.as_deref() == Some(task_id)
         {
-            self.refresh_signal_threads(event_loop).await;
+            self.refresh_threads(event_loop).await;
         }
     }
 
-    pub(in crate::tui) async fn signal_changes_lagged<E>(&mut self, event_loop: &TaskEventLoop<E>)
+    pub(in crate::tui) async fn thread_changes_lagged<E>(&mut self, event_loop: &TaskEventLoop<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
-        if matches!(self.foreground, Foreground::Signals) && self.remote_signals.is_none() {
-            self.refresh_signal_threads(event_loop).await;
+        if matches!(self.foreground, Foreground::Threads) && self.remote_threads.is_none() {
+            self.refresh_threads(event_loop).await;
         }
     }
 
-    pub(in crate::tui) async fn open_signals<E>(
+    pub(in crate::tui) async fn open_threads<E>(
         &mut self,
         task_service: &TaskService<E>,
-        remote_signals: &mpsc::Sender<RemoteSignalsReply>,
+        remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         if let Some(held) = self.selected_held().cloned() {
-            self.open_remote_signals(held, remote_signals);
+            self.open_remote_threads(held, remote_threads);
             return;
         }
-        self.open_local_signals(task_service).await;
+        self.open_local_threads(task_service).await;
     }
 }

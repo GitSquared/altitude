@@ -24,7 +24,7 @@ impl App {
         &mut self,
         key: KeyEvent,
         task_service: &TaskService<E>,
-        remote_signals: &mpsc::Sender<RemoteSignalsReply>,
+        remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) -> io::Result<bool>
     where
         E: IsolationEngine + Clone + 'static,
@@ -69,7 +69,7 @@ impl App {
             // The same screen this machine's tasks use, for a task whose actions
             // travel to the machine that owns it.
             if key.code == KeyCode::Enter || key.code == KeyCode::Char('i') {
-                self.open_signals(task_service, remote_signals).await;
+                self.open_threads(task_service, remote_threads).await;
                 return Ok(false);
             }
             // The issue a task is bound to is a page, and it opens the same way
@@ -136,7 +136,7 @@ impl App {
             }
             KeyCode::Char('s') => self.task_sort.open(),
             KeyCode::Char('f') => self.task_filter.open(),
-            KeyCode::Char('i') => self.open_signals(task_service, remote_signals).await,
+            KeyCode::Char('i') => self.open_threads(task_service, remote_threads).await,
             _ if is_remove(key) => {
                 // A remote's task is removed the same way. Which machine holds it
                 // is where the act happens, not what the act is.
@@ -159,7 +159,7 @@ impl App {
             }
             // Enter reads what the task is asking. Taking over has a key of its
             // own, and asks first, because it ends the agent's autonomy.
-            KeyCode::Enter => self.open_signals(task_service, remote_signals).await,
+            KeyCode::Enter => self.open_threads(task_service, remote_threads).await,
             // Moving a task across is one key: which way it goes is decided by
             // where the task already is, so there is nothing to remember.
             KeyCode::Char('p') => {

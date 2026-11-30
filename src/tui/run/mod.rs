@@ -31,7 +31,7 @@ use crate::{
 use super::App;
 use super::app::{
     ANNOUNCE_REFRESH, ConfigPushReply, Foreground, IssueReadReply, IssueSearchReply, NO_TRACKER,
-    RemoteSignalsReply, RemoveTaskReply, RepositoryListReply, SendTaskReply, TaskDelegationReply,
+    RemoteThreadsReply, RemoveTaskReply, RepositoryListReply, SendTaskReply, TaskDelegationReply,
     TrackerConnectReply, TrackerScopesReply, WatchedTasks,
 };
 use super::background::terrain;
@@ -194,10 +194,10 @@ where
     // like a task's run does.
     let (tracker_connects, mut tracker_connect_replied) =
         mpsc::unbounded_channel::<TrackerConnectReply>();
-    // Acting on a remote task's signals is a dial, so it happens away from this
+    // Acting on a remote task's threads is a dial, so it happens away from this
     // loop. Bounded, and each reply carries the pop-up it belongs to, so one that
     // arrives after the operator has left cannot replace what is on screen.
-    let (remote_signals, mut remote_signals_replied) = mpsc::channel::<RemoteSignalsReply>(8);
+    let (remote_threads, mut remote_threads_replied) = mpsc::channel::<RemoteThreadsReply>(8);
     // Sending a task to a remote is a dial too. Bounded, and each reply names the
     // machine, so the message says which one answered.
     let (delegations, mut delegated) = mpsc::channel::<TaskDelegationReply>(8);
@@ -227,11 +227,11 @@ where
     // The frame a full draw left, so a frame where only the field moved does not
     // lay out the interface again.
     let mut snapshot: Option<Buffer> = None;
-    // Comments on a signal thread come from the agent's tools, not from this
+    // Comments on a thread come from the agent's tools, not from this
     // loop, so the service tells whoever is showing the thread instead of the
     // screen asking on a clock.
-    let mut signal_changes = task_service.subscribe_signals();
-    let mut listen_signals = true;
+    let mut thread_changes = task_service.subscribe_thread_changes();
+    let mut listen_for_threads = true;
     let mut motion = time::interval(Duration::from_millis(8));
     motion.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     // A trackpad can deliver wheel events faster than a frame is worth drawing.
@@ -276,20 +276,20 @@ where
             }
         }
         // ctrl-enter and shift-enter only arrive as keys of their own under this
-        // protocol. The task grid and signals use ctrl-enter as their secondary
-        // action, and so do the creation page, the signal composer, a settings form
-        // and the prompt that messages an agent; the signal composer uses shift-enter
+        // protocol. The task grid and threads use ctrl-enter as their secondary
+        // action, and so do the creation page, the thread composer, a settings form
+        // and the prompt that messages an agent; the thread composer uses shift-enter
         // as well. A shell needs it too, or a prompt that asks for shift-enter only
         // ever sees enter.
         let wants_enhanced = matches!(
             app.foreground,
             Foreground::NewTask(_)
                 | Foreground::Tasks
-                | Foreground::Signals
+                | Foreground::Threads
                 | Foreground::Message(_)
                 | Foreground::Shell(_)
                 | Foreground::ImportLogins(_)
-        ) || app.signal_composer.is_some()
+        ) || app.thread_composer.is_some()
             || app.panel.form.is_some();
         if keys_enhanced != wants_enhanced {
             keys_enhanced.toggle();
@@ -597,17 +597,17 @@ where
                 app.tracker_connect_resolved(reply);
                 redraw = true;
             }
-            Some(reply) = remote_signals_replied.recv() => {
-                app.remote_signals_resolved(reply);
+            Some(reply) = remote_threads_replied.recv() => {
+                app.remote_threads_resolved(reply);
                 redraw = true;
             }
-            changed = signal_changes.recv(), if listen_signals => {
+            changed = thread_changes.recv(), if listen_for_threads => {
                 match changed {
-                    Ok(task_id) => app.signal_changed(&task_id, &event_loop).await,
+                    Ok(task_id) => app.thread_changed(&task_id, &event_loop).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        app.signal_changes_lagged(&event_loop).await
+                        app.thread_changes_lagged(&event_loop).await
                     }
-                    Err(broadcast::error::RecvError::Closed) => listen_signals = false,
+                    Err(broadcast::error::RecvError::Closed) => listen_for_threads = false,
                 }
                 redraw = true;
             }
@@ -651,7 +651,7 @@ where
                         credentials: &credential_events,
                         issues: &issue_read_replies,
                         tracker_connects: &tracker_connects,
-                        remote_signals: &remote_signals,
+                        remote_threads: &remote_threads,
                         delegations: &delegations,
                         sends: &sends,
                         removals: &removals,

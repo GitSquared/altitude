@@ -12,12 +12,12 @@ use crate::isolation::IsolationEngine;
 use crate::agent::tool::{AgentTool, AgentToolError, AgentToolFuture, AgentToolProvider};
 use crate::project::validate_cache;
 use crate::task::{
-    ProjectProposal, Task, TaskAsk, TaskAskAuthor, TaskAskKind, TaskHistoryEvent, TaskPlanStatus,
-    TaskPlanStep, TaskStore, normalize_title, picture,
+    ProjectProposal, Task, TaskHistoryEvent, TaskPlanStatus, TaskPlanStep, TaskStore, Thread,
+    ThreadAuthor, ThreadKind, normalize_title, picture,
 };
 use crate::tracker::IssueReader;
 
-// A picture an agent writes into a signal is a path in its own sandbox: the host is
+// A picture an agent writes into a thread is a path in its own sandbox: the host is
 // the only side that can read one, so collecting it is the tool layer's job.
 pub trait Attachments: Send + Sync {
     fn collect<'a>(
@@ -247,48 +247,48 @@ impl TaskAgentTools {
         Ok(())
     }
 
-    async fn list_signals(&self) -> Result<Value, AgentToolError> {
+    async fn list_threads(&self) -> Result<Value, AgentToolError> {
         self.ensure_active().await?;
         let threads = self
             .store
-            .signal_threads(&self.task_id)
+            .threads(&self.task_id)
             .await
             .map_err(tool_failure)?;
         Ok(json!({
-            "signals": threads
+            "threads": threads
                 .iter()
                 .map(|thread| thread_json(thread, &self.attachments_dir))
                 .collect::<Vec<_>>(),
         }))
     }
 
-    async fn read_signal(&self, arguments: &Value) -> Result<Value, AgentToolError> {
+    async fn read_thread(&self, arguments: &Value) -> Result<Value, AgentToolError> {
         self.ensure_active().await?;
-        let thread = self.thread(argument(arguments, "signal_id")?).await?;
-        Ok(json!({ "signal": thread_json(&thread, &self.attachments_dir) }))
+        let thread = self.thread(argument(arguments, "thread_id")?).await?;
+        Ok(json!({ "thread": thread_json(&thread, &self.attachments_dir) }))
     }
 
-    async fn reply_signal(&self, arguments: &Value) -> Result<Value, AgentToolError> {
+    async fn reply_thread(&self, arguments: &Value) -> Result<Value, AgentToolError> {
         self.ensure_active().await?;
-        let signal_id = argument(arguments, "signal_id")?;
+        let thread_id = argument(arguments, "thread_id")?;
         let body = argument(arguments, "body")?;
         let (body, pictures) = self.settle_pictures(body).await;
         self.store
-            .message_signal(&self.task_id, signal_id, &body)
+            .message_thread(&self.task_id, thread_id, &body)
             .await
             .map_err(tool_failure)?;
         self.announce();
-        let thread = self.thread(signal_id).await?;
-        Ok(json!({ "signal": thread_json(&thread, &self.attachments_dir), "pictures": pictures }))
+        let thread = self.thread(thread_id).await?;
+        Ok(json!({ "thread": thread_json(&thread, &self.attachments_dir), "pictures": pictures }))
     }
 
-    async fn open_signal(&self, arguments: &Value) -> Result<Value, AgentToolError> {
+    async fn open_thread(&self, arguments: &Value) -> Result<Value, AgentToolError> {
         self.ensure_active().await?;
         let title = argument(arguments, "title")?;
         let body = argument(arguments, "body")?;
         let kind = match arguments.get("kind").and_then(Value::as_str) {
-            Some("blocking_question") => TaskAskKind::BlockingQuestion,
-            Some("ready_for_review") => TaskAskKind::ReadyForReview,
+            Some("blocking_question") => ThreadKind::BlockingQuestion,
+            Some("ready_for_review") => ThreadKind::ReadyForReview,
             Some(other) => {
                 return Err(AgentToolError::new(format!(
                     "unknown ask kind {other:?}; use blocking_question or ready_for_review"
@@ -296,7 +296,7 @@ impl TaskAgentTools {
             }
             None => {
                 return Err(AgentToolError::new(
-                    "tasks_signal action=open needs kind: blocking_question or ready_for_review",
+                    "tasks_thread action=open needs kind: blocking_question or ready_for_review",
                 ));
             }
         };
@@ -308,7 +308,7 @@ impl TaskAgentTools {
             .get("no_pull_request")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if kind == TaskAskKind::ReadyForReview
+        if kind == ThreadKind::ReadyForReview
             && !no_pull_request
             && !self.task().await?.has_open_contributions()
         {
@@ -318,14 +318,14 @@ impl TaskAgentTools {
             ));
         }
         let (body, pictures) = self.settle_pictures(body).await;
-        let (_, signal_id) = self
+        let (_, thread_id) = self
             .store
-            .open_signal(&self.task_id, kind, title, &body, None)
+            .open_thread(&self.task_id, kind, title, &body, None)
             .await
             .map_err(tool_failure)?;
         self.announce();
-        let thread = self.thread(&signal_id).await?;
-        Ok(json!({ "signal": thread_json(&thread, &self.attachments_dir), "pictures": pictures }))
+        let thread = self.thread(&thread_id).await?;
+        Ok(json!({ "thread": thread_json(&thread, &self.attachments_dir), "pictures": pictures }))
     }
 
     // A picture in a message is written the way markdown writes one, with a path in
@@ -407,9 +407,9 @@ impl TaskAgentTools {
             .map_err(|error| AgentToolError::new(format!("could not store that picture: {error}")))
     }
 
-    async fn resolve_signal(&self, arguments: &Value) -> Result<Value, AgentToolError> {
+    async fn resolve_thread(&self, arguments: &Value) -> Result<Value, AgentToolError> {
         self.ensure_active().await?;
-        let signal_id = argument(arguments, "signal_id")?;
+        let thread_id = argument(arguments, "thread_id")?;
         let resolved = arguments
             .get("resolved")
             .and_then(Value::as_bool)
@@ -421,7 +421,7 @@ impl TaskAgentTools {
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         if let Some(id) = &resolving_message_id {
-            let thread = self.thread(signal_id).await?;
+            let thread = self.thread(thread_id).await?;
             let Some(message) = thread.messages.iter().find(|message| &message.id == id) else {
                 return Err(AgentToolError::new(format!(
                     "this thread has no message {id}: read it to see the ids before naming one"
@@ -429,7 +429,7 @@ impl TaskAgentTools {
             };
             // Only a reply of the agent's own can be named: what a person wrote is a
             // comment the tracker already has an id for, and altitude does not keep it.
-            if message.author != TaskAskAuthor::Agent {
+            if message.author != ThreadAuthor::Agent {
                 return Err(AgentToolError::new(format!(
                     "{id} is the operator's message: leave resolving_message_id out when their \
                      answer settled the thread"
@@ -437,18 +437,18 @@ impl TaskAgentTools {
             }
         }
         self.store
-            .resolve_signal(
+            .resolve_thread(
                 &self.task_id,
-                signal_id,
+                thread_id,
                 resolved,
-                TaskAskAuthor::Agent,
+                ThreadAuthor::Agent,
                 resolving_message_id,
             )
             .await
             .map_err(tool_failure)?;
         self.announce();
-        let thread = self.thread(signal_id).await?;
-        Ok(json!({ "signal": thread_json(&thread, &self.attachments_dir) }))
+        let thread = self.thread(thread_id).await?;
+        Ok(json!({ "thread": thread_json(&thread, &self.attachments_dir) }))
     }
 
     async fn title(&self, arguments: &Value) -> Result<Value, AgentToolError> {
@@ -462,18 +462,18 @@ impl TaskAgentTools {
         }
     }
 
-    async fn signals(&self, arguments: &Value) -> Result<Value, AgentToolError> {
+    async fn threads(&self, arguments: &Value) -> Result<Value, AgentToolError> {
         match arguments.get("action").and_then(Value::as_str) {
-            Some("list") => self.list_signals().await,
-            Some("read") => self.read_signal(arguments).await,
-            Some("open") => self.open_signal(arguments).await,
-            Some("reply") => self.reply_signal(arguments).await,
-            Some("resolve") => self.resolve_signal(arguments).await,
+            Some("list") => self.list_threads().await,
+            Some("read") => self.read_thread(arguments).await,
+            Some("open") => self.open_thread(arguments).await,
+            Some("reply") => self.reply_thread(arguments).await,
+            Some("resolve") => self.resolve_thread(arguments).await,
             Some(other) => Err(AgentToolError::new(format!(
-                "unknown signal action {other:?}; use list, read, open, reply, or resolve"
+                "unknown thread action {other:?}; use list, read, open, reply, or resolve"
             ))),
             None => Err(AgentToolError::new(
-                "tasks_signal needs action: list, read, open, reply, or resolve",
+                "tasks_thread needs action: list, read, open, reply, or resolve",
             )),
         }
     }
@@ -512,11 +512,11 @@ impl TaskAgentTools {
                 "a proposal needs setup_command, caches, or both",
             ));
         }
-        let (_, signal_id) = self
+        let (_, thread_id) = self
             .store
-            .open_signal(
+            .open_thread(
                 &self.task_id,
-                TaskAskKind::BlockingQuestion,
+                ThreadKind::BlockingQuestion,
                 "The project setup needs a change",
                 reason,
                 Some(proposal),
@@ -524,19 +524,19 @@ impl TaskAgentTools {
             .await
             .map_err(tool_failure)?;
         self.announce();
-        let thread = self.thread(&signal_id).await?;
+        let thread = self.thread(&thread_id).await?;
         Ok(json!({
-            "signal": thread_json(&thread, &self.attachments_dir),
+            "thread": thread_json(&thread, &self.attachments_dir),
             "note": "This task is now waiting on the operator on this thread: nothing is applied until they accept the change, and this turn is your last one until they answer. Raise nothing else this turn; the wait is already recorded.",
         }))
     }
 
-    async fn thread(&self, signal_id: &str) -> Result<TaskAsk, AgentToolError> {
+    async fn thread(&self, thread_id: &str) -> Result<Thread, AgentToolError> {
         self.store
-            .signal_thread(&self.task_id, signal_id)
+            .thread(&self.task_id, thread_id)
             .await
             .map_err(tool_failure)?
-            .ok_or_else(|| AgentToolError::new("no signal thread with that id on this task"))
+            .ok_or_else(|| AgentToolError::new("no thread with that id on this task"))
     }
 
     async fn task(&self) -> Result<Task, AgentToolError> {
@@ -560,7 +560,7 @@ fn argument<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, AgentToolEr
         .ok_or_else(|| AgentToolError::new(format!("this tool needs a {name}")))
 }
 
-fn thread_json(thread: &TaskAsk, attachments: &Path) -> Value {
+fn thread_json(thread: &Thread, attachments: &Path) -> Value {
     // What a picture is called and what it weighs, never what it is: an agent reasons
     // about a picture's role, and the bytes belong to the interface.
     let pictures: Vec<Value> = thread
@@ -611,14 +611,14 @@ impl AgentToolProvider for TaskAgentTools {
                 }),
             ),
             AgentTool::new(
-                "tasks_signal",
-                "Read and change this task's conversations with the operator, which is the only way you address them. A body is markdown their interface draws, and may carry diagrams and pictures.\n\nAn ask is the one thing that needs a person, and there are two kinds. `question` stops the work until they answer, because continuing without their word would be guessing at their intent. `acceptance` puts finished work to them for accepting, which only they can give; One ask is open at a time, and an ask is a wait rather than a log. While it is open and unanswered, what has changed belongs in that thread. When their answer moves you past what you asked about, that thread is answered: say so in it, resolve it, do the work, and when you have the next thing to look at, open a new ask on what you now have. A delivery you have since replaced, left open in front of them for acceptance, is a decision they cannot make.\n\nEverything else you have to say is a message: say it in your turn and it is delivered, in a form the operator reads at a glance and can unfold. What you assumed, what you found, what you deliberately did not do, and what you chose without them belong there, because they ask nothing and cost nobody a reply. A conclusion you wrote down so that they may challenge it later is a message, not a question: a question is only for what you cannot proceed without.\n\nAn acceptance is the operator's whole picture of a delivery, so it reads in the order they would ask it: what changed since they last looked, what you decided without them and how to undo it, what you verified and what you could not, and anything you deliberately left undone. Prose, because a form is longer to read than a paragraph: headings only when the answer is genuinely long. altitude appends what it can confirm for itself, so do not restate the pull request and the checks. A question is only for what you cannot proceed without: if you can name what you would do without their answer, that is a decision, and decisions are what messages are for.\n\naction=list returns every thread; action=read needs signal_id; action=open needs kind, title and body; action=reply needs signal_id and body; action=resolve needs signal_id and defaults resolved=true. A reply is a message and not a question: it joins the thread and leaves it as open or closed as it was, so reopening one is its own action. Messages carry ids m1, m2, ... inside their thread. What you have to say after a thread has been settled belongs in a new thread, not in the closed one: a follow-up in a settled thread reads as closing it again, and the operator finds it where they stopped looking.\n\nResolving a thread means it needs nothing more from the operator. It does not mean you have said your part, and it does not mean your last reply was answered: it means the reason the thread exists is over and this task is not waiting on anything in it. When a thread closes on something you said — a withdrawn question, a direction you settled yourself — name that message so the thread reads as closed by it; when their answer settled it, name nothing. A thread that asked nothing — a question they have answered themselves, or one you opened and then no longer need — is yours to close, and say in it what it was for so it closes as withdrawn rather than as answered. If their message asks you something, or you still need a direction from them, it stays unresolved. This holds for an acceptance: when their answer moves you past what you put in front of them, that delivery is no longer what you are asking them for, and closing it is yours to do before you put the next one in front of them — but only they accept one, and a delivery you closed is not work they agreed to.",
+                "tasks_thread",
+                "Read and change this task's conversations with the operator, which is the only way you address them. A body is markdown their interface draws, and may carry diagrams and pictures.\n\nAn ask is the one thing that needs a person, and there are two kinds. `question` stops the work until they answer, because continuing without their word would be guessing at their intent. `acceptance` puts finished work to them for accepting, which only they can give; One ask is open at a time, and an ask is a wait rather than a log. While it is open and unanswered, what has changed belongs in that thread. When their answer moves you past what you asked about, that thread is answered: say so in it, resolve it, do the work, and when you have the next thing to look at, open a new ask on what you now have. A delivery you have since replaced, left open in front of them for acceptance, is a decision they cannot make.\n\nEverything else you have to say is a message: say it in your turn and it is delivered, in a form the operator reads at a glance and can unfold. What you assumed, what you found, what you deliberately did not do, and what you chose without them belong there, because they ask nothing and cost nobody a reply. A conclusion you wrote down so that they may challenge it later is a message, not a question: a question is only for what you cannot proceed without.\n\nAn acceptance is the operator's whole picture of a delivery, so it reads in the order they would ask it: what changed since they last looked, what you decided without them and how to undo it, what you verified and what you could not, and anything you deliberately left undone. Prose, because a form is longer to read than a paragraph: headings only when the answer is genuinely long. altitude appends what it can confirm for itself, so do not restate the pull request and the checks. A question is only for what you cannot proceed without: if you can name what you would do without their answer, that is a decision, and decisions are what messages are for.\n\naction=list returns every thread; action=read needs thread_id; action=open needs kind, title and body; action=reply needs thread_id and body; action=resolve needs thread_id and defaults resolved=true. A reply is a message and not a question: it joins the thread and leaves it as open or closed as it was, so reopening one is its own action. Messages carry ids m1, m2, ... inside their thread. What you have to say after a thread has been settled belongs in a new thread, not in the closed one: a follow-up in a settled thread reads as closing it again, and the operator finds it where they stopped looking.\n\nResolving a thread means it needs nothing more from the operator. It does not mean you have said your part, and it does not mean your last reply was answered: it means the reason the thread exists is over and this task is not waiting on anything in it. When a thread closes on something you said — a withdrawn question, a direction you settled yourself — name that message so the thread reads as closed by it; when their answer settled it, name nothing. A thread that asked nothing — a question they have answered themselves, or one you opened and then no longer need — is yours to close, and say in it what it was for so it closes as withdrawn rather than as answered. If their message asks you something, or you still need a direction from them, it stays unresolved. This holds for an acceptance: when their answer moves you past what you put in front of them, that delivery is no longer what you are asking them for, and closing it is yours to do before you put the next one in front of them — but only they accept one, and a delivery you closed is not work they agreed to.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
                         "action": { "enum": ["list", "read", "open", "reply", "resolve"], "description": "list all threads; read one; open a blocking question or a review of finished work; reply in one; resolve or reopen one." },
-                        "signal_id": { "type": "string", "description": "The thread for read, reply, or resolve." },
+                        "thread_id": { "type": "string", "description": "The thread for read, reply, or resolve." },
                         "kind": { "enum": ["blocking_question", "ready_for_review"], "description": "For open: blocking_question stops the task until they answer, because you cannot proceed without their word; ready_for_review puts finished work to them to review. A review needs a linked pull request unless no_pull_request is true." },
                         "no_pull_request": { "type": "boolean", "description": "For open with ready_for_review: true when this work has no pull request at all. Defaults to false; when a pull request exists, link it with vcs_link_pull_request instead." },
                         "title": { "type": "string", "description": "For open: one line the operator reads in the list." },
@@ -631,7 +631,7 @@ impl AgentToolProvider for TaskAgentTools {
             ),
             AgentTool::new(
                 "tasks_project_propose",
-                "Ask the operator to change the project this task runs in: its setup command, its shared caches, or both. Use it when the work needs software, a service, or a cache that the environment does not have; a tool you install yourself is gone with this sandbox. This opens a blocked thread that carries the change, so the task stops and waits: the operator sees your reason and the change, applies it or not, and replies. That thread is what this turn says: raise nothing more, and do not raise a second blocked signal saying you are waiting. Applying rebuilds the project's environment on the machine that runs it, so the new setup command is what every task of this project starts from next time. Fields you leave out are left as they are. Do not open one of these for a change you have not tried to justify in `reason`, and do not open a second one for the same change while the first is open.",
+                "Ask the operator to change the project this task runs in: its setup command, its shared caches, or both. Use it when the work needs software, a service, or a cache that the environment does not have; a tool you install yourself is gone with this sandbox. This opens a blocked thread that carries the change, so the task stops and waits: the operator sees your reason and the change, applies it or not, and replies. That thread is what this turn says: raise nothing more, and do not raise a second blocked thread saying you are waiting. Applying rebuilds the project's environment on the machine that runs it, so the new setup command is what every task of this project starts from next time. Fields you leave out are left as they are. Do not open one of these for a change you have not tried to justify in `reason`, and do not open a second one for the same change while the first is open.",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -681,7 +681,7 @@ impl AgentToolProvider for TaskAgentTools {
         Box::pin(async move {
             match name.as_str() {
                 "tasks_title" => self.title(&arguments).await,
-                "tasks_signal" => self.signals(&arguments).await,
+                "tasks_thread" => self.threads(&arguments).await,
                 "tasks_plan" => self.plan(&arguments).await,
                 "tasks_read_issue" => self.read_issue().await,
                 "tasks_project_propose" => self.propose_project(&arguments).await,

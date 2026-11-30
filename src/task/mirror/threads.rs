@@ -2,21 +2,21 @@ use crate::isolation::IsolationEngine;
 use crate::task::Cue;
 
 use crate::task::{
-    Task, TaskAsk, TaskAskAuthor, TaskError, TaskExecutionPauseReason, TaskExecutionStatus,
-    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskService, TaskServiceError,
+    Task, TaskError, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
+    TaskInputAuthor, TaskInputSource, TaskService, TaskServiceError, Thread, ThreadAuthor,
 };
 
 impl<E> TaskService<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub async fn task_for_signal(
+    pub async fn task_for_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
     ) -> Result<Option<Task>, TaskServiceError> {
         self.store
-            .task_for_signal(task_id, signal_id)
+            .task_for_thread(task_id, thread_id)
             .await
             .map_err(TaskServiceError::Task)
     }
@@ -73,31 +73,28 @@ where
         Ok(())
     }
 
-    pub async fn unresolved_signal_threads(
-        &self,
-        task_id: &str,
-    ) -> Result<Vec<TaskAsk>, TaskServiceError> {
+    pub async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskServiceError> {
         self.store
-            .unresolved_signal_threads(task_id)
+            .unresolved_threads(task_id)
             .await
             .map_err(TaskServiceError::Task)
     }
 
-    pub async fn signal_threads(&self, task_id: &str) -> Result<Vec<TaskAsk>, TaskServiceError> {
+    pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskServiceError> {
         self.store
-            .signal_threads(task_id)
+            .threads(task_id)
             .await
             .map_err(TaskServiceError::Task)
     }
 
-    pub async fn resolve_signal(
+    pub async fn resolve_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         resolved: bool,
     ) -> Result<Task, TaskServiceError> {
         self.store
-            .resolve_signal(task_id, signal_id, resolved, TaskAskAuthor::Operator, None)
+            .resolve_thread(task_id, thread_id, resolved, ThreadAuthor::Operator, None)
             .await
             .map_err(TaskServiceError::Task)
     }
@@ -105,19 +102,19 @@ where
     // Closing a thread is the operator's word like any other, and a word wakes the
     // task it was waiting on: leaving a task paused behind a question nobody is asking
     // any more is the same silence as a question that was never heard.
-    pub async fn close_signal(
+    pub async fn close_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         resolved: bool,
     ) -> Result<(), TaskServiceError> {
         let thread = self
             .store
-            .signal_thread(task_id, signal_id)
+            .thread(task_id, thread_id)
             .await
             .map_err(TaskServiceError::Task)?;
-        let task = self.resolve_signal(task_id, signal_id, resolved).await?;
-        let was_waiting = thread.as_ref().is_some_and(TaskAsk::waits_on_operator);
+        let task = self.resolve_thread(task_id, thread_id, resolved).await?;
+        let was_waiting = thread.as_ref().is_some_and(Thread::waits_on_operator);
         if !resolved
             || !was_waiting
             || task.facts.waits_on_operator()
@@ -133,19 +130,19 @@ where
         self.queue_wake(&task, prompt).await
     }
 
-    pub async fn reply_operator_signal(
+    pub async fn reply_in_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         reply: String,
     ) -> Result<(), TaskServiceError> {
         // The turn reads the whole task and the thread; it does not receive a
         // pre-digested command.
         let wake_news = format!(
-            "The operator replied on signal {signal_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."
+            "The operator replied on thread {thread_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."
         );
         self.store
-            .reply_operator_signal(task_id, signal_id, &reply, wake_news)
+            .reply_in_thread(task_id, thread_id, &reply, wake_news)
             .await
             .map_err(TaskServiceError::Task)?;
         Ok(())
@@ -166,17 +163,17 @@ where
         Ok(())
     }
 
-    pub async fn confirm_operator_signal(
+    pub async fn accept_review(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
     ) -> Result<Task, TaskServiceError> {
-        let task = match self.store.confirm_operator_signal(task_id, signal_id).await {
+        let task = match self.store.accept_review(task_id, thread_id).await {
             Ok(task) => task,
             Err(error) => {
                 let existing = self
                     .store
-                    .task_for_signal(task_id, signal_id)
+                    .task_for_thread(task_id, thread_id)
                     .await
                     .map_err(TaskServiceError::Task)?;
                 let Some(task) = existing else {
@@ -190,8 +187,8 @@ where
                 let already_confirmed = events.iter().any(|(_, event)| {
                     matches!(
                         event,
-                        TaskHistoryEvent::OperatorSignalConfirmed { signal_id: confirmed }
-                            if confirmed == signal_id
+                        TaskHistoryEvent::ReviewAccepted { thread_id: confirmed }
+                            if confirmed == thread_id
                     )
                 });
                 if !already_confirmed {

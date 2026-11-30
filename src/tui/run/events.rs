@@ -34,7 +34,7 @@ where
         credentials: credential_events,
         issues: issue_reads,
         tracker_connects,
-        remote_signals,
+        remote_threads,
         delegations,
         sends,
         removals,
@@ -54,7 +54,7 @@ where
         if app.alert.is_some() {
             return Ok(false);
         }
-        if let Some(composer) = &mut app.signal_composer {
+        if let Some(composer) = &mut app.thread_composer {
             composer.body.paste(&text);
         } else if let Foreground::NewTask(new_task) = &mut app.foreground {
             new_task.paste(&text);
@@ -108,14 +108,14 @@ where
                 .await;
             return Ok(false);
         }
-        if matches!(app.foreground, Foreground::Signals) {
-            app.signals_mouse(mouse, remote_signals, event_loop).await;
+        if matches!(app.foreground, Foreground::Threads) {
+            app.threads_mouse(mouse, remote_threads, event_loop).await;
             return Ok(false);
         }
         // A prompt holds the pointer the way it holds the keys: what is behind it is
         // not what the click was for.
         if matches!(app.foreground, Foreground::Message(_)) {
-            app.message_mouse(mouse, event_loop, remote_signals).await;
+            app.message_mouse(mouse, event_loop, remote_threads).await;
             return Ok(false);
         }
         if matches!(app.foreground, Foreground::Tasks) {
@@ -207,7 +207,7 @@ where
                 key,
                 landings,
                 removals,
-                remote_signals,
+                remote_threads,
             )
             .await
         }
@@ -234,7 +234,7 @@ where
             }
         }
         Foreground::ImportLogins(_) => app.import_logins_key(key, task_service).await,
-        Foreground::Message(_) => app.message_key(key, event_loop, remote_signals).await,
+        Foreground::Message(_) => app.message_key(key, event_loop, remote_threads).await,
         Foreground::Panel => {
             app.panel_keys(
                 key,
@@ -254,10 +254,10 @@ where
         Foreground::GitIdentity(_) => app.git_identity_key(key).await,
         Foreground::Setup(_) => app.setup_key(key),
         Foreground::SignIn(_) => app.sign_in_key(key, task_service, credential_events).await,
-        Foreground::Signals => app.signals_key(key, remote_signals, event_loop).await,
+        Foreground::Threads => app.threads_key(key, remote_threads, event_loop).await,
         Foreground::Shell(_) => app.shell_key(key, terminal, event_loop, task_service).await,
         Foreground::Tasks => {
-            if app.list_key(key, task_service, remote_signals).await? {
+            if app.list_key(key, task_service, remote_threads).await? {
                 return Ok(true);
             }
         }
@@ -272,7 +272,7 @@ pub(super) struct EventReplies<'a> {
     pub(super) credentials: &'a mpsc::UnboundedSender<CredentialShellEvent>,
     pub(super) issues: &'a mpsc::UnboundedSender<IssueReadReply>,
     pub(super) tracker_connects: &'a mpsc::UnboundedSender<TrackerConnectReply>,
-    pub(super) remote_signals: &'a mpsc::Sender<RemoteSignalsReply>,
+    pub(super) remote_threads: &'a mpsc::Sender<RemoteThreadsReply>,
     pub(super) delegations: &'a mpsc::Sender<TaskDelegationReply>,
     pub(super) sends: &'a mpsc::Sender<SendTaskReply>,
     pub(super) removals: &'a mpsc::Sender<RemoveTaskReply>,

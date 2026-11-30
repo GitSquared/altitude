@@ -17,7 +17,7 @@ pub mod progress;
 pub mod question;
 pub mod select;
 pub mod shimmer;
-pub mod signal;
 pub mod surface;
 pub mod tabs;
 pub mod text;
+pub mod thread_kind;

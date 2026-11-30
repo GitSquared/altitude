@@ -122,7 +122,7 @@ impl Drawing<'_> {
             || self.app.credentials_over_card()
             || self.app.git_identity_over_card();
         let settings = self.app.foreground.shows_settings() && !first_run;
-        let screen = settings || self.app.foreground.shows_signals() || first_run;
+        let screen = settings || self.app.foreground.shows_threads() || first_run;
         if screen {
             frame.render_widget(Clear, content);
         }
@@ -167,11 +167,11 @@ impl Drawing<'_> {
                 Foreground::GitIdentity(identity) => identity.draw(frame, content),
                 _ => {}
             }
-        } else if self.app.foreground.shows_signals() {
+        } else if self.app.foreground.shows_threads() {
             // Fullscreen too: it is the screen the operator is reading, not
-            // something laid over the work. A question about a signal is
+            // something laid over the work. A question about a thread is
             // drawn over it, so the thread it is about stays in view.
-            screens::signals::draw(frame, content, &mut *self.app);
+            screens::threads::draw(frame, content, &mut *self.app);
             modal = Some(content);
         } else if first_run {
             let setup = self.app.setup();

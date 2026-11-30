@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
-use crate::task::{TaskArrival, TaskAskKind, TaskError, file_arrivals};
+use crate::task::{TaskArrival, TaskError, ThreadKind, file_arrivals};
 
 use crate::{
     agent::AgentKind,
@@ -399,13 +399,13 @@ where
     ) -> Result<(), TaskServiceError> {
         let blocked = self
             .service
-            .unresolved_signal_threads(task_id)
+            .unresolved_threads(task_id)
             .await?
             .iter()
             .any(|thread| {
                 matches!(
                     thread.kind,
-                    TaskAskKind::BlockingQuestion | TaskAskKind::ReadyForReview
+                    ThreadKind::BlockingQuestion | ThreadKind::ReadyForReview
                 )
             });
         self.service

@@ -5,10 +5,10 @@ use chrono::Utc;
 use ratatui::{Frame, layout::Rect, text::Span};
 
 use crate::{
-    task::TaskAskAuthor,
+    task::ThreadAuthor,
     tui::{
         App,
-        widgets::{format::since, list::Row, palette, signal},
+        widgets::{format::since, list::Row, palette, thread_kind},
     },
 };
 
@@ -17,15 +17,15 @@ use crate::{
 // line; a task rarely asks enough questions to be worth a heading, and the day an ask
 // was made is what the age beside it already says.
 pub(super) fn draw_threads(frame: &mut Frame, area: Rect, app: &mut App) {
-    app.signal_targets.add(area, SignalHit::List);
-    let agent = app.signal_agent_label();
+    app.thread_targets.add(area, ThreadHit::List);
+    let agent = app.thread_agent_label();
     let now = Utc::now().timestamp_millis();
     let rows = app
-        .signal_threads
+        .threads
         .iter()
         .map(|thread| {
             let resolved = thread.is_resolved();
-            let view = signal::view(thread.kind);
+            let view = thread_kind::view(thread.kind);
             let tone = if resolved {
                 palette::muted()
             } else {
@@ -37,8 +37,8 @@ pub(super) fn draw_threads(frame: &mut Frame, area: Rect, app: &mut App) {
                 .last()
                 .map(|message| {
                     let who = match message.author {
-                        TaskAskAuthor::Operator => "you",
-                        TaskAskAuthor::Agent => agent.as_str(),
+                        ThreadAuthor::Operator => "you",
+                        ThreadAuthor::Agent => agent.as_str(),
                     };
                     format!("{who}: {}", one_line(&message.body))
                 })
@@ -46,7 +46,7 @@ pub(super) fn draw_threads(frame: &mut Frame, area: Rect, app: &mut App) {
             let arriving = app.animations()
                 && !resolved
                 && app
-                    .signal_arrivals
+                    .thread_arrivals
                     .get(&thread.id)
                     .is_some_and(|noticed| noticed.elapsed() < Duration::from_millis(1600));
             Row::new(thread.title.clone())
@@ -56,15 +56,15 @@ pub(super) fn draw_threads(frame: &mut Frame, area: Rect, app: &mut App) {
                 .age(since(thread.opened_at_ms, now))
         })
         .collect::<Vec<_>>();
-    let hitboxes = app.signals_list.draw(
+    let hitboxes = app.threads_list.draw(
         frame,
         area,
         &rows,
         app.animation_tick(),
-        app.signal_focus == SignalFocus::List,
+        app.thread_focus == ThreadFocus::List,
         LIST_PADDING,
     );
     for (rect, index) in hitboxes {
-        app.signal_targets.add(rect, SignalHit::Thread(index.row));
+        app.thread_targets.add(rect, ThreadHit::Thread(index.row));
     }
 }

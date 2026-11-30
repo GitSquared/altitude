@@ -16,13 +16,13 @@ use crate::{
 
 pub(super) fn draw_plan(frame: &mut Frame, area: Rect, app: &mut App) {
     let (title, _, body) = pane_body(area);
-    let plan = app.signal_plan();
+    let plan = app.thread_plan();
     let done = plan
         .iter()
         .filter(|step| step.status == TaskPlanStatus::Completed)
         .count();
-    app.signal_focus_ring.add(SignalFocus::Plan);
-    let focused = app.signal_focus == SignalFocus::Plan;
+    app.thread_focus_ring.add(ThreadFocus::Plan);
+    let focused = app.thread_focus == ThreadFocus::Plan;
     draw_pane_title(
         frame,
         title,
@@ -37,8 +37,8 @@ pub(super) fn draw_plan(frame: &mut Frame, area: Rect, app: &mut App) {
         // The pane kept a row of padding under this one, so the line goes on the
         // body's first row rather than being centred across both.
         empty::draw(frame, Rect { height: 1, ..body }, "No plan yet");
-        app.signal_plan_scroll_max = 0;
-        app.signal_plan_scroll = u16::MAX;
+        app.thread_plan_scroll_max = 0;
+        app.thread_plan_scroll = u16::MAX;
         return;
     }
     // The icon gets its own column so a wrapped step stays aligned under itself
@@ -69,15 +69,15 @@ pub(super) fn draw_plan(frame: &mut Frame, area: Rect, app: &mut App) {
             ));
         }
     }
-    app.signal_plan_rows = body.height.max(1);
-    app.signal_plan_scroll_max =
+    app.thread_plan_rows = body.height.max(1);
+    app.thread_plan_scroll_max =
         u16::try_from(rows.len().saturating_sub(usize::from(body.height))).unwrap_or(0);
-    let scroll = if app.signal_plan_scroll == u16::MAX {
-        app.signal_plan_scroll_max
+    let scroll = if app.thread_plan_scroll == u16::MAX {
+        app.thread_plan_scroll_max
     } else {
-        app.signal_plan_scroll.min(app.signal_plan_scroll_max)
+        app.thread_plan_scroll.min(app.thread_plan_scroll_max)
     };
-    app.signal_targets.add(body, SignalHit::Plan);
+    app.thread_targets.add(body, ThreadHit::Plan);
     draw_focus_rail(frame, area, body, focused);
     for (offset, (mark, line, tone)) in rows
         .iter()
@@ -107,18 +107,18 @@ pub(super) fn draw_plan(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub(super) fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
-    let lines = app.signal_activity().cloned().unwrap_or_default();
+    let lines = app.thread_activity().cloned().unwrap_or_default();
     let (title, _, body) = pane_body(area);
-    app.signal_focus_ring.add(SignalFocus::Activity);
-    let focused = app.signal_focus == SignalFocus::Activity;
+    app.thread_focus_ring.add(ThreadFocus::Activity);
+    let focused = app.thread_focus == ThreadFocus::Activity;
     draw_pane_title(frame, title, "ACTIVITY", String::new());
-    app.signal_activity_rows = body.height.max(1);
-    app.signal_targets.add(body, SignalHit::Activity);
+    app.thread_activity_rows = body.height.max(1);
+    app.thread_targets.add(body, ThreadHit::Activity);
     draw_focus_rail(frame, area, body, focused);
     if lines.is_empty() {
         empty::draw(frame, body, "Nothing yet");
-        app.signal_activity_scroll_max = 0;
-        app.signal_activity_scroll = u16::MAX;
+        app.thread_activity_scroll_max = 0;
+        app.thread_activity_scroll = u16::MAX;
         return;
     }
     // A line the agent reported is one reading, however many rows it needs: it gets a
@@ -140,13 +140,13 @@ pub(super) fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
             rows.push((wrapped, part == 0, activity_tone(line.kind, newest), mark));
         }
     }
-    app.signal_activity_scroll_max =
+    app.thread_activity_scroll_max =
         u16::try_from(rows.len().saturating_sub(usize::from(body.height))).unwrap_or(0);
-    let scroll = if app.signal_activity_scroll == u16::MAX {
-        app.signal_activity_scroll_max
+    let scroll = if app.thread_activity_scroll == u16::MAX {
+        app.thread_activity_scroll_max
     } else {
-        app.signal_activity_scroll
-            .min(app.signal_activity_scroll_max)
+        app.thread_activity_scroll
+            .min(app.thread_activity_scroll_max)
     };
     let first = usize::from(scroll);
     for (offset, (row, starts, style, mark)) in rows

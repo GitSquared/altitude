@@ -137,7 +137,7 @@ impl RemoteTracker {
         report: &Cursor,
         occurred_at_ms: i64,
         host: &dyn DelegatedWork,
-    ) -> Result<Option<TaskAsk>, String> {
+    ) -> Result<Option<Thread>, String> {
         let was_waiting = host
             .events(report.task_id.clone())
             .await?
@@ -162,13 +162,13 @@ impl RemoteTracker {
             return Ok(None);
         }
         Ok(host
-            .signal_threads(report.task_id.clone())
+            .threads(report.task_id.clone())
             .await?
             .into_iter()
-            .filter(TaskAsk::is_unresolved)
-            .find(|signal| {
-                signal.kind == TaskAskKind::ReadyForReview
-                    && signal.last_raised_at_ms <= occurred_at_ms
+            .filter(Thread::is_unresolved)
+            .find(|thread| {
+                thread.kind == ThreadKind::ReadyForReview
+                    && thread.last_raised_at_ms <= occurred_at_ms
             }))
     }
 

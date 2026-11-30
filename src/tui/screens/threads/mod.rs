@@ -4,7 +4,7 @@ use ratatui::{
 };
 
 use crate::{
-    task::{TaskAsk, TaskAskAuthor, TaskAskKind},
+    task::{Thread, ThreadAuthor, ThreadKind},
     tui::{
         App,
         widgets::{
@@ -20,22 +20,22 @@ pub(super) fn one_line(body: &str) -> String {
     markdown::preview(body)
 }
 
-fn who(resolved_by: Option<TaskAskAuthor>, agent: &str) -> &str {
+fn who(resolved_by: Option<ThreadAuthor>, agent: &str) -> &str {
     match resolved_by {
-        Some(TaskAskAuthor::Operator) => "you",
+        Some(ThreadAuthor::Operator) => "you",
         _ => agent,
     }
 }
 
 mod conversation;
 mod frame;
+mod list;
 mod plan;
-mod threads;
 
 use conversation::draw_conversation;
 use frame::{draw_pane_title, draw_plan_tabs, split_plan_and_activity};
+use list::draw_threads;
 use plan::draw_activity;
-use threads::draw_threads;
 
 const LIST_WIDTH: u16 = 40;
 const PLAN_PADDING: u16 = 1;
@@ -47,7 +47,7 @@ const LIST_PADDING: u16 = 1;
 const COMPOSER_HEIGHT: u16 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignalFocus {
+pub enum ThreadFocus {
     List,
     Detail,
     Plan,
@@ -56,7 +56,7 @@ pub enum SignalFocus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignalHit {
+pub enum ThreadHit {
     List,
     Thread(usize),
     Detail,
@@ -69,7 +69,7 @@ pub enum SignalHit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignalAction {
+pub enum ThreadAction {
     Reply,
     Resolve,
     Reopen,
@@ -77,7 +77,7 @@ pub enum SignalAction {
     Apply,
 }
 
-impl SignalAction {
+impl ThreadAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Reply => "reply",
@@ -89,37 +89,37 @@ impl SignalAction {
     }
 }
 
-pub fn primary_action(thread: &TaskAsk) -> Option<SignalAction> {
+pub fn primary_action(thread: &Thread) -> Option<ThreadAction> {
     if thread.is_resolved() {
-        return Some(SignalAction::Reopen);
+        return Some(ThreadAction::Reopen);
     }
     // A thread that carries a change is answered by making it: the operator's other
     // option, replying, is still there beside it.
     if thread.proposal.is_some() {
-        return Some(SignalAction::Apply);
+        return Some(ThreadAction::Apply);
     }
     Some(match thread.kind {
-        TaskAskKind::BlockingQuestion => SignalAction::Reply,
-        TaskAskKind::ReadyForReview => SignalAction::Accept,
+        ThreadKind::BlockingQuestion => ThreadAction::Reply,
+        ThreadKind::ReadyForReview => ThreadAction::Accept,
     })
 }
 
 // Closing is theirs on any thread, an unanswered review included: they can see that
 // the work has moved on, and the agent reading the thread is told what they decided.
-pub fn secondary_action(thread: &TaskAsk) -> Option<SignalAction> {
+pub fn secondary_action(thread: &Thread) -> Option<ThreadAction> {
     if thread.is_resolved() {
         return None;
     }
     Some(
-        if thread.kind == TaskAskKind::BlockingQuestion || thread.proposal.is_some() {
-            SignalAction::Resolve
+        if thread.kind == ThreadKind::BlockingQuestion || thread.proposal.is_some() {
+            ThreadAction::Resolve
         } else {
-            SignalAction::Reply
+            ThreadAction::Reply
         },
     )
 }
 
-pub fn actions(thread: &TaskAsk) -> Vec<SignalAction> {
+pub fn actions(thread: &Thread) -> Vec<ThreadAction> {
     secondary_action(thread)
         .into_iter()
         .chain(primary_action(thread))
@@ -127,9 +127,9 @@ pub fn actions(thread: &TaskAsk) -> Vec<SignalAction> {
 }
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
-    app.signal_targets.clear();
-    app.signal_focus_ring.clear();
-    app.signal_focus_ring.add(SignalFocus::List);
+    app.thread_targets.clear();
+    app.thread_focus_ring.clear();
+    app.thread_focus_ring.add(ThreadFocus::List);
     // The runner clears what was behind this screen and draws the field; the
     // surface below is what the screen puts on top of it.
     let [header_area, body] =
@@ -137,15 +137,15 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     // The screen is the task, not only the thread: it says which task it is the way the
     // list row does, and what the account running it costs, which the pane under this
     // has no row to spare for.
-    let mut identification = vec![app.signal_task_title()];
-    identification.extend(app.signal_task_identification());
+    let mut identification = vec![app.thread_task_title()];
+    identification.extend(app.thread_task_identification());
     let detail = identification
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" \u{b7} ");
-    let mut standing = vec![app.signal_agent_label()];
-    standing.extend(app.signal_task_spend());
+    let mut standing = vec![app.thread_agent_label()];
+    standing.extend(app.thread_task_spend());
     let note = standing.join(" \u{b7} ");
     header::draw(
         frame,
@@ -175,11 +175,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
             ..title
         },
         "HISTORY",
-        format!("  {}", app.signal_threads.len()),
+        format!("  {}", app.threads.len()),
     );
     surface::horizontal_divider(frame, list, divider.y);
     draw_threads(frame, threads, app);
-    app.signal_plan_tabs = inner.width < PLAN_COLUMN_MIN;
+    app.thread_plan_tabs = inner.width < PLAN_COLUMN_MIN;
     if inner.width >= PLAN_COLUMN_MIN {
         // The divider takes a column of the gap rather than a column of the
         // plan, so the plan is cleared over everything it was given — padding
@@ -191,7 +191,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         ])
         .areas(detail);
         surface::vertical_divider(frame, inner, conversation.right());
-        app.signal_focus_ring.add(SignalFocus::Detail);
+        app.thread_focus_ring.add(ThreadFocus::Detail);
         surface::cover(frame, conversation);
         draw_conversation(frame, conversation, app);
         split_plan_and_activity(frame, plan, app);
@@ -203,32 +203,32 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         surface::horizontal_divider(frame, detail, band.y.saturating_add(1));
         draw_plan_tabs(frame, band, app);
         surface::cover(frame, pane);
-        if app.signal_plan_open {
+        if app.thread_plan_open {
             split_plan_and_activity(frame, pane, app);
         } else {
-            app.signal_focus_ring.add(SignalFocus::Detail);
+            app.thread_focus_ring.add(ThreadFocus::Detail);
             draw_conversation(frame, pane, app);
         }
     }
     // Whatever the focus was on may have gone with the last draw — a tab closed, a
     // thread with no actions left. Saying so once here is cheaper than every key
     // handler asking whether the thing it is about to act on is still on screen.
-    if !app.signal_focus_ring.contains(app.signal_focus) {
-        app.signal_focus = SignalFocus::List;
+    if !app.thread_focus_ring.contains(app.thread_focus) {
+        app.thread_focus = ThreadFocus::List;
     }
 }
 
 pub struct Composer {
     pub task_id: String,
-    pub signal_id: String,
+    pub thread_id: String,
     pub body: TextBox,
 }
 
 impl Composer {
-    pub fn new(task_id: String, signal_id: String) -> Self {
+    pub fn new(task_id: String, thread_id: String) -> Self {
         Self {
             task_id,
-            signal_id,
+            thread_id,
             body: TextBox::new(""),
         }
     }

@@ -7,7 +7,7 @@ use crate::{task::TaskExecutionStatus, tui::popups, tui::screens, tui::widgets::
 use popups::scopes::Scopes;
 use popups::setup::SetupKind;
 use screens::settings::Depth;
-use screens::signals::{SignalFocus, primary_action, secondary_action};
+use screens::threads::{ThreadFocus, primary_action, secondary_action};
 
 use super::*;
 
@@ -48,8 +48,8 @@ impl App {
                 .remote_tasks
                 .iter()
                 .any(|held| held.summary.status == TaskExecutionStatus::Pending)
-            || self.signal_agent_working()
-            || self.signal_message_flash.is_some()
+            || self.thread_agent_working()
+            || self.thread_message_flash.is_some()
     }
 
     pub(in crate::tui) fn hints(&self) -> Vec<Hint> {
@@ -191,8 +191,8 @@ impl App {
                     Hint::new("esc / q", "close"),
                 ],
             },
-            Foreground::Signals => {
-                if self.signal_composer.is_some() {
+            Foreground::Threads => {
+                if self.thread_composer.is_some() {
                     return vec![
                         Hint::new("↩", "send"),
                         Hint::new("shift-↩", "new line"),
@@ -203,22 +203,22 @@ impl App {
                     Hint::new("tab", "focus"),
                     Hint::new(
                         "j/k",
-                        match self.signal_focus {
-                            SignalFocus::List => "thread",
-                            SignalFocus::Detail => "scroll",
-                            SignalFocus::Plan => "plan",
-                            SignalFocus::Activity => "activity",
-                            SignalFocus::Action(_) => "button",
+                        match self.thread_focus {
+                            ThreadFocus::List => "thread",
+                            ThreadFocus::Detail => "scroll",
+                            ThreadFocus::Plan => "plan",
+                            ThreadFocus::Activity => "activity",
+                            ThreadFocus::Action(_) => "button",
                         },
                     ),
                 ];
                 hints.push(Hint::new("n", "message agent"));
-                if self.signal_focus == SignalFocus::Detail {
+                if self.thread_focus == ThreadFocus::Detail {
                     hints.push(Hint::new("y", "copy message"));
                 }
-                if let Some(thread) = self.signal_thread() {
-                    if let SignalFocus::Action(index) = self.signal_focus
-                        && let Some(action) = self.signal_actions().get(index).copied()
+                if let Some(thread) = self.thread() {
+                    if let ThreadFocus::Action(index) = self.thread_focus
+                        && let Some(action) = self.thread_actions().get(index).copied()
                     {
                         hints.push(Hint::new("↩", action.label()));
                     } else if let Some(action) = primary_action(thread) {
@@ -306,7 +306,7 @@ impl App {
             Foreground::GitIdentity(identity) => identity.is_typing(),
             Foreground::Message(_) => true,
             _ => {
-                self.signal_composer.is_some()
+                self.thread_composer.is_some()
                     || self
                         .panel
                         .form
@@ -318,13 +318,13 @@ impl App {
 
     pub(in crate::tui) fn is_gliding(&self) -> bool {
         self.tasks_list.is_gliding()
-            || self.signals_list.is_gliding()
+            || self.threads_list.is_gliding()
             || self.panel.list.is_gliding()
     }
 
     pub(in crate::tui) fn glide_lists(&mut self, elapsed: Duration) -> bool {
         self.tasks_list.glide(elapsed)
-            | self.signals_list.glide(elapsed)
+            | self.threads_list.glide(elapsed)
             | self.panel.list.glide(elapsed)
     }
 
@@ -342,7 +342,7 @@ impl App {
                     | Foreground::Panel
                     | Foreground::Setup(_)
                     | Foreground::SignIn(_)
-                    | Foreground::Signals
+                    | Foreground::Threads
                     | Foreground::Message(_)
             )
     }

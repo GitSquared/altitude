@@ -1,5 +1,5 @@
 use crate::isolation::Unwatched;
-use crate::remote::protocol::{self, SignalCommand};
+use crate::remote::protocol::{self, ThreadCommand};
 use crate::remote::server::Watching;
 use crate::remote::{
     HISTORY_FILE, HeldConfig, TRANSCRIPT_FILE, TransferPart, WORK_FILE, WatchEvent,
@@ -26,7 +26,7 @@ use crate::{
         announce::Phase,
         server::{BoxFuture, TaskHost},
     },
-    task::{TaskAsk, TaskHistoryEvent},
+    task::{TaskHistoryEvent, Thread},
 };
 
 use super::OwnTasks;
@@ -35,11 +35,7 @@ use super::transfer::{PreparedTransfer, WatchedCollect, export_task, transfer_co
 use crate::remote::transfer::TransferUpdate;
 
 impl TaskHost for OwnTasks {
-    fn signal_threads(
-        &self,
-        peer: EndpointId,
-        task_id: String,
-    ) -> BoxFuture<Result<Vec<TaskAsk>, String>> {
+    fn threads(&self, peer: EndpointId, task_id: String) -> BoxFuture<Result<Vec<Thread>, String>> {
         let tasks = self.tasks.clone();
         Box::pin(async move {
             let task = tasks
@@ -53,50 +49,50 @@ impl TaskHost for OwnTasks {
                 .ok_or("this task is not active under your identity")?;
             tasks
                 .service()
-                .signal_threads(&task.id)
+                .threads(&task.id)
                 .await
                 .map_err(|error| error.to_string())
         })
     }
 
-    fn signal(
+    fn thread(
         &self,
         peer: EndpointId,
-        command: protocol::SignalCommand,
+        command: protocol::ThreadCommand,
     ) -> BoxFuture<Result<(), String>> {
         let tasks = self.tasks.clone();
         Box::pin(async move {
             let operator = peer.to_string();
             match command {
-                SignalCommand::Reply {
+                ThreadCommand::Reply {
                     task_id,
-                    signal_id,
+                    thread_id,
                     body,
                 } => tasks
-                    .reply_for_operator(&operator, &task_id, &signal_id, body)
+                    .reply_for_operator(&operator, &task_id, &thread_id, body)
                     .await
                     .map_err(|error| error.to_string()),
-                SignalCommand::Resolve {
+                ThreadCommand::Resolve {
                     task_id,
-                    signal_id,
+                    thread_id,
                     resolved,
                 } => {
                     tasks
-                        .task_for_operator_signal(&operator, &task_id, &signal_id)
+                        .task_for_thread(&operator, &task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())?;
                     tasks
-                        .close_signal(&task_id, &signal_id, resolved)
+                        .close_thread(&task_id, &thread_id, resolved)
                         .await
                         .map_err(|error| error.to_string())
                 }
-                SignalCommand::Accept { task_id, signal_id } => {
+                ThreadCommand::Accept { task_id, thread_id } => {
                     tasks
-                        .task_for_operator_signal(&operator, &task_id, &signal_id)
+                        .task_for_thread(&operator, &task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())?;
                     tasks
-                        .accept(&task_id, &signal_id)
+                        .accept(&task_id, &thread_id)
                         .await
                         .map_err(|error| error.to_string())
                 }

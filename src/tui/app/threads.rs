@@ -8,9 +8,9 @@ use crate::{
     isolation::IsolationEngine,
     project::Project,
     task::{
-        AskTransition, TaskAsk, TaskAskAuthor, TaskAskKind, TaskAskMessage, TaskEventLoop,
-        TaskExecutionPauseReason, TaskExecutionStatus, TaskExecutionUpdate, TaskPlanStep,
-        TaskService,
+        TaskEventLoop, TaskExecutionPauseReason, TaskExecutionStatus, TaskExecutionUpdate,
+        TaskPlanStep, TaskService, Thread, ThreadAuthor, ThreadKind, ThreadMessage,
+        ThreadTransition,
     },
     tui::popups,
     tui::screens,
@@ -20,76 +20,76 @@ use crate::{
 use crate::tui::widgets::list;
 use popups::confirm::PendingConfirm;
 use screens::shell::Shell;
-use screens::signals::{Composer, SignalAction, SignalFocus, actions};
+use screens::threads::{Composer, ThreadAction, ThreadFocus, actions};
 
 use super::*;
 
 impl App {
     pub(super) fn scroll_activity(&mut self, rows: i32) {
-        let current = if self.signal_activity_scroll == u16::MAX {
-            self.signal_activity_scroll_max
+        let current = if self.thread_activity_scroll == u16::MAX {
+            self.thread_activity_scroll_max
         } else {
-            self.signal_activity_scroll
+            self.thread_activity_scroll
         };
-        let next = (i32::from(current) + rows).clamp(0, i32::from(self.signal_activity_scroll_max));
-        self.signal_activity_scroll = u16::try_from(next).unwrap_or(0);
+        let next = (i32::from(current) + rows).clamp(0, i32::from(self.thread_activity_scroll_max));
+        self.thread_activity_scroll = u16::try_from(next).unwrap_or(0);
     }
 
     pub(super) fn scroll_plan(&mut self, rows: i32) {
-        let current = if self.signal_plan_scroll == u16::MAX {
-            self.signal_plan_scroll_max
+        let current = if self.thread_plan_scroll == u16::MAX {
+            self.thread_plan_scroll_max
         } else {
-            self.signal_plan_scroll
+            self.thread_plan_scroll
         };
-        let next = (i32::from(current) + rows).clamp(0, i32::from(self.signal_plan_scroll_max));
-        self.signal_plan_scroll = u16::try_from(next).unwrap_or(0);
+        let next = (i32::from(current) + rows).clamp(0, i32::from(self.thread_plan_scroll_max));
+        self.thread_plan_scroll = u16::try_from(next).unwrap_or(0);
     }
 
     pub(in crate::tui) fn page_plan(&mut self, up: bool) {
-        let page = i32::from(self.signal_plan_rows.max(1));
+        let page = i32::from(self.thread_plan_rows.max(1));
         self.scroll_plan(if up { -page } else { page });
     }
 
     pub(in crate::tui) fn page_activity(&mut self, up: bool) {
-        let page = i32::from(self.signal_activity_rows.max(1));
+        let page = i32::from(self.thread_activity_rows.max(1));
         self.scroll_activity(if up { -page } else { page });
     }
 
-    pub(super) fn signal_task_running(&self) -> bool {
-        if let Some(task) = self.signal_task() {
+    pub(super) fn thread_task_running(&self) -> bool {
+        if let Some(task) = self.thread_task() {
             return task.facts.execution_status == TaskExecutionStatus::Running;
         }
-        self.signal_held()
+        self.thread_held()
             .is_some_and(|held| held.summary.status == TaskExecutionStatus::Running)
     }
 
-    pub(super) fn scroll_signal(&mut self, rows: i32) {
-        let current = if self.signal_scroll == u16::MAX {
-            self.signal_scroll_max
+    pub(super) fn scroll_thread(&mut self, rows: i32) {
+        let current = if self.thread_scroll == u16::MAX {
+            self.thread_scroll_max
         } else {
-            self.signal_scroll
+            self.thread_scroll
         };
-        let next = (i32::from(current) + rows).clamp(0, i32::from(self.signal_scroll_max));
-        self.signal_scroll = u16::try_from(next).unwrap_or(0);
-        self.select_signal_message_at_scroll();
+        let next = (i32::from(current) + rows).clamp(0, i32::from(self.thread_scroll_max));
+        self.thread_scroll = u16::try_from(next).unwrap_or(0);
+        self.select_thread_message_at_scroll();
     }
 
     // Which message the eye is on, given where the conversation is scrolled to: the one
     // with the most of itself on screen, and the later one when two are level. Scrolling
     // is by the line — a message taller than the pane can be read from its top — so the
     // cursor follows the lines rather than deciding where they go.
-    pub(super) fn select_signal_message_at_scroll(&mut self) {
-        if self.signal_message_rows.is_empty() {
+    pub(super) fn select_thread_message_at_scroll(&mut self) {
+        if self.thread_message_rows.is_empty() {
             return;
         }
-        let top = i32::from(if self.signal_scroll == u16::MAX {
-            self.signal_scroll_max
+        let top = i32::from(if self.thread_scroll == u16::MAX {
+            self.thread_scroll_max
         } else {
-            self.signal_scroll
+            self.thread_scroll
         });
-        let bottom = top.saturating_add(i32::from(self.signal_viewport_rows.max(1)));
+        let bottom = top.saturating_add(i32::from(self.thread_viewport_rows.max(1)));
         let mut best: Option<(i32, usize)> = None;
-        for (index, &(at, height)) in self.signal_message_rows.iter().enumerate() {
+        for (index, &(at, height)) in self.thread_message_rows.iter().enumerate() {
             let first = i32::from(at).max(top);
             let last = i32::from(at).saturating_add(i32::from(height)).min(bottom);
             let seen = last - first;
@@ -103,30 +103,30 @@ impl App {
                 best = Some((seen, index));
             }
         }
-        self.signal_message_cursor = best
+        self.thread_message_cursor = best
             .map(|(_, index)| index)
-            .unwrap_or_else(|| self.signal_message_rows.len() - 1);
+            .unwrap_or_else(|| self.thread_message_rows.len() - 1);
     }
 
-    pub(in crate::tui) fn page_signal(&mut self, up: bool) {
-        let page = i32::from(self.signal_viewport_rows.max(1));
-        self.scroll_signal(if up { -page } else { page });
+    pub(in crate::tui) fn page_thread(&mut self, up: bool) {
+        let page = i32::from(self.thread_viewport_rows.max(1));
+        self.scroll_thread(if up { -page } else { page });
     }
 
-    pub(super) fn reveal_signal_message(&mut self) {
+    pub(super) fn reveal_thread_message(&mut self) {
         let Some((top, height)) = self
-            .signal_message_rows
-            .get(self.signal_message_cursor)
+            .thread_message_rows
+            .get(self.thread_message_cursor)
             .copied()
         else {
             return;
         };
-        let current = if self.signal_scroll == u16::MAX {
-            self.signal_scroll_max
+        let current = if self.thread_scroll == u16::MAX {
+            self.thread_scroll_max
         } else {
-            self.signal_scroll
+            self.thread_scroll
         };
-        let viewport = self.signal_viewport_rows;
+        let viewport = self.thread_viewport_rows;
         let bottom = top.saturating_add(height);
         let next = if top < current {
             top
@@ -135,11 +135,11 @@ impl App {
         } else {
             return;
         };
-        self.signal_scroll = next.min(self.signal_scroll_max);
+        self.thread_scroll = next.min(self.thread_scroll_max);
     }
 
-    pub(super) fn signal_held(&self) -> Option<&HeldTask> {
-        let remote = self.remote_signals.as_ref()?;
+    pub(super) fn thread_held(&self) -> Option<&HeldTask> {
+        let remote = self.remote_threads.as_ref()?;
         self.remote_tasks
             .iter()
             .find(|held| held.address == remote.address && held.summary.id == remote.task_id)
@@ -147,10 +147,10 @@ impl App {
 
     // The account the task's credential runs on: how much of each window is gone, and
     // how long ago that was true. A reading, not a state, so the age travels with it.
-    pub(in crate::tui) fn signal_task_standing(&self) -> Option<&AgentStanding> {
-        let standing = match self.signal_task() {
+    pub(in crate::tui) fn thread_task_standing(&self) -> Option<&AgentStanding> {
+        let standing = match self.thread_task() {
             Some(task) => task.facts.standing.as_ref(),
-            None => self.signal_held()?.summary.standing.as_ref(),
+            None => self.thread_held()?.summary.standing.as_ref(),
         }?;
         (!standing.windows.is_empty()).then_some(standing)
     }
@@ -158,8 +158,8 @@ impl App {
     // The account's limit, when one is holding this task: which of its windows ran
     // out and when it lets go. The reason is read with the time, never the time
     // alone, so a task that came back does not keep saying it is waiting.
-    pub(in crate::tui) fn signal_task_limit(&self) -> Option<(AgentWindow, i64)> {
-        if let Some(task) = self.signal_task() {
+    pub(in crate::tui) fn thread_task_limit(&self) -> Option<(AgentWindow, i64)> {
+        if let Some(task) = self.thread_task() {
             if task.facts.execution_pause_reason != Some(TaskExecutionPauseReason::AwaitingLimit) {
                 return None;
             }
@@ -171,7 +171,7 @@ impl App {
                 task.facts.resumes_at_ms?,
             ));
         }
-        let held = self.signal_held()?.summary.clone();
+        let held = self.thread_held()?.summary.clone();
         if held.pause_reason != Some(TaskExecutionPauseReason::AwaitingLimit) {
             return None;
         }
@@ -185,10 +185,10 @@ impl App {
     // an estimate when the provider did not price it. A subscription's money is not
     // shown, because a harness prices those at list rates whether or not anyone is
     // paying.
-    pub(in crate::tui) fn signal_task_spend(&self) -> Option<String> {
-        let usage = match self.signal_task() {
+    pub(in crate::tui) fn thread_task_spend(&self) -> Option<String> {
+        let usage = match self.thread_task() {
             Some(task) => &task.facts.usage,
-            None => &self.signal_held()?.summary.usage,
+            None => &self.thread_held()?.summary.usage,
         };
         if usage.is_unpriced() || !usage.is_charged {
             return None;
@@ -200,15 +200,15 @@ impl App {
         })
     }
 
-    pub(in crate::tui) fn signal_agent_label(&self) -> String {
-        let local = self.signal_task();
+    pub(in crate::tui) fn thread_agent_label(&self) -> String {
+        let local = self.thread_task();
         let agent = local
             .and_then(|task| task.agent_kind)
-            .or_else(|| self.signal_held().and_then(|held| held.summary.agent));
+            .or_else(|| self.thread_held().and_then(|held| held.summary.agent));
         let model = local
             .and_then(|task| task.facts.model.as_deref())
             .or_else(|| {
-                self.signal_held()
+                self.thread_held()
                     .and_then(|held| held.summary.model.as_deref())
             });
         match (agent, model) {
@@ -231,18 +231,18 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn signal_plan(&self) -> Vec<TaskPlanStep> {
-        self.signal_task()
+    pub(in crate::tui) fn thread_plan(&self) -> Vec<TaskPlanStep> {
+        self.thread_task()
             .map(|task| task.facts.plan.clone().unwrap_or_default())
-            .or_else(|| self.signal_held().map(|held| held.summary.plan.clone()))
+            .or_else(|| self.thread_held().map(|held| held.summary.plan.clone()))
             .unwrap_or_default()
     }
 
     // What identifies the task in the row it has in the list: its tracker issue and the
     // pull requests it opened. The list draws them as columns; the screen that has one
     // task in front of it says them in the same order.
-    pub(in crate::tui) fn signal_task_identification(&self) -> Vec<String> {
-        let (issue, pulls) = match self.signal_task() {
+    pub(in crate::tui) fn thread_task_identification(&self) -> Vec<String> {
+        let (issue, pulls) = match self.thread_task() {
             Some(task) => (
                 task.facts
                     .tracker_issue
@@ -253,7 +253,7 @@ impl App {
                     .map(|pull| format!("#{}", pull.reference))
                     .collect::<Vec<_>>(),
             ),
-            None => match self.signal_held() {
+            None => match self.thread_held() {
                 Some(held) => (
                     held.summary
                         .tracker_issue
@@ -271,41 +271,39 @@ impl App {
         issue.into_iter().chain(pulls).collect()
     }
 
-    pub(in crate::tui) fn signal_task_title(&self) -> String {
-        if let Some(task) = self.signal_task() {
+    pub(in crate::tui) fn thread_task_title(&self) -> String {
+        if let Some(task) = self.thread_task() {
             return task.title().to_owned();
         }
-        self.signal_held()
+        self.thread_held()
             .map_or_else(String::new, |held| held.summary.title.clone())
     }
 
-    pub(super) fn signal_actions(&self) -> Vec<SignalAction> {
-        self.signal_thread().map(actions).unwrap_or_default()
+    pub(super) fn thread_actions(&self) -> Vec<ThreadAction> {
+        self.thread().map(actions).unwrap_or_default()
     }
 
-    pub(in crate::tui) fn move_signal_focus(&mut self, forward: bool) {
-        self.signal_focus = self.signal_focus_ring.next(self.signal_focus, forward);
-        if self.signal_focus == SignalFocus::Detail {
-            let len = self
-                .signal_thread()
-                .map_or(0, |thread| thread.messages.len());
-            self.signal_message_cursor = self.signal_message_cursor.min(len.saturating_sub(1));
-            self.reveal_signal_message();
+    pub(in crate::tui) fn move_thread_focus(&mut self, forward: bool) {
+        self.thread_focus = self.thread_focus_ring.next(self.thread_focus, forward);
+        if self.thread_focus == ThreadFocus::Detail {
+            let len = self.thread().map_or(0, |thread| thread.messages.len());
+            self.thread_message_cursor = self.thread_message_cursor.min(len.saturating_sub(1));
+            self.reveal_thread_message();
         }
     }
 
-    pub(super) fn reset_signal_message(&mut self) {
-        self.signal_message_cursor = self
-            .signal_thread()
+    pub(super) fn reset_thread_message(&mut self) {
+        self.thread_message_cursor = self
+            .thread()
             .map_or(0, |thread| thread.messages.len().saturating_sub(1));
-        self.signal_scroll = u16::MAX;
+        self.thread_scroll = u16::MAX;
         // A stream belongs to the task it came from: another task's place in its
         // own activity means nothing here.
-        self.signal_activity_scroll = u16::MAX;
-        self.signal_activity_scroll_max = 0;
-        self.signal_plan_scroll = u16::MAX;
-        self.signal_plan_scroll_max = 0;
-        self.signal_message_flash = None;
+        self.thread_activity_scroll = u16::MAX;
+        self.thread_activity_scroll_max = 0;
+        self.thread_plan_scroll = u16::MAX;
+        self.thread_plan_scroll_max = 0;
+        self.thread_message_flash = None;
     }
 
     pub(in crate::tui) fn expire_message_flash(&mut self) {
@@ -314,16 +312,16 @@ impl App {
         self.pending_tasks
             .retain(|pending| pending.started.elapsed() < PENDING_PATIENCE);
         if self
-            .signal_flash_started
+            .thread_flash_started
             .is_some_and(|started| started.elapsed() >= MESSAGE_FLASH)
         {
-            self.signal_message_flash = None;
-            self.signal_flash_started = None;
+            self.thread_message_flash = None;
+            self.thread_flash_started = None;
         }
     }
 
     pub(in crate::tui) fn message_flash_is_lit(&self) -> bool {
-        self.signal_flash_started.is_some_and(|started| {
+        self.thread_flash_started.is_some_and(|started| {
             let elapsed = started.elapsed();
             elapsed < MESSAGE_FLASH
                 && (elapsed.as_millis() / MESSAGE_FLASH_BLINK.as_millis()).is_multiple_of(2)
@@ -333,145 +331,139 @@ impl App {
     // One line at a time, because a message is not the unit a reader moves in: a long
     // one is taller than the pane, and scrolling it whole hides the end that was being
     // read.
-    pub(super) fn move_signal_message(&mut self, forward: bool) {
-        self.scroll_signal(if forward { 1 } else { -1 });
+    pub(super) fn move_thread_message(&mut self, forward: bool) {
+        self.scroll_thread(if forward { 1 } else { -1 });
     }
 
-    pub(super) fn copy_signal_message(&mut self) {
+    pub(super) fn copy_thread_message(&mut self) {
         let Some(body) = self
-            .signal_thread()
-            .and_then(|thread| thread.messages.get(self.signal_message_cursor))
+            .thread()
+            .and_then(|thread| thread.messages.get(self.thread_message_cursor))
             .map(|message| message.body.clone())
         else {
             return;
         };
         match copy_to_clipboard(body) {
             Ok(()) => {
-                self.signal_message_flash = Some(self.signal_message_cursor);
-                self.signal_flash_started = Some(Instant::now());
+                self.thread_message_flash = Some(self.thread_message_cursor);
+                self.thread_flash_started = Some(Instant::now());
             }
             Err(error) => self.problem(format!("Could not copy the message: {error}")),
         }
     }
 
-    pub(super) fn normalise_signal_focus(&mut self) {
-        let actions = self.signal_actions().len();
-        if matches!(self.signal_focus, SignalFocus::Action(index) if index >= actions) {
-            self.signal_focus = SignalFocus::List;
+    pub(super) fn normalise_thread_focus(&mut self) {
+        let actions = self.thread_actions().len();
+        if matches!(self.thread_focus, ThreadFocus::Action(index) if index >= actions) {
+            self.thread_focus = ThreadFocus::List;
         }
-        if self.signal_focus == SignalFocus::Detail {
-            let len = self
-                .signal_thread()
-                .map_or(0, |thread| thread.messages.len());
+        if self.thread_focus == ThreadFocus::Detail {
+            let len = self.thread().map_or(0, |thread| thread.messages.len());
             // Only the cursor is clamped: the scroll is where the reader put it, and
             // revealing a message here would undo a line-by-line move by scrolling the
             // conversation back to the message the cursor landed on.
-            self.signal_message_cursor = self.signal_message_cursor.min(len.saturating_sub(1));
+            self.thread_message_cursor = self.thread_message_cursor.min(len.saturating_sub(1));
         }
     }
 
     // The list is the task's history, newest first: every ask it ever made, the open
     // one at the top where it belongs. There is nothing to filter, because one ask is
     // open at a time and everything else has already been read.
-    pub(in crate::tui) fn apply_signal_view(&mut self) {
-        let selected = self.signal_thread().map(|thread| thread.id.clone());
-        self.signal_threads = self.signal_all_threads.clone();
-        self.signal_threads.sort_by(|left, right| {
-            let open = |thread: &TaskAsk| u8::from(thread.is_resolved());
+    pub(in crate::tui) fn apply_thread_view(&mut self) {
+        let selected = self.thread().map(|thread| thread.id.clone());
+        self.threads = self.all_threads.clone();
+        self.threads.sort_by(|left, right| {
+            let open = |thread: &Thread| u8::from(thread.is_resolved());
             open(left)
                 .cmp(&open(right))
                 .then(right.opened_at_ms.cmp(&left.opened_at_ms))
         });
         let chosen = selected
             .as_ref()
-            .and_then(|id| {
-                self.signal_threads
-                    .iter()
-                    .position(|thread| &thread.id == id)
-            })
+            .and_then(|id| self.threads.iter().position(|thread| &thread.id == id))
             .or_else(|| {
-                self.signal_threads
+                self.threads
                     .iter()
                     .position(|thread| thread.is_unresolved())
             })
             .unwrap_or(0);
-        self.signals_list.select(chosen);
-        self.normalise_signal_focus();
+        self.threads_list.select(chosen);
+        self.normalise_thread_focus();
     }
 
-    pub(in crate::tui) fn move_signal_cursor(&mut self, forward: bool) {
-        self.signals_list.move_by(forward);
-        self.reset_signal_message();
+    pub(in crate::tui) fn move_thread_cursor(&mut self, forward: bool) {
+        self.threads_list.move_by(forward);
+        self.reset_thread_message();
     }
 
-    pub(in crate::tui) fn page_signal_cursor(&mut self, forward: bool) {
-        self.signals_list.page_by(forward);
-        self.reset_signal_message();
+    pub(in crate::tui) fn page_thread_cursor(&mut self, forward: bool) {
+        self.threads_list.page_by(forward);
+        self.reset_thread_message();
     }
 
-    pub(in crate::tui) fn resolve_signal_locally(&mut self, signal_id: &str, resolved: bool) {
+    pub(in crate::tui) fn resolve_thread_locally(&mut self, thread_id: &str, resolved: bool) {
         if let Some(thread) = self
-            .signal_all_threads
+            .all_threads
             .iter_mut()
-            .find(|thread| thread.id == signal_id)
+            .find(|thread| thread.id == thread_id)
         {
             let at_ms = chrono::Utc::now().timestamp_millis();
             thread.resolved = resolved;
-            thread.resolved_by = resolved.then_some(TaskAskAuthor::Operator);
+            thread.resolved_by = resolved.then_some(ThreadAuthor::Operator);
             thread.resolved_at_ms = resolved.then_some(at_ms);
             // The line belongs in the conversation without waiting for the next
             // read: this is what the operator just did.
-            thread.transitions.push(AskTransition {
+            thread.transitions.push(ThreadTransition {
                 at_ms,
                 resolved,
-                by: TaskAskAuthor::Operator,
+                by: ThreadAuthor::Operator,
             });
         }
-        self.apply_signal_view();
+        self.apply_thread_view();
     }
 
     pub(in crate::tui) fn select_next_open_thread(&mut self) {
-        let len = self.signal_threads.len();
+        let len = self.threads.len();
         if len == 0 {
             return;
         }
-        let start = self.signals_list.selected();
+        let start = self.threads_list.selected();
         for offset in 1..=len {
             let index = (start + offset) % len;
-            if self.signal_threads[index].is_unresolved() {
-                self.signals_list.select(index);
-                self.reset_signal_message();
+            if self.threads[index].is_unresolved() {
+                self.threads_list.select(index);
+                self.reset_thread_message();
                 return;
             }
         }
     }
 
-    pub(in crate::tui) async fn reload_signals<E>(&mut self, task_service: &TaskService<E>)
+    pub(in crate::tui) async fn reload_threads<E>(&mut self, task_service: &TaskService<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
-        if self.remote_signals.is_some() {
+        if self.remote_threads.is_some() {
             return;
         }
-        let Some(task_id) = self.signal_task_id.clone() else {
+        let Some(task_id) = self.thread_task_id.clone() else {
             return;
         };
-        let Ok(threads) = task_service.signal_threads(&task_id).await else {
+        let Ok(threads) = task_service.threads(&task_id).await else {
             return;
         };
-        self.signal_all_threads = threads;
-        self.apply_signal_view();
+        self.all_threads = threads;
+        self.apply_thread_view();
     }
 
-    pub(in crate::tui) fn remember_signal_reply(&mut self, signal_id: &str, answer: String) {
+    pub(in crate::tui) fn remember_thread_reply(&mut self, thread_id: &str, answer: String) {
         if let Some(thread) = self
-            .signal_all_threads
+            .all_threads
             .iter_mut()
-            .find(|thread| thread.id == signal_id)
+            .find(|thread| thread.id == thread_id)
         {
-            thread.messages.push(TaskAskMessage {
+            thread.messages.push(ThreadMessage {
                 id: format!("m{}", thread.messages.len() + 1),
-                author: TaskAskAuthor::Operator,
+                author: ThreadAuthor::Operator,
                 body: answer,
                 at_ms: chrono::Utc::now().timestamp_millis(),
             });
@@ -480,15 +472,15 @@ impl App {
             thread.resolved_by = None;
             thread.resolved_at_ms = None;
         }
-        self.apply_signal_view();
-        self.signal_message_cursor = self
-            .signal_thread()
+        self.apply_thread_view();
+        self.thread_message_cursor = self
+            .thread()
             .map_or(0, |thread| thread.messages.len().saturating_sub(1));
-        self.signal_scroll = u16::MAX;
+        self.thread_scroll = u16::MAX;
     }
 
-    pub(in crate::tui) fn signal_task_project(&self) -> Option<Project> {
-        let task_id = self.signal_task_id.as_deref()?;
+    pub(in crate::tui) fn thread_task_project(&self) -> Option<Project> {
+        let task_id = self.thread_task_id.as_deref()?;
         let project_id = self
             .tasks
             .iter()
@@ -503,27 +495,27 @@ impl App {
             .cloned()
     }
 
-    pub(super) async fn act_on_signal<E>(
+    pub(super) async fn act_on_thread<E>(
         &mut self,
-        action: SignalAction,
-        remote_signals: &mpsc::Sender<RemoteSignalsReply>,
+        action: ThreadAction,
+        remote_threads: &mpsc::Sender<RemoteThreadsReply>,
         event_loop: &TaskEventLoop<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
-        let Some(thread) = self.signal_thread().cloned() else {
+        let Some(thread) = self.thread().cloned() else {
             return;
         };
-        let remote = self.remote_signals.is_some();
+        let remote = self.remote_threads.is_some();
         match action {
             // A remote task is not in this list, so it is not looked for there;
             // its reply travels to where it is.
-            SignalAction::Reply => {
+            ThreadAction::Reply => {
                 if remote || self.tasks.iter().any(|task| task.id == thread.task_id) {
-                    self.signal_composer = Some(Composer::new(thread.task_id, thread.id));
+                    self.thread_composer = Some(Composer::new(thread.task_id, thread.id));
                     // The box takes room from the conversation, so the newest
                     // message stays the one just above it.
-                    self.signal_scroll = u16::MAX;
+                    self.thread_scroll = u16::MAX;
                 } else {
                     self.say("This task is no longer in the list");
                 }
@@ -532,27 +524,27 @@ impl App {
             // operator's to say about any thread. It is not acceptance: the work a
             // review holds is still theirs to accept, and closing it says only that
             // the conversation is over.
-            SignalAction::Resolve | SignalAction::Reopen => {
-                let resolved = action == SignalAction::Resolve;
+            ThreadAction::Resolve | ThreadAction::Reopen => {
+                let resolved = action == ThreadAction::Resolve;
                 if resolved == thread.resolved {
                     return;
                 }
                 if remote {
-                    self.act_on_remote_signal(
+                    self.act_on_remote_thread(
                         thread.id,
-                        RemoteSignalAction::Resolve(resolved),
+                        RemoteThreadAction::Resolve(resolved),
                         None,
-                        remote_signals,
+                        remote_threads,
                     );
                 } else {
                     // Through the run loop like a reply, so closing a thread that was
                     // holding the task starts the work it was holding.
                     match event_loop
-                        .close_signal(&thread.task_id, &thread.id, resolved)
+                        .close_thread(&thread.task_id, &thread.id, resolved)
                         .await
                     {
                         Ok(()) => {
-                            self.resolve_signal_locally(&thread.id, resolved);
+                            self.resolve_thread_locally(&thread.id, resolved);
                             if resolved {
                                 self.select_next_open_thread();
                             }
@@ -561,18 +553,18 @@ impl App {
                     }
                 }
             }
-            SignalAction::Apply => {
-                self.apply_project_proposal(&thread, remote_signals, event_loop)
+            ThreadAction::Apply => {
+                self.apply_project_proposal(&thread, remote_threads, event_loop)
                     .await;
             }
-            SignalAction::Accept => {
-                if thread.kind != TaskAskKind::ReadyForReview || thread.resolved {
+            ThreadAction::Accept => {
+                if thread.kind != ThreadKind::ReadyForReview || thread.resolved {
                     return;
                 }
                 let question = "Accept this work and close the task?\n\
                     The agent will be shut down and its sandbox cleared up."
                     .to_owned();
-                self.foreground = Foreground::Confirm(PendingConfirm::confirming_signal(
+                self.foreground = Foreground::Confirm(PendingConfirm::accepting_review(
                     thread.task_id,
                     thread.id,
                     question,
@@ -581,7 +573,7 @@ impl App {
         }
     }
 
-    pub(super) async fn open_local_signals<E>(&mut self, task_service: &TaskService<E>)
+    pub(super) async fn open_local_threads<E>(&mut self, task_service: &TaskService<E>)
     where
         E: IsolationEngine + Clone + 'static,
     {
@@ -590,46 +582,46 @@ impl App {
         };
         let task_id = task.id.clone();
         // The threads are this machine's now, whatever remote was open before.
-        self.remote_signals = None;
-        self.remote_signals_loading = false;
-        let threads = match task_service.signal_threads(&task_id).await {
+        self.remote_threads = None;
+        self.remote_threads_loading = false;
+        let threads = match task_service.threads(&task_id).await {
             Ok(threads) => threads,
             Err(error) => {
                 self.problem(error.to_string());
                 return;
             }
         };
-        self.signal_task_id = Some(task_id);
-        self.signal_all_threads = threads;
-        self.signal_threads.clear();
-        self.signals_list = list::List::default();
-        self.apply_signal_view();
-        self.signal_arrivals.clear();
-        self.signal_focus = SignalFocus::List;
-        self.signal_scroll = u16::MAX;
-        self.signal_composer = None;
-        self.signal_plan_open = false;
-        self.foreground = Foreground::Signals;
-        self.reset_signal_message();
+        self.thread_task_id = Some(task_id);
+        self.all_threads = threads;
+        self.threads.clear();
+        self.threads_list = list::List::default();
+        self.apply_thread_view();
+        self.thread_arrivals.clear();
+        self.thread_focus = ThreadFocus::List;
+        self.thread_scroll = u16::MAX;
+        self.thread_composer = None;
+        self.thread_plan_open = false;
+        self.foreground = Foreground::Threads;
+        self.reset_thread_message();
     }
 
-    pub(super) fn leave_signals(&mut self) {
+    pub(super) fn leave_threads(&mut self) {
         self.foreground = Foreground::Tasks;
-        self.remote_signals = None;
-        self.remote_signals_loading = false;
-        self.signal_task_id = None;
-        self.signal_all_threads.clear();
-        self.signal_threads.clear();
-        self.signal_arrivals.clear();
-        self.signal_targets.clear();
-        self.signal_composer = None;
-        self.signal_plan_open = false;
-        self.signal_focus = SignalFocus::List;
-        self.signal_message_cursor = 0;
-        self.signal_scroll = 0;
-        self.signal_message_rows.clear();
-        self.signal_scroll_max = 0;
-        self.signal_viewport_rows = 0;
+        self.remote_threads = None;
+        self.remote_threads_loading = false;
+        self.thread_task_id = None;
+        self.all_threads.clear();
+        self.threads.clear();
+        self.thread_arrivals.clear();
+        self.thread_targets.clear();
+        self.thread_composer = None;
+        self.thread_plan_open = false;
+        self.thread_focus = ThreadFocus::List;
+        self.thread_message_cursor = 0;
+        self.thread_scroll = 0;
+        self.thread_message_rows.clear();
+        self.thread_scroll_max = 0;
+        self.thread_viewport_rows = 0;
     }
 
     pub(in crate::tui) async fn apply<E>(
@@ -759,8 +751,8 @@ impl App {
         // have answered while the screen was open. The read is cheap and the
         // selection is kept by id, so this cannot move the ground under the
         // operator.
-        if matches!(self.foreground, Foreground::Signals) {
-            self.refresh_signal_threads(event_loop).await;
+        if matches!(self.foreground, Foreground::Threads) {
+            self.refresh_threads(event_loop).await;
         }
         Ok(())
     }

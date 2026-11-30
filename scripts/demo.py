@@ -94,14 +94,14 @@ class Dataset:
         self.events.append((task_id, at_ms, json.dumps({"type": kind, "data": data})))
 
 
-# A signal is a thread, and a thread is a wait on the operator: the two kinds are the
+# A thread is a thread, and a thread is a wait on the operator: the two kinds are the
 # question the work cannot go on without and the work that is ready to read.
-def signal(task_id, index, kind, title, body):
+def thread(task_id, index, kind, title, body):
     return (
-        "operator_signal_raised",
+        "thread_opened",
         {
-            "signal": {
-                "id": f"{task_id}-signal-{index}",
+            "thread": {
+                "id": f"{task_id}-thread-{index}",
                 "task_id": task_id,
                 "kind": kind,
                 "title": title,
@@ -118,7 +118,7 @@ def deferred():
     return (
         "review_deferred",
         {
-            "signal": {
+            "thread": {
                 "id": "held-review",
                 "task_id": "",
                 "kind": "ready_for_review",
@@ -185,7 +185,7 @@ def running(mode="autopilot"):
             "agent_run_id": str(uuid.uuid4()),
             "sandbox_id": "demo-sandbox",
             "execution_mode": mode,
-            "answering_signal_id": None,
+            "answering_thread_id": None,
         },
     )
 
@@ -287,21 +287,21 @@ def dataset(now_ms):
         [
             running(),
             paused("awaiting_operator"),
-            signal(
+            thread(
                 "replay-me",
                 1,
                 "blocking_question",
                 "Which retry policy should a delegation use?",
                 "A dropped link can be retried on the same call or handed back to the queue. The first is faster and can repeat a side effect; the second is safe and slower.",
             ),
-            signal(
+            thread(
                 "replay-me",
                 2,
                 "blocking_question",
                 "Retry the relay or wait for mDNS?",
                 "The relay answered twice with a stale certificate. Waiting for discovery avoids it but can take minutes.",
             ),
-            signal(
+            thread(
                 "replay-me",
                 3,
                 "blocking_question",
@@ -321,12 +321,12 @@ def dataset(now_ms):
         [
             running(),
             paused("awaiting_operator"),
-            signal(
+            thread(
                 "tool-names",
                 1,
                 "blocking_question",
                 "Which harness is right about tool names?",
-                "pi reports `tasks_signal`, claude reports `signal`. One registry with two names is a bug waiting to be read as a feature.",
+                "pi reports `tasks_thread`, claude reports `thread`. One registry with two names is a bug waiting to be read as a feature.",
             ),
         ],
     )
@@ -344,7 +344,7 @@ def dataset(now_ms):
             contribution("482", 2, 3),
             observed("482", 2, 3, "2 of 5 checks failing"),
             paused("awaiting_review_checks"),
-            signal(
+            thread(
                 "review",
                 1,
                 "ready_for_review",

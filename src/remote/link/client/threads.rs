@@ -1,12 +1,12 @@
 use super::*;
 
 impl LinkClient {
-    async fn signal(
+    async fn thread(
         &self,
         peer: impl Into<EndpointAddr>,
-        command: SignalCommand,
+        command: ThreadCommand,
     ) -> LinkResult<()> {
-        match self.say(peer, &LinkRequest::Signal { command }).await? {
+        match self.say(peer, &LinkRequest::Thread { command }).await? {
             LinkResponse::Accepted => Ok(()),
             LinkResponse::Rejected { reason } => Err(reason.into()),
             other => Err(format!("unexpected answer: {other:?}").into()),
@@ -35,53 +35,53 @@ impl LinkClient {
         }
     }
 
-    pub async fn reply_operator_signal(
+    pub async fn reply_in_thread(
         &self,
         peer: impl Into<EndpointAddr>,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         body: &str,
     ) -> LinkResult<()> {
-        self.signal(
+        self.thread(
             peer,
-            SignalCommand::Reply {
+            ThreadCommand::Reply {
                 task_id: task_id.into(),
-                signal_id: signal_id.into(),
+                thread_id: thread_id.into(),
                 body: body.into(),
             },
         )
         .await
     }
 
-    pub async fn resolve_signal(
+    pub async fn resolve_thread(
         &self,
         peer: impl Into<EndpointAddr>,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
         resolved: bool,
     ) -> LinkResult<()> {
-        self.signal(
+        self.thread(
             peer,
-            SignalCommand::Resolve {
+            ThreadCommand::Resolve {
                 task_id: task_id.into(),
-                signal_id: signal_id.into(),
+                thread_id: thread_id.into(),
                 resolved,
             },
         )
         .await
     }
 
-    pub async fn confirm_operator_signal(
+    pub async fn accept_review(
         &self,
         peer: impl Into<EndpointAddr>,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
     ) -> LinkResult<()> {
-        self.signal(
+        self.thread(
             peer,
-            SignalCommand::Accept {
+            ThreadCommand::Accept {
                 task_id: task_id.into(),
-                signal_id: signal_id.into(),
+                thread_id: thread_id.into(),
             },
         )
         .await

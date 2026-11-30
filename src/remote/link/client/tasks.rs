@@ -326,21 +326,21 @@ impl LinkClient {
         }
     }
 
-    pub async fn signal_threads(
+    pub async fn threads(
         &self,
         peer: impl Into<EndpointAddr>,
         task_id: &str,
-    ) -> LinkResult<Vec<TaskAsk>> {
+    ) -> LinkResult<Vec<Thread>> {
         match self
             .say(
                 peer,
-                &LinkRequest::ListSignals {
+                &LinkRequest::ListThreads {
                     task_id: task_id.into(),
                 },
             )
             .await?
         {
-            LinkResponse::Signals { signals } => Ok(signals),
+            LinkResponse::Threads { threads } => Ok(threads),
             LinkResponse::Rejected { reason } => Err(reason.into()),
             other => Err(format!("unexpected answer: {other:?}").into()),
         }

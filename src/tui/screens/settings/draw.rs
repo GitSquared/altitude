@@ -60,7 +60,7 @@ fn draw_columns(
 ) {
     let inner = Surface::new().opaque().draw(frame, area);
     // The rail picks a list, the list picks a row, and the detail describes it:
-    // the same columns the signals screen uses, one more of them.
+    // the same columns the threads screen uses, one more of them.
     const RAIL: u16 = 32;
     const LIST: u16 = 34;
     let columns = Columns::new(&[RAIL, LIST]).draw(frame, inner);
@@ -88,7 +88,7 @@ fn draw_columns(
             } else {
                 palette::muted()
             };
-            // Fat rows, like the signal list: the name, then what the section
+            // Fat rows, like the thread list: the name, then what the section
             // is for.
             Row::new(section.title())
                 .detail(section.description())

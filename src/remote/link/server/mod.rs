@@ -33,7 +33,7 @@ use crate::task::picture;
 
 use crate::remote::host::clients::{ClientLog, ClientRecord};
 use crate::remote::layers::{ArchiveHandler, ArchiveStore, LAYER_ALPN};
-use crate::task::TaskAsk;
+use crate::task::Thread;
 
 use crate::remote::{
     LinkResult,
@@ -46,7 +46,7 @@ use crate::remote::{
 use crate::agent::AgentEngines;
 use crate::credentials::Service;
 use crate::credentials::stored_outlasts;
-use crate::remote::protocol::SignalCommand;
+use crate::remote::protocol::ThreadCommand;
 use crate::remote::protocol::{
     BlobHash, Handover, LINK_ALPN, LinkRequest, LinkResponse, MAX_BLOB_BYTES, RemoteTicket,
     TRANSFER_PIECE_BYTES, TaskRequest, TaskSummary, WatchEvent, WorkerReport, builder, read_body,

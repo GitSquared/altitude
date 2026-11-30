@@ -66,12 +66,12 @@ impl App {
         &mut self,
         key: KeyEvent,
         event_loop: &TaskEventLoop<E>,
-        remote_signals: &mpsc::Sender<RemoteSignalsReply>,
+        remote_threads: &mpsc::Sender<RemoteThreadsReply>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
         if key.code == KeyCode::Esc {
-            self.signal_composer = None;
+            self.thread_composer = None;
             return;
         }
         let newline = key.code == KeyCode::Enter
@@ -79,30 +79,30 @@ impl App {
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         if key.code == KeyCode::Enter && !newline {
-            let Some(composer) = self.signal_composer.take() else {
+            let Some(composer) = self.thread_composer.take() else {
                 return;
             };
             if composer.is_blank() {
-                self.signal_composer = Some(composer);
+                self.thread_composer = Some(composer);
                 return;
             }
             let answer = composer.body.value().trim().to_owned();
             let task_id = composer.task_id;
-            let signal_id = composer.signal_id;
-            if self.remote_signals.is_some() {
-                self.act_on_remote_signal(
-                    signal_id.clone(),
-                    RemoteSignalAction::Reply,
+            let thread_id = composer.thread_id;
+            if self.remote_threads.is_some() {
+                self.act_on_remote_thread(
+                    thread_id.clone(),
+                    RemoteThreadAction::Reply,
                     Some(answer.clone()),
-                    remote_signals,
+                    remote_threads,
                 );
             } else {
-                event_loop.reply_signal(task_id, signal_id.clone(), answer.clone());
+                event_loop.reply_thread(task_id, thread_id.clone(), answer.clone());
             }
-            self.remember_signal_reply(&signal_id, answer);
+            self.remember_thread_reply(&thread_id, answer);
             return;
         }
-        if let Some(composer) = self.signal_composer.as_mut() {
+        if let Some(composer) = self.thread_composer.as_mut() {
             composer.body.handle_key(key);
         }
     }

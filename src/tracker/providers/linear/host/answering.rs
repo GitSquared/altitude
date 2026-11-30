@@ -1,9 +1,9 @@
 use super::ledger::{CommentInput, CommentResolution, SessionEvent};
 use crate::remote::StartRefusal;
 use crate::remote::host::admission::{self, Actor, Admission, InputFacts};
-use crate::tracker::ask_marker;
+use crate::tracker::thread_marker;
 use crate::{
-    task::TaskAsk,
+    task::Thread,
     tracker::{
         TrackerKind,
         providers::linear::automation::{AgentActivityContent, CommentSite},
@@ -22,7 +22,7 @@ impl RemoteTracker {
         issue_id: Option<&str>,
         host: &dyn DelegatedWork,
     ) -> Result<Option<BoundTask>, String> {
-        // The generated session root is Linear's own transcript surface, not a signal
+        // The generated session root is Linear's own transcript surface, not a thread
         // comment. Its replies arrive as prompts on the session.
         if site.is_artificial_session_root {
             return Ok(None);
@@ -49,19 +49,19 @@ impl RemoteTracker {
 
     // The question a comment was written under, found by the marker this machine
     // publishes its asks with: the reply belongs to the thread it is in, and the ids
-    // derive from the task and the signal, so neither side keeps a table.
+    // derive from the task and the thread, so neither side keeps a table.
     pub(super) async fn thread_of_comment(
         &self,
         task_id: &str,
         site: &CommentSite,
         host: &dyn DelegatedWork,
-    ) -> Result<Option<TaskAsk>, String> {
+    ) -> Result<Option<Thread>, String> {
         let root = site.root_comment_id.as_str();
         Ok(host
-            .signal_threads(task_id.to_owned())
+            .threads(task_id.to_owned())
             .await?
             .into_iter()
-            .find(|thread| ask_marker(task_id, &thread.id) == root))
+            .find(|thread| thread_marker(task_id, &thread.id) == root))
     }
 
     pub(super) async fn answer_prompt(
@@ -147,21 +147,21 @@ impl RemoteTracker {
             .map_err(|error| error.to_string())?;
             return Ok(());
         }
-        let signals = host.signal_threads(report.task_id.clone()).await?;
+        let threads = host.threads(report.task_id.clone()).await?;
         // A prompt answers only what was already waiting when it was written. A
-        // prompt that predates a signal is stale, and letting it resolve the
+        // prompt that predates a thread is stale, and letting it resolve the
         // newer question would answer something the operator never saw.
-        let waiting: Vec<&TaskAsk> = signals
+        let waiting: Vec<&Thread> = threads
             .iter()
-            .filter(|signal| signal.is_unresolved())
-            .filter(|signal| signal.last_raised_at_ms <= event.occurred_at_ms)
+            .filter(|thread| thread.is_unresolved())
+            .filter(|thread| thread.last_raised_at_ms <= event.occurred_at_ms)
             .collect();
         // An answer in the issue belongs in the ask it answers. One is open at a time,
         // so there is nothing to choose between; a task with none is steered directly.
-        let Some(signal) = waiting.first().copied() else {
+        let Some(thread) = waiting.first().copied() else {
             return host.steer(report.task_id.clone(), answer.to_owned()).await;
         };
-        host.reply(report.task_id.clone(), signal.id.clone(), answer.to_owned())
+        host.reply(report.task_id.clone(), thread.id.clone(), answer.to_owned())
             .await
     }
 
@@ -215,7 +215,7 @@ impl RemoteTracker {
         let answered = self
             .thread_of_comment(&task.task_id, &site, host)
             .await?
-            .filter(TaskAsk::is_unresolved);
+            .filter(Thread::is_unresolved);
         let facts = InputFacts {
             actor,
             is_mention: event.is_mention,
@@ -223,7 +223,7 @@ impl RemoteTracker {
             is_agent_document_comment: site.document_content_id.is_some()
                 && site.parent_id.is_none()
                 && site.document_creator_id.as_deref() == Some(app_user_id),
-            is_tracked_signal: answered.is_some(),
+            is_tracked_thread: answered.is_some(),
             is_task_issue: site.document_content_id.is_none()
                 && site.issue_id.is_some()
                 && site.parent_id.is_none(),
@@ -320,11 +320,11 @@ impl RemoteTracker {
         if thread.is_resolved() == event.resolved {
             return Ok(());
         }
-        host.set_signal_resolved(task.task_id.clone(), thread.id.clone(), event.resolved)
+        host.mark_thread_resolved(task.task_id.clone(), thread.id.clone(), event.resolved)
             .await?;
         tracing::info!(
             task = %task.task_id,
-            signal = %thread.id,
+            thread = %thread.id,
             resolved = event.resolved,
             "the operator closed or reopened a thread in the tracker"
         );

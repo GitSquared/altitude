@@ -1,6 +1,6 @@
 use super::ledger::{Cursor, SessionEvent, TerminatedSession};
 use crate::{
-    task::{TaskAsk, TaskAskKind, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent},
+    task::{TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, Thread, ThreadKind},
     tracker::providers::linear::automation::AgentActivityContent,
 };
 use iroh::EndpointId;

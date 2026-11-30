@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::DEFAULT_PORT,
     remote::{LinkClient, RemoteKeyStatus, RemoteKeys, meet},
-    task::TaskAsk,
+    task::Thread,
     tui::screens,
 };
 
@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::task::picture;
 use crate::tui::widgets::{alert::Alert, list};
-use screens::signals::SignalFocus;
+use screens::threads::ThreadFocus;
 
 use super::*;
 
@@ -39,7 +39,7 @@ impl App {
 
     pub(super) async fn collect_remote_pictures(
         address: &str,
-        threads: &[TaskAsk],
+        threads: &[Thread],
         keys: &RemoteKeys,
         client: &LinkClient,
         store: &Path,
@@ -66,24 +66,24 @@ impl App {
         }
     }
 
-    pub(super) async fn read_remote_signals(
+    pub(super) async fn read_remote_threads(
         address: &str,
         task_id: &str,
         keys: &RemoteKeys,
         client: &LinkClient,
-    ) -> Result<Vec<TaskAsk>, String> {
+    ) -> Result<Vec<Thread>, String> {
         let peer = Self::remote_peer(address, keys).await?;
         client
-            .signal_threads(peer, task_id)
+            .threads(peer, task_id)
             .await
             .map_err(|error| error.to_string())
     }
 
     pub(super) fn act_on_remote_input(
         &self,
-        remote: RemoteSignals,
+        remote: RemoteThreads,
         body: String,
-        replies: &mpsc::Sender<RemoteSignalsReply>,
+        replies: &mpsc::Sender<RemoteThreadsReply>,
     ) {
         let client = self.link.clone();
         let keys = self.remote_keys.clone();
@@ -98,28 +98,28 @@ impl App {
             }
             .await;
             let _ = replies
-                .send(RemoteSignalsReply::Sent { remote, result })
+                .send(RemoteThreadsReply::Sent { remote, result })
                 .await;
         });
     }
 
-    pub(in crate::tui) fn act_on_remote_signal(
+    pub(in crate::tui) fn act_on_remote_thread(
         &self,
-        signal_id: String,
-        action: RemoteSignalAction,
+        thread_id: String,
+        action: RemoteThreadAction,
         answer: Option<String>,
-        replies: &mpsc::Sender<RemoteSignalsReply>,
+        replies: &mpsc::Sender<RemoteThreadsReply>,
     ) {
-        let Some(remote) = self.remote_signals.clone() else {
+        let Some(remote) = self.remote_threads.clone() else {
             return;
         };
         let client = self.link.clone();
         let keys = self.remote_keys.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
-            let result = Self::send_remote_signal_action(
+            let result = Self::send_remote_thread_action(
                 &remote,
-                &signal_id,
+                &thread_id,
                 action,
                 answer.as_deref(),
                 &keys,
@@ -127,9 +127,9 @@ impl App {
             )
             .await;
             let _ = replies
-                .send(RemoteSignalsReply::Resolved {
+                .send(RemoteThreadsReply::Resolved {
                     remote,
-                    signal_id,
+                    thread_id,
                     action,
                     result,
                 })
@@ -137,53 +137,53 @@ impl App {
         });
     }
 
-    pub(super) async fn send_remote_signal_action(
-        remote: &RemoteSignals,
-        signal_id: &str,
-        action: RemoteSignalAction,
+    pub(super) async fn send_remote_thread_action(
+        remote: &RemoteThreads,
+        thread_id: &str,
+        action: RemoteThreadAction,
         answer: Option<&str>,
         keys: &RemoteKeys,
         client: &LinkClient,
     ) -> Result<(), String> {
         let peer = Self::remote_peer(&remote.address, keys).await?;
         match action {
-            RemoteSignalAction::Reply => client
-                .reply_operator_signal(peer, &remote.task_id, signal_id, answer.unwrap_or_default())
+            RemoteThreadAction::Reply => client
+                .reply_in_thread(peer, &remote.task_id, thread_id, answer.unwrap_or_default())
                 .await
                 .map_err(|error| error.to_string()),
-            RemoteSignalAction::Resolve(resolved) => client
-                .resolve_signal(peer, &remote.task_id, signal_id, resolved)
+            RemoteThreadAction::Resolve(resolved) => client
+                .resolve_thread(peer, &remote.task_id, thread_id, resolved)
                 .await
                 .map_err(|error| error.to_string()),
-            RemoteSignalAction::Accept => client
-                .confirm_operator_signal(peer, &remote.task_id, signal_id)
+            RemoteThreadAction::Accept => client
+                .accept_review(peer, &remote.task_id, thread_id)
                 .await
                 .map_err(|error| error.to_string()),
         }
     }
 
-    pub(in crate::tui) fn remote_signals_resolved(&mut self, reply: RemoteSignalsReply) {
+    pub(in crate::tui) fn remote_threads_resolved(&mut self, reply: RemoteThreadsReply) {
         match reply {
-            RemoteSignalsReply::Opened { remote, signals } => {
-                if !self.is_current_remote_signals(&remote) {
+            RemoteThreadsReply::Opened { remote, threads } => {
+                if !self.is_current_remote_threads(&remote) {
                     return;
                 }
-                self.remote_signals_loading = false;
-                match signals {
+                self.remote_threads_loading = false;
+                match threads {
                     Ok(threads) => {
-                        self.signal_all_threads = threads;
-                        self.signal_threads.clear();
-                        self.signals_list = list::List::default();
-                        self.apply_signal_view();
-                        self.reset_signal_message();
+                        self.all_threads = threads;
+                        self.threads.clear();
+                        self.threads_list = list::List::default();
+                        self.apply_thread_view();
+                        self.reset_thread_message();
                     }
                     // The screen stays open with what it has, which is nothing
                     // new: the operator can retry by opening it again.
                     Err(error) => self.say(error),
                 }
             }
-            RemoteSignalsReply::Sent { remote, result } => {
-                if !self.is_current_remote_signals(&remote) {
+            RemoteThreadsReply::Sent { remote, result } => {
+                if !self.is_current_remote_threads(&remote) {
                     return;
                 }
                 match result {
@@ -193,25 +193,25 @@ impl App {
                     Err(error) => self.problem(error),
                 }
             }
-            RemoteSignalsReply::Resolved {
+            RemoteThreadsReply::Resolved {
                 remote,
-                signal_id,
+                thread_id,
                 action,
                 result,
             } => {
-                if !self.is_current_remote_signals(&remote) {
+                if !self.is_current_remote_threads(&remote) {
                     return;
                 }
                 match result {
                     Ok(()) => match action {
-                        RemoteSignalAction::Reply => {}
-                        RemoteSignalAction::Resolve(resolved) => {
-                            self.resolve_signal_locally(&signal_id, resolved);
+                        RemoteThreadAction::Reply => {}
+                        RemoteThreadAction::Resolve(resolved) => {
+                            self.resolve_thread_locally(&thread_id, resolved);
                             if resolved {
                                 self.select_next_open_thread();
                             }
                         }
-                        RemoteSignalAction::Accept => {
+                        RemoteThreadAction::Accept => {
                             // Accepting is the end of the task on the machine that
                             // ran it, so the card goes here too, and the list is
                             // where the next one is.
@@ -219,7 +219,7 @@ impl App {
                                 !(held.address == remote.address
                                     && held.summary.id == remote.task_id)
                             });
-                            self.leave_signals();
+                            self.leave_threads();
                             self.say("Task completed");
                         }
                     },
@@ -229,42 +229,42 @@ impl App {
         }
     }
 
-    pub(super) fn is_current_remote_signals(&self, remote: &RemoteSignals) -> bool {
-        self.remote_signals.as_ref() == Some(remote)
+    pub(super) fn is_current_remote_threads(&self, remote: &RemoteThreads) -> bool {
+        self.remote_threads.as_ref() == Some(remote)
     }
 
-    pub(super) fn open_remote_signals(
+    pub(super) fn open_remote_threads(
         &mut self,
         held: HeldTask,
-        replies: &mpsc::Sender<RemoteSignalsReply>,
+        replies: &mpsc::Sender<RemoteThreadsReply>,
     ) {
-        self.remote_signals_attempt = self.remote_signals_attempt.wrapping_add(1);
-        let remote = RemoteSignals {
+        self.remote_threads_attempt = self.remote_threads_attempt.wrapping_add(1);
+        let remote = RemoteThreads {
             address: held.address,
             task_id: held.summary.id,
-            attempt: self.remote_signals_attempt,
+            attempt: self.remote_threads_attempt,
         };
-        self.remote_signals = Some(remote.clone());
-        self.remote_signals_loading = true;
-        self.signal_task_id = Some(remote.task_id.clone());
-        self.signal_all_threads.clear();
-        self.signal_threads.clear();
-        self.signals_list = list::List::default();
-        self.signal_arrivals.clear();
-        self.signal_focus = SignalFocus::List;
-        self.signal_message_cursor = 0;
-        self.signal_scroll = u16::MAX;
-        self.signal_composer = None;
-        self.signal_plan_open = false;
-        self.foreground = Foreground::Signals;
+        self.remote_threads = Some(remote.clone());
+        self.remote_threads_loading = true;
+        self.thread_task_id = Some(remote.task_id.clone());
+        self.all_threads.clear();
+        self.threads.clear();
+        self.threads_list = list::List::default();
+        self.thread_arrivals.clear();
+        self.thread_focus = ThreadFocus::List;
+        self.thread_message_cursor = 0;
+        self.thread_scroll = u16::MAX;
+        self.thread_composer = None;
+        self.thread_plan_open = false;
+        self.foreground = Foreground::Threads;
         let client = self.link.clone();
         let keys = self.remote_keys.clone();
         let replies = replies.clone();
         let pictures = self.config.attachments_dir();
         tokio::spawn(async move {
-            let signals =
-                Self::read_remote_signals(&remote.address, &remote.task_id, &keys, &client).await;
-            if let Ok(threads) = &signals {
+            let threads =
+                Self::read_remote_threads(&remote.address, &remote.task_id, &keys, &client).await;
+            if let Ok(threads) = &threads {
                 // The pictures a remote raised are named by digest; the ones this
                 // machine does not hold are fetched before the conversation is shown,
                 // so a screen never draws a placeholder it could have had.
@@ -272,7 +272,7 @@ impl App {
                     .await;
             }
             let _ = replies
-                .send(RemoteSignalsReply::Opened { remote, signals })
+                .send(RemoteThreadsReply::Opened { remote, threads })
                 .await;
         });
     }

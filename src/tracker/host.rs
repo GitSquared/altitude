@@ -4,8 +4,8 @@ use crate::{
     agent::Activity,
     remote::StartFuture,
     task::{
-        QueueStanding, TaskAsk, TaskAskKind, TaskExecutionPauseReason, TaskExecutionStatus,
-        TaskHistoryEvent,
+        QueueStanding, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, Thread,
+        ThreadKind,
     },
     tracker::{IssueReader, IssueReference, IssueSnapshot, TrackerStatus},
 };
@@ -41,7 +41,7 @@ pub struct BoundTask {
     pub session_agent: Option<String>,
     pub status: TaskExecutionStatus,
     pub pause_reason: Option<TaskExecutionPauseReason>,
-    pub ask: Option<TaskAskKind>,
+    pub ask: Option<ThreadKind>,
 }
 
 // What a tracker integration asks of the machine that runs the work. Every method
@@ -62,13 +62,13 @@ pub trait DelegatedWork: Send + Sync + 'static {
     ) -> DelegatedWorkFuture<'_, ()>;
     fn complete(&self, task_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn record_status(&self, task_id: String, status: TrackerStatus) -> DelegatedWorkFuture<'_, ()>;
-    fn signal_threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<TaskAsk>>;
+    fn threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<Thread>>;
     // Closing and reopening are one act with a flag: the operator's word on whether a
     // thread needs anything more, said the same way from the interface and the tracker.
-    fn set_signal_resolved(
+    fn mark_thread_resolved(
         &self,
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         resolved: bool,
     ) -> DelegatedWorkFuture<'_, ()>;
     fn events(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<(i64, TaskHistoryEvent)>>;
@@ -76,13 +76,13 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn reply(
         &self,
         task_id: String,
-        signal_id: String,
+        thread_id: String,
         answer: String,
     ) -> DelegatedWorkFuture<'_, ()>;
     // A reaction, which is not an instruction: the machine hands it to a task that is
     // working and does nothing for one that is not.
     fn react(&self, task_id: String, note: String) -> DelegatedWorkFuture<'_, ()>;
-    fn accept(&self, task_id: String, signal_id: String) -> DelegatedWorkFuture<'_, ()>;
+    fn accept(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn is_kept(&self, task_id: String) -> DelegatedWorkFuture<'_, bool>;
 
     fn bound_tasks(&self) -> DelegatedWorkFuture<'_, Vec<BoundTask>>;

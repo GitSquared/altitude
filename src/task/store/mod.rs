@@ -16,8 +16,8 @@ use crate::{
 mod events;
 mod memory;
 mod reports;
-mod signals;
 mod starts;
+mod threads;
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.
 #[derive(FromRow)]
@@ -124,19 +124,18 @@ impl TaskStore {
         .map_err(TaskError::Database)
     }
 
-    pub async fn task_for_signal(
+    pub async fn task_for_thread(
         &self,
         task_id: &str,
-        signal_id: &str,
+        thread_id: &str,
     ) -> Result<Option<Task>, TaskError> {
-        let known: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM task_operator_signals WHERE task_id = ?1 AND id = ?2",
-        )
-        .bind(task_id)
-        .bind(signal_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(TaskError::Database)?;
+        let known: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM task_threads WHERE task_id = ?1 AND id = ?2")
+                .bind(task_id)
+                .bind(thread_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(TaskError::Database)?;
         match known {
             Some(_) => self.get(task_id).await,
             None => Ok(None),
