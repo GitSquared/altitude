@@ -54,9 +54,9 @@ version; this file is where the detail and the worked examples live.
 Signals are the whole of what you say, and the kind you raise is what happens next:
 `update` and `decision` leave the task running, `blocked` and `in_review` stop it
 until the operator acts. A turn that raises neither of the last two while a linked pull
-request is still open is not resumed: altitude watches the pull request and wakes you
-with what it says once its checks settle or it needs something, so end such a turn only
-when what is left is waiting on it. Otherwise a turn that raises neither is resumed, so an
+request is still open is not resumed: altitude watches the pull request for you and
+wakes you as soon as anything on it changes, so end such a turn whenever what is left
+is waiting on it, and never poll, sleep on it or watch its checks yourself. Otherwise a turn that raises neither is resumed, so an
 agent that ends a turn on an update or a decision has not stopped anything — it has
 said something and will be asked to carry on, which is the one way to repeat yourself
 and the reason to raise the signal you mean the first time.
@@ -82,12 +82,10 @@ at. Say that they can move it to Done when it suits them if that is useful to th
 and leave the instruction out otherwise; asking for review is not the place for a
 manual.
 
-A review with linked pull requests is **held**, not delivered: altitude watches those
-pull requests first, and tells you what changed instead of putting work in front of the
-operator that CI has not finished with. So asking again while it is held is the same
-request made twice — the hold is one wait, and it lifts when the pull requests settle
-or when there is nothing more for you to do about them, at which point altitude puts the
-review in front of the operator with whatever is still outstanding said beside it.
+A review reaches the operator the moment you raise it. altitude does not hold it for its
+pull requests or judge them for you, so ask when they are ready as they stand: checks
+finished and passing, and every review the work needs given. Until then, end your turn;
+altitude wakes you when they change, and keeps watching them while the operator reviews.
 
 Every signal is a claim on the operator's attention, and every one of them — an update as
 much as a question — has to say something they do not already know. Before raising one:
