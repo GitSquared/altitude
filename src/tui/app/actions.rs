@@ -306,7 +306,7 @@ impl App {
             ),
             RowKind::Remote { address, .. } => (
                 format!(
-                    "Delete {address}? This machine forgets it, and the identity it \\
+                    "Delete {address}? This machine forgets it, and the key it \\
                          answered with."
                 ),
                 Target::Remote { original: address },

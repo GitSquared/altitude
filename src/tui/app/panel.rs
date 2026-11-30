@@ -149,7 +149,7 @@ impl App {
         E: IsolationEngine + Clone + 'static,
     {
         match self.selected_row().map(|row| row.kind) {
-            // A machine that answered with another identity is asking to be told
+            // A machine that answered with another key is asking to be told
             // which machine it is: connecting again would get the same answer.
             Some(RowKind::Remote {
                 address, status, ..
@@ -159,7 +159,7 @@ impl App {
                         address.clone(),
                         format!(
                             "The machine at {} is not the one this client knew: it answered \
-                             with a different identity, as one that was reinstalled or replaced \
+                             with a different key, as one that was reinstalled or replaced \
                              would. Accept it?",
                             self.remote_name(&address)
                         ),

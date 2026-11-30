@@ -155,7 +155,7 @@ impl Row {
                 status, trackers, ..
             } => {
                 let enter_action = match status {
-                    RemoteStatus::Changed => "accept identity",
+                    RemoteStatus::Changed => "trust new key",
                     RemoteStatus::Incompatible { .. } => "check again",
                     _ => "connect",
                 };

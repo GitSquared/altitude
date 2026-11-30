@@ -35,7 +35,7 @@ where
         .await
         .map_err(|e| e.to_string())?;
     if sighting.key_status == RemoteKeyStatus::Changed {
-        return Err("the remote's key changed; approve its identity before taking a task".into());
+        return Err("the remote's key changed; trust its new key before taking a task".into());
     }
     if sighting.compatibility == Compatibility::RequiresUpdate {
         return Err(format!(

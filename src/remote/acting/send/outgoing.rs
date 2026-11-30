@@ -92,7 +92,7 @@ where
         .await
         .map_err(message)?;
     if sighting.key_status == RemoteKeyStatus::Changed {
-        return Err("the remote's key changed; approve its identity before sending a task".into());
+        return Err("the remote's key changed; trust its new key before sending a task".into());
     }
     if sighting.compatibility == Compatibility::RequiresUpdate {
         return Err(format!(

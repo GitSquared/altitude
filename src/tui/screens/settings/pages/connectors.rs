@@ -77,7 +77,7 @@ pub(crate) fn credential_connector(credential: &CredentialRow, expires: Option<&
         } => Connector {
             title: format!("{hostname} (this machine)"),
             reach: Reach::On,
-            status: "identity".to_owned(),
+            status: "key".to_owned(),
             status_value: Some(short_key(key)),
             identity: None,
             note: None,
@@ -87,7 +87,7 @@ pub(crate) fn credential_connector(credential: &CredentialRow, expires: Option<&
             used_by: None,
             fields: vec![
                 ("name", label.clone()),
-                ("identity", short_key(key)),
+                ("key", short_key(key)),
                 ("state", tilde(data_dir)),
             ],
         },
@@ -311,7 +311,7 @@ pub(crate) fn remote_connector(
             Reach::Off,
             "disconnected",
             Some("It is not the machine this client knew.".to_owned()),
-            Some("Press ↩ to accept its identity."),
+            Some("Press ↩ to trust its new key."),
         ),
         RemoteStatus::Incompatible { local, remote } => (
             Reach::Off,
@@ -347,7 +347,7 @@ pub(crate) fn remote_connector(
             fields.push(("version", key.version.clone()));
             fields.push(("met", met_ago(key.seen_at_ms)));
         }
-        None => fields.push(("identity", "never met".to_owned())),
+        None => fields.push(("key", "never met".to_owned())),
     }
     Connector {
         title,

@@ -248,7 +248,7 @@ impl App {
 
     pub(in crate::tui) async fn accept_remote_key(&mut self, address: &str) {
         if let Err(error) = self.remote_keys.forget(address).await {
-            self.problem(format!("Could not accept the new identity: {error}"));
+            self.problem(format!("Could not trust the new key: {error}"));
             return;
         }
         self.unwatch_remote(address);

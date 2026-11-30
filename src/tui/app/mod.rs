@@ -715,7 +715,7 @@ async fn deliver_config(
         .map_err(|error| error.to_string())?;
     if sighting.key_status == RemoteKeyStatus::Changed {
         return Err(format!(
-            "{address} is not the machine this client knew; accept its identity in \
+            "{address} is not the machine this client knew; trust its new key in \
              Settings → Remotes first"
         ));
     }
