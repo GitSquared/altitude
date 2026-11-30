@@ -3,7 +3,7 @@
 Guest: `{{guest_path}}`
 Host: `{{host_path}}`
 
-This directory is shared across tasks and survives task deletion. The user can
+This directory is shared across tasks and survives task deletion. The operator can
 edit it at the host path; you see those edits at the guest path immediately.
 
 {{instructions}}

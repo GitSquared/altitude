@@ -37,7 +37,7 @@ const LAYER_SANDBOX: &str = "layer";
 // machine's file here and now.
 const SYSTEM_ROOTS: [&str; 6] = ["/usr", "/etc", "/dev", "/sys", "/proc", "/run"];
 
-// A weaker isolation primitive for running Altitude inside one of its own sandboxes,
+// A weaker isolation primitive for running altitude inside one of its own sandboxes,
 // where a nested microVM has no `/dev/kvm` to boot against. Each sandbox is a
 // directory used as a `chroot` root, and every command runs in a private user and
 // mount namespace that binds the machine's system trees and the plan's mounts over

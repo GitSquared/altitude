@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::{tracker::TrackerKind, version::VERSION};
 
-const SERVE_MODE: &str = "Run altitude serve on a headless server to let your team run agents beyond their own machines, and pilot them directly from your task tracker.";
+const SERVE_MODE: &str = "Run altitude serve on a headless server to let your team run agents beyond their own machines, and delegate work to them directly from your task tracker.";
 
 const POSTER_MODE: &str =
     "Render the terrain altitude opens with, fullscreen and moving, until q or Esc quits.";

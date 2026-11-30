@@ -178,11 +178,21 @@ impl RemoteTracker {
         report: &Cursor,
         is_done: bool,
     ) -> Result<(), String> {
+        // Named rather than addressed: whoever reads the issue is not always the
+        // operator.
+        let operator = self.operator_name(&report.tracker_user_id);
+        let mut operator_initial = operator.chars();
+        let operator = match operator_initial.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), operator_initial.as_str()),
+            None => operator,
+        };
         let notice = if is_done {
-            "You moved this issue to Done, so altitude stopped the task: no more work is asked \
-             for. Raise a new task when you want more from it."
+            format!(
+                "{operator} moved this issue to Done, which accepts the work, so the task is \
+                 finished. Create a new task when you want more from it."
+            )
         } else {
-            "You canceled this issue, so altitude stopped the task."
+            format!("{operator} canceled this issue, so altitude stopped the task.")
         };
         if is_done {
             // Done is the operator's ending, the same as accepting the work: the

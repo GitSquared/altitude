@@ -405,7 +405,10 @@ impl RemoteTracker {
                             report,
                             &stable_id(&report.task_id, agent_run_id),
                             AgentActivityContent::Thought {
-                                body: "Got your reply. altitude is continuing the task.".into(),
+                                body: format!(
+                                    "altitude read {}'s reply and is continuing the task.",
+                                    self.operator_name(&report.tracker_user_id)
+                                ),
                             },
                         )
                         .await
@@ -609,9 +612,9 @@ impl RemoteTracker {
                 report,
                 &stable_id(&report.task_id, "unhooked"),
                 AgentActivityContent::Response {
-                    body:
-                        "This issue isn't delegated to altitude anymore, so the task was stopped."
-                            .to_owned(),
+                    body: TaskExecutionPauseReason::DelegationWithdrawn
+                        .notice()
+                        .to_owned(),
                 },
             )
             .await

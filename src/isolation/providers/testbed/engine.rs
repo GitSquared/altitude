@@ -243,7 +243,7 @@ impl IsolationEngine for TestbedIsolation {
 
     fn base_description(&self) -> Option<EnvironmentDescription> {
         // There is no base image: the machine is the base. Reporting one would
-        // claim it was built, and there is nothing Altitude built to describe.
+        // claim it was built, and there is nothing altitude built to describe.
         None
     }
 

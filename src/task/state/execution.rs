@@ -73,9 +73,7 @@ impl TaskExecutionPauseReason {
                 "The account's usage limit is used up. This task resumes on its own when the \
                  limit clears; nothing here is waiting on you."
             }
-            Self::Transfer => {
-                "The operator is taking this task over on their own machine; it keeps running there."
-            }
+            Self::Transfer => "This task moved to another machine and keeps running there.",
             Self::TrackerEnded => "The issue this task was working on ended, so the task stopped.",
             Self::StoppedInTracker => "This task was stopped in the tracker, so it stopped here.",
             Self::DelegationWithdrawn => {

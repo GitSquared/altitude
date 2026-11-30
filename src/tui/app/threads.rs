@@ -467,10 +467,6 @@ impl App {
                 body: answer,
                 at_ms: chrono::Utc::now().timestamp_millis(),
             });
-            // A message is the whole conversation: it reopens a resolved thread.
-            thread.resolved = false;
-            thread.resolved_by = None;
-            thread.resolved_at_ms = None;
         }
         self.apply_thread_view();
         self.thread_message_cursor = self

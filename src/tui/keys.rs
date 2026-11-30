@@ -112,7 +112,7 @@ pub fn help_sections() -> Vec<HelpSection> {
                 ),
                 (
                     "t (Remotes)",
-                    "Open the guide for piloting tasks from a tracker",
+                    "Open the guide for delegating tasks from a tracker",
                 ),
                 (
                     "PgUp / PgDn · Home",
@@ -162,7 +162,7 @@ pub fn help_sections() -> Vec<HelpSection> {
                 ),
                 (
                     "Ctrl-↩",
-                    "Take the secondary action where the thread has one: reply to the agent. A reply reopens the thread it answers",
+                    "Take the secondary action where the thread has one: reply to the agent. A reply joins the thread and leaves it open or resolved as it was",
                 ),
                 (
                     "Space",

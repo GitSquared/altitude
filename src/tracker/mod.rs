@@ -142,7 +142,7 @@ impl IssueSnapshot {
             ));
         }
         if let Some(project) = &self.issue.project {
-            prompt.push_str(&format!("Project: {project}\n"));
+            prompt.push_str(&format!("Tracker project: {project}\n"));
         }
         // Said so the agent carries on the pull request rather than opening a second
         // one, and knows altitude is already watching it.

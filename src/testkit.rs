@@ -1,4 +1,4 @@
-// Helpers for driving Altitude without a real agent, network or microVM. Compiled
+// Helpers for driving altitude without a real agent, network or microVM. Compiled
 // under `cfg(test)`, in a debug build, and behind the `testkit` feature: the module
 // tests use it, and a debug build honours `ALTITUDE_SCRIPTED_AGENT` so the interface
 // can be driven end to end without an account, a network or a model.

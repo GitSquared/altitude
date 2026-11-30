@@ -276,8 +276,8 @@ pub(super) fn detail_text(focus: Focus, setup: &SetupState) -> String {
                 .to_owned()
         }
         Focus::Remote => {
-            "Optional: unlock better workflows, like running tasks when you're away and piloting \
-             them entirely from your task tracker, by setting up an altitude remote server and \
+            "Optional: unlock better workflows, like running tasks when you're away and delegating \
+             them from your task tracker, by setting up an altitude remote server and \
              sharing it with your team.\n\
              If a remote is accessible on your network, it will show up here. Learn more about \
              setting up a remote for your team in Settings."
