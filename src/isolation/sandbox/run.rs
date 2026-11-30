@@ -32,10 +32,10 @@ pub async fn ensure_project(
     engine.ensure_base(plan.layers, view, progress).await
 }
 
-// A session is renewed by using its harness once. The sandbox is the only place a model
+// A sign-in is renewed by using its harness once. The sandbox is the only place a model
 // can be reached, so this is where a renewal happens — on whichever machine can make one.
 // Signal everything in the sandbox, including the shell that is doing the signalling, and
-// wait for the tree to go quiet. A killed session is a success here: what matters is that
+// wait for the tree to go quiet. A killed process is a success here: what matters is that
 // nothing is writing when the archive starts.
 pub(crate) async fn stop_work(
     engine: &impl IsolationEngine,
@@ -99,12 +99,12 @@ pub(crate) enum HarnessRun {
     CouldNotRun,
 }
 
-// A session is renewed by the harness that owns it, and a harness lives in a sandbox when
+// A sign-in is renewed by the harness that owns it, and a harness lives in a sandbox when
 // the machine holding the profile has none: a normal remote builds one, a workers remote
-// spawns a worker, and only the session files come back out. The sandbox is opened the way
+// spawns a worker, and only the sign-in files come back out. The sandbox is opened the way
 // a sign-in shell is, because that is the call that carries the profile to wherever the
 // sandbox runs: a mount's source on a worker is that worker's copy, never this machine's path.
-pub(crate) async fn renew_session(
+pub(crate) async fn renew_sign_in(
     engine: &impl IsolationEngine,
     sandbox: CredentialSandbox,
     command: String,
@@ -121,7 +121,7 @@ pub(crate) async fn renew_session(
     let used = match run_to_end(engine, id.clone(), command).await {
         Ok((status, _)) => HarnessRun::Exited(status),
         Err(error) => {
-            tracing::warn!(%id, %error, "the harness could not be used to renew its session");
+            tracing::warn!(%id, %error, "the harness could not be used to renew its sign-in");
             HarnessRun::CouldNotRun
         }
     };
@@ -132,7 +132,7 @@ pub(crate) async fn renew_session(
     if !engine.shares_host_paths() {
         for (guest, host) in take_back {
             if let Err(error) = engine.collect_file(id.clone(), guest, host.clone()).await {
-                tracing::warn!(%error, path = %host.display(), "a session file did not come back out");
+                tracing::warn!(%error, path = %host.display(), "a sign-in file did not come back out");
             }
         }
     }

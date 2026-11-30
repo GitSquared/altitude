@@ -11,7 +11,7 @@ pub(crate) const WORKER_ALPN: &[u8] = b"altitude/worker/2";
 
 // A worker only ever speaks to the master that provisioned it, and the token it
 // was provisioned with is what says so. It travels with each call because a worker
-// holds no session: a host that restarts is the same host.
+// holds nothing between calls: a host that restarts is the same host.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct WorkerRequest {
     pub token: String,

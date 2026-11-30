@@ -11,11 +11,11 @@ use tokio::sync::{mpsc, watch};
 use crate::project::Project;
 
 use crate::isolation::{
-    BaseSandboxRecipe, CREDENTIAL_PREFIX, Command, CommandEvent, CommandSession, CredentialSandbox,
+    BaseSandboxRecipe, CREDENTIAL_PREFIX, Command, CommandEvent, CredentialSandbox,
     EnvironmentDescription, EnvironmentProgressSink, FileTally, FileTransferSink, ImagePull,
     IsolationEngine, IsolationError, IsolationStatus, LayerImage, LayerView, OutputStream,
-    PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, SandboxCeiling, SandboxKind,
-    SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX,
+    PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, RunningCommand, SandboxCeiling,
+    SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX,
     sandbox::{self, REFRESH_AFTER, private_directory},
 };
 
@@ -334,7 +334,7 @@ impl IsolationEngine for MicrosandboxIsolation {
         &self,
         id: String,
         command: String,
-    ) -> Result<CommandSession, IsolationError> {
+    ) -> Result<RunningCommand, IsolationError> {
         tracing::debug!(sandbox_id = %id, "starting sandbox command");
         let sandbox = Sandbox::get(&id)
             .await
@@ -402,7 +402,7 @@ impl IsolationEngine for MicrosandboxIsolation {
             }
         });
 
-        Ok(CommandSession {
+        Ok(RunningCommand {
             commands: command_tx,
             events: event_rx,
         })

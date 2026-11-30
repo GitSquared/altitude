@@ -103,7 +103,7 @@ where
 {
     pub(super) async fn suspend_sandbox(&self, task: &Task) -> Suspension {
         // Everything this machine holds open in the guest is closed first. An agent
-        // channel or a port relay is a session the guest is still serving, and a
+        // channel or a port relay is a connection the guest is still serving, and a
         // guest with something to serve does not quiesce for a graceful stop — which
         // is what left a suspend waiting on a shutdown that never came.
         self.release_agent_channel(&task.id);
@@ -113,9 +113,9 @@ where
                 error: "It has no sandbox to save".to_owned(),
             };
         };
-        // Before the sandbox is stopped: the session the turn refreshed lives in it, and it is
+        // Before the sandbox is stopped: the sign-in the turn refreshed lives in it, and it is
         // the only copy that was spent.
-        self.keep_agent_session(task).await;
+        self.keep_agent_sign_in(task).await;
         // The sandbox has to be still before it is packed, or the archive reads a tree
         // that is still being written and the pause keeps nothing. A sandbox that will
         // not stop is not a reason to throw its tree away: it stays on the host that

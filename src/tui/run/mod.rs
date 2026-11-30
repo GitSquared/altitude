@@ -99,7 +99,7 @@ async fn run_loop<E>(
 where
     E: IsolationEngine + Clone + 'static,
 {
-    // The pointer belongs to the session rather than to a screen: capture that
+    // The pointer belongs to the interface rather than to a screen: capture that
     // turns on and off is a second copy of which screens answer a click, and the
     // copy is the one that goes stale. A screen with nothing under the pointer
     // ignores the event, which is what a shell's parent does with a key it has no
@@ -107,7 +107,7 @@ where
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     app.watch_remotes();
     // What each remote answered with last time, before anything is asked, so the
-    // first picker of a session names its machines instead of printing addresses
+    // first picker after a start names its machines instead of printing addresses
     // the operator never typed as names.
     app.reload_remembered_keys().await;
     // What a profile is called where an operator reads it, and the first thing a
@@ -401,7 +401,7 @@ where
                 let config = app.config.clone();
                 // A machine no project runs on is not spoken to: there is nothing
                 // there to keep in step, and what a bundle would carry for it is a
-                // revocation. One this session gave something still hears it, so
+                // revocation. One this interface gave something still hears it, so
                 // unbinding a project takes its logins back.
                 let addresses: Vec<String> = app
                     .configured_remotes()

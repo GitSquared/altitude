@@ -32,7 +32,7 @@ pub use relay::{PortNotice, PortRelays};
 pub(crate) use sandbox::guest_absolute;
 pub(crate) use sandbox::private_directory;
 pub use sandbox::{DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand};
-pub(crate) use sandbox::{HarnessRun, renew_session};
+pub(crate) use sandbox::{HarnessRun, renew_sign_in};
 pub(crate) use sandbox::{run_collecting, shell_quote};
 
 // A command's search path inside a sandbox. `/root` is the guest's home whatever
@@ -70,7 +70,7 @@ pub struct PackageInstall {
     pub current: Option<String>,
 }
 
-pub struct CommandSession {
+pub struct RunningCommand {
     pub commands: mpsc::UnboundedSender<Command>,
     pub events: mpsc::UnboundedReceiver<CommandEvent>,
 }
@@ -567,7 +567,7 @@ pub trait IsolationEngine: Send + Sync {
         &self,
         id: String,
         command: String,
-    ) -> impl Future<Output = Result<CommandSession, IsolationError>> + Send;
+    ) -> impl Future<Output = Result<RunningCommand, IsolationError>> + Send;
 
     fn project_layer_image(&self, project: Project, recipes: Vec<ProfileRecipe>) -> Option<String>;
 

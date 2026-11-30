@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::tracker::{TrackerError, TrackerStatus};
 
 pub(super) async fn choose_state(
-    session: &Session,
+    connection: &McpConnection,
     issue: &Value,
     status: TrackerStatus,
 ) -> Result<String, TrackerError> {
@@ -16,7 +16,7 @@ pub(super) async fn choose_state(
     })?;
     let mut arguments = Map::new();
     arguments.insert("team".to_owned(), json!(team));
-    let value = session.call(LIST_ISSUE_STATUSES, arguments).await?;
+    let value = connection.call(LIST_ISSUE_STATUSES, arguments).await?;
     let states = status_list(&value)?;
     let chosen = match status {
         TrackerStatus::InProgress => states

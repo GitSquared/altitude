@@ -370,13 +370,13 @@ where
             .sandbox_id
             .clone()
             .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
-        let mut session = self
+        let mut running = self
             .service
             .isolation
             .run_command(id, "true".to_owned())
             .await
             .map_err(TaskServiceError::Isolation)?;
-        while let Some(event) = session.events.recv().await {
+        while let Some(event) = running.events.recv().await {
             match event {
                 CommandEvent::Exited(0) => return Ok(task),
                 CommandEvent::Output { .. } => {}

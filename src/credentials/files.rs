@@ -11,7 +11,7 @@ pub(super) fn login_files(profile: &str) -> Option<&'static [&'static str]> {
     match Service::from_id(profile)? {
         Service::Agent(kind) => Some(kind.login_files()),
         Service::VersionControl(kind) => Some(kind.login_files()),
-        // A tracker's session is host-side, not a mounted profile.
+        // A tracker's sign-in is host-side, not a mounted profile.
         Service::Tracker(_) => None,
     }
 }

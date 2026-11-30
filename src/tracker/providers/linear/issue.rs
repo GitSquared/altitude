@@ -8,22 +8,24 @@ use crate::tracker::{
 };
 use crate::vcs::pull_request_from_url;
 
-pub(super) async fn read_account(session: &Session) -> Result<TrackerAccount, TrackerError> {
+pub(super) async fn read_account(
+    connection: &McpConnection,
+) -> Result<TrackerAccount, TrackerError> {
     // `whoami` answers the person and the workspace in one call, which is what a
     // login is named by here. `get_user` knows only the person, and being signed in
     // is not the same as knowing where: a name without a workspace is one of two
     // logins that read the same.
-    let data = if session.has(WHOAMI) {
-        session.call(WHOAMI, Map::new()).await
+    let data = if connection.has(WHOAMI) {
+        connection.call(WHOAMI, Map::new()).await
     } else {
-        let parameter = if session.accepts("get_user", "query") {
+        let parameter = if connection.accepts("get_user", "query") {
             "query"
         } else {
             "id"
         };
         let mut arguments = Map::new();
         arguments.insert(parameter.into(), json!("me"));
-        session.call("get_user", arguments).await
+        connection.call("get_user", arguments).await
     }?;
     let user = data.get("user").unwrap_or(&data);
     Ok(TrackerAccount {
@@ -64,10 +66,13 @@ pub(super) fn workspace_of(user: &Value) -> Option<String> {
     (!named.is_empty()).then(|| named.to_owned())
 }
 
-pub(super) async fn fetch_issue(session: &Session, id: &str) -> Result<Value, TrackerError> {
+pub(super) async fn fetch_issue(
+    connection: &McpConnection,
+    id: &str,
+) -> Result<Value, TrackerError> {
     let mut arguments = Map::new();
     arguments.insert("id".to_owned(), json!(id));
-    match session.call(GET_ISSUE, arguments).await {
+    match connection.call(GET_ISSUE, arguments).await {
         Ok(value) => Ok(issue_object(value)),
         Err(error) if is_not_found(&error) => Ok(Value::Null),
         Err(error) => Err(error),
@@ -208,7 +213,7 @@ pub(super) fn string_field(issue: &Value, field: &str) -> Result<String, Tracker
 }
 
 pub(super) async fn read_comments(
-    session: &Session,
+    connection: &McpConnection,
     issue_id: &str,
 ) -> Result<Vec<IssueComment>, TrackerError> {
     let mut comments = Vec::new();
@@ -216,13 +221,13 @@ pub(super) async fn read_comments(
     for _ in 0..MAX_COMMENT_PAGES {
         let mut arguments = Map::new();
         arguments.insert("issueId".to_owned(), json!(issue_id));
-        if session.accepts(LIST_COMMENTS, "limit") {
+        if connection.accepts(LIST_COMMENTS, "limit") {
             arguments.insert("limit".to_owned(), json!(PAGE_LIMIT));
         }
         if let Some(cursor) = &cursor {
             arguments.insert("cursor".to_owned(), json!(cursor));
         }
-        let value = session.call(LIST_COMMENTS, arguments).await?;
+        let value = connection.call(LIST_COMMENTS, arguments).await?;
         let (mut page, next) = comment_page(&value)?;
         comments.append(&mut page);
         match next {

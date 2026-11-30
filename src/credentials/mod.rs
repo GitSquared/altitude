@@ -23,7 +23,7 @@ use crate::vcs;
 
 pub use model::{Credential, Service, Slot, agent_of, describe, new_id};
 
-// What came of trying to renew a profile: the harness was used and its session is
+// What came of trying to renew a profile: the harness was used and its sign-in is
 // newer, there was nothing for it to renew, or it refused and said why.
 #[derive(Clone, Debug)]
 pub enum Renewal {
@@ -32,8 +32,8 @@ pub enum Renewal {
     NotDue,
     // The profile's provider renews nothing, so no clock can help it.
     NothingToRenew,
-    // The profile's session file is not there: there is no grant to refresh.
-    NoSession,
+    // The profile's sign-in file is not there: there is no grant to refresh.
+    NoSignIn,
     // The harness ran and was refused, or could not be run at all.
     Refused(String),
     // The harness ran and exited zero without moving the deadline.
@@ -61,7 +61,7 @@ use crate::{
     config::Config,
     isolation::{
         CredentialSandbox, GuestPath, HarnessRun, IsolationEngine, IsolationError, IsolationStatus,
-        PortRelays, ProfileRecipe, ProfileSummary, Unwatched, mounts, renew_session,
+        PortRelays, ProfileRecipe, ProfileSummary, Unwatched, mounts, renew_sign_in,
     },
     project::Project,
 };
@@ -127,7 +127,7 @@ where
     }
 
     // The same credentials, scoped to the operator whose profiles this machine holds:
-    // a remote keeps each operator's session under its own directory, and a renewal
+    // a remote keeps each operator's sign-in under its own directory, and a renewal
     // has to read and write the one that operator's next task mounts.
     pub fn for_operator(&self, owner: &str) -> Result<Self, CredentialsError> {
         // A machine that holds one operator's profiles is not split by operator; the
@@ -250,15 +250,15 @@ where
     // Whether a profile is worth renewing right now, decided under the same lock that
     // renews it: a caller that waited while another renewed sees the new deadline and
     // does nothing. The lock is what keeps a timer and a task start from making two
-    // sandboxes for one session.
+    // sandboxes for one sign-in.
     pub async fn renew_if_due(&self, profile: &str) -> Result<Renewal, CredentialsError> {
         if !self.can_renew(profile) {
             return Ok(Renewal::NothingToRenew);
         }
         let guard = self.renewals.for_profile(profile);
         let _held = guard.lock().await;
-        let Some(expiry) = self.session_expiry(profile).map(freshness::Expiry::new) else {
-            return Ok(Renewal::NoSession);
+        let Some(expiry) = self.sign_in_expiry(profile).map(freshness::Expiry::new) else {
+            return Ok(Renewal::NoSignIn);
         };
         if !expiry.is_due() {
             return Ok(Renewal::NotDue);
@@ -266,7 +266,7 @@ where
         self.renew_now(profile).await
     }
 
-    // A session is renewed by the harness that owns it. Where this machine has that
+    // A sign-in is renewed by the harness that owns it. Where this machine has that
     // harness it could run it here, but altitude does not ask an operator's machine to
     // provide one: the renewal runs in a sandbox, which is where a harness lives when the
     // machine has none — and on a remote whose isolation is workers, that sandbox is a
@@ -276,12 +276,12 @@ where
         // Whether a credential can renew itself is the harness's business, not this
         // layer's: the one that can is asked for the command, and the ones that cannot
         // say nothing.
-        let Some(command) = recipe.session_renew else {
+        let Some(command) = recipe.sign_in_renewal else {
             return Ok(Renewal::NothingToRenew);
         };
-        let before = self.session_expiry(profile);
+        let before = self.sign_in_expiry(profile);
         if before.is_none() {
-            return Ok(Renewal::NoSession);
+            return Ok(Renewal::NoSignIn);
         }
         let recipes = vec![recipe.clone()];
         // A sandbox is only handed out for a layer that exists, so a machine that has
@@ -296,7 +296,7 @@ where
                 .isolation
                 .project_layer_image(Project::profile_build(), recipes.clone());
         }
-        // The session files the provider names are what a renewal has to keep: they come
+        // The sign-in files the provider names are what a renewal has to keep: they come
         // back out of the sandbox into the directory this machine owns the profile in.
         let take_back = recipes
             .first()
@@ -306,7 +306,7 @@ where
             })
             .map(|root| {
                 recipe
-                    .session_keep
+                    .sign_in_files
                     .iter()
                     .map(|name| {
                         (
@@ -323,7 +323,7 @@ where
             layer_image,
             vsock: Vec::new(),
         };
-        let used = renew_session(
+        let used = renew_sign_in(
             &self.isolation,
             sandbox,
             command.to_owned(),
@@ -334,7 +334,7 @@ where
         .map_err(CredentialsError::Isolation)?;
         // What the command said about itself is not the question. The profile's own file
         // is: a renewal that leaves the deadline where it was has not renewed anything.
-        if self.session_expiry(profile) == before {
+        if self.sign_in_expiry(profile) == before {
             return Ok(match used {
                 HarnessRun::Exited(0) => Renewal::Unchanged,
                 HarnessRun::Exited(_) => {
@@ -411,7 +411,7 @@ where
     }
 }
 
-// What a profile's files say about its session, read from the directory the operator's
+// What a profile's files say about its sign-in, read from the directory the operator's
 // copy lives in so the list says the same thing the check would find out later.
 // The same answer, for files that have travelled instead of staying on this machine: a
 // host is handed a profile's files, and asking whether they still work uses the provider
@@ -422,25 +422,25 @@ pub fn freshness_of(
     files: &[(String, String)],
 ) -> Option<freshness::Expiry> {
     let recipe = profile_recipe(profile, agents).ok()?;
-    let file = recipe.session_file?;
+    let file = recipe.sign_in_file?;
     let contents = files
         .iter()
         .find(|(path, _)| path.ends_with(file))
         .map(|(_, contents)| contents.as_str())?;
-    (recipe.session_deadline?)(contents).map(freshness::Expiry::new)
+    (recipe.read_sign_in_expiry?)(contents).map(freshness::Expiry::new)
 }
 
 fn expiry_of(credentials: &Credentials<impl IsolationEngine>, profile: &str) -> Option<String> {
     credentials
-        .session_expiry(profile)
+        .sign_in_expiry(profile)
         .map(freshness::Expiry::new)
         .map(|expiry| expiry.describe(can_renew(profile, credentials.agents())))
 }
 
-// Whether a profile's provider can renew its session at all: asked of the provider, which
+// Whether a profile's provider can renew its sign-in at all: asked of the provider, which
 // answers with the command that does it, or with nothing.
 pub fn can_renew(profile: &str, agents: &AgentEngines) -> bool {
-    profile_recipe(profile, agents).is_ok_and(|recipe| recipe.session_renew.is_some())
+    profile_recipe(profile, agents).is_ok_and(|recipe| recipe.sign_in_renewal.is_some())
 }
 
 impl<E: IsolationEngine> Credentials<E> {
@@ -452,28 +452,28 @@ impl<E: IsolationEngine> Credentials<E> {
         profile_recipe(profile, &self.agents)
     }
 
-    // Whether this profile's provider can renew its session at all: the provider knows,
+    // Whether this profile's provider can renew its sign-in at all: the provider knows,
     // and answers with the command that does it or with nothing.
     pub fn can_renew(&self, profile: &str) -> bool {
         self.recipe(profile)
-            .is_ok_and(|recipe| recipe.session_renew.is_some())
+            .is_ok_and(|recipe| recipe.sign_in_renewal.is_some())
     }
 
     pub(crate) fn agents(&self) -> &AgentEngines {
         &self.agents
     }
 
-    // What this profile's own provider says about the session in it: the file it keeps, and
+    // What this profile's own provider says about the sign-in in it: the file it keeps, and
     // the deadline inside it. The credential layer carries the answer and nothing else.
-    pub fn session_expiry(&self, profile: &str) -> Option<i64> {
+    pub fn sign_in_expiry(&self, profile: &str) -> Option<i64> {
         let recipe = self.recipe(profile).ok()?;
-        let name = recipe.session_file?;
+        let name = recipe.sign_in_file?;
         let contents = fs::read_to_string(self.config.profile_dir(profile).join(name)).ok()?;
-        (recipe.session_deadline?)(&contents)
+        (recipe.read_sign_in_expiry?)(&contents)
     }
 }
 
-// The rule both machines share, in the layer that owns the question: a copy whose session
+// The rule both machines share, in the layer that owns the question: a copy whose sign-in
 // ends sooner never replaces one that lasts longer. Answers whether the copy already on
 // this machine should be kept instead of the one arriving.
 pub fn stored_outlasts(
@@ -489,7 +489,7 @@ pub fn stored_outlasts(
         return false;
     };
     let here = recipe
-        .session_keep
+        .sign_in_files
         .iter()
         .filter_map(|name| {
             let contents = fs::read_to_string(profile_dir.join(name)).ok()?;

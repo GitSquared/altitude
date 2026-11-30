@@ -4,7 +4,7 @@ use crate::{
     config::InstallationIdentity,
     credentials,
     isolation::{
-        CommandEvent, CommandSession, FileTransferSink, GuestPath, IsolationEngine, SandboxKind,
+        CommandEvent, FileTransferSink, GuestPath, IsolationEngine, RunningCommand, SandboxKind,
         SandboxOptions, TaskCapsule, VsockRoute, guest_absolute, mounts,
     },
     project::Project,
@@ -12,10 +12,10 @@ use crate::{
 };
 use futures_util::future::join_all;
 
-static SESSION_WRITE: SessionMutex<()> = SessionMutex::new(());
+static SIGN_IN_WRITE: Mutex<()> = Mutex::new(());
 
 use crate::isolation::EnvironmentProgressSink;
-use std::{fs, path::Path, path::PathBuf, sync::Mutex as SessionMutex, time::Instant};
+use std::{fs, path::Path, path::PathBuf, sync::Mutex, time::Instant};
 use uuid::Uuid;
 
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
@@ -95,7 +95,7 @@ where
     }
 
     // A remote's operator scope as its own credentials, for a keeper that keeps an
-    // operator's sessions alive while no task is running.
+    // operator's sign-ins alive while no task is running.
     pub(crate) fn credentials_for_operator(
         &self,
         owner: &str,
@@ -171,7 +171,7 @@ where
     pub async fn start(
         &self,
         task: Task,
-    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
         let resume = task.facts.has_capsule;
         let task = self.provision(task).await?;
         match task.agent_kind {
@@ -324,9 +324,9 @@ where
                     .credentials
                     .recipe(&vcs_id)
                     .map_err(TaskServiceError::Credentials)?;
-                // The session this task is about to be handed is renewed first, here, by the
+                // The sign-in this task is about to be handed is renewed first, here, by the
                 // machine handing it out: a credential is refreshed because work is waiting on
-                // it, not because a clock said so, and a machine holding a session has the
+                // it, not because a clock said so, and a machine holding a sign-in has the
                 // harness that refreshes it.
                 for profile in [&agent_id, &vcs_id] {
                     credentials::keeper::renew_if_due(&scoped.credentials, profile).await;
@@ -483,15 +483,15 @@ where
             None => Ok(task.clone()),
         }
     }
-    // One session write at a time: two tasks of the same operator can end together, and each
+    // One sign-in write at a time: two tasks of the same operator can end together, and each
     // wants to compare its own copy against the profile before replacing it.
-    // A turn refreshes the agent's session inside its sandbox, and that copy is the one that
+    // A turn refreshes the agent's sign-in inside its sandbox, and that copy is the one that
     // was actually spent: a host's profile copy dies with the host, so the profile the next
-    // task starts from would keep a session whose refresh already happened elsewhere. What the
+    // task starts from would keep a sign-in whose refresh already happened elsewhere. What the
     // sandbox left is written over the profile only when its own deadline is later: a task
-    // that stopped before it refreshed must not put an older session back, and neither may a
+    // that stopped before it refreshed must not put an older sign-in back, and neither may a
     // copy that arrived from a machine that has been away.
-    pub(crate) async fn keep_agent_session(&self, task: &Task) {
+    pub(crate) async fn keep_agent_sign_in(&self, task: &Task) {
         let (Some(sandbox), Some(project), Some(kind)) = (
             task.facts.sandbox_id.clone(),
             task.project(),
@@ -515,14 +515,14 @@ where
         else {
             return;
         };
-        if recipe.session_keep.is_empty() {
+        if recipe.sign_in_files.is_empty() {
             return;
         }
         let scope = match task.operator_id() {
             Some(owner) => match self.credentials.config().for_operator(owner) {
                 Ok(scope) => scope,
                 Err(error) => {
-                    tracing::warn!(task = %task.id, %error, "a refreshed session has no profile to go back to");
+                    tracing::warn!(task = %task.id, %error, "a refreshed sign-in has no profile to go back to");
                     return;
                 }
             },
@@ -530,13 +530,13 @@ where
         };
         let directory = scope.scoped_data_dir().join(&profile).join("profile");
         if let Err(error) = fs::create_dir_all(&directory) {
-            tracing::warn!(task = %task.id, %error, "a refreshed session has nowhere to go");
+            tracing::warn!(task = %task.id, %error, "a refreshed sign-in has nowhere to go");
             return;
         }
         // Collected first, compared and put in place after: the wait for a file is not a
         // reason to hold the one lock that orders two tasks' writes.
         let mut arriving = Vec::new();
-        for name in recipe.session_keep {
+        for name in recipe.sign_in_files {
             let guest = format!("{root}/{name}");
             let profile_file = directory.join(name);
             let staged = directory.join(format!(".{name}.arriving"));
@@ -547,19 +547,19 @@ where
             {
                 Ok(_) => arriving.push((staged, profile_file)),
                 Err(error) => {
-                    tracing::warn!(task = %task.id, %error, %profile, "a refreshed session did not come back out of the sandbox");
+                    tracing::warn!(task = %task.id, %error, %profile, "a refreshed sign-in did not come back out of the sandbox");
                     let _ = fs::remove_file(&staged);
                 }
             }
         }
-        let _one_at_a_time = SESSION_WRITE
+        let _one_at_a_time = SIGN_IN_WRITE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (staged, profile_file) in arriving {
             let deadline_of = |path: &Path| {
                 fs::read_to_string(path)
                     .ok()
-                    .and_then(|contents| (recipe.session_deadline?)(&contents))
+                    .and_then(|contents| (recipe.read_sign_in_expiry?)(&contents))
             };
             let newer = match (deadline_of(&staged), deadline_of(&profile_file)) {
                 (Some(arriving), Some(here)) => arriving > here,
@@ -568,7 +568,7 @@ where
             };
             if newer {
                 if let Err(error) = fs::rename(&staged, &profile_file) {
-                    tracing::warn!(task = %task.id, %error, "a refreshed session did not take its place");
+                    tracing::warn!(task = %task.id, %error, "a refreshed sign-in did not take its place");
                     let _ = fs::remove_file(&staged);
                 }
             } else {

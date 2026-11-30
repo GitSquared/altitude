@@ -17,9 +17,9 @@ const LONGEST_RETRY: Duration = Duration::from_secs(60 * 30);
 // A keeper wakes at the next deadline, but never sleeps longer than this, so a
 // profile that appears on disk while it sleeps is noticed by the next pass.
 const LONGEST_SLEEP: Duration = Duration::from_secs(60 * 15);
-// A harness decides for itself how close to its deadline a session must be before it
+// A harness decides for itself how close to its deadline a sign-in must be before it
 // refreshes, and that can be later than the keeper's lead: a renewal that comes back
-// unchanged while the session still runs is retried this long before the deadline,
+// unchanged while the sign-in still runs is retried this long before the deadline,
 // once, rather than on a clock that can carry the retry past it.
 const LAST_CHANCE_MS: i64 = 2 * 60 * 1000;
 
@@ -27,13 +27,13 @@ struct Backoff {
     failures: u32,
     retry_at: Instant,
     // Set when the harness said a sign-in is needed: asking again cannot change that,
-    // only a new session can, so the profile waits for its session to differ from this
+    // only a new sign-in can, so the profile waits for its sign-in to differ from this
     // one rather than for a clock.
     refused_at: Option<Option<i64>>,
 }
 
 // A machine's renewal clock: it holds the profiles one scope owns and renews each
-// before its own deadline, so a session is kept alive on an idle machine instead of
+// before its own deadline, so a sign-in is kept alive on an idle machine instead of
 // only when a task happens to start. The deadlines are read from the profile files,
 // which is what makes a restart recover: the first pass after it is the schedule.
 pub struct Keeper<E> {
@@ -76,7 +76,7 @@ where
         if !self.backoff.contains_key(profile)
             && let Some(seen) = self.recorded_refusal(profile)
         {
-            if seen == self.credentials.session_expiry(profile) {
+            if seen == self.credentials.sign_in_expiry(profile) {
                 self.backoff.insert(
                     profile.to_owned(),
                     Backoff {
@@ -91,7 +91,7 @@ where
         }
         if let Some(backoff) = self.backoff.get(profile) {
             let waiting = match backoff.refused_at {
-                Some(seen) => seen == self.credentials.session_expiry(profile),
+                Some(seen) => seen == self.credentials.sign_in_expiry(profile),
                 None => backoff.retry_at > Instant::now(),
             };
             if waiting {
@@ -108,19 +108,19 @@ where
                 tracing::info!(
                     profile,
                     scope,
-                    expires_at_ms = self.credentials.session_expiry(profile),
+                    expires_at_ms = self.credentials.sign_in_expiry(profile),
                     "renewed a credential"
                 );
             }
             Ok(Renewal::NotDue | Renewal::NothingToRenew) => {
                 self.backoff.remove(profile);
             }
-            Ok(Renewal::NoSession) => {
+            Ok(Renewal::NoSignIn) => {
                 self.park(profile);
                 tracing::warn!(
                     profile,
                     scope,
-                    "a credential has no session to renew; a sign-in is needed"
+                    "a credential has nothing to renew; a sign-in is needed"
                 );
             }
             Ok(Renewal::Refused(reason)) => {
@@ -173,7 +173,7 @@ where
             if !self.credentials.can_renew(profile) {
                 continue;
             }
-            if let Some(expires_at_ms) = self.credentials.session_expiry(profile) {
+            if let Some(expires_at_ms) = self.credentials.sign_in_expiry(profile) {
                 let due_in_ms = expires_at_ms - freshness::now_ms() - freshness::RENEW_WITHIN_MS;
                 let at = now + Duration::from_millis(due_in_ms.max(0) as u64);
                 wake = wake.min(at);
@@ -183,7 +183,7 @@ where
     }
 
     fn park(&mut self, profile: &str) {
-        let seen = self.credentials.session_expiry(profile);
+        let seen = self.credentials.sign_in_expiry(profile);
         self.backoff.insert(
             profile.to_owned(),
             Backoff {
@@ -213,7 +213,7 @@ where
             .join(profile.replace('/', "__"))
     }
 
-    // The session expiry a recorded refusal was given for, when there is one.
+    // The sign-in expiry a recorded refusal was given for, when there is one.
     fn recorded_refusal(&self, profile: &str) -> Option<Option<i64>> {
         let recorded = fs::read_to_string(self.refusal_path(profile)).ok()?;
         match recorded.trim() {
@@ -222,10 +222,10 @@ where
         }
     }
 
-    // How long until the last moment worth asking again before the session runs out,
+    // How long until the last moment worth asking again before the sign-in runs out,
     // when that moment is still ahead.
     fn last_chance(&self, profile: &str) -> Option<Duration> {
-        let expires_at_ms = self.credentials.session_expiry(profile)?;
+        let expires_at_ms = self.credentials.sign_in_expiry(profile)?;
         let wait_ms = expires_at_ms - LAST_CHANCE_MS - freshness::now_ms();
         (wait_ms > 0).then(|| Duration::from_millis(wait_ms as u64))
     }
@@ -278,26 +278,26 @@ where
     E: IsolationEngine + Clone + 'static,
 {
     match credentials.renew_if_due(profile).await {
-        Ok(Renewal::Renewed) => tracing::info!(profile, "the session is renewed"),
+        Ok(Renewal::Renewed) => tracing::info!(profile, "the sign-in is renewed"),
         Ok(Renewal::NotDue | Renewal::NothingToRenew) => {}
-        Ok(Renewal::NoSession) => {
-            tracing::warn!(profile, "a session that is due has no file to renew")
+        Ok(Renewal::NoSignIn) => {
+            tracing::warn!(profile, "a sign-in that is due has no file to renew")
         }
         Ok(Renewal::Refused(reason)) => {
-            tracing::warn!(profile, %reason, "a session that is due could not be renewed")
+            tracing::warn!(profile, %reason, "a sign-in that is due could not be renewed")
         }
         Ok(Renewal::Unchanged) => {
             tracing::warn!(
                 profile,
-                "a session that is due renewed to the same deadline"
+                "a sign-in that is due renewed to the same deadline"
             )
         }
-        Err(error) => tracing::warn!(profile, %error, "a session that is due could not be renewed"),
+        Err(error) => tracing::warn!(profile, %error, "a sign-in that is due could not be renewed"),
     }
 }
 
 // The profiles this machine can renew: the ones whose directory actually holds a
-// session. Read from the disk rather than from a settings list, so a machine renews
+// sign-in. Read from the disk rather than from a settings list, so a machine renews
 // what it has whether or not anything remembered to name it.
 pub fn profiles(config: &Config) -> Vec<String> {
     let root = config.scoped_data_dir().to_path_buf();
@@ -312,7 +312,7 @@ pub fn profiles(config: &Config) -> Vec<String> {
             if !path.is_dir() {
                 continue;
             }
-            // A profile is a directory named "profile" holding a session, wherever in the
+            // A profile is a directory named "profile" holding a sign-in, wherever in the
             // tree an operator's copy happens to sit: ids carry slashes.
             if path.file_name().is_some_and(|name| name == "profile") {
                 if let Some(id) = path.parent().and_then(|dir| dir.strip_prefix(&root).ok()) {

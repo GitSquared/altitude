@@ -40,7 +40,7 @@ where
             .ok_or(TaskServiceError::Task(TaskError::MissingSandbox))?;
         match self.isolation.guest_regular_file_exists(sandbox_id, transcript_path).await {
             Ok(true) => Ok(conversation_id.to_owned()),
-            Ok(false) => self.conversation_failure(task, format!("{kind} conversation transcript is missing; the task cannot resume without its session state")).await,
+            Ok(false) => self.conversation_failure(task, format!("{kind} conversation transcript is missing; the task cannot resume without it")).await,
             Err(error) => self.conversation_failure(task, format!("could not read {kind} conversation transcript: {error}")).await,
         }
     }

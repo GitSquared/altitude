@@ -15,9 +15,9 @@ use tokio::{sync::watch, time};
 use crate::{
     config::Config,
     isolation::{
-        BaseSandboxRecipe, CommandSession, CredentialSandbox, EnvironmentDescription,
-        EnvironmentProgress, EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine,
-        IsolationError, IsolationStatus, LayerImage, LayerView, Pressure, ProfileRecipe,
+        BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgress,
+        EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
+        IsolationStatus, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand,
         SandboxCeiling, SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
         worker_protocol::{WorkerCall, WorkerProfile, WorkerReply, WorkerRequest},
     },
@@ -445,7 +445,7 @@ impl IsolationEngine for WorkersIsolation {
         Ok(scoped)
     }
 
-    // A box keeps its own profile files; what a session renewal writes there has to
+    // A box keeps its own profile files; what a sign-in renewal writes there has to
     // be collected back to this machine's operator directory.
     fn shares_host_paths(&self) -> bool {
         false
@@ -606,7 +606,7 @@ impl IsolationEngine for WorkersIsolation {
         &self,
         id: String,
         command: String,
-    ) -> Result<CommandSession, IsolationError> {
+    ) -> Result<RunningCommand, IsolationError> {
         let worker = self.placement(&id).ok_or_else(|| {
             IsolationError::missing_sandbox(format!("sandbox {id} is not on a worker"))
         })?;

@@ -272,14 +272,14 @@ impl MicrosandboxIsolation {
         // asks a question waits on a pipe that will never be written — corepack's
         // A step has no one to answer it: closed stdin turns any prompt into the end of
         // the file the command already has to handle.
-        let mut session = self
+        let mut running = self
             .run_command(
                 sandbox_id.to_owned(),
                 format!("set -eu\nexec < /dev/null\nexport CI=true\n{command}"),
             )
             .await?;
         loop {
-            let Some(event) = session.events.recv().await else {
+            let Some(event) = running.events.recv().await else {
                 return Err(IsolationError::new(
                     "a command stopped without an exit status",
                 ));

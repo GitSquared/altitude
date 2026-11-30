@@ -69,7 +69,7 @@ fn host_login(service: Service) -> Option<HostLogin> {
                 .or_else(|| config_home().map(|home| home.join("gh")))?;
             (directory.join("hosts.yml"), "gh/hosts.yml")
         }
-        // A tracker's session is altitude's own, not a file the tool left here.
+        // A tracker's sign-in is altitude's own, not a file the tool left here.
         Service::Tracker(_) => return None,
     };
     holds_login(&source).then_some(HostLogin {

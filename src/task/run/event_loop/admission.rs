@@ -6,7 +6,7 @@ use tokio::time;
 use uuid::Uuid;
 
 use crate::isolation::capacity::SAMPLE_INTERVAL;
-use crate::isolation::{CommandSession, IsolationEngine, Pressure};
+use crate::isolation::{IsolationEngine, Pressure, RunningCommand};
 
 use crate::task::{
     Task, TaskExecutionUpdate, TaskService, TaskServiceError, Turn,
@@ -75,7 +75,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
     async fn start_unless_wedged(
         &self,
         task: &Task,
-    ) -> Option<Result<(Task, Turn, CommandSession), TaskServiceError>> {
+    ) -> Option<Result<(Task, Turn, RunningCommand), TaskServiceError>> {
         let start = self.service.start(task.clone());
         tokio::pin!(start);
         let mut tick = time::interval(START_HEARTBEAT);

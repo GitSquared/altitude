@@ -65,7 +65,7 @@ pub(super) async fn answer(
             }
             return Ok(());
         }
-        LinkRequest::ReadSession { profile } => {
+        LinkRequest::ReadSignIn { profile } => {
             let response = if !is_allowed_profile(&profile) {
                 LinkResponse::Rejected {
                     reason: "this machine knows no such credential".into(),
@@ -74,7 +74,7 @@ pub(super) async fn answer(
                 let agents = AgentEngines::new();
                 let file = profile_recipe(&profile, &agents)
                     .ok()
-                    .and_then(|recipe| recipe.session_file);
+                    .and_then(|recipe| recipe.sign_in_file);
                 let contents = match file {
                     Some(file) => {
                         let path = handler
@@ -86,10 +86,10 @@ pub(super) async fn answer(
                     }
                     None => None,
                 };
-                LinkResponse::Session { profile, contents }
+                LinkResponse::SignIn { profile, contents }
             };
             write_frame(&mut send, &response).await.map_err(|error| {
-                io::Error::other(format!("could not answer a session request: {error}"))
+                io::Error::other(format!("could not answer a sign-in request: {error}"))
             })?;
         }
         LinkRequest::ReadPicture { id } => {
@@ -375,7 +375,7 @@ pub(super) async fn answer(
             };
             write_frame(&mut send, &LinkResponse::Accepted).await?;
             // Two directions, until one side is done; the worker keeps the
-            // sandbox's connection open for the whole agent session.
+            // sandbox's connection open for as long as the agent keeps it.
             let (mut reader, mut writer) = channel.into_split();
             let upstream = async {
                 let _ = tokio_io::copy(&mut recv, &mut writer).await;

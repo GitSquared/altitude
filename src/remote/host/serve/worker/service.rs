@@ -378,8 +378,8 @@ impl WorkerService {
         id: String,
         command: String,
     ) {
-        let mut session = match self.engine.run_command(id, command).await {
-            Ok(session) => session,
+        let mut running = match self.engine.run_command(id, command).await {
+            Ok(running) => running,
             Err(error) => {
                 let _ = write_frame(&mut send, &WorkerReply::Failed(error.to_string())).await;
                 return;
@@ -390,7 +390,7 @@ impl WorkerService {
         }
         loop {
             tokio::select! {
-                event = session.events.recv() => {
+                event = running.events.recv() => {
                     let Some(event) = event else {
                         break;
                     };
@@ -405,7 +405,7 @@ impl WorkerService {
                 frame = read_frame::<_, CommandFrame>(&mut recv) => {
                     match frame {
                         Ok(CommandFrame::Drive(command)) => {
-                            if session.commands.send(command).is_err() {
+                            if running.commands.send(command).is_err() {
                                 break;
                             }
                         }

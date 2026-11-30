@@ -111,9 +111,9 @@ pub enum LinkRequest {
     ReadPicture {
         id: String,
     },
-    // The session this machine holds for a profile, so a client that has been away can
+    // The sign-in this machine holds for a profile, so a client that has been away can
     // take the copy that outlasts its own.
-    ReadSession {
+    ReadSignIn {
         profile: String,
     },
     Thread {
@@ -246,7 +246,7 @@ pub enum LinkResponse {
     HeldProfiles {
         profiles: Vec<ProfileDigest>,
     },
-    Session {
+    SignIn {
         profile: String,
         contents: Option<String>,
     },

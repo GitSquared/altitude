@@ -15,7 +15,7 @@ use crate::task::Thread;
 use crate::task::picture;
 
 use crate::isolation::worker_protocol::{CommandFrame, WorkerReply, WorkerRequest};
-use crate::isolation::{CommandEvent, CommandSession};
+use crate::isolation::{CommandEvent, RunningCommand};
 
 use crate::remote::protocol::ThreadCommand;
 use crate::remote::protocol::{

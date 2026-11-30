@@ -51,10 +51,10 @@ pub fn scripted_vcs_recipe() -> ProfileRecipe {
         sign_in: "Nothing to sign in.",
         sign_in_command: SignInCommand::Direct("true"),
         status_command: "true",
-        session_file: None,
-        session_deadline: None,
-        session_renew: None,
-        session_keep: &[],
+        sign_in_file: None,
+        read_sign_in_expiry: None,
+        sign_in_renewal: None,
+        sign_in_files: &[],
         label: "the scripted version control",
         setup_command: "",
         directories: Vec::new(),
@@ -75,10 +75,10 @@ impl AgentEngine for ScriptedAgent {
             sign_in: "Nothing to sign in.",
             sign_in_command: SignInCommand::Direct("true"),
             status_command: "true",
-            session_file: None,
-            session_deadline: None,
-            session_renew: None,
-            session_keep: &[],
+            sign_in_file: None,
+            read_sign_in_expiry: None,
+            sign_in_renewal: None,
+            sign_in_files: &[],
             label: "the scripted agent",
             setup_command: "",
             directories: vec![PersistentDirectory::root(
@@ -206,7 +206,7 @@ pub fn is_scripted() -> bool {
     env::var_os("ALTITUDE_SCRIPTED_AGENT").is_some()
 }
 
-// A controlled credential renewal: a short-lived session, a harness that writes a
+// A controlled credential renewal: a short-lived sign-in, a harness that writes a
 // later one, and the keeper. It proves the schedule the real harnesses are on
 // without an account, a network or a model. The verdict is the exit code; the log
 // lines are the evidence.
@@ -218,12 +218,12 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     use tokio::time::Instant;
 
     const PROFILE: &str = "claude";
-    const SESSION: &str = "fixture-session.json";
+    const SIGN_IN_FILE: &str = "fixture-sign-in.json";
     const ATTEMPTS: &str = "fixture-attempts";
     // Far enough ahead that a renewal is unmistakable, and fixed so the fixture needs
     // no clock inside the sandbox.
     const RENEWED_AT_MS: i64 = 4_102_444_800_000;
-    const RENEW_COMMAND: &str = r#"printf '%s' '{"expiresAt":4102444800000}' > /altitude/fixture/fixture-session.json; echo x >> /altitude/fixture/fixture-attempts"#;
+    const RENEW_COMMAND: &str = r#"printf '%s' '{"expiresAt":4102444800000}' > /altitude/fixture/fixture-sign-in.json; echo x >> /altitude/fixture/fixture-attempts"#;
     const REFUSE_COMMAND: &str = r#"echo x >> /altitude/fixture/fixture-attempts; exit 1"#;
     const UNCHANGED_COMMAND: &str = r#"echo x >> /altitude/fixture/fixture-attempts"#;
 
@@ -246,10 +246,10 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
             sign_in: "",
             sign_in_command: SignInCommand::Direct("true"),
             status_command: "true",
-            session_file: Some(SESSION),
-            session_deadline: Some(deadline),
-            session_renew: Some(renew),
-            session_keep: &[SESSION],
+            sign_in_file: Some(SIGN_IN_FILE),
+            read_sign_in_expiry: Some(deadline),
+            sign_in_renewal: Some(renew),
+            sign_in_files: &[SIGN_IN_FILE],
             label: "the fixture harness",
             setup_command: "",
             directories: vec![PersistentDirectory::root(
@@ -269,7 +269,7 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     );
     let profile = config.profile_dir(PROFILE);
     fs::create_dir_all(&profile).map_err(|error| error.to_string())?;
-    let session = profile.join(SESSION);
+    let sign_in = profile.join(SIGN_IN_FILE);
     let attempts = profile.join(ATTEMPTS);
 
     let mut credentials = Credentials::new(
@@ -281,26 +281,26 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     credentials.override_recipe(PROFILE, recipe(RENEW_COMMAND));
 
     let due = freshness::now_ms() + 60_000;
-    write_session(&session, due)?;
+    write_sign_in(&sign_in, due)?;
 
-    // Idle renewal: one pass of a keeper renews a session before it runs out.
+    // Idle renewal: one pass of a keeper renews a sign-in before it runs out.
     let mut keeper = Keeper::new(credentials.clone());
     let _ = keeper.poll().await;
-    let renewed = read_deadline(&session)?;
+    let renewed = read_deadline(&sign_in)?;
     if renewed != RENEWED_AT_MS {
         return Err(format!(
-            "an idle keeper did not renew the session: {renewed:?}"
+            "an idle keeper did not renew the sign-in: {renewed:?}"
         ));
     }
     println!("idle renewal: {} -> {renewed}", due);
 
     // Restart recovery: a keeper built after a restart carries nothing across; its
     // first pass reads the deadline from the file.
-    write_session(&session, due)?;
+    write_sign_in(&sign_in, due)?;
     drop(keeper);
     let mut restarted = Keeper::new(credentials.clone());
     let _ = restarted.poll().await;
-    let recovered = read_deadline(&session)?;
+    let recovered = read_deadline(&sign_in)?;
     if recovered != RENEWED_AT_MS {
         return Err(format!("a restarted keeper did not renew: {recovered:?}"));
     }
@@ -308,7 +308,7 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
 
     // Single flight: two callers at once make one sandbox. The first renews, the
     // second waits and finds the deadline already moved.
-    write_session(&session, due)?;
+    write_sign_in(&sign_in, due)?;
     let _ = fs::remove_file(&attempts);
     let (first, second) = tokio::join!(
         credentials.renew_if_due(PROFILE),
@@ -325,7 +325,7 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     // A refusal is visible and is not retried on the next pass: the second poll
     // finds the profile in backoff and leaves it alone.
     credentials.override_recipe(PROFILE, recipe(REFUSE_COMMAND));
-    write_session(&session, due)?;
+    write_sign_in(&sign_in, due)?;
     let _ = fs::remove_file(&attempts);
     let mut keeper = Keeper::new(credentials.clone());
     let _ = keeper.poll().await;
@@ -339,11 +339,11 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     println!("refusal: {made} attempt, then backoff");
 
     // A harness that is not ready to refresh yet leaves the deadline alone: the keeper
-    // asks again just before the session runs out, not on a doubling clock that can
+    // asks again just before the sign-in runs out, not on a doubling clock that can
     // carry the retry past it.
     credentials.override_recipe(PROFILE, recipe(UNCHANGED_COMMAND));
     let expires = freshness::now_ms() + 10 * 60_000;
-    write_session(&session, expires)?;
+    write_sign_in(&sign_in, expires)?;
     let _ = fs::remove_file(&attempts);
     let mut keeper = Keeper::new(credentials.clone());
     let wake = keeper.poll().await;
@@ -360,7 +360,7 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     Ok(())
 }
 
-fn write_session(path: &Path, expires_at_ms: i64) -> Result<(), String> {
+fn write_sign_in(path: &Path, expires_at_ms: i64) -> Result<(), String> {
     fs::write(path, format!("{{\"expiresAt\":{expires_at_ms}}}")).map_err(|error| error.to_string())
 }
 

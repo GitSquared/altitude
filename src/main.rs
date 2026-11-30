@@ -204,7 +204,7 @@ where
         .with_trackers(trackers)
         .with_issue_reader(issue_reader);
         // A client keeps what it holds alive rather than renewing it only at the moments
-        // it happens to start or run a task: a session that lapses while the machine is
+        // it happens to start or run a task: a sign-in that lapses while the machine is
         // up is one an operator has to log in again for.
         {
             let keeping = tasks.clone();

@@ -107,10 +107,10 @@ pub(crate) async fn run_collecting(
     id: String,
     command: String,
 ) -> Result<(i32, String, String), IsolationError> {
-    let mut session = engine.run_command(id, command).await?;
+    let mut running = engine.run_command(id, command).await?;
     let mut output = String::new();
     let mut errors = String::new();
-    while let Some(event) = session.events.recv().await {
+    while let Some(event) = running.events.recv().await {
         match event {
             CommandEvent::Output { stream, bytes } => {
                 let text = String::from_utf8_lossy(&bytes);
@@ -156,8 +156,8 @@ pub(crate) async fn run_setup(
     // sandbox had printed: a prompt is the only trace a stuck setup leaves.
     let mut output = String::new();
     let setup = async {
-        let mut session = engine.run_command(id, command).await?;
-        while let Some(event) = session.events.recv().await {
+        let mut running = engine.run_command(id, command).await?;
+        while let Some(event) = running.events.recv().await {
             match event {
                 CommandEvent::Output { bytes, .. } => {
                     output.push_str(&String::from_utf8_lossy(&bytes));

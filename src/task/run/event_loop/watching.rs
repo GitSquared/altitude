@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     agent::{AgentRefusal, TaskStreamDecoder},
-    isolation::{CommandEvent, CommandSession, IsolationEngine},
+    isolation::{CommandEvent, IsolationEngine, RunningCommand},
     task::mirror::pull_requests::Look,
     task::{
         Task, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent, TaskServiceError, Turn,
@@ -20,9 +20,9 @@ where
 {
     pub(super) fn watch_turn(
         &self,
-        result: Result<(Task, Turn, CommandSession), TaskServiceError>,
+        result: Result<(Task, Turn, RunningCommand), TaskServiceError>,
     ) {
-        let (task, run, mut session) = match result {
+        let (task, run, mut running) = match result {
             Ok(result) => result,
             Err(error) => {
                 tracing::error!(error = %error, "task failed to start");
@@ -40,7 +40,7 @@ where
         self.runs.lock().expect("task run lock poisoned").insert(
             task.id.clone(),
             ActiveTurn {
-                commands: session.commands.clone(),
+                commands: running.commands.clone(),
                 turn_id: run.id.clone(),
                 suspending: false,
             },
@@ -61,7 +61,7 @@ where
                 _ => None,
             };
             loop {
-                let event = session.events.recv().await.unwrap_or_else(|| {
+                let event = running.events.recv().await.unwrap_or_else(|| {
                     CommandEvent::Failed(
                         "command event channel closed without an exit status".into(),
                     )

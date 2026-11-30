@@ -1,6 +1,6 @@
 use crate::{
     isolation::{
-        CommandEvent, CommandSession, IsolationEngine, OutputStream, Unwatched, guest_absolute,
+        CommandEvent, IsolationEngine, OutputStream, RunningCommand, Unwatched, guest_absolute,
         shell_quote, with_port_relay,
     },
     project::Project,
@@ -36,7 +36,7 @@ where
     pub async fn continue_autopilot(
         &self,
         task: Task,
-    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
         self.start_autopilot_turn(
             task,
             "Continue the task autonomously from the current state. You were resumed because nothing of yours is waiting on the operator: a message in a thread does not hand the work back. If the work is done, raise `in_review`; if you cannot go on without them, raise `blocked`. Otherwise carry on with the next step.",
@@ -47,7 +47,7 @@ where
     pub async fn resume_autopilot_after_operator(
         &self,
         task: Task,
-    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
         self.start_autopilot_turn(task, "The operator has returned control to altitude. Review the preceding conversation and current workspace state, then continue the task autonomously wherever the original intent reasonably permits. Do not wait for routine confirmation.", None).await
     }
     // A shell in the sandbox the operator is working in. It is not a run and it says
@@ -56,7 +56,7 @@ where
     pub(crate) async fn start_task_shell(
         &self,
         task: &Task,
-    ) -> Result<CommandSession, TaskServiceError> {
+    ) -> Result<RunningCommand, TaskServiceError> {
         let sandbox_id = task
             .facts
             .sandbox_id
@@ -93,7 +93,7 @@ where
         sandbox_id: &str,
         command: String,
     ) -> Result<String, TaskServiceError> {
-        let mut session = self
+        let mut running = self
             .isolation
             .run_command(sandbox_id.to_owned(), command)
             .await
@@ -102,7 +102,7 @@ where
         // What it said when it failed is the only thing that explains why: a
         // provider that refuses without a reason leaves the operator guessing.
         let mut complaint = String::new();
-        while let Some(event) = session.events.recv().await {
+        while let Some(event) = running.events.recv().await {
             match event {
                 CommandEvent::Output {
                     stream: OutputStream::Stdout,
@@ -182,7 +182,7 @@ where
         // The thread this turn answers, when the operator started it by
         // replying to one.
         answering: Option<String>,
-    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
         // The record is not the runtime: a task whose sandbox went away — a host
         // that restarted, a sandbox that could not be saved — is built again before
         // a turn reaches for its transcript or its files. Provisioning a task that
@@ -212,7 +212,7 @@ where
     pub async fn start_operator(
         &self,
         mut task: Task,
-    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
         if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
             return Err(TaskServiceError::Task(TaskError::OperationRejected(
                 "the task is awaiting transfer confirmation",
@@ -281,7 +281,7 @@ where
         command: impl FnOnce(&Task) -> String,
         mode: TaskExecutionMode,
         answering_thread_id: Option<String>,
-    ) -> Result<(Task, Turn, CommandSession), TaskServiceError> {
+    ) -> Result<(Task, Turn, RunningCommand), TaskServiceError> {
         if task.facts.accepted {
             return Err(TaskServiceError::Task(TaskError::OperationRejected(
                 "this task has already been accepted",
@@ -312,7 +312,7 @@ where
         let command = command(&run_start.before);
         let launching = Instant::now();
         match self.isolation.run_command(sandbox_id, command).await {
-            Ok(session) => {
+            Ok(running) => {
                 tracing::info!(
                     task = %run_start.after.id,
                     run = %turn.id,
@@ -320,7 +320,7 @@ where
                     mode = ?mode,
                     "the agent is running"
                 );
-                Ok((run_start.after, turn, session))
+                Ok((run_start.after, turn, running))
             }
             Err(error) => {
                 self.finish(

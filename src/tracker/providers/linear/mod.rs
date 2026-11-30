@@ -25,18 +25,18 @@ use crate::tracker::{
     TrackerError, TrackerFuture, TrackerProvider, TrackerStatus,
 };
 
+mod connection;
 mod issue;
-mod session;
 mod status;
 mod url;
 
 pub(crate) use self::url::looks_like_issue;
 
+use self::connection::McpConnection;
 use self::issue::{
     fetch_issue, issue_description, issue_list, issue_url, object_list, pull_requests_of,
     read_account, read_comments, string_field, summary_of,
 };
-use self::session::Session;
 use self::status::choose_state;
 use self::url::{issue_identifier_from_url, looks_like_identifier, rank, workspace_slug_from_url};
 
@@ -65,7 +65,7 @@ pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Linear {
     profile: PathBuf,
-    session: Mutex<Option<Arc<Session>>>,
+    connection: Mutex<Option<Arc<McpConnection>>>,
     generation: watch::Sender<u64>,
 }
 
@@ -89,18 +89,18 @@ impl Linear {
         })?;
         Ok(Self {
             profile: directory.to_owned(),
-            session: Mutex::new(None),
+            connection: Mutex::new(None),
             generation: watch::channel(0).0,
         })
     }
 
-    fn session(&self) -> Option<Arc<Session>> {
-        let session = self
-            .session
+    fn live_connection(&self) -> Option<Arc<McpConnection>> {
+        let connection = self
+            .connection
             .try_lock()
             .ok()
             .and_then(|guard| guard.clone())?;
-        (!session.client.is_closed()).then_some(session)
+        (!connection.client.is_closed()).then_some(connection)
     }
 
     fn has_saved_auth(&self) -> bool {
@@ -115,9 +115,9 @@ impl Linear {
         auth::grant_changed_at(&self.profile)
     }
 
-    async fn session_or_reconnect(&self) -> Result<Arc<Session>, TrackerError> {
-        if let Some(session) = self.session() {
-            return Ok(session);
+    async fn connection_or_reconnect(&self) -> Result<Arc<McpConnection>, TrackerError> {
+        if let Some(connection) = self.live_connection() {
+            return Ok(connection);
         }
         if !self.has_saved_auth() {
             return Err(TrackerError::new(
@@ -125,7 +125,7 @@ impl Linear {
             ));
         }
         self.connect_impl().await?;
-        self.session()
+        self.live_connection()
             .ok_or_else(|| TrackerError::new("the Linear connection did not stay up"))
     }
 
@@ -134,14 +134,14 @@ impl Linear {
         // before the credentials were forgotten must not write a fresh login
         // after them.
         let epoch = *self.generation.borrow();
-        let mut slot = self.session.lock().await;
+        let mut slot = self.connection.lock().await;
         if slot
             .as_ref()
-            .is_some_and(|session| !session.client.is_closed())
+            .is_some_and(|connection| !connection.client.is_closed())
         {
             return Ok(());
         }
-        // A session whose service loop has ended is no longer a connection, so
+        // A connection whose service loop has ended is no longer live, so
         // it is dropped before a fresh one is started.
         *slot = None;
         let mut generation = self.generation.subscribe();
@@ -149,9 +149,9 @@ impl Linear {
             return Err(TrackerError::new("the Linear sign-in was cancelled"));
         }
         // The lock is held across startup so concurrent callers share one
-        // session rather than racing to open two.
-        let session = tokio::select! {
-            result = timeout(CONNECT_TIMEOUT, Session::start(&self.profile)) => {
+        // connection rather than racing to open two.
+        let connection = tokio::select! {
+            result = timeout(CONNECT_TIMEOUT, McpConnection::start(&self.profile)) => {
                 result
                     .map_err(|_| TrackerError::new("the Linear sign-in did not finish in time"))??
             }
@@ -159,19 +159,19 @@ impl Linear {
                 return Err(TrackerError::new("the Linear sign-in was cancelled"));
             }
         };
-        let session = Arc::new(session);
-        *slot = Some(session.clone());
+        let connection = Arc::new(connection);
+        *slot = Some(connection.clone());
         drop(slot);
         // The account travels to a remote in this profile, so it is written as
-        // soon as there is a session that can be asked who this is.
-        if let Err(error) = self.record_account(&session).await {
+        // soon as there is a connection that can be asked who this is.
+        if let Err(error) = self.record_account(&connection).await {
             tracing::warn!(%error, "could not record the Linear account");
         }
         Ok(())
     }
 
-    async fn record_account(&self, session: &Session) -> Result<(), TrackerError> {
-        let account = read_account(session).await?;
+    async fn record_account(&self, connection: &McpConnection) -> Result<(), TrackerError> {
+        let account = read_account(connection).await?;
         let bytes = serde_json::to_vec_pretty(&account)
             .map_err(|_| TrackerError::new("could not encode the Linear account"))?;
         fs::write(self.profile.join(ACCOUNT_FILE), bytes)
@@ -181,14 +181,14 @@ impl Linear {
     async fn clear_credentials_impl(&self) -> Result<(), TrackerError> {
         self.generation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
-        let mut slot = self.session.lock().await;
-        if let Some(mut session) = slot.take() {
-            session.client.cancellation_token().cancel();
+        let mut slot = self.connection.lock().await;
+        if let Some(mut connection) = slot.take() {
+            connection.client.cancellation_token().cancel();
             let owned = timeout(CLEANUP_TIMEOUT, async {
                 loop {
-                    match Arc::try_unwrap(session) {
-                        Ok(session) => break session,
-                        Err(shared) => session = shared,
+                    match Arc::try_unwrap(connection) {
+                        Ok(connection) => break connection,
+                        Err(shared) => connection = shared,
                     }
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -246,12 +246,12 @@ impl Linear {
                 "enter a Linear issue, a Linear issue URL, or search terms",
             ));
         }
-        let session = self.session_or_reconnect().await?;
+        let connection = self.connection_or_reconnect().await?;
 
         if query.starts_with("https://") || query.starts_with("http://") {
             let identifier = issue_identifier_from_url(query)
                 .ok_or_else(|| TrackerError::new("paste a Linear issue URL, not another page"))?;
-            let issue = fetch_issue(&session, &identifier).await?;
+            let issue = fetch_issue(&connection, &identifier).await?;
             let fetched = workspace_slug_from_url(&issue_url(&issue)?);
             if fetched != workspace_slug_from_url(query) {
                 return Err(TrackerError::new(
@@ -262,7 +262,7 @@ impl Linear {
         }
 
         if looks_like_identifier(query) {
-            let issue = fetch_issue(&session, &query.to_ascii_uppercase()).await?;
+            let issue = fetch_issue(&connection, &query.to_ascii_uppercase()).await?;
             if !issue.is_null() {
                 return Ok(vec![summary_of(&issue)?]);
             }
@@ -271,7 +271,7 @@ impl Linear {
         let mut arguments = Map::new();
         arguments.insert("query".to_owned(), json!(query));
         arguments.insert("limit".to_owned(), json!(SEARCH_LIMIT));
-        let data = session.call(LIST_ISSUES, arguments).await?;
+        let data = connection.call(LIST_ISSUES, arguments).await?;
         let issues = issue_list(&data)?;
         let mut results = Vec::with_capacity(issues.len());
         for issue in &issues {
@@ -294,13 +294,13 @@ impl Linear {
     }
 
     async fn scopes_impl(&self) -> Result<Vec<ScopeSummary>, TrackerError> {
-        let session = self.session_or_reconnect().await?;
-        if !session.has(LIST_TEAMS) {
+        let connection = self.connection_or_reconnect().await?;
+        if !connection.has(LIST_TEAMS) {
             return Err(TrackerError::new(
                 "this Linear connection cannot list teams; type the team key instead",
             ));
         }
-        let data = session.call(LIST_TEAMS, Map::new()).await?;
+        let data = connection.call(LIST_TEAMS, Map::new()).await?;
         let teams = object_list(&data, "teams")?;
         let mut scopes = Vec::with_capacity(teams.len());
         for team in &teams {
@@ -314,11 +314,11 @@ impl Linear {
     }
 
     async fn read_impl(&self, reference: &IssueReference) -> Result<IssueCopy, TrackerError> {
-        let session = self.session_or_reconnect().await?;
-        let issue = fetch_issue(&session, &reference.id).await?;
+        let connection = self.connection_or_reconnect().await?;
+        let issue = fetch_issue(&connection, &reference.id).await?;
         let url = issue_url(&issue)?;
         self.ensure_workspace(reference, &url)?;
-        let comments = read_comments(&session, &reference.id).await?;
+        let comments = read_comments(&connection, &reference.id).await?;
         Ok(IssueCopy {
             issue: summary_of(&issue)?,
             description: issue_description(&issue),
@@ -328,14 +328,14 @@ impl Linear {
     }
 
     async fn assign_to_self_impl(&self, reference: &IssueReference) -> Result<(), TrackerError> {
-        let session = self.session_or_reconnect().await?;
-        let account = read_account(&session).await?;
-        let issue = fetch_issue(&session, &reference.id).await?;
+        let connection = self.connection_or_reconnect().await?;
+        let account = read_account(&connection).await?;
+        let issue = fetch_issue(&connection, &reference.id).await?;
         self.ensure_workspace(reference, &issue_url(&issue)?)?;
         let mut arguments = Map::new();
         arguments.insert("id".to_owned(), json!(reference.id));
         arguments.insert("assignee".to_owned(), json!(account.user_id));
-        let result = session.call(SAVE_ISSUE, arguments).await?;
+        let result = connection.call(SAVE_ISSUE, arguments).await?;
         if result.get("success").and_then(Value::as_bool) != Some(true) {
             return Err(TrackerError::new("Linear did not confirm the assignee"));
         }
@@ -347,14 +347,14 @@ impl Linear {
         reference: &IssueReference,
         status: TrackerStatus,
     ) -> Result<(), TrackerError> {
-        let session = self.session_or_reconnect().await?;
-        let issue = fetch_issue(&session, &reference.id).await?;
+        let connection = self.connection_or_reconnect().await?;
+        let issue = fetch_issue(&connection, &reference.id).await?;
         self.ensure_workspace(reference, &issue_url(&issue)?)?;
-        let state_id = choose_state(&session, &issue, status).await?;
+        let state_id = choose_state(&connection, &issue, status).await?;
         let mut arguments = Map::new();
         arguments.insert("id".to_owned(), json!(reference.id));
         arguments.insert("state".to_owned(), json!(state_id));
-        let result = session.call(SAVE_ISSUE, arguments).await?;
+        let result = connection.call(SAVE_ISSUE, arguments).await?;
         let updated = result.get("issue").unwrap_or(&result);
         if result.get("success").and_then(Value::as_bool) == Some(false)
             || (result.get("success").and_then(Value::as_bool) != Some(true)
@@ -384,7 +384,7 @@ impl TrackerProvider for Linear {
     }
 
     fn is_connected(&self) -> bool {
-        self.session().is_some()
+        self.live_connection().is_some()
     }
 
     fn is_signed_in(&self) -> bool {

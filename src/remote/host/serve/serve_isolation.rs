@@ -4,10 +4,10 @@ use tokio::sync::watch;
 
 use crate::{
     isolation::{
-        BaseSandboxRecipe, CommandSession, CredentialSandbox, EnvironmentDescription,
-        EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
-        IsolationStatus, LayerImage, LayerView, MicrosandboxIsolation, Pressure, ProfileRecipe,
-        SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
+        BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
+        FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus, LayerImage,
+        LayerView, MicrosandboxIsolation, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
+        SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
     },
     project::Project,
 };
@@ -199,7 +199,7 @@ impl IsolationEngine for ServeIsolation {
         &self,
         id: String,
         command: String,
-    ) -> impl Future<Output = Result<CommandSession, IsolationError>> + Send {
+    ) -> impl Future<Output = Result<RunningCommand, IsolationError>> + Send {
         async move {
             match self {
                 Self::Microsandbox(engine) => engine.run_command(id, command).await,

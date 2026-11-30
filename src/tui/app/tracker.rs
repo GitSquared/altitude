@@ -189,10 +189,10 @@ impl App {
                 }
                 TrackerState::Connected
             }
-            // The provider answered but reports no live session, which is not a
-            // connection whatever else it may have kept.
+            // The provider answered but is not connected, whatever else it may
+            // have kept.
             Ok(false) => {
-                self.say("The tracker did not report a session");
+                self.say("The tracker did not report a connection");
                 TrackerState::NotConnected
             }
             Err(error) => {
@@ -259,7 +259,7 @@ impl App {
                 .is_some_and(|service| service.slot() == Slot::Tracker)
             {
                 // A tracker that answers at all is one with a saved sign-in: that is
-                // what this row says, and it does not wait for a session to be opened.
+                // what this row says, and it does not wait for a connection to be opened.
                 let state = match task_service.tracker_for(&credential.id) {
                     Some(_) => TrackerState::Connected,
                     None => TrackerState::NotConnected,

@@ -214,7 +214,7 @@ pub trait TrackerProvider: IssueReader {
 
     fn is_connected(&self) -> bool;
 
-    // A saved login, whether or not this process has opened a session with it. The
+    // A saved login, whether or not this process has opened a connection with it. The
     // machine that holds the profile can answer before anything starts.
     fn is_signed_in(&self) -> bool;
 

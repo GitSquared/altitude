@@ -11,9 +11,9 @@ use tokio::{sync::watch, task::spawn_blocking, time::sleep};
 
 use crate::{
     isolation::{
-        BaseSandboxRecipe, CommandSession, CredentialSandbox, EnvironmentDescription,
-        EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
-        IsolationStatus, LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, SandboxKind,
+        BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
+        FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
+        LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
         SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, private_directory,
         sandbox::{self, ProvisionRequest},
     },
@@ -118,7 +118,7 @@ impl IsolationEngine for TestbedIsolation {
         &self,
         id: String,
         command: String,
-    ) -> Result<CommandSession, IsolationError> {
+    ) -> Result<RunningCommand, IsolationError> {
         let root = self.sandbox_root(&id);
         if !root.is_dir() {
             return Err(IsolationError::missing_sandbox(format!(
@@ -126,7 +126,7 @@ impl IsolationEngine for TestbedIsolation {
             )));
         }
         let record = self.read_record(&id)?;
-        machine::command_session(root, record, command, self.home.clone())
+        machine::run_command(root, record, command, self.home.clone())
     }
 
     async fn ensure_project(

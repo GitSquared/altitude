@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 
 use crate::isolation::{
-    Command, CommandEvent, CommandSession, GUEST_PATH, IsolationError, OutputStream, shell_quote,
+    Command, CommandEvent, GUEST_PATH, IsolationError, OutputStream, RunningCommand, shell_quote,
 };
 
 use super::SandboxRecord;
@@ -60,12 +60,12 @@ pub(super) fn prepare_root(root: &Path) -> Result<(), IsolationError> {
     Ok(())
 }
 
-pub(super) fn command_session(
+pub(super) fn run_command(
     root: PathBuf,
     record: SandboxRecord,
     command: String,
     home: PathBuf,
-) -> Result<CommandSession, IsolationError> {
+) -> Result<RunningCommand, IsolationError> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -182,14 +182,14 @@ pub(super) fn command_session(
         let _ = exited.send(event);
     });
 
-    Ok(CommandSession {
+    Ok(RunningCommand {
         commands: command_tx,
         events: event_rx,
     })
 }
 
 // Runs one of a layer's steps in the view a sandbox's commands run in: the same
-// mounts, paths and variables as `command_session`, without a terminal. A step that
+// mounts, paths and variables as `run_command`, without a terminal. A step that
 // writes its config into `$HOME` has to write it where the task will read it, and a
 // cache it fills is the one the task finds full.
 pub(super) async fn run_step(

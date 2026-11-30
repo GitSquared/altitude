@@ -43,7 +43,7 @@ pub const SANDBOX_DISK_CEILING_MIB: u32 = 30 * 1_024;
 // output the operator chose to share, and target/ alone outgrows it in one afternoon.
 pub const PROJECT_CACHE_QUOTA_MIB: u32 = 50 * 1_024;
 
-// Sessions, tokens and notes, where a real write is kilobytes. This is headroom against
+// Conversation files, tokens and notes, where a real write is kilobytes. This is headroom against
 // an agent that has gone wrong, not a size one that is working should reach.
 pub const STORE_QUOTA_MIB: u32 = 4 * 1_024;
 

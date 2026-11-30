@@ -5,7 +5,7 @@ altitude listens on a host Unix socket that this sandbox reaches as host CID 2 o
 ``ALTITUDE_MCP_PORT``. The harness launches this file as an MCP stdio server; it
 is a byte pump, so the MCP framing belongs to altitude and the harness alone.
 
-The connection stays open for the session. altitude owns the other end and
+The connection stays open for as long as the harness runs. altitude owns the other end and
 decides what the tools are.
 """
 

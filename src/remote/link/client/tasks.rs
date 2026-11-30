@@ -47,7 +47,7 @@ impl LinkClient {
         }
     }
 
-    pub async fn read_session(
+    pub async fn read_sign_in(
         &self,
         peer: impl Into<EndpointAddr>,
         profile: &str,
@@ -55,13 +55,13 @@ impl LinkClient {
         match self
             .say(
                 peer,
-                &LinkRequest::ReadSession {
+                &LinkRequest::ReadSignIn {
                     profile: profile.to_owned(),
                 },
             )
             .await?
         {
-            LinkResponse::Session { contents, .. } => Ok(contents),
+            LinkResponse::SignIn { contents, .. } => Ok(contents),
             LinkResponse::Rejected { reason } => Err(reason.into()),
             other => Err(format!("unexpected answer: {other:?}").into()),
         }

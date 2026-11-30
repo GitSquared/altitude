@@ -44,11 +44,11 @@ impl AgentChannels {
                 match listener.accept().await {
                     Ok((stream, _)) => {
                         let tools = tools.clone();
-                        let session = listening.clone();
+                        let sandbox = listening.clone();
                         tokio::spawn(async move {
                             let (reader, writer) = stream.into_split();
                             if let Err(error) = mcp::serve_agent(tools, reader, writer).await {
-                                tracing::debug!(%error, sandbox = %session, "an agent session ended");
+                                tracing::debug!(%error, %sandbox, "an agent's MCP connection ended");
                             }
                         });
                     }

@@ -256,7 +256,7 @@ impl LinkClient {
         &self,
         peer: impl Into<EndpointAddr>,
         request: &WorkerRequest,
-    ) -> LinkResult<CommandSession> {
+    ) -> LinkResult<RunningCommand> {
         let dial = self.dial(peer, Conversation::Worker).await?;
         let (mut send, mut recv) = dial.0.open_bi().await?;
         write_frame(&mut send, request).await?;
@@ -298,7 +298,7 @@ impl LinkClient {
             }
             let _ = send.finish();
         });
-        Ok(CommandSession { commands, events })
+        Ok(RunningCommand { commands, events })
     }
 
     // A provisioned worker tying itself to the master it was made for. The token

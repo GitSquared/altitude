@@ -53,7 +53,7 @@ impl TaskShells {
         }
     }
 
-    // Closing the session is what ends the shell: its input closes, bash reads end of
+    // Closing the running command is what ends the shell: its input closes, bash reads end of
     // file, and the guest process goes with it.
     pub(super) fn close(&self, task_id: &str) {
         self.open
@@ -96,7 +96,7 @@ pub enum ShellOpening {
 
 impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
     // Opens a shell in the task's sandbox, or attaches to the one already open. What
-    // is returned is a session the sandbox keeps alive on its own: nothing here is
+    // is returned is a command the sandbox keeps running on its own: nothing here is
     // recorded as a run, because a shell is the operator looking, not the task doing.
     //
     // Only reachable from a take-over, which is what keeps the sandbox awake: the
@@ -113,8 +113,8 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
         let task_id = task.id.clone();
         tokio::spawn(async move {
             let opening = event_loop.service.start_task_shell(&task).await;
-            let mut session = match opening {
-                Ok(session) => session,
+            let mut running = match opening {
+                Ok(running) => running,
                 Err(error) => {
                     tracing::warn!(task = %task_id, %error, "could not open a shell in the task's sandbox");
                     return;
@@ -124,12 +124,12 @@ impl<E: IsolationEngine + Clone + 'static> TaskEventLoop<E> {
             // leave the interface believing one is there to switch to.
             if !event_loop
                 .shells
-                .register(&task_id, session.commands.clone())
+                .register(&task_id, running.commands.clone())
             {
                 return;
             }
-            let _ = session.commands.send(Command::Resize { rows, cols });
-            while let Some(event) = session.events.recv().await {
+            let _ = running.commands.send(Command::Resize { rows, cols });
+            while let Some(event) = running.events.recv().await {
                 match event {
                     CommandEvent::Output { bytes, .. } => {
                         event_loop.shells.record(&task_id, &bytes);

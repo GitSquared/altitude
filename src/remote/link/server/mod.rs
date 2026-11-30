@@ -188,10 +188,10 @@ impl LinkHandler {
         fs::create_dir_all(&operator_dir)?;
         let agents = AgentEngines::new();
         // Two machines refresh the same credential independently, so the rule for what
-        // arrives is the rule for what leaves: a copy whose session ends sooner never
+        // arrives is the rule for what leaves: a copy whose sign-in ends sooner never
         // replaces one whose ends later. A client that has been away is exactly the one
         // holding the older copy, and it is the one that would otherwise overwrite a
-        // session this machine kept alive.
+        // sign-in this machine kept alive.
         let superseded = bundle
             .profiles
             .iter()

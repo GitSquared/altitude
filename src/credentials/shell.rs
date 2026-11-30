@@ -149,8 +149,8 @@ where
             self.discard_shell(&id).await;
             return Ok(());
         }
-        let mut session = match self.isolation.run_command(id.clone(), command).await {
-            Ok(session) => session,
+        let mut running = match self.isolation.run_command(id.clone(), command).await {
+            Ok(running) => running,
             Err(error) => {
                 self.discard_shell(&id).await;
                 return Err(CredentialsError::Isolation(error));
@@ -162,7 +162,7 @@ where
         }
         let opened = CredentialShell {
             id: id.clone(),
-            commands: session.commands.clone(),
+            commands: running.commands.clone(),
         };
         if events.send(CredentialShellEvent::Opened(opened)).is_err() {
             self.discard_shell(&id).await;
@@ -171,7 +171,7 @@ where
         let events = events.clone();
         let said_by = id.clone();
         tokio::spawn(async move {
-            while let Some(event) = session.events.recv().await {
+            while let Some(event) = running.events.recv().await {
                 let event = match event {
                     CommandEvent::Output { bytes, .. } => CredentialShellEvent::Output {
                         id: said_by.clone(),

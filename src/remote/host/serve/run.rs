@@ -445,7 +445,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let mut runtime = host.runtime.clone();
     let readiness = host.readiness.clone();
     let resumed = host.tasks.clone();
-    // The remote keeps each operator's sessions alive while that operator's client is
+    // The remote keeps each operator's sign-ins alive while that operator's client is
     // away. It is started once the runtime can make a sandbox, so a renewal is not
     // what builds the base image.
     let keeper_tasks = Arc::clone(&host.tasks);

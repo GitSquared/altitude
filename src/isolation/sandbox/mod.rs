@@ -28,7 +28,7 @@ pub(crate) use guest::{guest_absolute, run_collecting, shell_quote};
 pub(crate) use plan::{ProvisionRequest, SandboxOrigin, environment_top_layer, provision};
 pub use profile::{DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand};
 pub(crate) use run::{
-    HarnessRun, add_commits_env, create, credential_shell, ensure_project, renew_session,
+    HarnessRun, add_commits_env, create, credential_shell, ensure_project, renew_sign_in,
     stop_work, watcher,
 };
 
@@ -187,7 +187,7 @@ impl SandboxPlan {
                     host_path,
                     guest_path: guest_path.to_string_lossy().into_owned(),
                     readonly: false,
-                    // The agent writes its own sessions and tokens here, and
+                    // The agent writes its own conversation files and tokens here, and
                     // nothing here is a program to run.
                     noexec: true,
                     quota_mib: STORE_QUOTA_MIB,

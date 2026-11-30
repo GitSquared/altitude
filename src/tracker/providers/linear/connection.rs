@@ -12,12 +12,12 @@ use tokio::time::timeout;
 
 use crate::tracker::TrackerError;
 
-pub(super) struct Session {
+pub(super) struct McpConnection {
     pub(super) client: RunningService<RoleClient, ()>,
     tools: HashMap<String, Tool>,
 }
 
-impl Session {
+impl McpConnection {
     pub(super) async fn start(profile: &Path) -> Result<Self, TrackerError> {
         let client = auth::authorized_client(profile).await?;
         let transport = auth::transport(client);

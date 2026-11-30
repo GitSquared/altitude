@@ -13,14 +13,14 @@ use serde_json::Value;
 use std::mem;
 use uuid::Uuid;
 
-// The harness's own invocation, in one place: a turn is that program given a session and
+// The harness's own invocation, in one place: a turn is that program given a conversation and
 // the operator's flags, and a renewal is the same program asked to answer once — which is
-// the only thing that makes a harness renew the session it was handed.
+// the only thing that makes a harness renew the sign-in it was handed.
 const HARNESS: &str = "claude -p --permission-mode auto";
 const STREAM_FLAGS: &str = "--output-format stream-json --verbose --include-partial-messages";
 const RENEW_COMMAND: &str = "printf %s 'reply with the single word: ready' | claude -p --permission-mode auto --output-format json";
 
-// When the session in a Claude Code profile stops working, as that profile states it.
+// When the sign-in in a Claude Code profile stops working, as that profile states it.
 fn claude_deadline_ms(contents: &str) -> Option<i64> {
     let file: serde_json::Value = serde_json::from_str(contents).ok()?;
     file.get("claudeAiOauth")?.get("expiresAt")?.as_i64()
@@ -91,7 +91,7 @@ impl ClaudeCode {
 
 impl ClaudeStream {
     // A plan's prices are list prices: nothing is being paid unless the account is
-    // spending usage credits on top of it. A session that reported no windows at all
+    // spending usage credits on top of it. A stream that reported no windows at all
     // is an API key or a cloud provider, whose number is what it is.
     fn is_charged(&self) -> bool {
         let Some(limit) = self.limit.as_ref() else {
@@ -388,7 +388,7 @@ impl AgentEngine for ClaudeCode {
         context: &TaskAgentTurnContext,
         resume: bool,
     ) -> String {
-        let session = if resume {
+        let conversation = if resume {
             format!("--resume {}", shell_quote(conversation_id))
         } else {
             format!("--session-id {}", shell_quote(conversation_id))
@@ -398,7 +398,7 @@ impl AgentEngine for ClaudeCode {
              --system-prompt-snapshot off \\
              --mcp-config /altitude/claude/mcp.json \
              --allowedTools {} \
-             --append-system-prompt {} {session} {}",
+             --append-system-prompt {} {conversation} {}",
             shell_quote(MCP_TOOLS),
             shell_quote(&system_prompt(AUTOPILOT_SYSTEM_PROMPT, context)),
             shell_quote(&format!(
@@ -439,10 +439,10 @@ impl AgentEngine for ClaudeCode {
             // no way to be asked. Existence and size only: the contents are the
             // credential, and altitude does not read it.
             status_command: "test -s .credentials.json && echo a login is here",
-            session_file: Some(".credentials.json"),
-            session_deadline: Some(claude_deadline_ms),
-            session_renew: Some(RENEW_COMMAND),
-            session_keep: &[".credentials.json", ".claude.json"],
+            sign_in_file: Some(".credentials.json"),
+            read_sign_in_expiry: Some(claude_deadline_ms),
+            sign_in_renewal: Some(RENEW_COMMAND),
+            sign_in_files: &[".credentials.json", ".claude.json"],
             label: "installing Claude Code",
             setup_command: Self::install_command(),
             directories: vec![
