@@ -211,7 +211,7 @@ pub trait AgentEngine: Send + Sync {
         conversation_id: &str,
         prompt: &str,
         context: &TaskAgentTurnContext,
-        resume: bool,
+        resumes: bool,
     ) -> String;
     fn operator_command(&self, conversation_id: &str, opening: &str) -> String;
     fn operator_requires_conversation(&self) -> bool;

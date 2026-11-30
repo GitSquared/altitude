@@ -174,7 +174,7 @@ impl App {
                 let client = self.link.clone();
                 let config = self.config.clone();
                 let replies = replies.clone();
-                let take_tracker = self.taking_over.contains(&address);
+                let takes_tracker = self.taking_over.contains(&address);
                 tokio::spawn(async move {
                     let result = deliver_config(
                         &address,
@@ -182,7 +182,7 @@ impl App {
                         &keys,
                         &client,
                         &config,
-                        take_tracker,
+                        takes_tracker,
                     )
                     .await;
                     let _ = replies

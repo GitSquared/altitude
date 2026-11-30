@@ -707,7 +707,7 @@ async fn deliver_config(
     keys: &RemoteKeys,
     client: &LinkClient,
     config: &Config,
-    take_tracker: bool,
+    takes_tracker: bool,
 ) -> Result<ConfigPush, String> {
     let remembered = keys.remembered(address).await.ok().flatten();
     let sighting = meet(address, DEFAULT_PORT, remembered.as_deref())
@@ -740,7 +740,7 @@ async fn deliver_config(
     bundle.retain_changed_profiles(&held);
     let bytes = serde_json::to_vec(&bundle).map_err(|error| error.to_string())?;
     client
-        .put_config(peer, &bytes, take_tracker)
+        .put_config(peer, &bytes, takes_tracker)
         .await
         // A machine that answered with a reason is saying something about the
         // build it is running, and that is the first thing an operator needs to

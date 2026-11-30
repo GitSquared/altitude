@@ -140,7 +140,7 @@ impl LinkHandler {
         &self,
         peer: EndpointId,
         bytes: &[u8],
-        take_tracker: bool,
+        takes_tracker: bool,
     ) -> io::Result<ConfigWrite> {
         let bundle: ConfigBundle = serde_json::from_slice(bytes)
             .map_err(|error| io::Error::other(format!("not a configuration: {error}")))?;
@@ -178,7 +178,7 @@ impl LinkHandler {
         // a refusal must leave nothing behind.
         let arriving = arriving_accounts(&decoded);
         let holders = self.tracker_holders(peer, &arriving);
-        if !take_tracker && let Some((_, provider, display_name)) = holders.first() {
+        if !takes_tracker && let Some((_, provider, display_name)) = holders.first() {
             return Ok(ConfigWrite::LinkedElsewhere {
                 provider: *provider,
                 display_name: display_name.clone(),

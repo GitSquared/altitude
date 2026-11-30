@@ -136,7 +136,7 @@ pub enum TaskHistoryEvent {
     },
     AgentUsageReported {
         cost_usd_micros: i64,
-        cost_from_provider: bool,
+        has_provider_cost: bool,
         is_charged: bool,
     },
     UsageLimitsReported {
@@ -232,7 +232,7 @@ impl From<&AgentUsage> for TaskHistoryEvent {
     fn from(usage: &AgentUsage) -> Self {
         Self::AgentUsageReported {
             cost_usd_micros: usage.cost_usd_micros,
-            cost_from_provider: usage.cost_from_provider,
+            has_provider_cost: usage.has_provider_cost,
             is_charged: usage.is_charged,
         }
     }

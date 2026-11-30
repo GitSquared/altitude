@@ -63,7 +63,7 @@ impl PiStream {
             model: None,
             error: None,
             spent: AgentUsage {
-                cost_from_provider: true,
+                has_provider_cost: true,
                 is_charged: true,
                 ..AgentUsage::default()
             },
@@ -96,7 +96,7 @@ impl PiStream {
                         .and_then(Value::as_f64)
                         .map(|dollars| (dollars * 1_000_000.0).round() as i64)
                         .unwrap_or_default();
-                    self.spent.cost_from_provider &= usage
+                    self.spent.has_provider_cost &= usage
                         .pointer("/cost/totalFromProvider")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);

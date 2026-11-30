@@ -91,7 +91,7 @@ pub struct Commits {
     pub open: bool,
     pub name: Field,
     pub email: Field,
-    pub signs: bool,
+    pub signs_commits: bool,
     pub field: CommitsField,
 }
 
@@ -116,7 +116,7 @@ impl Commits {
             open: false,
             name: Field::with(identity.name.as_deref().unwrap_or_default()),
             email: Field::with(identity.email.as_deref().unwrap_or_default()),
-            signs: identity.signs_commits,
+            signs_commits: identity.signs_commits,
             field: CommitsField::Name,
         }
     }

@@ -126,7 +126,7 @@ def spent(dollars, priced=True, charged=True):
         "agent_usage_reported",
         {
             "cost_usd_micros": int(dollars * 1_000_000),
-            "cost_from_provider": priced,
+            "has_provider_cost": priced,
             "is_charged": charged,
         },
     )

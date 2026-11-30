@@ -104,12 +104,12 @@ impl LinkClient {
         &self,
         peer: impl Into<EndpointAddr>,
         bytes: &[u8],
-        take_tracker: bool,
+        takes_tracker: bool,
     ) -> LinkResult<ConfigPush> {
         let request = LinkRequest::PutConfig {
             hash: BlobHash::of(bytes),
             len: bytes.len() as u64,
-            take_tracker,
+            takes_tracker,
         };
         match self.say_with_body(peer, &request, bytes).await? {
             LinkResponse::Configured => Ok(ConfigPush::Stored),

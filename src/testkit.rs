@@ -25,7 +25,7 @@ const SCRIPTED_DIR: &str = "/altitude/scripted";
 pub const SCRIPTED_STREAM: &str = concat!(
     "{\"type\":\"activity\",\"text\":\"reading the task\"}\n",
     "{\"type\":\"model\",\"model\":\"scripted-1\"}\n",
-    "{\"type\":\"usage\",\"cost_usd_micros\":1200,\"cost_from_provider\":false,\"is_charged\":true}\n",
+    "{\"type\":\"usage\",\"cost_usd_micros\":1200,\"has_provider_cost\":false,\"is_charged\":true}\n",
     "{\"type\":\"result\",\"summary\":\"scripted turn complete\"}\n",
 );
 
@@ -152,8 +152,8 @@ impl ScriptedStream {
                         .get("cost_usd_micros")
                         .and_then(serde_json::Value::as_i64)
                         .unwrap_or_default(),
-                    cost_from_provider: value
-                        .get("cost_from_provider")
+                    has_provider_cost: value
+                        .get("has_provider_cost")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or_default(),
                     is_charged: value

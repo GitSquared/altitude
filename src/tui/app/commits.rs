@@ -38,8 +38,8 @@ impl App {
                     false
                 }
                 CommitsField::Sign => {
-                    if panel.commits.signs {
-                        panel.commits.signs = false;
+                    if panel.commits.signs_commits {
+                        panel.commits.signs_commits = false;
                         self.save_commits(panel).await;
                         return false;
                     }
@@ -50,7 +50,7 @@ impl App {
                     }
                     match self.make_signing_key(&email, "id_ed25519_signing").await {
                         Ok((pubkey, _)) => {
-                            panel.commits.signs = true;
+                            panel.commits.signs_commits = true;
                             if self.save_commits(panel).await {
                                 self.open_signing_key(pubkey);
                                 return true;
@@ -110,8 +110,8 @@ impl App {
     pub(super) async fn save_commits(&mut self, panel: &mut GetStarted) -> bool {
         let name = panel.commits.name.value().trim().to_owned();
         let email = panel.commits.email.value().trim().to_owned();
-        let signs = panel.commits.signs;
-        self.save_commit_identity(&name, &name, &email, signs, true)
+        let signs_commits = panel.commits.signs_commits;
+        self.save_commit_identity(&name, &name, &email, signs_commits, true)
             .await
     }
 
@@ -120,7 +120,7 @@ impl App {
         label: &str,
         name: &str,
         email: &str,
-        signs: bool,
+        signs_commits: bool,
         write_default: bool,
     ) -> bool {
         let label = label.trim();
@@ -134,7 +134,7 @@ impl App {
             Some(CommitIdentityEdit::Saved(commits)) => commits.signing_key.clone(),
             Some(CommitIdentityEdit::Installation) | Some(CommitIdentityEdit::New) | None => None,
         };
-        let signing_key = if signs {
+        let signing_key = if signs_commits {
             if write_default {
                 if let Err(error) = self.make_signing_key(email, "id_ed25519_signing").await {
                     self.problem(error);
@@ -157,7 +157,7 @@ impl App {
             None
         };
         if write_default {
-            if let Err(error) = self.write_commits(name, email, signs).await {
+            if let Err(error) = self.write_commits(name, email, signs_commits).await {
                 self.problem(error);
                 return false;
             }
@@ -190,7 +190,7 @@ impl App {
         &self,
         name: &str,
         email: &str,
-        signs: bool,
+        signs_commits: bool,
     ) -> Result<(), String> {
         let directory = self
             .config
@@ -203,7 +203,7 @@ impl App {
             ("user.name", name.to_owned()),
             ("user.email", email.to_owned()),
         ];
-        if signs {
+        if signs_commits {
             values.extend([
                 ("gpg.format", "ssh".to_owned()),
                 (

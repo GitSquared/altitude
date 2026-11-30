@@ -283,7 +283,7 @@ pub(super) async fn answer(
         LinkRequest::PutConfig {
             hash,
             len,
-            take_tracker,
+            takes_tracker,
         } => {
             let bytes = read_body(&mut recv, len, MAX_BLOB_BYTES).await?;
             let actual = BlobHash::of(&bytes);
@@ -293,7 +293,7 @@ pub(super) async fn answer(
                 }
             } else {
                 let _writing = handler.config_lock.lock().await;
-                match handler.write_config(peer, &bytes, take_tracker) {
+                match handler.write_config(peer, &bytes, takes_tracker) {
                     Ok(ConfigWrite::Written {
                         wants_profiles_forgotten,
                     }) => {

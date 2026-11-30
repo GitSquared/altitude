@@ -95,7 +95,7 @@ impl IdentitySetup {
 pub struct GitIdentitySetup {
     name: Field,
     email: Field,
-    signs: bool,
+    signs_commits: bool,
     focus: GitIdentityField,
 }
 
@@ -112,16 +112,16 @@ pub enum GitIdentityDecision {
     Save {
         name: String,
         email: String,
-        signs: bool,
+        signs_commits: bool,
     },
 }
 
 impl GitIdentitySetup {
-    pub fn new(name: &str, email: &str, signs: bool) -> Self {
+    pub fn new(name: &str, email: &str, signs_commits: bool) -> Self {
         Self {
             name: Field::with(name),
             email: Field::with(email),
-            signs,
+            signs_commits,
             focus: GitIdentityField::Name,
         }
     }
@@ -142,13 +142,13 @@ impl GitIdentitySetup {
                 GitIdentityDecision::Still
             }
             KeyCode::Char(' ') if self.focus == GitIdentityField::Sign => {
-                self.signs.toggle();
+                self.signs_commits.toggle();
                 GitIdentityDecision::Still
             }
             KeyCode::Enter => GitIdentityDecision::Save {
                 name: self.name.value().trim().to_owned(),
                 email: self.email.value().trim().to_owned(),
-                signs: self.signs,
+                signs_commits: self.signs_commits,
             },
             _ => {
                 match self.focus {
@@ -217,7 +217,10 @@ impl GitIdentitySetup {
         );
         frame.render_widget(
             Paragraph::new(Line::styled(
-                format!("{} Sign commits", if self.signs { "[x]" } else { "[ ]" }),
+                format!(
+                    "{} Sign commits",
+                    if self.signs_commits { "[x]" } else { "[ ]" }
+                ),
                 if self.focus == GitIdentityField::Sign {
                     palette::accent().bold()
                 } else {

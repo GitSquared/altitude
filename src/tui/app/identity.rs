@@ -174,11 +174,17 @@ impl App {
                 self.commit_edit = None;
                 self.close_git_identity();
             }
-            GitIdentityDecision::Save { name, email, signs } => {
+            GitIdentityDecision::Save {
+                name,
+                email,
+                signs_commits,
+            } => {
                 if name.is_empty() || email.is_empty() {
                     self.say("A commit needs a name and an email");
                     self.foreground = Foreground::GitIdentity(Box::new(GitIdentitySetup::new(
-                        &name, &email, signs,
+                        &name,
+                        &email,
+                        signs_commits,
                     )));
                     return;
                 }
@@ -191,7 +197,7 @@ impl App {
                     _ => name.clone(),
                 };
                 if self
-                    .save_commit_identity(&label, &name, &email, signs, was_installation)
+                    .save_commit_identity(&label, &name, &email, signs_commits, was_installation)
                     .await
                 {
                     self.commit_edit = None;
@@ -199,7 +205,9 @@ impl App {
                     self.say("Git identity saved");
                 } else {
                     self.foreground = Foreground::GitIdentity(Box::new(GitIdentitySetup::new(
-                        &name, &email, signs,
+                        &name,
+                        &email,
+                        signs_commits,
                     )));
                 }
             }

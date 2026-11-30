@@ -167,7 +167,7 @@ pub enum LinkRequest {
     PutConfig {
         hash: BlobHash,
         len: u64,
-        take_tracker: bool,
+        takes_tracker: bool,
     },
     // A provisioned isolation worker tying itself to this machine. The name is the
     // worker's identity across restarts; the peer key is only where it is now.

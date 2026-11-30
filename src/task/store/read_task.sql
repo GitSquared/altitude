@@ -100,7 +100,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
          -- priced by the harness's own table makes the sum an estimate.
          -- A flag has to leave here as JSON true or false: a number reads as a number
          -- on the way back in, and the facts would not decode at all.
-         'cost_from_provider', CASE WHEN coalesce(MIN(json_extract(payload, '$.data.cost_from_provider')), 0) = 1
+         'has_provider_cost', CASE WHEN coalesce(MIN(json_extract(payload, '$.data.has_provider_cost')), 0) = 1
                                     THEN json('true') ELSE json('false') END,
          -- And it is charged for only if every part of it was, for the same reason.
          'is_charged', CASE WHEN coalesce(MIN(json_extract(payload, '$.data.is_charged')), 0) = 1

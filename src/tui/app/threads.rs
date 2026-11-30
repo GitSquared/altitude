@@ -193,7 +193,7 @@ impl App {
         if usage.is_unpriced() || !usage.is_charged {
             return None;
         }
-        Some(if usage.cost_from_provider {
+        Some(if usage.has_provider_cost {
             money(usage.cost_usd_micros)
         } else {
             format!("~{}", money(usage.cost_usd_micros))

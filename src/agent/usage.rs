@@ -13,7 +13,7 @@ pub struct TaskUsage {
     // Whether the provider priced the run itself, rather than the harness pricing it
     // from its own table. An estimate is shown as one.
     #[serde(default)]
-    pub cost_from_provider: bool,
+    pub has_provider_cost: bool,
     // Whether this money is money: a harness prices a plan's turns at list rates
     // whether or not anything is being paid, so a run the account is not charged for
     // carries a number that is only what it would have cost.
@@ -32,7 +32,7 @@ impl TaskUsage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentUsage {
     pub cost_usd_micros: i64,
-    pub cost_from_provider: bool,
+    pub has_provider_cost: bool,
     pub is_charged: bool,
 }
 
@@ -47,7 +47,7 @@ impl AgentUsage {
     pub fn since(&self, previous: &TaskUsage) -> Self {
         Self {
             cost_usd_micros: (self.cost_usd_micros - previous.cost_usd_micros).max(0),
-            cost_from_provider: self.cost_from_provider,
+            has_provider_cost: self.has_provider_cost,
             is_charged: self.is_charged,
         }
     }

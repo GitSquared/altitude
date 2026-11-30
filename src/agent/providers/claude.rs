@@ -212,7 +212,7 @@ impl TaskStreamDecoder for ClaudeStream {
         // being paid, so this is always its figure and never the provider's.
         let usage = AgentUsage {
             cost_usd_micros: self.cost_usd_micros,
-            cost_from_provider: false,
+            has_provider_cost: false,
             is_charged: self.is_charged(),
         }
         .since(&self.recorded);
@@ -386,9 +386,9 @@ impl AgentEngine for ClaudeCode {
         conversation_id: &str,
         prompt: &str,
         context: &TaskAgentTurnContext,
-        resume: bool,
+        resumes: bool,
     ) -> String {
-        let conversation = if resume {
+        let conversation = if resumes {
             format!("--resume {}", shell_quote(conversation_id))
         } else {
             format!("--session-id {}", shell_quote(conversation_id))

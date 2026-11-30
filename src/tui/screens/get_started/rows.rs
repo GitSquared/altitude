@@ -138,7 +138,7 @@ pub(super) fn commits_editor(
     } else {
         commits.email.value().to_owned()
     };
-    let sign = if commits.signs {
+    let sign = if commits.signs_commits {
         "● on".to_owned()
     } else {
         "○ off".to_owned()
