@@ -248,7 +248,7 @@ impl App {
                     .tracker_issue
                     .as_ref()
                     .map(|issue| issue.identifier.clone()),
-                task.code_contributions
+                task.pull_requests
                     .iter()
                     .map(|pull| format!("#{}", pull.reference))
                     .collect::<Vec<_>>(),
@@ -260,7 +260,7 @@ impl App {
                         .as_ref()
                         .map(|issue| issue.identifier.clone()),
                     held.summary
-                        .contributions
+                        .pull_requests
                         .iter()
                         .map(|pull| format!("#{}", pull.reference))
                         .collect::<Vec<_>>(),

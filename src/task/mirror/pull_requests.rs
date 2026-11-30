@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{
     isolation::{IsolationEngine, WATCHER_PREFIX},
-    vcs::{CodeContribution, ContributionObservation, ProviderBatch},
+    vcs::{ProviderBatch, PullRequest, PullRequestObservation},
 };
 
 use crate::task::{TaskError, TaskService, TaskServiceError};
@@ -22,7 +22,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const OBSERVATION_ATTEMPTS: u32 = 5;
 
 pub(crate) enum Look {
-    Read(Vec<ContributionObservation>),
+    Read(Vec<PullRequestObservation>),
     Unreadable,
     NotAsked,
     GivenUp(String),
@@ -57,7 +57,7 @@ where
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn look(&self, owner: &str, contributions: &[CodeContribution]) -> Look {
+    pub(crate) async fn look(&self, owner: &str, pull_requests: &[PullRequest]) -> Look {
         let mut owners = self.owners.lock().await;
         if self.is_stopped() {
             return Look::NotAsked;
@@ -82,7 +82,7 @@ where
             },
         };
         let read = match &sandbox {
-            Some(id) => self.read(id, contributions).await,
+            Some(id) => self.read(id, pull_requests).await,
             None => Err("no sandbox could be made to ask in".to_owned()),
         };
         match read {
@@ -139,7 +139,7 @@ where
             %owner,
             failures = entry.failures,
             %reason,
-            "could not read linked contributions"
+            "could not read linked pull requests"
         );
         if let Some(id) = entry.sandbox.take() {
             self.remove(&id).await;
@@ -159,10 +159,10 @@ where
     async fn read(
         &self,
         sandbox_id: &str,
-        contributions: &[CodeContribution],
-    ) -> Result<Vec<ContributionObservation>, String> {
-        let mut observations = Vec::with_capacity(contributions.len());
-        for batch in ProviderBatch::of(contributions) {
+        pull_requests: &[PullRequest],
+    ) -> Result<Vec<PullRequestObservation>, String> {
+        let mut observations = Vec::with_capacity(pull_requests.len());
+        for batch in ProviderBatch::of(pull_requests) {
             let command = batch.command();
             let read =
                 match time::timeout(READ_TIMEOUT, self.service.run_captured(sandbox_id, command))
@@ -208,17 +208,17 @@ fn backoff(failures: u32) -> Duration {
 // what moves while nothing does: a check finishing is in it, a count of checks still
 // running is not.
 pub(crate) fn shown_pull_requests(
-    contributions: &[CodeContribution],
-    observations: &[ContributionObservation],
+    pull_requests: &[PullRequest],
+    observations: &[PullRequestObservation],
     now_ms: i64,
 ) -> String {
-    let pull_requests: Vec<Value> = contributions
+    let shown: Vec<Value> = pull_requests
         .iter()
-        .map(|contribution| {
-            let reference = format!("#{}", contribution.reference);
+        .map(|pull_request| {
+            let reference = format!("#{}", pull_request.reference);
             let Some(state) = observations
                 .iter()
-                .find(|observation| observation.contribution_id == contribution.id)
+                .find(|observation| observation.pull_request_id == pull_request.id)
                 .map(|observation| &observation.state)
             else {
                 return json!({ "pull_request": reference, "read": false });
@@ -249,7 +249,7 @@ pub(crate) fn shown_pull_requests(
         .collect();
     // Pretty-printed because it is read by a model and by whoever opens the task's
     // history afterwards, and neither is helped by one long line.
-    serde_json::to_string_pretty(&json!({ "pull_requests": pull_requests }))
+    serde_json::to_string_pretty(&json!({ "pull_requests": shown }))
         .unwrap_or_else(|_| "{}".to_owned())
 }
 

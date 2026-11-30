@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::tracker::{
     IssueComment, IssueReference, IssueSummary, TrackerAccount, TrackerError, TrackerKind,
 };
-use crate::vcs::contribution_from_url;
+use crate::vcs::pull_request_from_url;
 
 pub(super) async fn read_account(session: &Session) -> Result<TrackerAccount, TrackerError> {
     // `whoami` answers the person and the workspace in one call, which is what a
@@ -136,7 +136,7 @@ pub(super) fn pull_requests_of(issue: &Value) -> Vec<String> {
         .flatten()
         .filter(|attachment| !has_ended(attachment))
         .filter_map(|attachment| attachment.get("url").and_then(Value::as_str))
-        .filter(|url| contribution_from_url(url).is_some())
+        .filter(|url| pull_request_from_url(url).is_some())
         .map(str::to_owned)
         .collect()
 }

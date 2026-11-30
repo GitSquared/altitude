@@ -430,7 +430,7 @@ impl RemoteTracker {
             }
             TaskHistoryEvent::ThreadOpened { thread } => {
                 if open_in(threads, &thread.id) {
-                    let contributions = contribution_details(&events[..=index]);
+                    let pull_requests = pull_request_details(&events[..=index]);
                     if let Some(published) = self
                         .publish_thread(
                             report,
@@ -438,7 +438,7 @@ impl RemoteTracker {
                             thread.kind,
                             &thread.title,
                             &thread.body,
-                            &contributions,
+                            &pull_requests,
                         )
                         .await?
                     {

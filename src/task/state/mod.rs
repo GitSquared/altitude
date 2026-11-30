@@ -6,7 +6,7 @@ use crate::agent::{AgentKind, AgentUsage, AgentWindow, TaskUsage, UsageLimits};
 use crate::id;
 use crate::project::Project;
 use crate::tracker::{IssueCopy, IssueReference, TrackerKind, TrackerStatus};
-use crate::vcs::{CodeContribution, ContributionObservation, MergeState};
+use crate::vcs::{MergeState, PullRequest, PullRequestObservation};
 
 mod ask;
 mod execution;

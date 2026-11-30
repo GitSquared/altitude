@@ -12,7 +12,7 @@ use crate::{
     task::{
         Task, TaskExecutionStatus, TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource,
     },
-    vcs::{ContributionObservation, now_ms},
+    vcs::{PullRequestObservation, now_ms},
 };
 
 use super::{TaskEventLoop, TaskExecutionUpdate, watcher_key};
@@ -54,7 +54,7 @@ where
         // more to say: a task whose pull requests have all ended is not looked at again.
         let watching: Vec<&Task> = tasks
             .iter()
-            .filter(|task| task.watches_pull_requests() && task.has_open_contributions())
+            .filter(|task| task.watches_pull_requests() && task.has_open_pull_requests())
             .collect();
         let owners: HashSet<String> = watching
             .iter()
@@ -81,14 +81,14 @@ where
     pub(super) async fn show_pull_requests(
         &self,
         task: &Task,
-        observations: &[ContributionObservation],
+        observations: &[PullRequestObservation],
     ) {
-        let mine: Vec<ContributionObservation> = observations
+        let mine: Vec<PullRequestObservation> = observations
             .iter()
             .filter(|observation| {
-                task.code_contributions
+                task.pull_requests
                     .iter()
-                    .any(|contribution| contribution.id == observation.contribution_id)
+                    .any(|pull_request| pull_request.id == observation.pull_request_id)
             })
             .cloned()
             .collect();
@@ -98,19 +98,19 @@ where
         let now = now_ms();
         // What was recorded, not what was read: an unknown merge state over a known
         // one is the provider thinking, and the record keeps what it last knew.
-        let read: Vec<ContributionObservation> = task
-            .code_contribution_observations
+        let read: Vec<PullRequestObservation> = task
+            .pull_request_observations
             .iter()
             .filter(|observation| {
                 mine.iter()
-                    .any(|seen| seen.contribution_id == observation.contribution_id)
+                    .any(|seen| seen.pull_request_id == observation.pull_request_id)
             })
             .cloned()
             .collect();
         let checks_running = read
             .iter()
             .any(|observation| observation.state.has_checks_running(now));
-        let current = shown_pull_requests(&task.code_contributions, &read, now);
+        let current = shown_pull_requests(&task.pull_requests, &read, now);
         self.record_pull_request_look(&task, |task, history| {
             pull_requests_seen(task, history, now, &current, checks_running)
         })

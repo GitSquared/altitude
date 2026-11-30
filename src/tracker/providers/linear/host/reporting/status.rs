@@ -72,7 +72,7 @@ impl RemoteTracker {
                 report,
                 &stable_id(&report.task_id, "accepted"),
                 AgentActivityContent::Response {
-                    body: accepted_body(&contribution_urls(events)),
+                    body: accepted_body(&pull_request_urls(events)),
                 },
             )
             .await

@@ -9,7 +9,7 @@ use crate::{
     isolation::IsolationEngine,
     project::Project,
     tracker::{self, IssueCopy, TrackerError, TrackerKind, TrackerProvider, TrackerStatus},
-    vcs::contribution_from_url,
+    vcs::pull_request_from_url,
 };
 
 use crate::task::{
@@ -133,8 +133,8 @@ where
             .and_then(|repository| project.vcs_provider().short_repository(repository))
             .map(|repository| repository.to_ascii_lowercase());
         issue.pull_requests.retain(|url| {
-            contribution_from_url(url)
-                .is_some_and(|contribution| Some(&contribution.repository) == repository.as_ref())
+            pull_request_from_url(url)
+                .is_some_and(|pull_request| Some(&pull_request.repository) == repository.as_ref())
         });
         let intent = issue.intent(delegated_by.as_deref());
         let title = issue.issue.title.trim().to_owned();
@@ -169,14 +169,10 @@ where
         // costs the watch and not the task, so it is said and not raised.
         let mut task = task;
         for url in &pull_requests {
-            let Some(contribution) = contribution_from_url(url) else {
+            let Some(pull_request) = pull_request_from_url(url) else {
                 continue;
             };
-            match self
-                .store
-                .link_code_contribution(&task.id, &contribution)
-                .await
-            {
+            match self.store.link_pull_request(&task.id, &pull_request).await {
                 Ok((linked, _)) => task = linked,
                 Err(error) => {
                     tracing::warn!(task = %task.id, %url, %error, "could not link a pull request the issue already has")

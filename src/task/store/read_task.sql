@@ -234,18 +234,18 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
                     'execution_recovered', 'execution_failed', 'task_completed',
                     'task_handed_back', 'thread_opened', 'thread_resolved', 'thread_reopened',
                     'review_accepted',
-                    'code_contribution_linked', 'code_contribution_observed',
+                    'pull_request_linked', 'pull_request_observed',
                     'tracker_issue_bound', 'transfer_staged', 'transfer_arriving', 'transfer_landed',
                     'transfer_committed', 'transfer_abandoned',
                     'limit_held', 'agent_usage_reported'
                 )), tasks.created_at_ms) AS shown_updated_at_ms,
-    (SELECT json_group_array(json(contribution))
-     FROM task_code_contributions WHERE task_id = tasks.id) AS contributions,
+    (SELECT json_group_array(json(pull_request))
+     FROM task_pull_requests WHERE task_id = tasks.id) AS pull_requests,
     (SELECT json_group_array(json(observation))
-     FROM task_code_contribution_observations
+     FROM task_pull_request_observations
      WHERE task_id = tasks.id AND sequence IN (
-         SELECT MAX(sequence) FROM task_code_contribution_observations
+         SELECT MAX(sequence) FROM task_pull_request_observations
          WHERE task_id = tasks.id
-         GROUP BY json_extract(observation, '$.contribution_id')
+         GROUP BY json_extract(observation, '$.pull_request_id')
      )) AS observations
 FROM tasks

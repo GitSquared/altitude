@@ -195,14 +195,14 @@ def bound(identifier, title):
     )
 
 
-def contribution(reference, failing, passing):
+def pull_request(reference, failing, passing):
     return (
-        "code_contribution_linked",
+        "pull_request_linked",
         {
-            "contribution": {
-                "id": f"contribution-{reference}",
+            "pull_request": {
+                "id": f"pull-request-{reference}",
                 "provider": "git_hub",
-                "host": "github.com",
+                "forge": "github.com",
                 "repository": "GitSquared/altitude",
                 "reference": reference,
                 "url": f"https://github.com/GitSquared/altitude/pull/{reference}",
@@ -213,10 +213,10 @@ def contribution(reference, failing, passing):
 
 def observed(reference, failing, passing, summary):
     return (
-        "code_contribution_observed",
+        "pull_request_observed",
         {
             "observation": {
-                "contribution_id": f"contribution-{reference}",
+                "pull_request_id": f"pull-request-{reference}",
                 "state": {
                     "head_sha": uuid.uuid4().hex,
                     "checks_passing": passing,
@@ -321,7 +321,7 @@ def dataset(now_ms):
             running(),
             planned(6, 8),
             spent(1.37),
-            contribution("482", 2, 3),
+            pull_request("482", 2, 3),
             observed("482", 2, 3, "2 of 5 checks failing"),
             paused("awaiting_review_checks"),
             thread(

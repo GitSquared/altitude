@@ -14,7 +14,7 @@ use crate::task::{
     TaskHistoryEvent, TaskPlanStep, Thread,
 };
 use crate::tracker::{IssueCopy, IssueReference, TrackerKind, TrackerStatus};
-use crate::vcs::ContributionState;
+use crate::vcs::PullRequestState;
 use crate::{
     agent::{AgentKind, AgentWindow, TaskUsage, UsageLimits},
     isolation::Pressure,
@@ -366,18 +366,18 @@ pub struct TaskSummary {
     #[serde(default)]
     pub operator_label: Option<String>,
     #[serde(default)]
-    pub contributions: Vec<ContributionSummary>,
+    pub pull_requests: Vec<PullRequestSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ContributionSummary {
+pub struct PullRequestSummary {
     pub reference: String,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
-    pub state: Option<ContributionState>,
+    pub state: Option<PullRequestState>,
 }
 
 impl TaskSummary {
@@ -418,17 +418,17 @@ impl TaskSummary {
             tracker_issue: task.facts.tracker_issue.clone(),
             tracker_state: task.facts.tracker_status,
             operator_label: task.facts.operator_label.clone(),
-            contributions: task
-                .code_contributions
+            pull_requests: task
+                .pull_requests
                 .iter()
-                .map(|contribution| {
+                .map(|pull_request| {
                     let observed = task
-                        .code_contribution_observations
+                        .pull_request_observations
                         .iter()
-                        .find(|observation| observation.contribution_id == contribution.id);
-                    ContributionSummary {
-                        reference: contribution.reference.clone(),
-                        url: contribution.url.clone(),
+                        .find(|observation| observation.pull_request_id == pull_request.id);
+                    PullRequestSummary {
+                        reference: pull_request.reference.clone(),
+                        url: pull_request.url.clone(),
                         summary: observed.map(|observation| observation.summary.clone()),
                         state: observed.map(|observation| observation.state.clone()),
                     }

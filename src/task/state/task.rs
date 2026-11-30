@@ -22,8 +22,8 @@ pub struct Task {
     pub id: String,
     pub agent_kind: Option<AgentKind>,
     pub host: String,
-    pub code_contributions: Vec<CodeContribution>,
-    pub code_contribution_observations: Vec<ContributionObservation>,
+    pub pull_requests: Vec<PullRequest>,
+    pub pull_request_observations: Vec<PullRequestObservation>,
     pub facts: TaskFacts,
 }
 
@@ -51,24 +51,21 @@ impl Task {
                 ))
             && !self.facts.accepted
             && !self.facts.is_borrowed()
-            && !self.code_contributions.is_empty()
+            && !self.pull_requests.is_empty()
     }
 
     // Whether a linked pull request is still somewhere the agent's work can land. One
     // never looked at counts: a pull request pushed in the turn that just ended is
     // exactly the one whose checks have not been read yet.
-    pub fn has_open_contributions(&self) -> bool {
-        self.code_contributions.iter().any(|contribution| {
-            !self
-                .code_contribution_observations
-                .iter()
-                .any(|observation| {
-                    observation.contribution_id == contribution.id
-                        && matches!(
-                            observation.state.merge_state,
-                            MergeState::Merged | MergeState::Closed
-                        )
-                })
+    pub fn has_open_pull_requests(&self) -> bool {
+        self.pull_requests.iter().any(|pull_request| {
+            !self.pull_request_observations.iter().any(|observation| {
+                observation.pull_request_id == pull_request.id
+                    && matches!(
+                        observation.state.merge_state,
+                        MergeState::Merged | MergeState::Closed
+                    )
+            })
         })
     }
 }
@@ -171,7 +168,7 @@ pub struct TaskAgentTurnContext {
     pub last_error: Option<String>,
     pub datetime: String,
     pub latest_operator_message: Option<ThreadMessage>,
-    pub code_contribution_observations: Vec<ContributionObservation>,
+    pub pull_request_observations: Vec<PullRequestObservation>,
     pub pending_inputs: Vec<TaskInput>,
     pub pending_replies: Vec<PendingReply>,
     // The login this project's work is contributed as, which is the one person
@@ -236,18 +233,18 @@ impl fmt::Display for TaskAgentTurnContext {
                 serde_json::to_string(message).map_err(|_| fmt::Error)?
             )?;
         }
-        if self.code_contribution_observations.is_empty() {
+        if self.pull_request_observations.is_empty() {
             return Ok(());
         }
-        write!(formatter, "\ncode_contributions=")?;
-        for (index, observation) in self.code_contribution_observations.iter().enumerate() {
+        write!(formatter, "\npull_requests=")?;
+        for (index, observation) in self.pull_request_observations.iter().enumerate() {
             if index > 0 {
                 write!(formatter, "; ")?;
             }
             write!(
                 formatter,
                 "{} @ {}: {}",
-                observation.contribution_id, observation.state.head_sha, observation.summary
+                observation.pull_request_id, observation.state.head_sha, observation.summary
             )?;
         }
         Ok(())
@@ -314,7 +311,7 @@ impl Task {
             last_error: self.facts.last_error.clone(),
             datetime: Local::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             latest_operator_message: self.facts.latest_operator_message.clone(),
-            code_contribution_observations: self.code_contribution_observations.clone(),
+            pull_request_observations: self.pull_request_observations.clone(),
             pending_inputs: self.facts.pending_inputs.clone(),
             pending_replies: self.facts.pending_replies.clone(),
             vcs_identity: None,

@@ -8,7 +8,7 @@ impl RemoteTracker {
         kind: ThreadKind,
         title: &str,
         body: &str,
-        contributions: &[String],
+        pull_requests: &[String],
     ) -> Result<Option<TrackerStatus>, String> {
         let marker = thread_marker(&report.task_id, thread_id);
         let body = self.hosted_body(body).await;
@@ -30,7 +30,7 @@ impl RemoteTracker {
                     title.trim(),
                     body.trim()
                 );
-                append_contributions(&mut body, contributions);
+                append_pull_requests(&mut body, pull_requests);
                 (body, Some(TrackerStatus::InReview))
             }
         };
@@ -193,7 +193,7 @@ impl RemoteTracker {
         threads: &[Thread],
         events: &[(i64, TaskHistoryEvent)],
     ) -> Result<(), String> {
-        let contributions = contribution_details(events);
+        let pull_requests = pull_request_details(events);
         for thread in threads.iter().filter(|thread| thread.is_unresolved()) {
             let marker = thread_marker(&report.task_id, &thread.id);
             match self.config.automation.has_thread(&marker).await {
@@ -219,7 +219,7 @@ impl RemoteTracker {
                     thread.kind,
                     &thread.title,
                     &message.body,
-                    &contributions,
+                    &pull_requests,
                 )
                 .await?
             {

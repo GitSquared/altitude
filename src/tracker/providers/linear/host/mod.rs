@@ -207,34 +207,32 @@ fn thread_reply_id(task_id: &str, thread_id: &str, body: &str) -> String {
     stable_id("reply", &format!("{task_id}:{thread_id}:{body}"))
 }
 
-fn contribution_urls(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
+fn pull_request_urls(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
     events
         .iter()
         .filter_map(|(_, event)| match event {
-            TaskHistoryEvent::CodeContributionLinked { contribution } => {
-                Some(contribution.url.clone())
-            }
+            TaskHistoryEvent::PullRequestLinked { pull_request } => Some(pull_request.url.clone()),
             _ => None,
         })
         .collect()
 }
 
-fn contribution_details(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
+fn pull_request_details(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
     events
         .iter()
         .filter_map(|(_, event)| match event {
-            TaskHistoryEvent::CodeContributionLinked { contribution } => {
+            TaskHistoryEvent::PullRequestLinked { pull_request } => {
                 let latest = events.iter().rev().find_map(|(_, event)| match event {
-                    TaskHistoryEvent::CodeContributionObserved { observation }
-                        if observation.contribution_id == contribution.id =>
+                    TaskHistoryEvent::PullRequestObserved { observation }
+                        if observation.pull_request_id == pull_request.id =>
                     {
                         Some(observation.summary.as_str())
                     }
                     _ => None,
                 });
                 Some(match latest {
-                    Some(summary) => format!("{} — {summary}", contribution.url),
-                    None => contribution.url.clone(),
+                    Some(summary) => format!("{} — {summary}", pull_request.url),
+                    None => pull_request.url.clone(),
                 })
             }
             _ => None,
@@ -242,12 +240,12 @@ fn contribution_details(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
         .collect()
 }
 
-fn append_contributions(body: &mut String, contributions: &[String]) {
-    if contributions.is_empty() {
+fn append_pull_requests(body: &mut String, pull_requests: &[String]) {
+    if pull_requests.is_empty() {
         return;
     }
     body.push_str("\n\n");
-    let list = contributions
+    let list = pull_requests
         .iter()
         .map(|url| format!("- {url}"))
         .collect::<Vec<_>>()
@@ -255,9 +253,9 @@ fn append_contributions(body: &mut String, contributions: &[String]) {
     body.push_str(&list);
 }
 
-fn accepted_body(contributions: &[String]) -> String {
+fn accepted_body(pull_requests: &[String]) -> String {
     let mut body = "Accepted. The work is complete.".to_owned();
-    append_contributions(&mut body, contributions);
+    append_pull_requests(&mut body, pull_requests);
     body
 }
 

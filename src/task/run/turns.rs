@@ -4,7 +4,7 @@ use crate::{
         shell_quote, with_port_relay,
     },
     project::Project,
-    vcs::{ContributionObservation, ProviderBatch},
+    vcs::{ProviderBatch, PullRequestObservation},
 };
 use std::time::Instant;
 use uuid::Uuid;
@@ -132,7 +132,7 @@ where
             "observation command closed without an exit status",
         )))
     }
-    async fn contribution_observations(&self, task: &Task) -> Vec<ContributionObservation> {
+    async fn pull_request_observations(&self, task: &Task) -> Vec<PullRequestObservation> {
         if !task.facts.has_sandbox {
             return Vec::new();
         }
@@ -140,37 +140,37 @@ where
             return Vec::new();
         };
         let mut observations = Vec::new();
-        for batch in ProviderBatch::of(&task.code_contributions) {
+        for batch in ProviderBatch::of(&task.pull_requests) {
             let output = match self.run_captured(&sandbox_id, batch.command()).await {
                 Ok(output) => output,
                 Err(error) => {
-                    tracing::warn!(task_id = %task.id, %error, "could not observe code contributions");
+                    tracing::warn!(task_id = %task.id, %error, "could not observe pull requests");
                     return Vec::new();
                 }
             };
             match batch.observations(&output) {
                 Some(read) => observations.extend(read),
                 None => {
-                    tracing::warn!(task_id = %task.id, "could not read code contribution state");
+                    tracing::warn!(task_id = %task.id, "could not read pull request state");
                     return Vec::new();
                 }
             }
         }
         observations
     }
-    pub(crate) async fn observe_code_contributions(&self, task: Task) -> Task {
-        let observations = self.contribution_observations(&task).await;
+    pub(crate) async fn refresh_pull_requests(&self, task: Task) -> Task {
+        let observations = self.pull_request_observations(&task).await;
         if observations.is_empty() {
             return task;
         }
         match self
             .store
-            .record_code_contribution_observations(&task.id, &observations)
+            .record_pull_request_observations(&task.id, &observations)
             .await
         {
             Ok((task, _)) => task,
             Err(error) => {
-                tracing::warn!(%error, "could not record code contribution observations");
+                tracing::warn!(%error, "could not record pull request observations");
                 task
             }
         }
@@ -188,10 +188,10 @@ where
         // a turn reaches for its transcript or its files. Provisioning a task that
         // still has its sandbox is one check and no work.
         let task = self.provision(task).await?;
-        // Refresh what the contributions look like before the agent runs, so a
+        // Refresh what the pull requests look like before the agent runs, so a
         // turn is planned against current external state rather than the state
         // as of the previous turn.
-        let task = self.observe_code_contributions(task).await;
+        let task = self.refresh_pull_requests(task).await;
         let engine = self.engine(&task)?;
         let conversation_id = self.agent_conversation(&task, true).await?;
         self.launch(

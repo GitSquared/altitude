@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::fmt;
 
-use super::contribution_from_url;
+use super::pull_request_from_url;
 use crate::agent::tool::{AgentTool, AgentToolError, AgentToolFuture, AgentToolProvider};
 use crate::task::TaskStore;
 
@@ -20,7 +20,7 @@ impl VcsAgentTools {
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| AgentToolError::new("vcs_link_pull_request needs a url"))?;
-        let contribution = contribution_from_url(url).ok_or_else(|| {
+        let pull_request = pull_request_from_url(url).ok_or_else(|| {
             AgentToolError::new(format!(
                 "{url:?} is not a pull request URL altitude can link; pass the full https URL the code host shows for a pull request"
             ))
@@ -35,15 +35,15 @@ impl VcsAgentTools {
         }
         let (_, newly_linked) = self
             .store
-            .link_code_contribution(&self.task_id, &contribution)
+            .link_pull_request(&self.task_id, &pull_request)
             .await
             .map_err(tool_failure)?;
         Ok(json!({
-            "id": contribution.id,
-            "url": contribution.url,
-            "provider": contribution.provider,
-            "repository": contribution.repository,
-            "reference": contribution.reference,
+            "id": pull_request.id,
+            "url": pull_request.url,
+            "provider": pull_request.provider,
+            "repository": pull_request.repository,
+            "reference": pull_request.reference,
             "newly_linked": newly_linked,
         }))
     }

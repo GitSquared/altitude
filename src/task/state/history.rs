@@ -107,11 +107,11 @@ pub enum TaskHistoryEvent {
     ReviewAccepted {
         thread_id: String,
     },
-    CodeContributionLinked {
-        contribution: CodeContribution,
+    PullRequestLinked {
+        pull_request: PullRequest,
     },
-    CodeContributionObserved {
-        observation: ContributionObservation,
+    PullRequestObserved {
+        observation: PullRequestObservation,
     },
     // What the agent was last told its pull requests look like. The next look is
     // compared with this and not with the last observation, because a change that

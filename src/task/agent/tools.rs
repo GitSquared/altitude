@@ -310,7 +310,7 @@ impl TaskAgentTools {
             .unwrap_or(false);
         if kind == ThreadKind::ReadyForReview
             && !no_pull_request
-            && !self.task().await?.has_open_contributions()
+            && !self.task().await?.has_open_pull_requests()
         {
             return Err(AgentToolError::new(
                 "no open pull request is linked to this task: link it with vcs_link_pull_request, \

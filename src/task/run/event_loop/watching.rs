@@ -7,7 +7,7 @@ use crate::{
     task::{
         Task, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent, TaskServiceError, Turn,
     },
-    vcs::{CodeContribution, ContributionObservation},
+    vcs::{PullRequest, PullRequestObservation},
 };
 
 use super::super::lifecycle::notice_event;
@@ -149,15 +149,15 @@ where
         }
         // A pull request linked to two reviews is one pull request, asked about
         // once.
-        let mut contributions: Vec<CodeContribution> = Vec::new();
+        let mut pull_requests: Vec<PullRequest> = Vec::new();
         for task in &watching {
-            for contribution in &task.code_contributions {
-                if !contributions.iter().any(|seen| seen.id == contribution.id) {
-                    contributions.push(contribution.clone());
+            for pull_request in &task.pull_requests {
+                if !pull_requests.iter().any(|seen| seen.id == pull_request.id) {
+                    pull_requests.push(pull_request.clone());
                 }
             }
         }
-        let observations = match self.watchers.look(owner, &contributions).await {
+        let observations = match self.watchers.look(owner, &pull_requests).await {
             Look::Read(observations) => observations,
             // Nothing to decide from: either the provider was not asked, or it was
             // asked and could not be read. A provider that cannot be read must not
@@ -181,12 +181,12 @@ where
     pub(super) async fn record_observations(
         &self,
         task: &Task,
-        observations: &[ContributionObservation],
+        observations: &[PullRequestObservation],
     ) -> Option<(Task, bool)> {
         match self
             .service
             .store
-            .record_code_contribution_observations(&task.id, observations)
+            .record_pull_request_observations(&task.id, observations)
             .await
         {
             Ok(recorded) => Some(recorded),
@@ -377,7 +377,7 @@ where
                 // A turn that ends with nothing asked while its pull requests are
                 // still open has nothing to start the next one from but those pull
                 // requests, so the next one waits for them to say something.
-                if task.facts.pending_inputs.is_empty() && task.has_open_contributions() {
+                if task.facts.pending_inputs.is_empty() && task.has_open_pull_requests() {
                     let result = self.service.wait_on_pull_requests(&task, Some(run)).await;
                     let _ = self
                         .events

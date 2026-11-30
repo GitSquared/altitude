@@ -10,7 +10,7 @@ use crate::{
     agent::AgentKind,
     db::Database,
     tracker::IssueReference,
-    vcs::{CodeContribution, ContributionObservation},
+    vcs::{PullRequest, PullRequestObservation},
 };
 
 mod events;
@@ -25,8 +25,8 @@ struct TaskRow {
     id: String,
     agent_kind: Option<AgentKind>,
     host: String,
-    contributions: Json<Vec<CodeContribution>>,
-    observations: Json<Vec<ContributionObservation>>,
+    pull_requests: Json<Vec<PullRequest>>,
+    observations: Json<Vec<PullRequestObservation>>,
     #[sqlx(flatten)]
     facts: TaskFacts,
 }
@@ -37,8 +37,8 @@ impl From<TaskRow> for Task {
             id: row.id,
             agent_kind: row.agent_kind,
             host: row.host,
-            code_contributions: row.contributions.0,
-            code_contribution_observations: row.observations.0,
+            pull_requests: row.pull_requests.0,
+            pull_request_observations: row.observations.0,
             facts: row.facts,
         }
     }

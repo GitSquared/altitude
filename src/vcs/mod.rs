@@ -55,25 +55,25 @@ pub struct Repository {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CodeContribution {
+pub struct PullRequest {
     pub id: String,
     pub provider: VcsProviderKind,
-    pub host: String,
+    pub forge: String,
     pub repository: String,
     pub reference: String,
     pub url: String,
 }
 
 pub trait VcsProvider: Send + Sync {
-    fn contribution_from_url(&self, url: &str) -> Option<CodeContribution>;
+    fn pull_request_from_url(&self, url: &str) -> Option<PullRequest>;
 
-    fn observation_command(&self, contributions: &[CodeContribution]) -> String;
+    fn observation_command(&self, pull_requests: &[PullRequest]) -> String;
 
-    fn contribution_observations(
+    fn pull_request_observations(
         &self,
-        contributions: &[CodeContribution],
+        pull_requests: &[PullRequest],
         output: &str,
-    ) -> Option<Vec<ContributionObservation>>;
+    ) -> Option<Vec<PullRequestObservation>>;
 
     fn profile_recipe(&self) -> ProfileRecipe;
 
@@ -84,7 +84,7 @@ pub trait VcsProvider: Send + Sync {
     fn short_repository(&self, repository: &str) -> Option<String>;
 
     // The lines a signed-in CLI writes that name the account, so the interface can
-    // call a profile by the person it belongs to rather than by the host's name.
+    // call a profile by the person it belongs to rather than by the forge's name.
     fn account_markers(&self) -> &'static [&'static str];
 
     fn purpose(&self) -> &'static str;
@@ -131,7 +131,7 @@ impl MergeState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContributionState {
+pub struct PullRequestState {
     pub head_sha: String,
     pub checks_passing: u32,
     pub checks_failing: u32,
@@ -188,7 +188,7 @@ impl LatestReview {
     }
 }
 
-impl ContributionState {
+impl PullRequestState {
     // Checks that are running, or that the provider has not had time to start, are not
     // checks that finished.
     pub fn has_checks_running(&self, now_ms: i64) -> bool {
@@ -197,47 +197,47 @@ impl ContributionState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContributionObservation {
-    pub contribution_id: String,
-    pub state: ContributionState,
+pub struct PullRequestObservation {
+    pub pull_request_id: String,
+    pub state: PullRequestState,
     pub summary: String,
 }
 
-pub fn contribution_from_url(url: &str) -> Option<CodeContribution> {
+pub fn pull_request_from_url(url: &str) -> Option<PullRequest> {
     VcsProviderKind::ALL
         .iter()
-        .find_map(|kind| answering(*kind).contribution_from_url(url))
+        .find_map(|kind| answering(*kind).pull_request_from_url(url))
 }
 
 pub struct ProviderBatch {
     kind: VcsProviderKind,
-    contributions: Vec<CodeContribution>,
+    pull_requests: Vec<PullRequest>,
 }
 
 impl ProviderBatch {
-    pub fn of(contributions: &[CodeContribution]) -> Vec<Self> {
+    pub fn of(pull_requests: &[PullRequest]) -> Vec<Self> {
         VcsProviderKind::ALL
             .iter()
             .filter_map(|kind| {
-                let theirs: Vec<CodeContribution> = contributions
+                let theirs: Vec<PullRequest> = pull_requests
                     .iter()
-                    .filter(|contribution| contribution.provider == *kind)
+                    .filter(|pull_request| pull_request.provider == *kind)
                     .cloned()
                     .collect();
                 (!theirs.is_empty()).then_some(Self {
                     kind: *kind,
-                    contributions: theirs,
+                    pull_requests: theirs,
                 })
             })
             .collect()
     }
 
     pub fn command(&self) -> String {
-        answering(self.kind).observation_command(&self.contributions)
+        answering(self.kind).observation_command(&self.pull_requests)
     }
 
-    pub fn observations(&self, output: &str) -> Option<Vec<ContributionObservation>> {
-        answering(self.kind).contribution_observations(&self.contributions, output)
+    pub fn observations(&self, output: &str) -> Option<Vec<PullRequestObservation>> {
+        answering(self.kind).pull_request_observations(&self.pull_requests, output)
     }
 }
 

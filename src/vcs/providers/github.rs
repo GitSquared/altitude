@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use crate::{
     isolation::{GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand, shell_quote},
     vcs::{
-        CodeContribution, ContributionObservation, ContributionState, LatestComment, LatestReview,
-        MergeState, Repository, VcsProvider, VcsProviderKind,
+        LatestComment, LatestReview, MergeState, PullRequest, PullRequestObservation,
+        PullRequestState, Repository, VcsProvider, VcsProviderKind,
     },
 };
 
@@ -143,10 +143,10 @@ impl VcsProvider for GitHub {
         )
     }
 
-    fn contribution_from_url(&self, value: &str) -> Option<CodeContribution> {
+    fn pull_request_from_url(&self, value: &str) -> Option<PullRequest> {
         let url = url::Url::parse(value).ok()?;
-        let host = url.host_str()?;
-        if url.scheme() != "https" || host != "github.com" {
+        let forge = url.host_str()?;
+        if url.scheme() != "https" || forge != "github.com" {
             return None;
         }
         let parts: Vec<_> = url
@@ -155,12 +155,12 @@ impl VcsProvider for GitHub {
             .collect();
         // GitHub appends view segments to the same resource (`/files`,
         // `/commits`, `/checks`), and a reported URL may carry them. They do not
-        // identify a different contribution, so accept and ignore the tail.
+        // identify a different pull request, so accept and ignore the tail.
         let [owner, repository, "pull", number, ..] = parts.as_slice() else {
             return None;
         };
         // Normalize the number rather than echoing it: `/pull/007` and `/pull/7`
-        // are one contribution, so they must produce one identity.
+        // are one pull request, so they must produce one identity.
         let number = number.parse::<u64>().ok()?;
         if number == 0 {
             return None;
@@ -170,19 +170,19 @@ impl VcsProvider for GitHub {
         // a link rewritten to lowercase comes back as nothing at all — which reads
         // as a pull request that does not exist rather than as a case mismatch.
         let naming = format!("{owner}/{repository}").to_ascii_lowercase();
-        let canonical_url = format!("https://{host}/{owner}/{repository}/pull/{number}");
-        Some(CodeContribution {
+        let canonical_url = format!("https://{forge}/{owner}/{repository}/pull/{number}");
+        Some(PullRequest {
             id: canonical_url.to_ascii_lowercase(),
             provider: VcsProviderKind::GitHub,
-            host: host.to_owned(),
+            forge: forge.to_owned(),
             repository: naming,
             reference: number.to_string(),
             url: canonical_url,
         })
     }
 
-    fn observation_command(&self, contributions: &[CodeContribution]) -> String {
-        // One request for the set rather than one per contribution: `gh pr view`
+    fn observation_command(&self, pull_requests: &[PullRequest]) -> String {
+        // One request for the set rather than one per pull request: `gh pr view`
         // takes a single pull request, so a host watching many reviews would
         // otherwise spend one process and one request on each of them. `resource`
         // resolves a pull request from the URL that already identifies it here, so
@@ -191,10 +191,10 @@ impl VcsProvider for GitHub {
         // `gh` resolves the token from the sandbox's persistent gh config, so
         // watching costs the operator no setup beyond authenticating the CLI.
         let mut query = String::from("query {\n");
-        for (index, contribution) in contributions.iter().enumerate() {
+        for (index, pull_request) in pull_requests.iter().enumerate() {
             query.push_str(&format!(
-                "  c{index}: resource(url: {}) {{\n{CONTRIBUTION_FIELDS}\n  }}\n",
-                graphql_string(&contribution.url)
+                "  c{index}: resource(url: {}) {{\n{PULL_REQUEST_FIELDS}\n  }}\n",
+                graphql_string(&pull_request.url)
             ));
         }
         query.push('}');
@@ -203,23 +203,23 @@ impl VcsProvider for GitHub {
         format!("NO_COLOR=1 gh api graphql -f query={}", shell_quote(&query))
     }
 
-    fn contribution_observations(
+    fn pull_request_observations(
         &self,
-        contributions: &[CodeContribution],
+        pull_requests: &[PullRequest],
         output: &str,
-    ) -> Option<Vec<ContributionObservation>> {
-        let response: ContributionQuery = serde_json::from_str(output).ok()?;
+    ) -> Option<Vec<PullRequestObservation>> {
+        let response: PullRequestQuery = serde_json::from_str(output).ok()?;
         let resources = response.data?;
-        let mut observations = Vec::with_capacity(contributions.len());
+        let mut observations = Vec::with_capacity(pull_requests.len());
         let mut unresolved = Vec::new();
-        for (index, contribution) in contributions.iter().enumerate() {
-            // A contribution the provider cannot resolve answers null, which is
+        for (index, pull_request) in pull_requests.iter().enumerate() {
+            // A pull request the provider cannot resolve answers null, which is
             // not a state to decide anything from. It is also not a reason to
             // throw away the ones it did resolve: one dead link used to fail every
             // review its owner was watching.
             match resources.get(&format!("c{index}")) {
-                Some(Some(view)) => observations.push(observation_of(contribution, view)),
-                _ => unresolved.push(contribution.url.clone()),
+                Some(Some(view)) => observations.push(observation_of(pull_request, view)),
+                _ => unresolved.push(pull_request.url.clone()),
             }
         }
         if observations.is_empty() && !unresolved.is_empty() {
@@ -274,7 +274,7 @@ impl VcsProvider for GitHub {
     }
 }
 
-const CONTRIBUTION_FIELDS: &str = r#"    ... on PullRequest {
+const PULL_REQUEST_FIELDS: &str = r#"    ... on PullRequest {
       headRefOid
       createdAt
       updatedAt
@@ -319,14 +319,11 @@ fn graphql_string(value: &str) -> String {
 }
 
 #[derive(Deserialize)]
-struct ContributionQuery {
+struct PullRequestQuery {
     data: Option<HashMap<String, Option<PullRequestView>>>,
 }
 
-fn observation_of(
-    contribution: &CodeContribution,
-    view: &PullRequestView,
-) -> ContributionObservation {
+fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullRequestObservation {
     let mut checks_passing = 0;
     let mut checks_failing = 0;
     let mut checks_pending = 0;
@@ -395,10 +392,10 @@ fn observation_of(
     if let Some(review) = &latest_review {
         summary.push_str(&format!(" · {}", review.label()));
     }
-    ContributionObservation {
-        contribution_id: contribution.id.clone(),
+    PullRequestObservation {
+        pull_request_id: pull_request.id.clone(),
         summary,
-        state: ContributionState {
+        state: PullRequestState {
             head_sha: view.head_ref_oid.clone(),
             checks_passing,
             checks_failing,

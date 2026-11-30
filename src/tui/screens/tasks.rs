@@ -520,9 +520,9 @@ fn row_of(summary: &TaskSummary, row_state: RowState, live: bool, detail: String
     }
     // Every pull request the task opened, in one column: they are the work, and
     // there is usually more than one.
-    if let Some(first) = summary.contributions.first() {
+    if let Some(first) = summary.pull_requests.first() {
         let pulls = summary
-            .contributions
+            .pull_requests
             .iter()
             .map(|pull| format!("#{}", pull.reference))
             .collect::<Vec<_>>()
@@ -593,14 +593,14 @@ fn detail_of(
             .clone()
             .unwrap_or_else(|| "the run ended in an error".to_owned());
     }
-    let needing_action = summary.contributions.iter().find(|contribution| {
-        contribution.state.as_ref().is_some_and(|state| {
+    let needing_action = summary.pull_requests.iter().find(|pull_request| {
+        pull_request.state.as_ref().is_some_and(|state| {
             state.checks_failing > 0 || state.merge_state == MergeState::Conflicting
         })
     });
-    if let Some(contribution) = needing_action {
-        let status = contribution.summary.as_deref().unwrap_or("needs action");
-        return format!("PR #{} · {status}", contribution.reference);
+    if let Some(pull_request) = needing_action {
+        let status = pull_request.summary.as_deref().unwrap_or("needs action");
+        return format!("PR #{} · {status}", pull_request.reference);
     }
     if let Some(ask) = &summary.leading_thread {
         // The operator answered a question and the task has not picked it up: the

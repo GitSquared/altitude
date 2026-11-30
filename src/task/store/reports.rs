@@ -3,21 +3,21 @@ use super::*;
 use sqlx::types::Json;
 
 use crate::task::{Task, TaskError, TaskHistoryEvent};
-use crate::vcs::{CodeContribution, ContributionObservation, ContributionState, MergeState};
+use crate::vcs::{MergeState, PullRequest, PullRequestObservation, PullRequestState};
 
 impl TaskStore {
-    pub async fn link_code_contribution(
+    pub async fn link_pull_request(
         &self,
         task_id: &str,
-        contribution: &CodeContribution,
+        pull_request: &PullRequest,
     ) -> Result<(Task, bool), TaskError> {
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(TaskError::Database)?;
-        let event = TaskHistoryEvent::CodeContributionLinked {
-            contribution: contribution.clone(),
+        let event = TaskHistoryEvent::PullRequestLinked {
+            pull_request: pull_request.clone(),
         };
         let payload = serde_json::to_string(&event).map_err(TaskError::HistoryData)?;
         let inserted = sqlx::query(
@@ -27,7 +27,7 @@ impl TaskStore {
             ON CONFLICT(id) DO NOTHING
         "#,
         )
-        .bind(format!("code-contribution:{task_id}:{}", contribution.id))
+        .bind(format!("pull-request:{task_id}:{}", pull_request.id))
         .bind(task_id)
         .bind(now_ms())
         .bind(payload)
@@ -41,10 +41,10 @@ impl TaskStore {
         Ok((task, inserted))
     }
 
-    pub async fn record_code_contribution_observations(
+    pub async fn record_pull_request_observations(
         &self,
         task_id: &str,
-        observations: &[ContributionObservation],
+        observations: &[PullRequestObservation],
     ) -> Result<(Task, bool), TaskError> {
         let mut transaction = self
             .pool
@@ -53,18 +53,18 @@ impl TaskStore {
             .map_err(TaskError::Database)?;
         let mut moved = false;
         for observation in observations {
-            let previous: Option<Json<ContributionObservation>> = sqlx::query_scalar(
+            let previous: Option<Json<PullRequestObservation>> = sqlx::query_scalar(
                 r#"
                 SELECT observation
-                FROM task_code_contribution_observations
+                FROM task_pull_request_observations
                 WHERE task_id = ?1
-                    AND json_extract(observation, '$.contribution_id') = ?2
+                    AND json_extract(observation, '$.pull_request_id') = ?2
                 ORDER BY sequence DESC
                 LIMIT 1
                 "#,
             )
             .bind(task_id)
-            .bind(&observation.contribution_id)
+            .bind(&observation.pull_request_id)
             .fetch_optional(&mut *transaction)
             .await
             .map_err(TaskError::Database)?;
@@ -77,7 +77,7 @@ impl TaskStore {
             Self::write_events(
                 &mut transaction,
                 task_id,
-                &[TaskHistoryEvent::CodeContributionObserved {
+                &[TaskHistoryEvent::PullRequestObserved {
                     observation: observation.clone(),
                 }],
             )
@@ -96,11 +96,11 @@ impl TaskStore {
 // an unknown merge state over what was already known says nothing, and the last
 // known observation stands.
 fn still_computing(
-    previous: &ContributionObservation,
-    observation: &ContributionObservation,
+    previous: &PullRequestObservation,
+    observation: &PullRequestObservation,
 ) -> bool {
     observation.state.merge_state == MergeState::Unknown
-        && ContributionState {
+        && PullRequestState {
             merge_state: previous.state.merge_state,
             ..observation.state.clone()
         } == previous.state
