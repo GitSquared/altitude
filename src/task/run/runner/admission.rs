@@ -135,7 +135,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    pub fn enable_admission(&self) {
+    pub(super) fn enable_admission(&self) {
         self.admission_enabled.store(true, Ordering::Release);
         self.watch_for_work();
         self.admit();

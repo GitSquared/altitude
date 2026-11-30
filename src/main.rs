@@ -194,7 +194,7 @@ where
         let issue_reader = trackers
             .for_credential(&identity.id, TrackerKind::sole().profile())
             .map(|tracker| tracker as Arc<dyn tracker::IssueReader>);
-        let mut tasks = TaskRecorder::new(
+        let mut recorder = TaskRecorder::new(
             TaskStore::new(&database),
             isolation,
             config.clone(),
@@ -207,7 +207,7 @@ where
         // it happens to start or run a task: a sign-in that lapses while the machine is
         // up is one an operator has to log in again for.
         {
-            let keeping = tasks.clone();
+            let keeping = recorder.clone();
             tokio::spawn(async move {
                 credentials::keeper::run(keeping.credentials().clone()).await;
             });
@@ -216,21 +216,17 @@ where
         // task can be provisioned and run without a client being installed here.
         #[cfg(any(debug_assertions, feature = "testkit"))]
         if testkit::is_scripted() {
-            tasks.override_recipe("vcs/github", testkit::scripted_vcs_recipe());
+            recorder.override_recipe("vcs/github", testkit::scripted_vcs_recipe());
         }
-        // Every body is known before any turn runs, which is the only moment a picture
-        // nothing names can be told apart from one a signal is about to name.
-        match tasks.sweep_pictures().await {
-            Ok(0) => {}
-            Ok(swept) => tracing::info!(swept, "swept pictures nothing names"),
-            Err(error) => tracing::warn!(%error, "pictures could not be swept"),
-        }
+        // The runner is built dormant and resumed behind the boot screen: the same start
+        // serve mode makes once its runtime is ready.
+        let (runner, task_execution_updates) = TaskRunner::new(recorder.clone());
         let Some(recovered) = tui::boot_task_resume(
             &mut terminal,
             &mut terminate,
             &mut interrupt,
             shows_animations,
-            tasks.recover_all(),
+            runner.resume(),
         )
         .await?
         else {
@@ -241,14 +237,10 @@ where
                 tracing::error!(%error, "could not recover a task");
             }
         }
-        let task_rows = tasks.list().await.map_err(io::Error::other)?;
+        let task_rows = recorder.list().await.map_err(io::Error::other)?;
         // What each remote address last answered with. Read by the settings
         // panel, and written by the dial once there is one.
         let remote_keys = RemoteKeys::new(database.pool());
-        let (runner, task_execution_updates) = TaskRunner::new(tasks.clone());
-        // Recovered tasks are waiting, not running: they are admitted against what
-        // the host can carry, like everything else.
-        runner.admit();
 
         let link = LinkClient::bind(
             &InstallationKey::load_or_create(config.data_dir().join("identity.key"))
@@ -290,7 +282,7 @@ where
         // was queued before this machine started.
         let tracker_wake = Arc::new(Notify::new());
         let tracker_sync = {
-            let syncing = tasks.clone();
+            let syncing = recorder.clone();
             let wake = Arc::clone(&tracker_wake);
             tokio::spawn(async move {
                 loop {
@@ -307,7 +299,7 @@ where
             &mut terminate,
             &mut interrupt,
             runner,
-            tasks,
+            recorder,
             tui::App::new(
                 task_rows,
                 config.clone(),

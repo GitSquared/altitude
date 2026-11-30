@@ -109,21 +109,27 @@ impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    // A resident runner: admission is enabled and the watchers that keep the machine
-    // sampled and the pull requests it waits on observed start now.
+    // Built dormant under every interface: nothing is scheduled until the sandbox runtime
+    // can make a sandbox and the tasks this machine held are recovered, which `resume`
+    // does once, the same way under the TUI and under serve. Construction starts
+    // nothing, so a caller can handle a command and return without a scheduler left
+    // behind.
     pub fn new(recorder: TaskRecorder<E>) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
-        let (runner, receiver) = Self::with_admission(recorder, true);
-        runner.watch_for_work();
-        (runner, receiver)
+        Self::with_admission(recorder, false)
     }
 
-    // A host that is not yet the resident driver: construction starts nothing, so a
-    // caller can handle a command and return without a scheduler left behind. The
-    // watchers start when admission does.
-    pub fn waiting_for_runtime(
-        recorder: TaskRecorder<E>,
-    ) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
-        Self::with_admission(recorder, false)
+    // The start every interface shares once the runtime is ready. Pictures nothing names
+    // are swept while no turn can be naming one, the tasks this machine held are
+    // recovered, and admission opens.
+    pub async fn resume(&self) -> Vec<Result<Task, TaskRecorderError>> {
+        match self.recorder.sweep_pictures().await {
+            Ok(0) => {}
+            Ok(swept) => tracing::info!(swept, "swept pictures nothing names"),
+            Err(error) => tracing::warn!(%error, "pictures could not be swept"),
+        }
+        let recovered = self.recorder.recover_all().await;
+        self.enable_admission();
+        recovered
     }
 
     fn with_admission(
