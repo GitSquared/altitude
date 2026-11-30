@@ -295,23 +295,23 @@ impl IsolationEngine for TestbedIsolation {
     async fn suspend(
         &self,
         id: String,
-        capsule_name: String,
-        capsules_dir: PathBuf,
+        name: String,
+        directory: PathBuf,
     ) -> Result<PathBuf, IsolationError> {
         if !self.exists(&id) {
             return Err(IsolationError::missing_sandbox(format!(
                 "this testbed sandbox is not on disk: {id}"
             )));
         }
-        private_directory(&capsules_dir)?;
-        let path = capsules_dir.join(capsule_name);
+        private_directory(&directory)?;
+        let path = directory.join(name);
         if let Some(parent) = path.parent() {
             private_directory(parent)?;
         }
         // The archive takes its name only once it is whole, and the sandbox is removed
         // only after that: an archive that fails leaves the sandbox and no file a
         // resume would trust.
-        let partial = NamedTempFile::new_in(&capsules_dir).map_err(io_error)?;
+        let partial = NamedTempFile::new_in(&directory).map_err(io_error)?;
         self.archive_sandbox(&id, partial.path())?;
         partial
             .persist(&path)

@@ -197,7 +197,7 @@ pub(crate) fn project_lines(
         .filter(|description| !description.os_release.is_empty())
     {
         lines.push(Line::from(""));
-        lines.push(Line::styled("base image", palette::muted()));
+        lines.push(Line::styled("layer image", palette::muted()));
         lines.push(Line::from(vec![
             Span::styled(description.os_release.clone(), palette::accent()),
             Span::raw(" · "),

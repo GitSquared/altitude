@@ -604,8 +604,8 @@ pub trait IsolationEngine: Send + Sync {
     fn suspend(
         &self,
         id: String,
-        capsule_name: String,
-        capsules_dir: PathBuf,
+        name: String,
+        directory: PathBuf,
     ) -> impl Future<Output = Result<PathBuf, IsolationError>> + Send;
 
     fn remove_capsule(

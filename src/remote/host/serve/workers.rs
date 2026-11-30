@@ -69,7 +69,7 @@ struct FleetState {
     stopping: bool,
 }
 
-// A remote's isolation workers and the scripts that make them. It knows a worker
+// A master's isolation workers and the scripts that make them. It knows a worker
 // by the name it was provisioned under, because a restarted worker is a new peer
 // and the same host.
 pub(crate) struct WorkerFleet {
@@ -132,8 +132,8 @@ impl WorkerFleet {
     }
 
     // How many hosts are joined, how many are given a sandbox, and how many this
-    // remote will ever run at once.
-    // How many hosts are given a sandbox and how many this remote will ever run at
+    // master will ever run at once.
+    // How many hosts are given a sandbox and how many this master will ever run at
     // once.
     pub(crate) fn capacity(&self) -> FleetCapacity {
         let state = self.state.lock().expect("worker fleet lock poisoned");

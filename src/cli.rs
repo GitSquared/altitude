@@ -49,7 +49,7 @@ const PROBE_MODE: &str = "Send one intent to a project on a remote and print eve
 #[derive(Debug, Args)]
 pub struct ProbeArgs {
     #[arg(long, value_name = "JSON", display_order = 1)]
-    pub master: String,
+    pub remote: String,
 
     #[arg(long, value_name = "PATH", display_order = 2)]
     pub settings: PathBuf,

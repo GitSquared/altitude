@@ -290,7 +290,7 @@ pub(crate) fn remote_connector(
             )),
             None,
         ),
-        // It is starting itself up: installing what it needs and building a base image
+        // It is starting itself up: installing what it needs and building the images tasks start from
         // before it can run anything. Nothing here is being sent anywhere, which is
         // the difference this word exists for.
         RemoteStatus::Preparing(phase) => (

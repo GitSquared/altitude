@@ -503,11 +503,11 @@ impl IsolationEngine for MicrosandboxIsolation {
     async fn suspend(
         &self,
         id: String,
-        capsule_name: String,
-        capsules_dir: PathBuf,
+        name: String,
+        directory: PathBuf,
     ) -> Result<PathBuf, IsolationError> {
         tracing::debug!(sandbox_id = %id, "suspending sandbox");
-        private_directory(&capsules_dir)?;
+        private_directory(&directory)?;
         let sandbox = match Sandbox::get(&id).await {
             Ok(sandbox) => sandbox,
             Err(microsandbox::MicrosandboxError::SandboxNotFound(message)) => {
@@ -520,10 +520,10 @@ impl IsolationEngine for MicrosandboxIsolation {
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         // altitude keeps one checkpoint per capsule; each capture owns its snapshot group.
-        let capture = Snapshot::builder(&capsule_name)
-            .group(capsule_name)
+        let capture = Snapshot::builder(&name)
+            .group(name)
             .from_sandbox(&id)
-            .dest_dir(capsules_dir);
+            .dest_dir(directory);
         let capsule = capture
             .create()
             .await

@@ -32,7 +32,7 @@ use super::workers::WorkerFleet;
 // What a host is given beyond its cache upload's own bound to take its sandbox down.
 const REMOVE_MARGIN: Duration = Duration::from_secs(60);
 
-// The isolation provider for a remote that has no sandbox runtime of its own: it
+// The isolation provider for a master that has no sandbox runtime of its own: it
 // spawns a disposable host per sandbox and speaks to it over the link. The master
 // keeps every task's state; a host only ever holds one sandbox's compute.
 #[derive(Clone)]
@@ -85,7 +85,7 @@ impl WorkersIsolation {
         }
     }
 
-    // Unreachable is not gone: only this remote's own record can say a host is.
+    // Unreachable is not gone: only this master's own record can say a host is.
     fn peer_of(&self, worker: &str) -> Result<EndpointAddr, IsolationError> {
         self.fleet.peer(worker).ok_or_else(|| {
             IsolationError::new(format!("isolation worker {worker} is not connected"))

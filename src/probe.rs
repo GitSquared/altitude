@@ -23,7 +23,7 @@ use crate::{
 type Boxed = Box<dyn Error>;
 
 pub struct Probe {
-    pub master: EndpointAddr,
+    pub remote: EndpointAddr,
     pub data_dir: PathBuf,
     pub settings: PathBuf,
     pub host: String,
@@ -35,7 +35,7 @@ pub struct Probe {
 
 pub async fn run(args: ProbeArgs) -> Result<(), Boxed> {
     probe(Probe {
-        master: serde_json::from_str(&args.master)?,
+        remote: serde_json::from_str(&args.remote)?,
         data_dir: args.data_dir,
         settings: args.settings,
         host: args.host,
@@ -51,7 +51,7 @@ pub async fn run(args: ProbeArgs) -> Result<(), Boxed> {
     .await
 }
 
-// What it costs an operator to find out whether a master works: the tracker is not the
+// What it costs an operator to find out whether a remote works: the tracker is not the
 // only way in, and a terminal is not the only way to read what happened. One intent, one
 // project, every change printed with the time it took to arrive.
 pub async fn probe(probe: Probe) -> Result<(), Boxed> {
@@ -63,9 +63,9 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
     let (events, mut received) = mpsc::unbounded_channel();
     {
         let link = link.clone();
-        let master = probe.master.clone();
+        let remote = probe.remote.clone();
         tokio::spawn(async move {
-            if let Err(error) = link.watch_tasks(master, events).await {
+            if let Err(error) = link.watch_tasks(remote, events).await {
                 eprintln!("probe: the watch ended: {error}");
             }
         });
@@ -73,11 +73,11 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
     let known = first_task_list(&mut received).await;
     let project = publish(&link, &probe).await?;
     let started = Instant::now();
-    // Only a task made after this moment is this probe's: the master holds tasks from
+    // Only a task made after this moment is this probe's: the remote holds tasks from
     // every earlier run, and a watch reports them all.
     let sent_at_ms = chrono::Utc::now().timestamp_millis();
     link.run_task(
-        probe.master.clone(),
+        probe.remote.clone(),
         TaskRequest {
             origin: TaskOrigin::Intent(probe.prompt.clone()),
             project_id: project.clone(),
@@ -160,9 +160,9 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
 }
 
 // The project this probe runs is one it brings with it: its own settings, its own
-// credentials from the data directory it was given. A master has to be told about both
+// credentials from the data directory it was given. A remote has to be told about both
 // before it can run anything, and saying so here is what makes a probe worth trusting —
-// it exercises the path an operator's client takes, not a project the master happened
+// it exercises the path an operator's client takes, not a project the remote happened
 // to have already.
 async fn publish(link: &LinkClient, probe: &Probe) -> Result<String, Boxed> {
     let settings = fs::read_to_string(&probe.settings)
@@ -184,7 +184,7 @@ async fn publish(link: &LinkClient, probe: &Probe) -> Result<String, Boxed> {
             })?,
     };
     let held = link
-        .held_profiles(probe.master.clone())
+        .held_profiles(probe.remote.clone())
         .await
         .map_err(|error| error.to_string())?;
     let bundle = ConfigBundle::of(
@@ -197,12 +197,12 @@ async fn publish(link: &LinkClient, probe: &Probe) -> Result<String, Boxed> {
     .map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec(&bundle).map_err(|error| error.to_string())?;
     match link
-        .put_config(probe.master.clone(), &bytes, false)
+        .put_config(probe.remote.clone(), &bytes, false)
         .await
         .map_err(|error| error.to_string())?
     {
         ConfigPush::Stored => println!("probe: config stored · project {project}"),
-        other => return Err(format!("the master refused the configuration: {other:?}").into()),
+        other => return Err(format!("the remote refused the configuration: {other:?}").into()),
     }
     Ok(project)
 }
