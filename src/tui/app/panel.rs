@@ -78,7 +78,7 @@ impl App {
                         .selected_row()
                         .is_some_and(|row| matches!(row.kind, RowKind::Credential(_))) =>
             {
-                self.choose_default_identity()
+                self.choose_default_credential()
             }
             KeyCode::Char('r')
                 if self.panel.section.slot().is_some()
@@ -86,7 +86,7 @@ impl App {
                         .selected_row()
                         .is_some_and(|row| matches!(row.kind, RowKind::Credential(_))) =>
             {
-                self.open_rename_identity()
+                self.open_rename_credential()
             }
             KeyCode::Char('r')
                 if self
@@ -109,7 +109,7 @@ impl App {
             }
             KeyCode::Char('n') if self.panel.section.grows() => match self.panel.section {
                 Section::Agents | Section::VersionControl | Section::Trackers => {
-                    self.open_identity_setup(self.panel.section)
+                    self.open_connect_setup(self.panel.section)
                 }
                 Section::Remotes => self.panel.form = Some(Form::for_remote(Target::NewRemote, "")),
                 Section::Projects => {
@@ -193,8 +193,8 @@ impl App {
                 self.foreground =
                     Foreground::Confirm(PendingConfirm::importing_host_credential(host_credential));
             }
-            Some(RowKind::GitIdentity(identity)) => match identity.saved {
-                Some(git_identity) => self.open_saved_git_identity(git_identity),
+            Some(RowKind::GitIdentity(git_identity)) => match git_identity.saved {
+                Some(saved) => self.open_saved_git_identity(saved),
                 None => self.open_git_identity(),
             },
             Some(RowKind::Credential(credential)) => match credential.kind {

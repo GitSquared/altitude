@@ -7,7 +7,7 @@ version; this file is where the detail and the worked examples live.
 
 ## What only the operator can change
 
-- **The task's project**: its setup command, shared caches, repository, commit
+- **The task's project**: its setup command, shared caches, repository, git
   identity, and tracker team. They live in altitude's configuration on the
   operator's machine, not in this sandbox. Editing files under `/` or `~` changes
   this task and nothing else.

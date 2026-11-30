@@ -192,7 +192,7 @@ fn draw_empty_detail(frame: &mut Frame, area: Rect, section: Section) {
 }
 
 fn tracker_setting_lines(binding: &TrackerSummary) -> Vec<Line<'static>> {
-    const COLUMN: usize = 10;
+    const COLUMN: usize = 11;
     let setting = |label: &str, value: String| {
         Line::from(vec![
             Span::styled(format!("{label:<COLUMN$}"), palette::muted()),
@@ -203,8 +203,8 @@ fn tracker_setting_lines(binding: &TrackerSummary) -> Vec<Line<'static>> {
     if let Some(workspace) = &binding.workspace {
         lines.push(setting("workspace", workspace.clone()));
     }
-    if !binding.identities.is_empty() {
-        lines.push(setting("identity", binding.identities.join(", ")));
+    if !binding.credentials.is_empty() {
+        lines.push(setting("credential", binding.credentials.join(", ")));
     }
     // The label is repeated rather than left blank on the lines under it: the
     // paragraph trims leading whitespace, so an aligned column of blanks would
@@ -223,7 +223,7 @@ fn detail(panel: &Panel, view: &View, tick: Option<usize>) -> Paragraph<'static>
     let label = row.label.clone();
     let lines = match &row.kind {
         RowKind::Project { project } => project_lines(project, view, heading),
-        RowKind::GitIdentity(identity) => git_connector(identity).lines(heading, tick),
+        RowKind::GitIdentity(git_identity) => git_connector(git_identity).lines(heading, tick),
         RowKind::Credential(credential) => {
             let expires = credential
                 .profile()

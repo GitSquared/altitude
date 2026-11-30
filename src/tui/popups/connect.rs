@@ -16,12 +16,12 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdentityChoice {
+pub enum ConnectChoice {
     Service(Service),
     GitIdentity,
 }
 
-impl IdentityChoice {
+impl ConnectChoice {
     fn label(self) -> &'static str {
         match self {
             Self::Service(service) => service.label(),
@@ -30,19 +30,19 @@ impl IdentityChoice {
     }
 }
 
-pub struct IdentitySetup {
-    choices: Vec<IdentityChoice>,
+pub struct ConnectSetup {
+    choices: Vec<ConnectChoice>,
     at: usize,
 }
 
 pub enum SetupDecision {
     Still,
     Closed,
-    Chosen(IdentityChoice),
+    Chosen(ConnectChoice),
 }
 
-impl IdentitySetup {
-    pub fn new(choices: Vec<IdentityChoice>) -> Self {
+impl ConnectSetup {
+    pub fn new(choices: Vec<ConnectChoice>) -> Self {
         Self { choices, at: 0 }
     }
 
@@ -71,7 +71,11 @@ impl IdentitySetup {
         let popup = centered(area, 44, height);
         frame.render_widget(Clear, popup);
         let block = Block::bordered()
-            .title(" Connect an identity ")
+            .title(if self.choices.contains(&ConnectChoice::GitIdentity) {
+                " Connect a credential or git identity "
+            } else {
+                " Connect a credential "
+            })
             .border_type(BorderType::Rounded)
             .border_style(palette::primary())
             .padding(Padding::horizontal(1));
@@ -239,7 +243,7 @@ impl GitIdentitySetup {
     }
 }
 
-pub struct RenameIdentity {
+pub struct RenameLabel {
     pub id: String,
     pub git_identity: Option<GitIdentity>,
     field: Field,
@@ -251,7 +255,7 @@ pub enum RenameDecision {
     Chosen(String),
 }
 
-impl RenameIdentity {
+impl RenameLabel {
     pub fn new(id: String, label: &str) -> Self {
         Self {
             id,
@@ -283,7 +287,11 @@ impl RenameIdentity {
         let popup = centered(area, 50, 7);
         frame.render_widget(Clear, popup);
         let block = Block::bordered()
-            .title(" Name this identity ")
+            .title(if self.git_identity.is_some() {
+                " Name this git identity "
+            } else {
+                " Name this credential "
+            })
             .border_type(BorderType::Rounded)
             .border_style(palette::primary())
             .padding(Padding::horizontal(1));

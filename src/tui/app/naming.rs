@@ -27,13 +27,13 @@ impl App {
             return false;
         }
         if let Err(error) = file.save(proposed) {
-            tracing::warn!(%error, "could not record the identity a sign-in started");
+            tracing::warn!(%error, "could not record the credential a sign-in started");
             return false;
         }
         true
     }
 
-    pub(super) fn adopt_identity_name(&mut self, id: &str, label: &str) -> String {
+    pub(super) fn adopt_credential_name(&mut self, id: &str, label: &str) -> String {
         let Some(service) = Service::from_id(id) else {
             return id.to_owned();
         };
@@ -75,7 +75,7 @@ impl App {
             return id.to_owned();
         }
         if let Err(error) = self.config.move_profile(id, &target) {
-            tracing::warn!(%error, from = %id, to = %target, "could not move an identity's profile");
+            tracing::warn!(%error, from = %id, to = %target, "could not move a credential's profile");
             self.suggest_credential_name(id, label);
             return id.to_owned();
         }
@@ -125,7 +125,7 @@ impl App {
         if proposed.credentials() != file.settings().credentials()
             && let Err(error) = file.save(proposed)
         {
-            tracing::warn!(%error, "could not keep a suggested identity name");
+            tracing::warn!(%error, "could not keep a suggested credential name");
         }
     }
 }

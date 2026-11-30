@@ -28,9 +28,9 @@ impl App {
             }
             // The installation's key is made, not signed in to, so there is no
             // terminal to open for it.
-            RowKind::GitIdentity(identity) => {
-                match identity.saved {
-                    Some(git_identity) => self.open_saved_git_identity(git_identity),
+            RowKind::GitIdentity(git_identity) => {
+                match git_identity.saved {
+                    Some(saved) => self.open_saved_git_identity(saved),
                     None => self.open_git_identity(),
                 }
                 return;
@@ -68,8 +68,8 @@ impl App {
         };
         let mut proposed = file.settings().clone();
         match setting {
-            Setting::KeyboardHints => proposed.show_keyboard_hints(on),
-            Setting::Animations => proposed.animate_interface(on),
+            Setting::KeyboardHints => proposed.turn_keyboard_hints(on),
+            Setting::Animations => proposed.turn_animations(on),
         }
         match file.save(proposed) {
             Ok(()) => self.alert = None,
@@ -274,19 +274,19 @@ impl App {
         };
         // The question is built first: it borrows the name the target then moves.
         let (question, target) = match row.kind {
-            RowKind::GitIdentity(identity) => {
-                let Some(git_identity) = identity.saved else {
+            RowKind::GitIdentity(git_identity) => {
+                let Some(saved) = git_identity.saved else {
                     return;
                 };
                 self.foreground = Foreground::Confirm(PendingConfirm::deleting_git_identity(
-                    git_identity.clone(),
+                    saved.clone(),
                     format!(
                         "Delete the {} git identity? Projects using it fall back to \
-                             the installation's identity.",
-                        if git_identity.label.is_empty() {
-                            git_identity.name.clone()
+                             the installation's git identity.",
+                        if saved.label.is_empty() {
+                            saved.name.clone()
                         } else {
-                            git_identity.label.clone()
+                            saved.label.clone()
                         }
                     ),
                 ));
@@ -440,23 +440,23 @@ impl App {
             ])
             .output()
             .await;
-        let mut identity = GitIdentityRow::default();
+        let mut git_identity = GitIdentityRow::default();
         if let Ok(output) = output {
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let Some((key, value)) = line.split_once(' ') else {
                     continue;
                 };
                 match key {
-                    "user.name" => identity.name = Some(value.to_owned()),
-                    "user.email" => identity.email = Some(value.to_owned()),
-                    "user.signingkey" => identity.signing_key = Some(value.to_owned()),
+                    "user.name" => git_identity.name = Some(value.to_owned()),
+                    "user.email" => git_identity.email = Some(value.to_owned()),
+                    "user.signingkey" => git_identity.signing_key = Some(value.to_owned()),
                     "commit.gpgsign" => {
-                        identity.signs_commits = matches!(value, "true" | "yes" | "on" | "1")
+                        git_identity.signs_commits = matches!(value, "true" | "yes" | "on" | "1")
                     }
                     _ => {}
                 }
             }
         }
-        self.git_identity = identity;
+        self.git_identity = git_identity;
     }
 }

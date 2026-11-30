@@ -39,8 +39,8 @@ use super::Pictures;
 use super::background::terrain::Terrain;
 use super::widgets::{alert::Alert, list, progress};
 use popups::confirm::PendingConfirm;
-use popups::identity::{
-    GitIdentityDecision, GitIdentitySetup, IdentityChoice, IdentitySetup, RenameIdentity,
+use popups::connect::{
+    ConnectChoice, ConnectSetup, GitIdentityDecision, GitIdentitySetup, RenameLabel,
 };
 use popups::import_credentials::ImportCredentials;
 use popups::message::MessagePrompt;
@@ -63,8 +63,8 @@ pub(in crate::tui) enum Foreground {
     Message(Box<MessagePrompt>),
     Panel,
     Setup(Setup),
-    IdentitySetup(Box<IdentitySetup>),
-    RenameIdentity(Box<RenameIdentity>),
+    ConnectSetup(Box<ConnectSetup>),
+    RenameLabel(Box<RenameLabel>),
     GitIdentity(Box<GitIdentitySetup>),
     SignIn(Box<SignIn>),
     GetStarted(Box<GetStarted>),
@@ -75,7 +75,7 @@ pub(in crate::tui) enum Foreground {
     Tasks,
 }
 
-mod identity;
+mod connect;
 mod panel;
 mod shells;
 
@@ -114,8 +114,8 @@ impl Foreground {
         match self {
             Self::Panel
             | Self::Setup(_)
-            | Self::IdentitySetup(_)
-            | Self::RenameIdentity(_)
+            | Self::ConnectSetup(_)
+            | Self::RenameLabel(_)
             | Self::GitIdentity(_)
             | Self::SignIn(_) => true,
             // A credential shell is opened from the settings list it is about, and

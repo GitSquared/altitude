@@ -73,8 +73,8 @@ pub enum Focus {
     Instructions,
     Scope,
     Agent,
-    VcsIdentity,
-    TrackerIdentity,
+    VcsCredential,
+    TrackerCredential,
     GitIdentity,
     Host,
     Accept,
@@ -98,8 +98,8 @@ impl Focus {
         matches!(
             self,
             Self::Agent
-                | Self::VcsIdentity
-                | Self::TrackerIdentity
+                | Self::VcsCredential
+                | Self::TrackerCredential
                 | Self::GitIdentity
                 | Self::Host
         )
@@ -156,7 +156,7 @@ fn groups(project: bool) -> Vec<Group> {
             kind: Kind::Choice,
         },
         Group {
-            focus: Focus::VcsIdentity,
+            focus: Focus::VcsCredential,
             label: "Version control",
             kind: Kind::Choice,
         },
@@ -171,7 +171,7 @@ fn groups(project: bool) -> Vec<Group> {
             kind: Kind::Choice,
         },
         Group {
-            focus: Focus::TrackerIdentity,
+            focus: Focus::TrackerCredential,
             label: "Task tracker",
             kind: Kind::Choice,
         },
@@ -494,8 +494,8 @@ impl Form {
     pub fn list_open(&self) -> bool {
         match self.focus {
             Focus::Agent => self.agent.is_open(),
-            Focus::VcsIdentity => self.vcs.is_open(),
-            Focus::TrackerIdentity => self.tracker.is_open(),
+            Focus::VcsCredential => self.vcs.is_open(),
+            Focus::TrackerCredential => self.tracker.is_open(),
             Focus::GitIdentity => self.git_identity.is_open(),
             Focus::Host => self.host.is_open(),
             _ => false,
@@ -505,8 +505,8 @@ impl Form {
     pub fn open_pill(&mut self) {
         match self.focus {
             Focus::Agent => self.agent.open(),
-            Focus::VcsIdentity => self.vcs.open(),
-            Focus::TrackerIdentity => self.tracker.open(),
+            Focus::VcsCredential => self.vcs.open(),
+            Focus::TrackerCredential => self.tracker.open(),
             Focus::GitIdentity => self.git_identity.open(),
             Focus::Host => self.host.open(),
             _ => {}
@@ -517,13 +517,13 @@ impl Form {
         let tracker = self.tracker_credential();
         let handled = match self.focus {
             Focus::Agent => self.agent.handle_key(key),
-            Focus::VcsIdentity => self.vcs.handle_key(key),
-            Focus::TrackerIdentity => self.tracker.handle_key(key),
+            Focus::VcsCredential => self.vcs.handle_key(key),
+            Focus::TrackerCredential => self.tracker.handle_key(key),
             Focus::GitIdentity => self.git_identity.handle_key(key),
             Focus::Host => self.host.handle_key(key),
             _ => false,
         };
-        if handled && self.focus == Focus::TrackerIdentity && !self.tracker.is_open() {
+        if handled && self.focus == Focus::TrackerCredential && !self.tracker.is_open() {
             // A team belongs to the tracker it came from, so choosing another
             // one — or none at all — leaves no team behind. Closing the list is
             // not choosing.
@@ -541,8 +541,8 @@ impl Form {
     pub fn list_hints(&self) -> Option<Vec<chrome::Hint>> {
         match self.focus {
             Focus::Agent if self.agent.is_open() => Some(self.agent.hints()),
-            Focus::VcsIdentity if self.vcs.is_open() => Some(self.vcs.hints()),
-            Focus::TrackerIdentity if self.tracker.is_open() => Some(self.tracker.hints()),
+            Focus::VcsCredential if self.vcs.is_open() => Some(self.vcs.hints()),
+            Focus::TrackerCredential if self.tracker.is_open() => Some(self.tracker.hints()),
             Focus::GitIdentity if self.git_identity.is_open() => Some(self.git_identity.hints()),
             Focus::Host if self.host.is_open() => Some(self.host.hints()),
             _ => None,
@@ -559,8 +559,8 @@ impl Form {
         let rows = mem::take(&mut self.pill_rows);
         let pointer = match self.focus {
             Focus::Agent => self.agent.pointer(mouse, &rows),
-            Focus::VcsIdentity => self.vcs.pointer(mouse, &rows),
-            Focus::TrackerIdentity => self.tracker.pointer(mouse, &rows),
+            Focus::VcsCredential => self.vcs.pointer(mouse, &rows),
+            Focus::TrackerCredential => self.tracker.pointer(mouse, &rows),
             Focus::GitIdentity => self.git_identity.pointer(mouse, &rows),
             Focus::Host => self.host.pointer(mouse, &rows),
             _ => Pointer::Away,
@@ -572,8 +572,8 @@ impl Form {
     fn draw_list(&self, frame: &mut Frame, area: Rect, anchor: Rect) -> Vec<(Rect, usize)> {
         match self.focus {
             Focus::Agent => self.agent.draw_list(frame, area, anchor),
-            Focus::VcsIdentity => self.vcs.draw_list(frame, area, anchor),
-            Focus::TrackerIdentity => self.tracker.draw_list(frame, area, anchor),
+            Focus::VcsCredential => self.vcs.draw_list(frame, area, anchor),
+            Focus::TrackerCredential => self.tracker.draw_list(frame, area, anchor),
             Focus::GitIdentity => self.git_identity.draw_list(frame, area, anchor),
             Focus::Host => self.host.draw_list(frame, area, anchor),
             _ => Vec::new(),
@@ -583,8 +583,8 @@ impl Form {
     fn pill_width(&self, focus: Focus) -> u16 {
         match focus {
             Focus::Agent => self.agent.pill_width(false),
-            Focus::VcsIdentity => self.vcs.pill_width(false),
-            Focus::TrackerIdentity => self.tracker.pill_width(false),
+            Focus::VcsCredential => self.vcs.pill_width(false),
+            Focus::TrackerCredential => self.tracker.pill_width(false),
             Focus::GitIdentity => self.git_identity.pill_width(false),
             Focus::Host => self.host.pill_width(false),
             _ => 0,
@@ -594,8 +594,8 @@ impl Form {
     fn draw_pill(&self, focus: Focus, buffer: &mut Buffer, area: Rect, focused: bool) {
         match focus {
             Focus::Agent => self.agent.draw_pill_in(buffer, area, focused, false),
-            Focus::VcsIdentity => self.vcs.draw_pill_in(buffer, area, focused, false),
-            Focus::TrackerIdentity => self.tracker.draw_pill_in(buffer, area, focused, false),
+            Focus::VcsCredential => self.vcs.draw_pill_in(buffer, area, focused, false),
+            Focus::TrackerCredential => self.tracker.draw_pill_in(buffer, area, focused, false),
             Focus::GitIdentity => self.git_identity.draw_pill_in(buffer, area, focused, false),
             Focus::Host => self.host.draw_pill_in(buffer, area, focused, false),
             _ => {}
@@ -605,8 +605,8 @@ impl Form {
     fn pick_value(&self, focus: Focus) -> String {
         let value = match focus {
             Focus::Agent => self.agent.label().to_owned(),
-            Focus::VcsIdentity => self.vcs.label().to_owned(),
-            Focus::TrackerIdentity => self.tracker.label().to_owned(),
+            Focus::VcsCredential => self.vcs.label().to_owned(),
+            Focus::TrackerCredential => self.tracker.label().to_owned(),
             Focus::GitIdentity => self.git_identity.label().to_owned(),
             Focus::Host => self.host.label().to_owned(),
             _ => String::new(),

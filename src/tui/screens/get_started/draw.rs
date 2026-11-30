@@ -270,7 +270,7 @@ pub(super) fn checklist(
         focuses.push(Focus::VersionControl);
     }
 
-    // Shown, not gated: the identity is installation-wide and usually already
+    // Shown, not gated: the git identity is installation-wide and usually already
     // set, and this card has no editor for it. A gate would trap an operator
     // whose profile has no name on a screen that cannot give it one.
     let git_identity_value = if setup.git_identity.is_set() {

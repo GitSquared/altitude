@@ -22,7 +22,7 @@ pub struct Row {
 
 pub struct TrackerSummary {
     pub workspace: Option<String>,
-    pub identities: Vec<String>,
+    pub credentials: Vec<String>,
     pub teams: Vec<(String, String)>,
 }
 
@@ -73,7 +73,7 @@ impl Row {
             RowKind::Discovered(_) => Some(Dot::still('?', palette::muted())),
             RowKind::HostCredential(_) => Some(Dot::still('?', palette::muted())),
             RowKind::Credential(credential) => credential.dot(),
-            RowKind::GitIdentity(identity) => Some(mark(identity.is_set(), false)),
+            RowKind::GitIdentity(git_identity) => Some(mark(git_identity.is_set(), false)),
             // A preference is the same kind of fact as a credential or a remote: on,
             // or not. It reads with the same mark rather than a word of its own.
             RowKind::Switch { on, .. } => Some(mark(*on, false)),
@@ -118,12 +118,12 @@ impl Row {
     pub fn hints(&self, connecting_tracker: bool) -> Vec<chrome::Hint> {
         match &self.kind {
             RowKind::Project { .. } => vec![chrome::Hint::new("↩", "edit")],
-            RowKind::GitIdentity(identity) => {
+            RowKind::GitIdentity(git_identity) => {
                 let mut hints = vec![
                     chrome::Hint::new("↩", "edit"),
                     chrome::Hint::new("r", "rename"),
                 ];
-                if identity.saved.is_some() {
+                if git_identity.saved.is_some() {
                     hints.push(chrome::Hint::new("d", "delete"));
                 }
                 hints

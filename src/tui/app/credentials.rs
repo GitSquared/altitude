@@ -116,7 +116,7 @@ impl App {
                 .is_some_and(|row| row.forgets_credentials())
     }
 
-    pub(super) fn choose_default_identity(&mut self) {
+    pub(super) fn choose_default_credential(&mut self) {
         let Some(row) = self.selected_row() else {
             return;
         };
@@ -130,7 +130,7 @@ impl App {
         let mut proposed = file.settings().clone();
         match proposed.choose_default_credential(&id) {
             Ok(()) => match file.save(proposed) {
-                Ok(()) => self.say("Default identity updated"),
+                Ok(()) => self.say("Default credential updated"),
                 Err(error) => self.problem(error.to_string()),
             },
             Err(error) => self.problem(error.to_string()),
@@ -157,7 +157,7 @@ impl App {
         }
         let tracker = Service::from_id(&id).is_some_and(|service| service.slot() == Slot::Tracker);
         let question = format!(
-            "Delete the {} identity? Its sign-in and profile are forgotten here. {}",
+            "Delete the {} credential? Its sign-in and profile are forgotten here. {}",
             credential.label,
             if tracker {
                 "Projects must stop using it first."
@@ -196,14 +196,14 @@ impl App {
                     .clear_credentials()
                     .await
                     .map_err(|error| error.to_string()),
-                None => Err("this tracker identity is unavailable".to_owned()),
+                None => Err("this tracker credential is unavailable".to_owned()),
             }
         };
         self.foreground = Foreground::Panel;
         let result = match removed {
             Ok(()) => {
                 if let Err(error) = self.config.remove_profile(&id) {
-                    tracing::warn!(%error, profile = %id, "could not remove a deleted identity's profile");
+                    tracing::warn!(%error, profile = %id, "could not remove a deleted credential's profile");
                 }
                 self.credential_status.remove(&id);
                 self.credential_checked_at.remove(&id);
@@ -218,9 +218,9 @@ impl App {
             Ok(()) => {
                 self.credential_check_generation = self.credential_check_generation.wrapping_add(1);
                 self.credentials_visible_since = None;
-                self.say("Identity deleted");
+                self.say("Credential deleted");
             }
-            Err(error) => self.problem(format!("Could not delete the identity: {error}")),
+            Err(error) => self.problem(format!("Could not delete the credential: {error}")),
         }
     }
 
@@ -264,7 +264,7 @@ impl App {
         // name nobody gave is only the tool's display name, which the tag already
         // says, so it is left out — but an account that named itself is the
         // person rather than the tool, and that is worth printing.
-        let identity = if credential.is_label_generated {
+        let label = if credential.is_label_generated {
             account
                 .as_ref()
                 .map(|account| account.display_name.clone())
@@ -272,7 +272,7 @@ impl App {
         } else {
             credential.label.clone()
         };
-        describe(service, group, &identity)
+        describe(service, group, &label)
     }
 
     pub(in crate::tui) fn described_credentials(&self) -> Vec<Credential> {
@@ -321,7 +321,7 @@ impl App {
             .collect();
     }
 
-    // Adopting a credential the operator already has: the identity is recorded and its
+    // Adopting a credential the operator already has: the credential is recorded and its
     // profile is copied into, and the row that offered it is replaced by the one
     // it became, whose own check says whether the copy signs in.
     pub(in crate::tui) async fn import_host_credential<E>(
@@ -335,7 +335,7 @@ impl App {
     {
         let service = host_credential.service;
         // The service's own profile, so an imported credential is the one the setup
-        // steps and the default identity read rather than a second identity
+        // steps and the default credential read rather than a second one
         // beside them.
         let id = service.id().to_owned();
         let label = service.label().to_owned();
@@ -354,7 +354,7 @@ impl App {
             return false;
         }
         // The credential is copied before the file records it, so a copy that fails
-        // leaves no identity behind; a save that fails leaves an unrecorded
+        // leaves no credential behind; a save that fails leaves an unrecorded
         // profile the next attempt fills in place.
         if let Err(error) = host::import(&self.config, &host_credential, &id) {
             self.problem(format!("Could not import the credential: {error}"));
@@ -478,14 +478,14 @@ impl App {
             } = &status
                 && let Some(Service::VersionControl(kind)) = Service::from_id(&profile)
                 && let Some(account_name) =
-                    format::identity_from_output(output, kind.account_markers())
+                    format::account_from_output(output, kind.account_markers())
             {
                 suggested = Some((profile.clone(), account_name));
             }
             self.credential_status.insert(profile, status);
         }
         if let Some((id, account_name)) = suggested {
-            self.adopt_identity_name(&id, &account_name);
+            self.adopt_credential_name(&id, &account_name);
         }
         if nothing_answered {
             self.credential_retry_at = Some(Instant::now() + CHECK_RETRY_AFTER);

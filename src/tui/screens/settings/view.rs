@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::{
-    pages::{hostname, public_identity, tilde},
+    pages::{hostname, public_account, tilde},
     panel::{Section, Setting},
     rows::{
         CredentialKind, CredentialRow, GitIdentityRow, ProjectDefaults, Row, RowKind,
@@ -20,7 +20,7 @@ impl App {
     pub(in crate::tui) fn settings_view(&self) -> View {
         let rows = match self.panel.section {
             Section::Agents | Section::VersionControl | Section::Trackers => {
-                self.identity_rows(self.panel.section)
+                self.connector_rows(self.panel.section)
             }
             Section::Interface => vec![
                 switch_row(Setting::KeyboardHints, self.shows_keyboard_hints()),
@@ -106,7 +106,7 @@ impl App {
             .collect()
     }
 
-    fn identity_rows(&self, section: Section) -> Vec<Row> {
+    fn connector_rows(&self, section: Section) -> Vec<Row> {
         let mut rows = Vec::new();
         if section == Section::VersionControl {
             let default = self.default_git_identity();
@@ -128,7 +128,7 @@ impl App {
                 .filter_map(|credential| {
                     let service = credential.service()?;
                     (Some(service.slot()) == section.slot())
-                        .then(|| self.identity_row(credential, service))
+                        .then(|| self.credential_row(credential, service))
                 }),
         );
         rows.extend(self.host_credential_rows(section));
@@ -195,7 +195,7 @@ impl App {
         }
     }
 
-    fn identity_row(&self, credential: NamedCredential, service: Service) -> Row {
+    fn credential_row(&self, credential: NamedCredential, service: Service) -> Row {
         let label = credential.label.clone();
         let id = credential.id;
         let (kind, status) = if service.slot() == Slot::Tracker {
@@ -228,7 +228,7 @@ impl App {
                         output,
                     },
                 ..
-            } => public_identity(&id, output),
+            } => public_account(&id, output),
             _ => None,
         };
         Row {
@@ -334,7 +334,7 @@ impl App {
             .as_ref()
             .and_then(|file| file.settings().default_credential(Slot::Tracker))
             .map(str::to_owned);
-        let mut identities: Vec<String> = Vec::new();
+        let mut credentials: Vec<String> = Vec::new();
         let mut workspace = None;
         let mut teams = Vec::new();
         for project in &projects {
@@ -352,12 +352,12 @@ impl App {
                     .map(|credential| credential.label.clone())
                     .unwrap_or_else(|| credential.clone());
                 let account = self.profile_account(&credential);
-                let identity = account
+                let shown = account
                     .as_ref()
                     .map(|account| account.display_name.clone())
                     .unwrap_or_else(|| label.clone());
-                if !identities.contains(&identity) {
-                    identities.push(identity);
+                if !credentials.contains(&shown) {
+                    credentials.push(shown);
                 }
                 // A name the credential adopted carries its own workspace —
                 // `gaby@acme` — so it answers the question an account recorded
@@ -378,9 +378,9 @@ impl App {
                 project.name.clone(),
             ));
         }
-        (!identities.is_empty() || !teams.is_empty()).then_some(TrackerSummary {
+        (!credentials.is_empty() || !teams.is_empty()).then_some(TrackerSummary {
             workspace,
-            identities,
+            credentials,
             teams,
         })
     }

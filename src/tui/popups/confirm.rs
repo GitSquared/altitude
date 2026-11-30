@@ -259,7 +259,7 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
     };
     // An answer leaves the operator on the screen the question was asked over. The
     // foreground was taken to get the dialog out of the way, and an action that
-    // fails partway — a refusal, a forgotten identity that a project still binds —
+    // fails partway — a refusal, a forgotten credential that a project still binds —
     // must say so over that screen rather than over whatever the enum defaults to.
     // An action that means to go somewhere sets the foreground itself.
     app.foreground = if pending.is_settings() {

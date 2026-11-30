@@ -28,7 +28,7 @@ impl Service {
     }
 
     // A credential id is the service's profile, either bare or with the operator's
-    // own name under it: a settings file from before identities were named keeps
+    // own name under it: a settings file from before credentials were named keeps
     // one credential per service, and its id is the profile alone.
     pub fn owns(self, id: &str) -> bool {
         id == self.id()
@@ -82,19 +82,19 @@ impl Service {
     }
 }
 
-pub fn describe(service: Service, group: Option<&str>, identity: &str) -> String {
+pub fn describe(service: Service, group: Option<&str>, label: &str) -> String {
     let name = service.slug();
-    let identity = identity.trim();
-    let identity = if identity.eq_ignore_ascii_case(name) {
+    let label = label.trim();
+    let label = if label.eq_ignore_ascii_case(name) {
         ""
     } else {
-        identity
+        label
     };
     let group = group.map(str::trim).filter(|group| !group.is_empty());
-    match (group, identity.is_empty()) {
-        (Some(group), false) => format!("{name}:{group}/{identity}"),
+    match (group, label.is_empty()) {
+        (Some(group), false) => format!("{name}:{group}/{label}"),
         (Some(group), true) => format!("{name}:{group}"),
-        (None, false) => format!("{name}:{identity}"),
+        (None, false) => format!("{name}:{label}"),
         (None, true) => name.to_owned(),
     }
 }

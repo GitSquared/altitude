@@ -257,11 +257,11 @@ impl Settings {
         &self.interface
     }
 
-    pub fn show_keyboard_hints(&mut self, on: bool) {
+    pub fn turn_keyboard_hints(&mut self, on: bool) {
         self.interface.shows_keyboard_hints = on;
     }
 
-    pub fn animate_interface(&mut self, on: bool) {
+    pub fn turn_animations(&mut self, on: bool) {
         self.interface.shows_animations = on;
     }
 

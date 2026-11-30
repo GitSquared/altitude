@@ -243,11 +243,11 @@ where
             )
             .await
         }
-        Foreground::IdentitySetup(_) => {
-            app.identity_setup_key(key, recorder, credential_events, tracker_connects)
+        Foreground::ConnectSetup(_) => {
+            app.connect_setup_key(key, recorder, credential_events, tracker_connects)
                 .await
         }
-        Foreground::RenameIdentity(_) => app.rename_identity_key(key),
+        Foreground::RenameLabel(_) => app.rename_label_key(key),
         Foreground::GitIdentity(_) => app.git_identity_key(key).await,
         Foreground::Setup(_) => app.setup_key(key),
         Foreground::SignIn(_) => app.sign_in_key(key, recorder, credential_events).await,

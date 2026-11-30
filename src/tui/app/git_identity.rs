@@ -63,7 +63,7 @@ impl App {
                 }
                 GitIdentityEditorField::Key => {
                     // Seeing the key is never refused for want of a name: the
-                    // reason to look at it is often that the identity is not
+                    // reason to look at it is often that the git identity is not
                     // written yet. What is typed is saved on the way out.
                     if let Some(pubkey) = self.signing_key() {
                         if !panel.git_identity_editor.name.value().trim().is_empty()
@@ -130,7 +130,7 @@ impl App {
         let name = name.trim();
         let email = email.trim();
         if label.is_empty() || name.is_empty() || email.is_empty() {
-            self.say("An identity needs a name, a commit name, and an email");
+            self.say("A git identity needs a name, a commit name, and an email");
             return false;
         }
         let existing_key = match &self.git_identity_edit {
@@ -297,7 +297,7 @@ impl App {
             .map_err(|error| format!("could not read {}: {error}", public.display()))?;
         let text = text.trim().to_owned();
         // The signer file is what makes a signature verifiable here; keep every
-        // identity's line and replace only this email's.
+        // git identity's line and replace only this email's.
         let signers = directory.join("allowed_signers");
         let mut lines: Vec<String> = fs::read_to_string(&signers)
             .unwrap_or_default()

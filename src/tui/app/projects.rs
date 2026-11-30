@@ -35,7 +35,7 @@ impl App {
     {
         let credential = credential.unwrap_or_else(|| TrackerKind::sole().profile().to_owned());
         let Some(tracker) = recorder.tracker_for(&credential) else {
-            self.say("Connect that task tracker identity before choosing a team");
+            self.say("Connect that task tracker credential before choosing a team");
             return;
         };
         if let Some(form) = self.panel.form.as_mut() {
@@ -539,7 +539,7 @@ impl App {
                     panel.vcs.open();
                 }
                 SetupFocus::GitIdentity => {
-                    self.open_onboarding_identity();
+                    self.open_onboarding_git_identity();
                     return false;
                 }
                 SetupFocus::Tracker => {

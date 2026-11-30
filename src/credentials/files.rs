@@ -6,7 +6,7 @@ use std::{
 use crate::credentials::Service;
 
 pub(super) fn credential_files(profile: &str) -> Option<&'static [&'static str]> {
-    // A named identity has a suffix after the service it belongs to, but it
+    // A named credential has a suffix after the service it belongs to, but it
     // keeps that service's credential file in its own directory.
     match Service::from_id(profile)? {
         Service::Agent(kind) => Some(kind.credential_files()),

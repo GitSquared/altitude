@@ -244,7 +244,7 @@ impl Config {
     }
 
     pub fn load_or_create_settings(&self) -> Result<SettingsFile, SettingsError> {
-        // Profiles already on disk are the identities a pre-credential settings
+        // Profiles already on disk are the credentials a pre-credential settings
         // file did not name. A fresh installation has none, and onboarding creates
         // what the operator chooses.
         let existing = Service::ALL
@@ -255,7 +255,7 @@ impl Config {
     }
 
     // Every credential this installation could have on disk for one service: the
-    // service's own profile, and each identity named under it. Both nest the same
+    // service's own profile, and each credential named under it. Both nest the same
     // way, so a directory that holds a profile is a credential and nothing else is.
     fn credentials_on_disk(&self, service: Service) -> Vec<Credential> {
         let mut found = Vec::new();

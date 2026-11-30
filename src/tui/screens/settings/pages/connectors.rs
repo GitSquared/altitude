@@ -39,11 +39,11 @@ pub(crate) fn profile_connector(
          tool whether it still works."
             .to_owned()
     });
-    let identity = match status {
+    let account = match status {
         CredentialStatus::Checked {
             signed_in: true,
             output,
-        } => public_identity(profile, output),
+        } => public_account(profile, output),
         _ => None,
     };
     Connector {
@@ -51,7 +51,7 @@ pub(crate) fn profile_connector(
         reach,
         status: word.to_owned(),
         status_value: None,
-        identity,
+        account,
         note,
         action: matches!(
             status,
@@ -79,7 +79,7 @@ pub(crate) fn credential_connector(credential: &CredentialRow, expires: Option<&
             reach: Reach::On,
             status: "key".to_owned(),
             status_value: Some(short_key(key)),
-            identity: None,
+            account: None,
             note: None,
             action: Some("Press ↩ to learn more about altitude remotes."),
             purpose: "How a remote recognises this installation. It travels with \
@@ -124,18 +124,18 @@ pub(crate) fn credential_connector(credential: &CredentialRow, expires: Option<&
     connector
 }
 
-pub(crate) fn git_connector(identity: &GitIdentityRow) -> Connector {
-    let is_set = identity.is_set();
-    let status = match (is_set, identity.signs_commits) {
+pub(crate) fn git_connector(git_identity: &GitIdentityRow) -> Connector {
+    let is_set = git_identity.is_set();
+    let status = match (is_set, git_identity.signs_commits) {
         (true, true) => "configured · signing enabled",
         (true, false) => "configured · signing disabled",
         (false, _) => "not set",
     };
     Connector {
-        title: if !identity.label.is_empty() {
-            identity.label.clone()
+        title: if !git_identity.label.is_empty() {
+            git_identity.label.clone()
         } else {
-            identity
+            git_identity
                 .name
                 .clone()
                 .unwrap_or_else(|| "Git identity".to_owned())
@@ -143,24 +143,24 @@ pub(crate) fn git_connector(identity: &GitIdentityRow) -> Connector {
         reach: if is_set { Reach::On } else { Reach::Off },
         status: status.to_owned(),
         status_value: None,
-        identity: None,
+        account: None,
         note: None,
         action: Some("Press ↩ to configure Git."),
         purpose: "The name, email, and signing key your tasks commit under, read from the \
                   version-control profile's git config.",
-        used_by: Some(identity.used_by.clone()),
+        used_by: Some(git_identity.used_by.clone()),
         fields: vec![
             (
                 "name",
-                identity.name.clone().unwrap_or_else(|| "—".to_owned()),
+                git_identity.name.clone().unwrap_or_else(|| "—".to_owned()),
             ),
             (
                 "email",
-                identity.email.clone().unwrap_or_else(|| "—".to_owned()),
+                git_identity.email.clone().unwrap_or_else(|| "—".to_owned()),
             ),
             (
                 "signing",
-                match (&identity.signing_key, identity.signs_commits) {
+                match (&git_identity.signing_key, git_identity.signs_commits) {
                     (Some(key), true) => key.clone(),
                     (Some(key), false) => format!("{key} (not used yet)"),
                     (None, _) => "—".to_owned(),
@@ -191,7 +191,7 @@ pub(crate) fn tracker_connector(state: TrackerState, profile_dir: &Path) -> Conn
         reach,
         status: status.to_owned(),
         status_value: None,
-        identity: None,
+        account: None,
         note,
         action,
         purpose: kind.purpose(),
@@ -338,7 +338,7 @@ pub(crate) fn remote_connector(
         ),
     };
     // Its own name is the row's title, and its key is what this client
-    // remembers: neither is an identity of ours, so the status line says nothing
+    // remembers: neither is an account of ours, so the status line says nothing
     // "as".
     let mut fields = vec![("address", address.to_owned())];
     match remembered {
@@ -354,7 +354,7 @@ pub(crate) fn remote_connector(
         reach,
         status: word.to_owned(),
         status_value: None,
-        identity: None,
+        account: None,
         note,
         action,
         purpose: "A machine that keeps running your tasks after you close altitude, so work \

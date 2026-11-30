@@ -162,9 +162,9 @@ impl Drawing<'_> {
                 ));
             }
             match &self.app.foreground {
-                Foreground::IdentitySetup(setup) => setup.draw(frame, content),
-                Foreground::RenameIdentity(rename) => rename.draw(frame, content, true),
-                Foreground::GitIdentity(identity) => identity.draw(frame, content),
+                Foreground::ConnectSetup(setup) => setup.draw(frame, content),
+                Foreground::RenameLabel(rename) => rename.draw(frame, content, true),
+                Foreground::GitIdentity(setup) => setup.draw(frame, content),
                 _ => {}
             }
         } else if self.app.foreground.shows_threads() {
@@ -197,8 +197,8 @@ impl Drawing<'_> {
                     self.app.animation_tick(),
                 ));
             }
-            if let Foreground::GitIdentity(identity) = &self.app.foreground {
-                identity.draw(frame, content);
+            if let Foreground::GitIdentity(setup) = &self.app.foreground {
+                setup.draw(frame, content);
             }
             modal = modal.or(Some(content));
         }

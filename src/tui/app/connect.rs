@@ -11,31 +11,31 @@ use crate::{
 };
 
 use super::{
-    App, CredentialShellCancel, CredentialShellEvent, CredentialShellState, Foreground,
-    GitIdentityDecision, GitIdentityEdit, GitIdentitySetup, IdentityChoice, IdentitySetup, Shell,
-    ShellId, TrackerConnectReply, TrackerState, credential_shell_id, mem,
-    popups::identity::SetupDecision,
-    popups::identity::{RenameDecision, RenameIdentity},
+    App, ConnectChoice, ConnectSetup, CredentialShellCancel, CredentialShellEvent,
+    CredentialShellState, Foreground, GitIdentityDecision, GitIdentityEdit, GitIdentitySetup,
+    Shell, ShellId, TrackerConnectReply, TrackerState, credential_shell_id, mem,
+    popups::connect::SetupDecision,
+    popups::connect::{RenameDecision, RenameLabel},
     popups::sign_in::{Decision as SignInDecision, SignIn},
     screens::settings::RowKind,
 };
 
 impl App {
-    pub(in crate::tui) fn open_identity_setup(&mut self, section: Section) {
-        let mut choices: Vec<IdentityChoice> = section
+    pub(in crate::tui) fn open_connect_setup(&mut self, section: Section) {
+        let mut choices: Vec<ConnectChoice> = section
             .services()
             .into_iter()
-            .map(IdentityChoice::Service)
+            .map(ConnectChoice::Service)
             .collect();
         if section == Section::VersionControl {
-            choices.push(IdentityChoice::GitIdentity);
+            choices.push(ConnectChoice::GitIdentity);
         }
         if !choices.is_empty() {
-            self.foreground = Foreground::IdentitySetup(Box::new(IdentitySetup::new(choices)));
+            self.foreground = Foreground::ConnectSetup(Box::new(ConnectSetup::new(choices)));
         }
     }
 
-    pub(in crate::tui) async fn identity_setup_key<E>(
+    pub(in crate::tui) async fn connect_setup_key<E>(
         &mut self,
         key: KeyEvent,
         recorder: &TaskRecorder<E>,
@@ -44,23 +44,23 @@ impl App {
     ) where
         E: IsolationEngine + Clone + 'static,
     {
-        let Foreground::IdentitySetup(mut setup) = mem::take(&mut self.foreground) else {
+        let Foreground::ConnectSetup(mut setup) = mem::take(&mut self.foreground) else {
             return;
         };
         match setup.key(key) {
-            SetupDecision::Still => self.foreground = Foreground::IdentitySetup(setup),
+            SetupDecision::Still => self.foreground = Foreground::ConnectSetup(setup),
             SetupDecision::Closed => self.foreground = Foreground::Panel,
-            SetupDecision::Chosen(IdentityChoice::Service(service)) => {
-                self.create_identity(service, recorder, events, tracker_connects)
+            SetupDecision::Chosen(ConnectChoice::Service(service)) => {
+                self.create_credential(service, recorder, events, tracker_connects)
             }
-            SetupDecision::Chosen(IdentityChoice::GitIdentity) => {
+            SetupDecision::Chosen(ConnectChoice::GitIdentity) => {
                 self.foreground = Foreground::Panel;
                 self.open_new_git_identity();
             }
         }
     }
 
-    pub(in crate::tui) fn create_identity<E>(
+    pub(in crate::tui) fn create_credential<E>(
         &mut self,
         service: Service,
         recorder: &TaskRecorder<E>,
@@ -113,24 +113,24 @@ impl App {
     }
 
     pub(in crate::tui) fn open_git_identity(&mut self) {
-        let identity = self.git_identity();
+        let git_identity = self.git_identity();
         self.git_identity_edit = Some(GitIdentityEdit::Installation);
         self.git_identity_over_card = false;
         self.foreground = Foreground::GitIdentity(Box::new(GitIdentitySetup::new(
-            identity.name.as_deref().unwrap_or_default(),
-            identity.email.as_deref().unwrap_or_default(),
-            identity.signs_commits,
+            git_identity.name.as_deref().unwrap_or_default(),
+            git_identity.email.as_deref().unwrap_or_default(),
+            git_identity.signs_commits,
         )));
     }
 
-    pub(in crate::tui) fn open_onboarding_identity(&mut self) {
-        let identity = self.git_identity();
+    pub(in crate::tui) fn open_onboarding_git_identity(&mut self) {
+        let git_identity = self.git_identity();
         self.git_identity_edit = Some(GitIdentityEdit::Installation);
         self.git_identity_over_card = true;
         self.foreground = Foreground::GitIdentity(Box::new(GitIdentitySetup::new(
-            identity.name.as_deref().unwrap_or_default(),
-            identity.email.as_deref().unwrap_or_default(),
-            identity.signs_commits,
+            git_identity.name.as_deref().unwrap_or_default(),
+            git_identity.email.as_deref().unwrap_or_default(),
+            git_identity.signs_commits,
         )));
     }
 
@@ -163,12 +163,12 @@ impl App {
     }
 
     pub(in crate::tui) async fn git_identity_key(&mut self, key: KeyEvent) {
-        let Foreground::GitIdentity(mut identity) = mem::take(&mut self.foreground) else {
+        let Foreground::GitIdentity(mut setup) = mem::take(&mut self.foreground) else {
             return;
         };
-        match identity.key(key) {
+        match setup.key(key) {
             GitIdentityDecision::Still => {
-                self.foreground = Foreground::GitIdentity(identity);
+                self.foreground = Foreground::GitIdentity(setup);
             }
             GitIdentityDecision::Closed => {
                 self.git_identity_edit = None;
@@ -216,12 +216,12 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn open_rename_identity(&mut self) {
+    pub(in crate::tui) fn open_rename_credential(&mut self) {
         let Some(row) = self.selected_row() else {
             return;
         };
         let RowKind::Credential(credential) = row.kind else {
-            self.say("Only a named identity can be renamed");
+            self.say("Only a named credential can be renamed");
             return;
         };
         let Some(id) = credential.profile().map(str::to_owned) else {
@@ -235,21 +235,21 @@ impl App {
             .and_then(|file| file.settings().credential(&id))
             .map(|credential| credential.label.clone())
             .unwrap_or_default();
-        self.foreground = Foreground::RenameIdentity(Box::new(RenameIdentity::new(id, &name)));
+        self.foreground = Foreground::RenameLabel(Box::new(RenameLabel::new(id, &name)));
     }
 
     pub(in crate::tui) fn open_rename_git_identity(&mut self) {
-        let Some(RowKind::GitIdentity(identity)) = self.selected_row().map(|row| row.kind) else {
+        let Some(RowKind::GitIdentity(selected)) = self.selected_row().map(|row| row.kind) else {
             return;
         };
-        let git_identity = identity.saved.unwrap_or_else(|| GitIdentity {
-            label: identity.label.clone(),
-            name: identity.name.clone().unwrap_or_default(),
-            email: identity.email.clone().unwrap_or_default(),
-            signing_key: identity.signing_key.clone(),
+        let git_identity = selected.saved.unwrap_or_else(|| GitIdentity {
+            label: selected.label.clone(),
+            name: selected.name.clone().unwrap_or_default(),
+            email: selected.email.clone().unwrap_or_default(),
+            signing_key: selected.signing_key.clone(),
         });
         if git_identity.name.is_empty() || git_identity.email.is_empty() {
-            self.say("Set a commit name and email before renaming this identity");
+            self.say("Set a commit name and email before renaming this git identity");
             return;
         }
         let label = if git_identity.label.is_empty() {
@@ -257,18 +257,18 @@ impl App {
         } else {
             git_identity.label.clone()
         };
-        self.foreground = Foreground::RenameIdentity(Box::new(RenameIdentity::for_git_identity(
+        self.foreground = Foreground::RenameLabel(Box::new(RenameLabel::for_git_identity(
             git_identity,
             &label,
         )));
     }
 
-    pub(in crate::tui) fn rename_identity_key(&mut self, key: KeyEvent) {
-        let Foreground::RenameIdentity(mut rename) = mem::take(&mut self.foreground) else {
+    pub(in crate::tui) fn rename_label_key(&mut self, key: KeyEvent) {
+        let Foreground::RenameLabel(mut rename) = mem::take(&mut self.foreground) else {
             return;
         };
         match rename.key(key) {
-            RenameDecision::Still => self.foreground = Foreground::RenameIdentity(rename),
+            RenameDecision::Still => self.foreground = Foreground::RenameLabel(rename),
             RenameDecision::Closed => self.foreground = Foreground::Panel,
             RenameDecision::Chosen(label) => {
                 let Some(file) = self.settings_file.as_mut() else {
@@ -305,7 +305,7 @@ impl App {
         E: IsolationEngine + Clone + 'static,
     {
         // A sign-in from the first screen names the built-in profile directly;
-        // that is an identity being created, so record it before the shell opens.
+        // that is a credential being created, so record it before the shell opens.
         if self.ensure_credential(profile, display)
             && Service::from_id(profile).is_some_and(|service| service.is_mounted())
             && let Some(summary) = recorder.credentials().summary(profile)

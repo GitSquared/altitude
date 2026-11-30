@@ -70,7 +70,7 @@ impl Settings {
             }
         }
         // A project answers what it runs as soon as it is read, so no screen has
-        // to work out an answer the file could have said. The identity decides
+        // to work out an answer the file could have said. The credential decides
         // it: a credential for Pi is a project that runs Pi.
         let installation = self.defaults.agent;
         for project in &mut self.projects {
@@ -127,7 +127,7 @@ impl Settings {
     pub fn add_credential(&mut self, credential: Credential) -> Result<(), SettingsError> {
         if !credential.is_valid() {
             return Err(SettingsError::Invalid(format!(
-                "credential {:?} is not a usable named identity",
+                "credential {:?} does not have a usable id",
                 credential.id
             )));
         }
@@ -175,12 +175,12 @@ impl Settings {
         let candidate = Credential::new(new, label);
         if !candidate.is_valid() {
             return Err(SettingsError::Invalid(format!(
-                "{new:?} is not a usable identity id"
+                "{new:?} is not a usable credential id"
             )));
         }
         if self.credential(new).is_some() {
             return Err(SettingsError::Invalid(format!(
-                "identity {new:?} already exists"
+                "credential {new:?} already exists"
             )));
         }
         let Some(credential) = self.credentials.iter_mut().find(|c| c.id == old) else {
@@ -275,7 +275,7 @@ impl Settings {
         }
         let one = bound.len() == 1;
         Some(format!(
-            "{} still {} this identity; change {} first",
+            "{} still {} this credential; change {} first",
             named(&bound),
             if one { "binds" } else { "bind" },
             if one {
@@ -290,9 +290,9 @@ impl Settings {
         if let Some(refusal) = self.binding_refusal(id) {
             return Err(SettingsError::Invalid(refusal));
         }
-        // A tracker is optional, so its default may go with its last identity.
+        // A tracker is optional, so its default may go with its last credential.
         // An agent and a version-control credential are what a task runs with, so
-        // those keep the default until another identity takes it over.
+        // those keep the default until another credential takes it over.
         if self.defaults.tracker_credential.as_deref() == Some(id) {
             self.defaults.tracker_credential = None;
         } else if [
@@ -304,7 +304,7 @@ impl Settings {
         .any(|default| default == id)
         {
             return Err(SettingsError::Invalid(
-                "this identity is a default; make another one the default first".to_owned(),
+                "this credential is a default; make another one the default first".to_owned(),
             ));
         }
         self.credentials.retain(|credential| credential.id != id);

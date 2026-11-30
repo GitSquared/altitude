@@ -6,7 +6,7 @@ impl Settings {
         for credential in &self.credentials {
             if !credential.is_valid() {
                 return Err(SettingsError::Invalid(format!(
-                    "credential {:?} is not a usable named identity",
+                    "credential {:?} does not have a usable id",
                     credential.id
                 )));
             }
@@ -30,7 +30,7 @@ impl Settings {
                     || Service::from_id(id).is_none_or(|service| service.slot() != slot))
             {
                 return Err(SettingsError::Invalid(format!(
-                    "default credential {id:?} does not name a {slot:?} identity"
+                    "default credential {id:?} does not name a {slot:?} credential"
                 )));
             }
         }
@@ -51,7 +51,7 @@ impl Settings {
                         || Service::from_id(id).is_none_or(|service| service.slot() != slot))
                 {
                     return Err(SettingsError::Invalid(format!(
-                        "project {:?} binds {id:?}, which is not a {slot:?} identity",
+                        "project {:?} binds {id:?}, which is not a {slot:?} credential",
                         project.name
                     )));
                 }

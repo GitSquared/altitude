@@ -93,12 +93,12 @@ impl App {
                 Hint::new("↑/↓ · j/k · pgup/pgdn", "scroll"),
                 Hint::new("esc / q", "close"),
             ],
-            Foreground::IdentitySetup(_) => vec![
+            Foreground::ConnectSetup(_) => vec![
                 Hint::new("j/k", "move"),
                 Hint::new("↩", "choose"),
                 Hint::new("esc", "close"),
             ],
-            Foreground::RenameIdentity(_) => vec![
+            Foreground::RenameLabel(_) => vec![
                 Hint::new("type", "the name"),
                 Hint::new("↩", "save"),
                 Hint::new("esc", "cancel"),
@@ -303,7 +303,7 @@ impl App {
             Foreground::NewTask(new_task) => new_task.is_typing(),
             Foreground::GetStarted(panel) => panel.is_typing(),
             Foreground::ImportCredentials(_) => true,
-            Foreground::GitIdentity(identity) => identity.is_typing(),
+            Foreground::GitIdentity(setup) => setup.is_typing(),
             Foreground::Message(_) => true,
             _ => {
                 self.thread_composer.is_some()

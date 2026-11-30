@@ -193,7 +193,7 @@ pub(crate) fn profile_recipe(
         Service::VersionControl(kind) => vcs::profile_recipe(kind),
         Service::Tracker(_) => {
             return Err(CredentialsError::Refused(format!(
-                "{profile} is a host-side identity, not a sandbox profile"
+                "{profile} is a host-side credential, not a sandbox profile"
             )));
         }
     };
@@ -215,7 +215,7 @@ where
         mut profiles: Vec<String>,
     ) -> Result<Vec<(String, CredentialAnswer)>, CredentialsError> {
         profiles.sort_unstable();
-        // Two identities of one service mount the same guest paths, so they
+        // Two credentials of one service mount the same guest paths, so they
         // cannot share a check sandbox. Different services can, which keeps the
         // common page to one build.
         let mut by_service: Vec<(Option<Service>, Vec<String>)> = Vec::new();

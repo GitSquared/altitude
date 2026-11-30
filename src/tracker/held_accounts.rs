@@ -46,7 +46,7 @@ pub fn held_accounts_of(
     let Ok(entries) = fs::read_dir(&provider_dir) else {
         return Vec::new();
     };
-    // An account is a named identity under the provider, or the provider's own default
+    // An account is a named credential under the provider, or the provider's own default
     // one, whose profile sits directly in the provider's directory: the id a first
     // sign-in from the get-started screen takes.
     let account_dirs = entries
@@ -55,9 +55,9 @@ pub fn held_accounts_of(
         .chain([provider_dir]);
     let mut accounts: Vec<HeldAccount> = account_dirs
         .filter_map(|account_dir| {
-            let identity = account_dir.join("profile").join(ACCOUNT_FILE);
-            let arrived = fs::metadata(&identity).ok()?.modified().ok()?;
-            let account = fs::read(&identity)
+            let account_file = account_dir.join("profile").join(ACCOUNT_FILE);
+            let arrived = fs::metadata(&account_file).ok()?.modified().ok()?;
+            let account = fs::read(&account_file)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<TrackerAccount>(&bytes).ok())
                 .filter(|account| account.provider == provider)?;

@@ -275,7 +275,7 @@ pub(crate) fn add_git_identity_env(
         pairs.push(("user.signingkey", key));
         pairs.push(("commit.gpgsign", "true"));
     } else {
-        // A project that names its own identity and no key does not inherit the
+        // A project that names its own git identity and no key does not inherit the
         // credential's signing setting by accident.
         pairs.push(("commit.gpgsign", "false"));
     }

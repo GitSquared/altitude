@@ -54,7 +54,7 @@ pub(super) struct Connector {
     reach: Reach,
     status: String,
     status_value: Option<String>,
-    identity: Option<String>,
+    account: Option<String>,
     note: Option<String>,
     action: Option<&'static str>,
     purpose: &'static str,
@@ -117,9 +117,9 @@ impl Connector {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(value.clone(), palette::accent()));
         }
-        if let Some(identity) = &self.identity {
+        if let Some(account) = &self.account {
             spans.push(Span::styled(" as ", palette::primary().bold()));
-            spans.push(Span::styled(identity.clone(), palette::accent()));
+            spans.push(Span::styled(account.clone(), palette::accent()));
         }
         Line::from(spans)
     }
@@ -183,11 +183,11 @@ pub(super) fn profile_purpose(profile: &str) -> &'static str {
     Service::from_id(profile).map_or("A credential a task is given.", Service::purpose)
 }
 
-pub(super) fn public_identity(profile: &str, output: &str) -> Option<String> {
+pub(super) fn public_account(profile: &str, output: &str) -> Option<String> {
     let Service::VersionControl(kind) = Service::from_id(profile)? else {
         return None;
     };
-    format::identity_from_output(output, kind.account_markers())
+    format::account_from_output(output, kind.account_markers())
 }
 
 pub(in crate::tui) fn hostname() -> String {

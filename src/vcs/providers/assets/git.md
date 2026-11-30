@@ -1,4 +1,4 @@
-altitude points GIT_CONFIG_GLOBAL at this directory's `config` file. Identity and
+altitude points GIT_CONFIG_GLOBAL at this directory's `config` file. Git identity and
 signing changes made with `git config --global` apply to all tasks using this profile.
 
 Cloning goes through a shared object cache on the host, so a repository this

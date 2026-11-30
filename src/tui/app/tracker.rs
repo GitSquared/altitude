@@ -113,7 +113,7 @@ impl App {
             return;
         }
         let Some(tracker) = recorder.tracker_connectable(credential) else {
-            self.problem("This tracker identity is not available");
+            self.problem("This tracker credential is not available");
             return;
         };
         if tracker.is_connected() {
@@ -173,9 +173,9 @@ impl App {
         self.tracker_connecting = None;
         let state = match reply.result {
             Ok(true) => {
-                self.say("Tracker identity connected");
+                self.say("Tracker credential connected");
                 if let Some(name) = self.tracker_account_name(&reply.credential) {
-                    let moved = self.adopt_identity_name(&reply.credential, &name);
+                    let moved = self.adopt_credential_name(&reply.credential, &name);
                     if moved != reply.credential {
                         self.tracker_states
                             .insert(reply.credential.clone(), TrackerState::NotConnected);

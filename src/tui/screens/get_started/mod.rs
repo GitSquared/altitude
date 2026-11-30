@@ -111,18 +111,18 @@ const GIT_IDENTITY_EDITOR_FIELDS: [GitIdentityEditorField; 4] = [
 ];
 
 impl GitIdentityEditor {
-    fn from(identity: &GitIdentityRow) -> Self {
+    fn from(git_identity: &GitIdentityRow) -> Self {
         Self {
             open: false,
-            name: Field::with(identity.name.as_deref().unwrap_or_default()),
-            email: Field::with(identity.email.as_deref().unwrap_or_default()),
-            signs_commits: identity.signs_commits,
+            name: Field::with(git_identity.name.as_deref().unwrap_or_default()),
+            email: Field::with(git_identity.email.as_deref().unwrap_or_default()),
+            signs_commits: git_identity.signs_commits,
             field: GitIdentityEditorField::Name,
         }
     }
 
-    pub fn reload(&mut self, identity: &GitIdentityRow) {
-        *self = Self::from(identity);
+    pub fn reload(&mut self, git_identity: &GitIdentityRow) {
+        *self = Self::from(git_identity);
     }
 
     pub fn move_focus(&mut self, forward: bool) {
@@ -171,7 +171,7 @@ impl GetStarted {
         agent: Option<AgentKind>,
         repository: Option<&str>,
         cached_repositories: &[Repository],
-        identity: &GitIdentityRow,
+        git_identity: &GitIdentityRow,
         agents: &[AgentKind],
     ) -> Self {
         let chosen = agent
@@ -191,7 +191,7 @@ impl GetStarted {
             focus_ring: FocusRing::default(),
             name: Field::with(name),
             name_editing: false,
-            git_identity_editor: GitIdentityEditor::from(identity),
+            git_identity_editor: GitIdentityEditor::from(git_identity),
             repositories: None,
             hits: Vec::new(),
             list_rows: Vec::new(),
