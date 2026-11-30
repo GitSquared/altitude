@@ -1,3 +1,4 @@
+use crate::task::Cue;
 use std::{collections::HashSet, sync::atomic::Ordering};
 
 use serde_json::Value;
@@ -179,7 +180,7 @@ fn pull_requests_seen(
             return woken;
         }
     }
-    let Some((nudge, prompt)) = what_to_show(
+    let Some((nudge, references, prompt)) = what_to_show(
         history,
         now_ms,
         current,
@@ -194,7 +195,7 @@ fn pull_requests_seen(
             id: task.facts.operator_id.clone().unwrap_or_default(),
             label: task.facts.operator_label.clone().unwrap_or_default(),
         },
-        source: TaskInputSource::PullRequests,
+        source: TaskInputSource::PullRequests { references },
         body: prompt,
         external_id: None,
     };
@@ -202,20 +203,27 @@ fn pull_requests_seen(
         snapshot: current.to_owned(),
         nudge,
     }];
-    events.extend(TaskHistoryEvent::input_taken(task, input, |input| {
-        input.body.clone()
-    }));
+    events.extend(TaskHistoryEvent::steer_or_wake(
+        task,
+        Cue::Input { input },
+        |cue| {
+            cue.input()
+                .map(|input| input.body.clone())
+                .unwrap_or_default()
+        },
+    ));
     events
 }
 
-// Whether the agent is shown its pull requests now, and whether as a nudge: shown when
-// they differ from what it was last shown, nudged once when they have sat still.
+// Whether the agent is shown its pull requests now, whether as a nudge, and which of
+// them the news is about: shown when they differ from what it was last shown, nudged
+// once when they have sat still.
 fn what_to_show(
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
     current: &str,
     may_nudge: bool,
-) -> Option<(bool, String)> {
+) -> Option<(bool, Vec<String>, String)> {
     let last_shown = history.iter().rev().find_map(|(at_ms, event)| match event {
         TaskHistoryEvent::PullRequestsShown { snapshot, nudge } => {
             Some((*at_ms, snapshot.as_str(), *nudge))
@@ -223,15 +231,21 @@ fn what_to_show(
         _ => None,
     });
     match last_shown {
-        None => Some((false, changed_prompt(None, current))),
-        Some((_, previous, _)) if previous != current => {
-            Some((false, changed_prompt(Some(previous), current)))
-        }
+        None => Some((
+            false,
+            references(None, current),
+            changed_prompt(None, current),
+        )),
+        Some((_, previous, _)) if previous != current => Some((
+            false,
+            references(Some(previous), current),
+            changed_prompt(Some(previous), current),
+        )),
         Some((shown_at, _, false))
             if may_nudge
                 && now_ms - shown_at.max(stopped_at(history)) >= QUIET_BEFORE_A_NUDGE_MS =>
         {
-            Some((true, nudge_prompt(current)))
+            Some((true, references(None, current), nudge_prompt(current)))
         }
         Some(_) => None,
     }
@@ -300,20 +314,32 @@ fn nudge_prompt(current: &str) -> String {
     )
 }
 
+// The pull requests that differ from what was shown before, or all of them when nothing
+// was.
+fn references(previous: Option<&str>, current: &str) -> Vec<String> {
+    let before = previous.map(pull_requests).unwrap_or_default();
+    pull_requests(current)
+        .iter()
+        .filter(|now| !before.contains(now))
+        .filter_map(|now| now.get("pull_request")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn pull_requests(snapshot: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(snapshot)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("pull_requests")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default()
+}
+
 // Which parts of which pull requests moved, named by the field the agent will read
 // them under, so it starts from what happened rather than from a diff of its own.
 fn what_changed(previous: &str, current: &str) -> Vec<String> {
-    let pull_requests = |snapshot: &str| -> Vec<Value> {
-        serde_json::from_str::<Value>(snapshot)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("pull_requests")
-                    .and_then(Value::as_array)
-                    .cloned()
-            })
-            .unwrap_or_default()
-    };
     let before = pull_requests(previous);
     pull_requests(current)
         .iter()

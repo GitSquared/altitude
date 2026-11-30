@@ -65,8 +65,18 @@ pub enum TaskHistoryEvent {
     AgentModelObserved {
         model: String,
     },
-    TaskInputExpressed {
-        input: TaskInput,
+    // Something for the agent that the turn it is in, or its next one, reads without a
+    // turn being started for it: the operator's words to a task already working, a
+    // reaction, a notice, pull requests changing under a running turn.
+    Steer {
+        #[serde(flatten)]
+        cue: Cue,
+    },
+    // Something for the agent that starts its next turn. Written with the
+    // ExecutionQueued that puts the stopped task back in line.
+    Wake {
+        #[serde(flatten)]
+        cue: Cue,
     },
     PlanUpdated {
         steps: Vec<TaskPlanStep>,
@@ -79,13 +89,6 @@ pub enum TaskHistoryEvent {
         author: TaskAskAuthor,
         body: String,
     },
-    // A message from the operator reached a task that was not working, and the task was
-    // woken to read it.
-    Wake,
-    // A message from the operator reached a task that was already working, and the agent
-    // was handed it in the turn it is in. Which of the two happened is the loop's to
-    // know: nothing else can tell a task that was awake from one that was not.
-    Steer,
     OperatorSignalResolved {
         signal_id: String,
         resolved: bool,
@@ -217,27 +220,45 @@ impl From<&AgentUsage> for TaskHistoryEvent {
 }
 
 impl TaskHistoryEvent {
-    // How anything that asks a task to carry on reaches it: a turn that is running or
-    // queued reads it when it next starts, and a stopped task is queued with the wake
-    // it opens with. The operator's words and the pull requests changing take the same
-    // path, so neither can reach the agent where the other would not.
-    pub(crate) fn input_taken(
+    // A cue that asks the task to carry on steers a turn that is running or queued, and
+    // wakes a stopped one with what its next turn opens with. The operator's words, a
+    // reply in a thread and the pull requests changing all take this one path, so none
+    // can reach the agent where the others would not.
+    pub(crate) fn steer_or_wake(
         task: &Task,
-        input: TaskInput,
-        wake: impl FnOnce(&TaskInput) -> String,
+        cue: Cue,
+        wake: impl FnOnce(&Cue) -> String,
     ) -> Vec<Self> {
         if task.facts.is_awake() {
-            return vec![Self::TaskInputExpressed { input }, Self::Steer];
+            return vec![Self::Steer { cue }];
         }
-        let wake = wake(&input);
+        let wake = wake(&cue);
         vec![
-            Self::TaskInputExpressed { input },
-            Self::Wake,
+            Self::Wake { cue },
             Self::ExecutionQueued {
                 execution_status: TaskExecutionStatus::Pending,
                 wake: Some(wake),
             },
         ]
+    }
+}
+
+// What steers or wakes the agent: something said to the task, or the operator's reply in
+// one of its threads. A reply's words stay in the thread they were written in, so the
+// cue names the thread rather than saying them a second time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Cue {
+    Input { input: TaskInput },
+    Reply { signal_id: String },
+}
+
+impl Cue {
+    pub fn input(&self) -> Option<&TaskInput> {
+        match self {
+            Self::Input { input } => Some(input),
+            Self::Reply { .. } => None,
+        }
     }
 }
 

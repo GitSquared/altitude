@@ -129,7 +129,9 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      FROM task_event_logs AS e
      WHERE e.task_id = tasks.id
        AND (
-           e.event_type = 'task_input_expressed'
+           (e.event_type IN ('steer', 'wake')
+               AND json_type(e.payload, '$.data.input') IS NOT NULL
+               AND json_extract(e.payload, '$.data.input.source.kind') IS NOT 'pull_requests')
            OR (e.event_type = 'operator_signal_message'
                AND json_extract(e.payload, '$.data.author') = 'operator')
        )
@@ -195,7 +197,8 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
          SELECT json_extract(expressed.payload, '$.data.input') AS input
          FROM task_event_logs AS expressed
          WHERE expressed.task_id = tasks.id
-           AND expressed.event_type = 'task_input_expressed'
+           AND expressed.event_type IN ('steer', 'wake')
+           AND json_type(expressed.payload, '$.data.input') IS NOT NULL
            AND expressed.sequence > COALESCE(
              (SELECT MAX(sequence) FROM task_event_logs
               WHERE task_id = tasks.id AND event_type = 'agent_run_started'), 0)

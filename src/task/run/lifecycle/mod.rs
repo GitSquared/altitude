@@ -1,3 +1,4 @@
+use crate::task::Cue;
 use crate::{
     agent::{AgentKind, mcp},
     config::InstallationIdentity,
@@ -602,17 +603,19 @@ where
 // The machine telling the agent something it has to know at its next turn: what it is
 // starting from, when the workspace it had is gone.
 pub(super) fn notice_event(task: &Task, body: &str) -> Vec<TaskHistoryEvent> {
-    vec![TaskHistoryEvent::TaskInputExpressed {
-        input: TaskInput {
-            id: uuid::Uuid::new_v4().to_string(),
-            at_ms: chrono::Utc::now().timestamp_millis(),
-            author: TaskInputAuthor::Operator {
-                id: task.facts.operator_id.clone().unwrap_or_default(),
-                label: task.facts.operator_label.clone().unwrap_or_default(),
+    vec![TaskHistoryEvent::Steer {
+        cue: Cue::Input {
+            input: TaskInput {
+                id: uuid::Uuid::new_v4().to_string(),
+                at_ms: chrono::Utc::now().timestamp_millis(),
+                author: TaskInputAuthor::Operator {
+                    id: task.facts.operator_id.clone().unwrap_or_default(),
+                    label: task.facts.operator_label.clone().unwrap_or_default(),
+                },
+                source: TaskInputSource::Notice,
+                body: body.to_owned(),
+                external_id: None,
             },
-            source: TaskInputSource::Notice,
-            body: body.to_owned(),
-            external_id: None,
         },
     }]
 }

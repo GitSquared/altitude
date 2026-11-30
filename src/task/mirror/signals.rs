@@ -1,4 +1,5 @@
 use crate::isolation::IsolationEngine;
+use crate::task::Cue;
 
 use crate::task::{
     Task, TaskAsk, TaskAskAuthor, TaskError, TaskExecutionPauseReason, TaskExecutionStatus,
@@ -64,10 +65,9 @@ where
         };
         self.record(
             &task.id,
-            &[
-                TaskHistoryEvent::TaskInputExpressed { input },
-                TaskHistoryEvent::Steer,
-            ],
+            &[TaskHistoryEvent::Steer {
+                cue: Cue::Input { input },
+            }],
         )
         .await?;
         Ok(())

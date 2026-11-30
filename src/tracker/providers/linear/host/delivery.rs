@@ -1,7 +1,7 @@
 use super::ledger::{Cursor, Delivery, StoredEvent};
 use crate::tracker::ask_marker;
 use crate::{
-    task::{TaskAsk, TaskAskAuthor, TaskExecutionPauseReason, TaskHistoryEvent},
+    task::{TaskAsk, TaskAskAuthor, TaskExecutionPauseReason, TaskHistoryEvent, TaskInputSource},
     tracker::{
         TrackerStatus,
         providers::linear::automation::{AgentActivityContent, CommentSite},
@@ -301,43 +301,61 @@ impl RemoteTracker {
                 .await
                 .map_err(|error| error.to_string())?;
             }
-            // A task that was awake has the operator's message in the turn it is in, and
-            // one that was not is woken to read it. Only the loop knows which, so nothing
-            // here asks the task how it feels.
-            TaskHistoryEvent::Steer => {
+            // What reached the agent is said as it happened: whose words, or which pull
+            // requests moved, and whether the agent was handed them or woken for them.
+            // A notice is the machine explaining itself to the agent and is not news here.
+            TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => {
+                let woke = matches!(events[index].1, TaskHistoryEvent::Wake { .. });
                 let agent = host
                     .session_agent(report.task_id.clone())
                     .await
                     .ok()
                     .flatten();
-                let body = match agent
+                let agent = agent
                     .as_deref()
                     .map(str::trim)
                     .filter(|agent| !agent.is_empty())
-                {
-                    Some(agent) => {
-                        format!("altitude forwarded a new message to {}", agent_name(agent))
+                    .map(agent_name)
+                    .unwrap_or_else(|| "the agent".to_owned());
+                let nudged = events[..index]
+                    .iter()
+                    .rev()
+                    .find_map(|(_, event)| match event {
+                        TaskHistoryEvent::PullRequestsShown { nudge, .. } => Some(*nudge),
+                        _ => None,
+                    })
+                    == Some(true);
+                let body = match (cue.input().map(|input| &input.source), woke) {
+                    (Some(TaskInputSource::Notice | TaskInputSource::TaskCreated), _) => None,
+                    (Some(TaskInputSource::PullRequests { references }), _) if nudged => {
+                        Some(format!(
+                            "altitude saw nothing happen on {} and checked in with {agent}",
+                            pull_requests_named(references)
+                        ))
                     }
-                    None => "altitude forwarded a new message to the agent".to_owned(),
+                    (Some(TaskInputSource::PullRequests { references }), woke) => Some(format!(
+                        "altitude detected new activity on {} and {} {agent}",
+                        pull_requests_named(references),
+                        if woke { "woke" } else { "notified" }
+                    )),
+                    (Some(TaskInputSource::Reaction), _) => {
+                        Some(format!("altitude forwarded a message reaction to {agent}"))
+                    }
+                    (_, true) => Some(wake_notice(events, index).to_owned()),
+                    (_, false) => Some(format!("altitude forwarded a new message to {agent}")),
                 };
-                self.say_system(
-                    report,
-                    &stable_id(&format!("{}-{index}", report.task_id), "steered"),
-                    AgentActivityContent::Thought { body },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            }
-            TaskHistoryEvent::Wake => {
-                self.say_system(
-                    report,
-                    &stable_id(&format!("{}-{index}", report.task_id), "woken"),
-                    AgentActivityContent::Thought {
-                        body: wake_notice(events, index).to_owned(),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
+                if let Some(body) = body {
+                    self.say_system(
+                        report,
+                        &stable_id(
+                            &format!("{}-{index}", report.task_id),
+                            if woke { "woken" } else { "steered" },
+                        ),
+                        AgentActivityContent::Thought { body },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                }
             }
             TaskHistoryEvent::PlanUpdated { steps } => {
                 self.set_plan(report, steps)
@@ -695,6 +713,14 @@ impl RemoteTracker {
 // nothing archived, so the honest word is that the setup is being tried again; a task
 // that ran and kept a capsule is resumed from it; one that ran and kept nothing starts
 // again from the project's repository.
+fn pull_requests_named(references: &[String]) -> String {
+    match references {
+        [] => "its pull requests".to_owned(),
+        [one] => format!("PR {one}"),
+        many => format!("PRs {}", many.join(", ")),
+    }
+}
+
 fn wake_notice(events: &[(i64, TaskHistoryEvent)], index: usize) -> &'static str {
     let kept = events[..index].iter().any(|(_, event)| match event {
         TaskHistoryEvent::TaskSnapshotSaved {

@@ -19,7 +19,7 @@ impl TaskInput {
     pub fn is_instruction(&self) -> bool {
         matches!(
             self.source,
-            TaskInputSource::Altitude | TaskInputSource::PullRequests
+            TaskInputSource::Altitude | TaskInputSource::PullRequests { .. }
         )
     }
 }
@@ -43,8 +43,11 @@ pub enum TaskInputSource {
     // is read by a run that is already going and starts none of its own.
     Reaction,
     // The task's pull requests changed since the agent was last shown them. It reaches
-    // the agent the way the operator's words do, and is state rather than intent.
-    PullRequests,
+    // the agent the way the operator's words do, and is state rather than intent. The
+    // references are the pull requests it is about, as the tracker names them.
+    PullRequests {
+        references: Vec<String>,
+    },
     TrackerComment {
         provider: TrackerKind,
         issue_id: String,

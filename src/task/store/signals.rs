@@ -1,4 +1,5 @@
 use super::*;
+use crate::task::Cue;
 
 use std::cmp::Ordering;
 
@@ -27,7 +28,8 @@ impl TaskStore {
             WHERE task_id = ?1
               AND (
                 event_type = 'intent_expressed'
-                OR (event_type = 'task_input_expressed'
+                OR (event_type IN ('steer', 'wake')
+                    AND json_type(payload, '$.data.input') IS NOT NULL
                     AND json_extract(payload, '$.data.input.source.kind') IS NOT 'pull_requests')
                 OR (event_type = 'operator_signal_message'
                     AND json_extract(payload, '$.data.author') = 'operator')
@@ -96,9 +98,9 @@ impl TaskStore {
         } else {
             Self::inputs_in(&mut transaction, &task).await?
         };
-        let events = TaskHistoryEvent::input_taken(&task, input, |input| {
+        let events = TaskHistoryEvent::steer_or_wake(&task, Cue::Input { input }, |cue| {
             let mut intends = intends;
-            intends.push(input.clone());
+            intends.extend(cue.input().cloned());
             instruction_wake(&intends)
         });
         Self::write_events(&mut transaction, task_id, &events).await?;
@@ -286,18 +288,13 @@ impl TaskStore {
         let may_wake = !task.facts.accepted
             && task.facts.execution_pause_reason != Some(TaskExecutionPauseReason::Transfer);
         if may_wake {
-            if matches!(
-                task.facts.execution_status,
-                TaskExecutionStatus::Running | TaskExecutionStatus::Pending
-            ) {
-                events.push(TaskHistoryEvent::Steer);
-            } else {
-                events.push(TaskHistoryEvent::Wake);
-                events.push(TaskHistoryEvent::ExecutionQueued {
-                    execution_status: TaskExecutionStatus::Pending,
-                    wake: Some(wake_news),
-                });
-            }
+            events.extend(TaskHistoryEvent::steer_or_wake(
+                &task,
+                Cue::Reply {
+                    signal_id: signal_id.to_owned(),
+                },
+                |_| wake_news,
+            ));
         }
         Self::write_events(&mut transaction, task_id, &events).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
@@ -495,7 +492,9 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
                     external_id: None,
                 });
             }
-            TaskHistoryEvent::TaskInputExpressed { input } => inputs.push(input.clone()),
+            TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => {
+                inputs.extend(cue.input().cloned())
+            }
             TaskHistoryEvent::OperatorSignalMessage {
                 signal_id,
                 author: TaskAskAuthor::Operator,
@@ -536,7 +535,7 @@ fn render_inputs(inputs: &[TaskInput]) -> String {
             TaskInputSource::TaskCreated => "task created".to_owned(),
             TaskInputSource::Altitude | TaskInputSource::Notice => "altitude".to_owned(),
             TaskInputSource::Reaction => "operator reaction".to_owned(),
-            TaskInputSource::PullRequests => "pull requests".to_owned(),
+            TaskInputSource::PullRequests { .. } => "pull requests".to_owned(),
             TaskInputSource::TrackerComment { provider, .. } => {
                 format!("{} comment", provider.label())
             }

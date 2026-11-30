@@ -124,7 +124,7 @@ impl TaskStore {
             // changed alone open it with what changed, which is what that input says.
             let wake = if unread
                 .iter()
-                .any(|input| !matches!(input.source, TaskInputSource::PullRequests))
+                .any(|input| !matches!(input.source, TaskInputSource::PullRequests { .. }))
             {
                 Some(instruction_wake(
                     &Self::inputs_in(&mut transaction, &task).await?,
