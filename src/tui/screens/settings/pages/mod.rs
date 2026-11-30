@@ -180,7 +180,7 @@ pub(super) fn tracker_summary(
 }
 
 pub(super) fn profile_purpose(profile: &str) -> &'static str {
-    Service::from_id(profile).map_or("A login a task is given.", Service::purpose)
+    Service::from_id(profile).map_or("A credential a task is given.", Service::purpose)
 }
 
 pub(super) fn public_identity(profile: &str, output: &str) -> Option<String> {

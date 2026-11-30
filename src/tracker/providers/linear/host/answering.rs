@@ -441,7 +441,7 @@ impl RemoteTracker {
 
     // The operator's own name, for the lines that say who a task is waiting on: a
     // tracker is shared with a team, and "you" is only one of the people reading it.
-    // It comes from the login this machine already holds. Asking Linear for it made the
+    // It comes from the credential this machine already holds. Asking Linear for it made the
     // name a round trip, and a round trip that failed left a line saying "Waiting for
     // the operator" under a task that was waiting for one particular person.
     pub(super) fn operator_name(&self, user_id: &str) -> String {
@@ -453,10 +453,10 @@ impl RemoteTracker {
         let tracker = TrackerKind::Linear.label();
         let body = format!(
             "**altitude does not know whose work this is.**\n\n\
-             This remote holds no {tracker} login from a person it could report to, so it \
+             This remote holds no {tracker} credential from a person it could report to, so it \
              cannot start a task for you.\n\n\
              On your computer, in Settings → Task tracker, sign in to {tracker} as \
-             yourself. The login is passed to this remote in the background; reply here \
+             yourself. The credential is passed to this remote in the background; reply here \
              once that's done."
         );
         self.create_system_activity(

@@ -89,7 +89,7 @@ pub trait VcsProvider: Send + Sync {
 
     fn purpose(&self) -> &'static str;
 
-    fn login_files(&self) -> &'static [&'static str];
+    fn credential_files(&self) -> &'static [&'static str];
 
     fn signing_key_instructions(&self) -> (&'static str, &'static str);
 }

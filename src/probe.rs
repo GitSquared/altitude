@@ -14,8 +14,8 @@ use crate::{
     cli::ProbeArgs,
     config::Settings,
     remote::{
-        ConfigBundle, ConfigPush, InstallationKey, LinkClient, Logins, TaskOrigin, TaskRequest,
-        TaskSummary, WatchEvent,
+        ConfigBundle, ConfigPush, InstallationKey, LinkClient, ProfilePush, TaskOrigin,
+        TaskRequest, TaskSummary, WatchEvent,
     },
     task::TaskExecutionStatus,
 };
@@ -192,7 +192,7 @@ async fn publish(link: &LinkClient, probe: &Probe) -> Result<String, Boxed> {
         &probe.data_dir,
         &held,
         Some(probe.host.as_str()),
-        Logins::Always,
+        ProfilePush::Always,
     )
     .map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec(&bundle).map_err(|error| error.to_string())?;

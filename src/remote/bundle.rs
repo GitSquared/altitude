@@ -16,7 +16,7 @@ pub struct ConfigBundle {
     #[serde(default)]
     pub memory: Vec<MemoryBundle>,
     #[serde(default)]
-    pub remove_logins: bool,
+    pub wants_profiles_forgotten: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ impl HeldConfig {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Logins {
+pub enum ProfilePush {
     Always,
     WithWork,
 }
@@ -110,7 +110,7 @@ impl ConfigBundle {
         data_dir: &Path,
         held: &[ProfileDigest],
         host: Option<&str>,
-        logins: Logins,
+        profile_push: ProfilePush,
     ) -> Result<Self, io::Error> {
         let mut parsed: Settings = toml::from_str(settings).map_err(io::Error::other)?;
         // Filtered before `shared()`, which clears the preference: the machine a
@@ -126,9 +126,9 @@ impl ConfigBundle {
             Vec::new()
         };
         let settings = toml::to_string(&parsed.shared()).map_err(io::Error::other)?;
-        let profiles = match logins {
-            Logins::Always => true,
-            Logins::WithWork => holds_work,
+        let profiles = match profile_push {
+            ProfilePush::Always => true,
+            ProfilePush::WithWork => holds_work,
         };
         let profiles = if profiles {
             parsed
@@ -139,12 +139,12 @@ impl ConfigBundle {
         } else {
             Vec::new()
         };
-        let remove_logins = logins == Logins::WithWork && !holds_work;
+        let wants_profiles_forgotten = profile_push == ProfilePush::WithWork && !holds_work;
         let mut bundle = Self {
             settings,
             profiles,
             memory,
-            remove_logins,
+            wants_profiles_forgotten,
         };
         bundle.retain_changed_profiles(held);
         Ok(bundle)

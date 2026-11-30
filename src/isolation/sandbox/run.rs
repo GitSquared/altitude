@@ -273,7 +273,7 @@ pub(crate) fn add_commits_env(environment: &mut Vec<(String, String)>, commits: 
         pairs.push(("commit.gpgsign", "true"));
     } else {
         // A project that names its own identity and no key does not inherit the
-        // login's signing setting by accident.
+        // credential's signing setting by accident.
         pairs.push(("commit.gpgsign", "false"));
     }
     // Profiles contribute Git settings first; project settings append to that same list.

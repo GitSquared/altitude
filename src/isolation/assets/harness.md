@@ -11,7 +11,7 @@ version; this file is where the detail and the worked examples live.
   identity, and tracker team. They live in altitude's configuration on the
   operator's machine, not in this sandbox. Editing files under `/` or `~` changes
   this task and nothing else.
-- **Credentials and sign-ins.** A login lives in a profile altitude mounts here;
+- **Credentials and sign-ins.** A credential lives in a profile altitude mounts here;
   you can use it and cannot change it.
 - **Remotes.** Which machine runs a project's work is the operator's setting.
 - **Accepting the task.** altitude decides when this sandbox is disposed of.

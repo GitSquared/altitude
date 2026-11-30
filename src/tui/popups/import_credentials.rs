@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::{
-    credentials::{Service, Slot, host::HostLogin},
+    credentials::{Service, Slot, host::HostCredential},
     tui::{
         keys::{is_dismiss, is_secondary},
         screens::settings::{hostname, tilde},
@@ -21,10 +21,10 @@ const SUBTITLE: &str = "We detected these existing credentials on the host machi
 const OFFER: &str = "↩ to import";
 const TAKEN: &str = "✓ imported";
 
-// The logins a setup step found on this machine, offered before its picker opens:
+// The credentials a setup step found on this machine, offered before its picker opens:
 // importing one is the step's own sign-in, so it happens on the row and nothing
 // asks twice.
-pub struct ImportLogins {
+pub struct ImportCredentials {
     host: String,
     rows: Vec<Row>,
     selected: usize,
@@ -33,24 +33,24 @@ pub struct ImportLogins {
 }
 
 struct Row {
-    login: HostLogin,
+    host_credential: HostCredential,
     imported: bool,
 }
 
 pub enum Decision {
     Still,
-    Import(HostLogin),
+    Import(HostCredential),
     Close,
 }
 
-impl ImportLogins {
-    pub fn new(logins: Vec<HostLogin>, then: Slot) -> Self {
+impl ImportCredentials {
+    pub fn new(found: Vec<HostCredential>, then: Slot) -> Self {
         Self {
             host: hostname(),
-            rows: logins
+            rows: found
                 .into_iter()
-                .map(|login| Row {
-                    login,
+                .map(|host_credential| Row {
+                    host_credential,
                     imported: false,
                 })
                 .collect(),
@@ -72,7 +72,7 @@ impl ImportLogins {
         if let Some(row) = self
             .rows
             .iter_mut()
-            .find(|row| row.login.service == service)
+            .find(|row| row.host_credential.service == service)
             && !row.imported
         {
             row.imported = true;
@@ -105,7 +105,7 @@ impl ImportLogins {
                 }
             }
             KeyCode::Enter if self.selected_is_takeable() => {
-                return Decision::Import(self.rows[self.selected].login.clone());
+                return Decision::Import(self.rows[self.selected].host_credential.clone());
             }
             _ => {}
         }
@@ -152,7 +152,7 @@ impl ImportLogins {
         let name_width = self
             .rows
             .iter()
-            .map(|row| row.login.service.label().chars().count())
+            .map(|row| row.host_credential.service.label().chars().count())
             .max()
             .unwrap_or(0)
             .max(6);
@@ -213,8 +213,11 @@ impl ImportLogins {
 }
 
 fn row_line(row: &Row, selected: bool, name_width: usize, path_width: usize) -> Line<'static> {
-    let name = row.login.service.label();
-    let path = truncate(&tilde(&row.login.source.display().to_string()), path_width);
+    let name = row.host_credential.service.label();
+    let path = truncate(
+        &tilde(&row.host_credential.source.display().to_string()),
+        path_width,
+    );
     let status = if row.imported { TAKEN } else { OFFER };
     let name_style = if selected {
         palette::accent().bold()

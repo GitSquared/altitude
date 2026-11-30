@@ -51,7 +51,7 @@ impl App {
                 self.described_credentials(),
             ),
             RowKind::Discovered(_) => return,
-            RowKind::HostLogin(_) => return,
+            RowKind::HostCredential(_) => return,
             RowKind::Remote { address, .. } => Form::for_remote(
                 Target::Remote {
                     original: address.clone(),
@@ -295,7 +295,7 @@ impl App {
             RowKind::Switch { .. } | RowKind::Credential(_) | RowKind::Discovered(_) => {
                 return;
             }
-            RowKind::HostLogin(_) => {
+            RowKind::HostCredential(_) => {
                 return;
             }
             RowKind::Project { project } => (

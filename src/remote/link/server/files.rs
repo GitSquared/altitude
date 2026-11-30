@@ -3,24 +3,24 @@ use super::*;
 pub(super) fn arriving_accounts(
     decoded: &[(PathBuf, Vec<u8>)],
 ) -> Vec<(TrackerKind, Option<TrackerAccount>)> {
-    let logins: Vec<(String, &[u8])> = decoded
+    let pushed_profiles: Vec<(String, &[u8])> = decoded
         .iter()
         .filter_map(|(path, bytes)| {
             if path.file_name()? != ACCOUNT_FILE {
                 return None;
             }
             // `trackers/<provider>/<operator>/profile/identity.json` names the
-            // login two directories up.
-            let login = path.parent()?.parent()?;
-            Some((login.to_string_lossy().into_owned(), bytes.as_slice()))
+            // credential two directories up.
+            let profile = path.parent()?.parent()?;
+            Some((profile.to_string_lossy().into_owned(), bytes.as_slice()))
         })
         .collect();
     TrackerKind::ALL
         .iter()
         .map(|provider| {
-            let account = logins
+            let account = pushed_profiles
                 .iter()
-                .find(|(login, _)| Service::from_id(login) == Some(Service::Tracker(*provider)))
+                .find(|(profile, _)| Service::from_id(profile) == Some(Service::Tracker(*provider)))
                 .and_then(|(_, bytes)| serde_json::from_slice::<TrackerAccount>(bytes).ok())
                 .filter(|account| account.provider == *provider);
             (*provider, account)

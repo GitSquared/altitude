@@ -28,9 +28,9 @@ impl AgentKind {
         }
     }
 
-    pub fn login_files(self) -> &'static [&'static str] {
+    pub fn credential_files(self) -> &'static [&'static str] {
         match self {
-            // Claude Code's own login file; its settings and MCP files stay.
+            // Claude Code's own credential file; its settings and MCP files stay.
             Self::Claude => &[".credentials.json"],
             // Pi keeps one credential per provider here, and nothing else.
             Self::Pi => &["auth.json"],

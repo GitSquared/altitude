@@ -131,7 +131,7 @@ impl Linear {
 
     async fn connect_impl(&self) -> Result<(), TrackerError> {
         // Read the epoch before waiting for the lock: a sign-in that started
-        // before the credentials were forgotten must not write a fresh login
+        // before the credentials were forgotten must not write a fresh sign-in
         // after them.
         let epoch = *self.generation.borrow();
         let mut slot = self.connection.lock().await;

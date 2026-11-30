@@ -12,9 +12,9 @@ pub(super) async fn read_account(
     connection: &McpConnection,
 ) -> Result<TrackerAccount, TrackerError> {
     // `whoami` answers the person and the workspace in one call, which is what a
-    // login is named by here. `get_user` knows only the person, and being signed in
+    // account is named by here. `get_user` knows only the person, and being signed in
     // is not the same as knowing where: a name without a workspace is one of two
-    // logins that read the same.
+    // accounts that read the same.
     let data = if connection.has(WHOAMI) {
         connection.call(WHOAMI, Map::new()).await
     } else {

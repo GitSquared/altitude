@@ -171,7 +171,7 @@ pub struct TaskAgentTurnContext {
     pub pull_request_observations: Vec<PullRequestObservation>,
     pub pending_inputs: Vec<TaskInput>,
     pub pending_replies: Vec<PendingReply>,
-    // The login this project's work is contributed as, which is the one person
+    // The account this project's work is contributed as, which is the one person
     // whose review the agent may answer.
     pub vcs_identity: Option<String>,
     // A rule the task itself shows is unmet, so the turn says so rather than a

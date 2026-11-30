@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::{
-    credentials::host::HostLogin,
+    credentials::host::HostCredential,
     isolation::IsolationEngine,
     project::ProjectCommits,
     task::TaskEventLoop,
@@ -122,23 +122,23 @@ pub(in crate::tui) struct PendingConfirm {
     action: ConfirmAction,
 }
 
-// The consent that has to come before a host login is copied: what is taken, the
+// The consent that has to come before a host credential is copied: what is taken, the
 // machine it is taken from, and that a task and every configured remote will
 // receive it.
-pub(in crate::tui) fn import_question(login: &HostLogin) -> String {
+pub(in crate::tui) fn import_question(host_credential: &HostCredential) -> String {
     format!(
         "Import the credential for {} found on {} into altitude?\n\nIt will be used to run tasks \
          and shared with configured Remotes.",
-        login.service.label(),
+        host_credential.service.label(),
         hostname()
     )
 }
 
 impl PendingConfirm {
-    pub(in crate::tui) fn importing_host_login(login: HostLogin) -> Self {
+    pub(in crate::tui) fn importing_host_credential(host_credential: HostCredential) -> Self {
         Self {
-            dialog: Confirm::new(import_question(&login), "import"),
-            action: ConfirmAction::ImportHostLogin(login),
+            dialog: Confirm::new(import_question(&host_credential), "import"),
+            action: ConfirmAction::ImportHostCredential(host_credential),
         }
     }
 
@@ -240,7 +240,7 @@ enum ConfirmAction {
     DeleteCommitIdentity(ProjectCommits),
     ForgetCredentials(String),
     AcceptReview { task_id: String, thread_id: String },
-    ImportHostLogin(HostLogin),
+    ImportHostCredential(HostCredential),
 }
 
 pub(in crate::tui) async fn handle_confirm_key<E>(
@@ -318,8 +318,8 @@ pub(in crate::tui) async fn handle_confirm_key<E>(
                     }
                 }
             }
-            ConfirmAction::ImportHostLogin(login) => {
-                app.import_host_login(login, event_loop.service(), false)
+            ConfirmAction::ImportHostCredential(host_credential) => {
+                app.import_host_credential(host_credential, event_loop.service(), false)
                     .await;
                 app.foreground = Foreground::Panel;
             }

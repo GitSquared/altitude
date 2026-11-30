@@ -481,7 +481,7 @@ impl App {
             }
             CredentialShellEvent::Unavailable { reason, .. } => {
                 self.credential_shell = CredentialShellState::Idle;
-                // A sign-in that never started is not an answer about the login
+                // A sign-in that never started is not an answer about the credential
                 // that was there before: ask again rather than leave the row
                 // saying what it said before the attempt.
                 self.recheck_signed_in_profile();
@@ -511,7 +511,7 @@ impl App {
             self.credential_shell = CredentialShellState::Idle;
             // The same answer as closing an open shell: cancelling before the
             // terminal appears still means the row has to be checked again, or
-            // it goes on reporting the login the attempt was meant to replace.
+            // it goes on reporting the credential the attempt was meant to replace.
             self.recheck_signed_in_profile();
             return;
         };

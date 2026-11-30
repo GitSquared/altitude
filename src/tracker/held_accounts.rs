@@ -11,13 +11,13 @@ use crate::tracker::{ACCOUNT_FILE, TrackerAccount, TrackerKind};
 
 use crate::remote::identity::write_private;
 
-pub struct Login {
+pub struct HeldAccount {
     pub owner: String,
     pub account: TrackerAccount,
     pub arrived: SystemTime,
 }
 
-pub fn logins(operators_dir: &Path) -> Vec<Login> {
+pub fn held_accounts(operators_dir: &Path) -> Vec<HeldAccount> {
     let Ok(entries) = fs::read_dir(operators_dir) else {
         return Vec::new();
     };
@@ -28,13 +28,17 @@ pub fn logins(operators_dir: &Path) -> Vec<Login> {
             let owner = entry.file_name().to_string_lossy().into_owned();
             TrackerKind::ALL
                 .iter()
-                .flat_map(move |provider| logins_of(&entry.path(), &owner, *provider))
+                .flat_map(move |provider| held_accounts_of(&entry.path(), &owner, *provider))
                 .collect::<Vec<_>>()
         })
         .collect()
 }
 
-pub fn logins_of(operator_dir: &Path, owner: &str, provider: TrackerKind) -> Vec<Login> {
+pub fn held_accounts_of(
+    operator_dir: &Path,
+    owner: &str,
+    provider: TrackerKind,
+) -> Vec<HeldAccount> {
     if yielded_providers(operator_dir).contains(&provider) {
         return Vec::new();
     }
@@ -42,30 +46,30 @@ pub fn logins_of(operator_dir: &Path, owner: &str, provider: TrackerKind) -> Vec
     let Ok(entries) = fs::read_dir(&provider_dir) else {
         return Vec::new();
     };
-    // A login is a named identity under the provider, or the provider's own default
+    // An account is a named identity under the provider, or the provider's own default
     // one, whose profile sits directly in the provider's directory: the id a first
     // sign-in from the get-started screen takes.
-    let login_dirs = entries
+    let account_dirs = entries
         .flatten()
         .map(|entry| entry.path())
         .chain([provider_dir]);
-    let mut logins: Vec<Login> = login_dirs
-        .filter_map(|login| {
-            let identity = login.join("profile").join(ACCOUNT_FILE);
+    let mut accounts: Vec<HeldAccount> = account_dirs
+        .filter_map(|account_dir| {
+            let identity = account_dir.join("profile").join(ACCOUNT_FILE);
             let arrived = fs::metadata(&identity).ok()?.modified().ok()?;
             let account = fs::read(&identity)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<TrackerAccount>(&bytes).ok())
                 .filter(|account| account.provider == provider)?;
-            Some(Login {
+            Some(HeldAccount {
                 owner: owner.to_owned(),
                 account,
                 arrived,
             })
         })
         .collect();
-    logins.sort_by(|left, right| left.account.user_id.cmp(&right.account.user_id));
-    logins
+    accounts.sort_by(|left, right| left.account.user_id.cmp(&right.account.user_id));
+    accounts
 }
 
 pub fn yield_account(operator_dir: &Path, provider: TrackerKind) -> io::Result<()> {

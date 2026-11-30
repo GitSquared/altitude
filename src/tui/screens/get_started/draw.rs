@@ -177,8 +177,8 @@ pub(super) fn checklist(
     } else {
         palette::primary()
     };
-    // Once the login is there, the name is the whole answer: the row is about
-    // which agent a task runs, not how its login is kept.
+    // Once the credential is there, the name is the whole answer: the row is about
+    // which agent a task runs, not how its credential is kept.
     let agent_value = match setup.agent {
         None => vec![Span::styled("not chosen", agent_tone)],
         Some(kind) if signed_in(&setup.agent_status) => {

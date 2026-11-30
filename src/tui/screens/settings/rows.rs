@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::isolation::ProfileSummary;
 use crate::{
-    credentials::{Credential as NamedCredential, host::HostLogin},
+    credentials::{Credential as NamedCredential, host::HostCredential},
     isolation::EnvironmentDescription,
     project::{Project, ProjectCommits},
     remote::{DiscoveredRemote, RemoteKey, TrackerConnection, TrackerReadiness},
@@ -49,7 +49,7 @@ pub enum RowKind {
         binding: Option<TrackerSummary>,
     },
     Discovered(DiscoveredRemote),
-    HostLogin(HostLogin),
+    HostCredential(HostCredential),
     Switch {
         setting: Setting,
         on: bool,
@@ -71,10 +71,10 @@ impl Row {
             // The same question mark the first screen gives a machine found on
             // the network: it is an offer, not something this client holds.
             RowKind::Discovered(_) => Some(Dot::still('?', palette::muted())),
-            RowKind::HostLogin(_) => Some(Dot::still('?', palette::muted())),
+            RowKind::HostCredential(_) => Some(Dot::still('?', palette::muted())),
             RowKind::Credential(credential) => credential.dot(),
             RowKind::GitIdentity(identity) => Some(mark(identity.is_set(), false)),
-            // A preference is the same kind of fact as a login or a remote: on,
+            // A preference is the same kind of fact as a credential or a remote: on,
             // or not. It reads with the same mark rather than a word of its own.
             RowKind::Switch { on, .. } => Some(mark(*on, false)),
             _ => None,
@@ -177,7 +177,7 @@ impl Row {
                     Vec::new()
                 }
             }
-            RowKind::HostLogin(_) => vec![chrome::Hint::new("↩", "import")],
+            RowKind::HostCredential(_) => vec![chrome::Hint::new("↩", "import")],
             RowKind::Switch { .. } => vec![chrome::Hint::new("↩", "toggle")],
         }
     }

@@ -44,7 +44,7 @@ where
             Err(error) => self.conversation_failure(task, format!("could not read {kind} conversation transcript: {error}")).await,
         }
     }
-    // What a turn is told about this task. The login belongs to the project's
+    // What a turn is told about this task. The account belongs to the project's
     // credential rather than to the task, so it is read here, where the credential
     // store is, and not from the record.
     pub(crate) fn turn_context(

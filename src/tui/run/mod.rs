@@ -24,7 +24,7 @@ use tokio::{
 
 use crate::{
     isolation::{IsolationEngine, Unwatched},
-    remote::{ConfigBundle, Logins, Scan, transfer},
+    remote::{ConfigBundle, ProfilePush, Scan, transfer},
     task::{TaskEventLoop, TaskExecutionUpdate, TaskService},
 };
 
@@ -175,10 +175,10 @@ where
     // A credential shell is opened, prints, and ends on its own time: the sandbox may
     // have to be built first, which is minutes rather than frames.
     let (credential_events, mut credential_shell_events) = mpsc::unbounded_channel();
-    // A profile's login is asked about off the loop too: the answer comes from a
+    // Whether a profile is signed in is asked off the loop too: the answer comes from a
     // sandbox, and one at a time, so the panel is never waiting on three.
     let (credential_reports, mut reported) = mpsc::unbounded_channel();
-    // Listing repositories runs in the login's own sandbox, which may have to be
+    // Listing repositories runs in the credential's own sandbox, which may have to be
     // installed the first time, so it is off this loop like every other wait.
     let (repository_lists, mut repositories_listed) = mpsc::unbounded_channel();
     let (tracker_scopes, mut tracker_scopes_replied) = mpsc::unbounded_channel();
@@ -288,7 +288,7 @@ where
                 | Foreground::Threads
                 | Foreground::Message(_)
                 | Foreground::Shell(_)
-                | Foreground::ImportLogins(_)
+                | Foreground::ImportCredentials(_)
         ) || app.thread_composer.is_some()
             || app.panel.form.is_some();
         if keys_enhanced != wants_enhanced {
@@ -402,7 +402,7 @@ where
                 // A machine no project runs on is not spoken to: there is nothing
                 // there to keep in step, and what a bundle would carry for it is a
                 // revocation. One this interface gave something still hears it, so
-                // unbinding a project takes its logins back.
+                // unbinding a project takes its credentials back.
                 let addresses: Vec<String> = app
                     .configured_remotes()
                     .into_iter()
@@ -428,7 +428,7 @@ where
                                     config.data_dir(),
                                     &[],
                                     Some(&address),
-                                    Logins::WithWork,
+                                    ProfilePush::WithWork,
                                 )?;
                                 Ok((address, bundle))
                             })

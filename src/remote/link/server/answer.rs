@@ -294,8 +294,14 @@ pub(super) async fn answer(
             } else {
                 let _writing = handler.config_lock.lock().await;
                 match handler.write_config(peer, &bytes, take_tracker) {
-                    Ok(ConfigWrite::Written { forget_logins }) => {
-                        match handler.tasks.configure(peer, forget_logins).await {
+                    Ok(ConfigWrite::Written {
+                        wants_profiles_forgotten,
+                    }) => {
+                        match handler
+                            .tasks
+                            .configure(peer, wants_profiles_forgotten)
+                            .await
+                        {
                             Ok(()) => LinkResponse::Configured,
                             Err(reason) => LinkResponse::Rejected { reason },
                         }

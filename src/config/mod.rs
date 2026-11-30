@@ -238,7 +238,7 @@ impl Config {
     }
 
     // The settings as they are written, for a reader that must not create or
-    // rewrite them: a turn looking up a login is not an edit.
+    // rewrite them: a turn looking up a credential is not an edit.
     pub fn settings_if_written(&self) -> Option<Settings> {
         toml::from_str(&fs::read_to_string(self.settings_path()).ok()?).ok()
     }
@@ -249,15 +249,15 @@ impl Config {
         // what the operator chooses.
         let existing = Service::ALL
             .iter()
-            .flat_map(|service| self.logins_on_disk(*service))
+            .flat_map(|service| self.credentials_on_disk(*service))
             .collect::<Vec<_>>();
         SettingsFile::load_or_create(self.settings_path(), &existing)
     }
 
-    // Every login this installation could have on disk for one service: the
+    // Every credential this installation could have on disk for one service: the
     // service's own profile, and each identity named under it. Both nest the same
-    // way, so a directory that holds a profile is a login and nothing else is.
-    fn logins_on_disk(&self, service: Service) -> Vec<Credential> {
+    // way, so a directory that holds a profile is a credential and nothing else is.
+    fn credentials_on_disk(&self, service: Service) -> Vec<Credential> {
         let mut found = Vec::new();
         if self.profile_dir(service.id()).is_dir() {
             found.push(Credential::new(service.id(), service.label()));
@@ -270,7 +270,7 @@ impl Config {
                 continue;
             };
             let id = format!("{}/{name}", service.id());
-            // A name the settings file could not read back is not a login this
+            // A name the settings file could not read back is not a credential this
             // build should offer: the directory is left where it is.
             if !self.profile_dir(&id).is_dir()
                 || !Credential::new(id.clone(), name.clone()).is_valid()

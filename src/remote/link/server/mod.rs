@@ -54,11 +54,11 @@ use crate::remote::protocol::{
 };
 use crate::remote::transfer::{TransferUpdate, Unit};
 use crate::tracker::{ACCOUNT_FILE, TrackerAccount, TrackerKind};
-use crate::tracker::{claim_account, logins_of, yield_account};
+use crate::tracker::{claim_account, held_accounts_of, yield_account};
 
 enum ConfigWrite {
     Written {
-        forget_logins: bool,
+        wants_profiles_forgotten: bool,
     },
     LinkedElsewhere {
         provider: TrackerKind,
@@ -145,7 +145,7 @@ impl LinkHandler {
         let bundle: ConfigBundle = serde_json::from_slice(bytes)
             .map_err(|error| io::Error::other(format!("not a configuration: {error}")))?;
         // Parsed before anything is written: a configuration that cannot be read
-        // must not leave half a login on disk for a later run to trust.
+        // must not leave half a credential on disk for a later run to trust.
         let _settings: Settings = toml::from_str(&bundle.settings)
             .map_err(|error| io::Error::other(format!("not a configuration: {error}")))?;
         let mut decoded = Vec::new();
@@ -294,7 +294,7 @@ impl LinkHandler {
         }
         held.save(&held_path)?;
         // Taking an account over says whose it is now, so the client it was linked
-        // to stops claiming it. What it pushed stays where it is: the login is the
+        // to stops claiming it. What it pushed stays where it is: the credential is the
         // same account, and deleting another client's credentials is not what a
         // question about attribution should be able to authorise.
         for (other, provider, _) in &holders {
@@ -302,7 +302,7 @@ impl LinkHandler {
                 tracing::warn!(%error, operator = %other.display(), "could not release a taken-over tracker account");
             }
         }
-        // A client that pushes a login again claims it again, so a machine that was
+        // A client that pushes a credential again claims it again, so a machine that was
         // paired, yielded an account and is paired again is not left silent.
         for (provider, account) in &arriving {
             if account.is_some()
@@ -312,7 +312,7 @@ impl LinkHandler {
             }
         }
         Ok(ConfigWrite::Written {
-            forget_logins: bundle.remove_logins,
+            wants_profiles_forgotten: bundle.wants_profiles_forgotten,
         })
     }
 
@@ -337,9 +337,9 @@ impl LinkHandler {
             let owner = entry.file_name().to_string_lossy().into_owned();
             for (provider, account) in pushed {
                 let Some(account) = account else { continue };
-                if logins_of(&directory, &owner, *provider)
+                if held_accounts_of(&directory, &owner, *provider)
                     .iter()
-                    .any(|login| login.account.user_id == account.user_id)
+                    .any(|held_account| held_account.account.user_id == account.user_id)
                 {
                     holders.push((directory.clone(), *provider, account.display_name.clone()));
                 }

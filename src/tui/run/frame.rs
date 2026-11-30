@@ -179,7 +179,7 @@ impl Drawing<'_> {
             if let Foreground::GetStarted(panel) = &mut self.app.foreground {
                 screens::get_started::draw(frame, content, panel, &setup, tick);
             } else if self.app.git_identity_over_card()
-                || matches!(self.app.foreground, Foreground::ImportLogins(_))
+                || matches!(self.app.foreground, Foreground::ImportCredentials(_))
             {
                 let mut panel = self.app.started_panel();
                 screens::get_started::draw(frame, content, &mut panel, &setup, tick);
@@ -242,7 +242,7 @@ impl Drawing<'_> {
             widgets::chrome::dim(frame, content);
             modal = Some(popups::message::draw(frame, content, message));
         }
-        if let Foreground::ImportLogins(import) = &self.app.foreground {
+        if let Foreground::ImportCredentials(import) = &self.app.foreground {
             widgets::chrome::dim(frame, content);
             modal = Some(import.draw(frame, content));
         }

@@ -401,7 +401,11 @@ impl TaskHost for OwnTasks {
         })
     }
 
-    fn configure(&self, peer: EndpointId, forget_logins: bool) -> BoxFuture<Result<(), String>> {
+    fn configure(
+        &self,
+        peer: EndpointId,
+        wants_profiles_forgotten: bool,
+    ) -> BoxFuture<Result<(), String>> {
         let config = Arc::clone(&self.config);
         let tasks = Arc::clone(&self.tasks);
         let phase = self.readiness.clone();
@@ -468,9 +472,9 @@ impl TaskHost for OwnTasks {
                 );
             }
             // A machine that runs none of an operator's projects keeps none of
-            // their logins. A task still in play needs them, so its presence
+            // their credentials. A task still in play needs them, so its presence
             // postpones this until the task is no longer here.
-            if forget_logins && nothing_theirs {
+            if wants_profiles_forgotten && nothing_theirs {
                 let directory = scoped.scoped_data_dir().to_path_buf();
                 spawn_blocking(move || {
                     // What this machine said it held is gone with the files, or a
@@ -490,7 +494,7 @@ impl TaskHost for OwnTasks {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-                tracing::info!(operator = %owner, "forgot logins for a machine with no projects");
+                tracing::info!(operator = %owner, "forgot credentials for a machine with no projects");
             }
             Ok(())
         })

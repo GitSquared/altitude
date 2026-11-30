@@ -240,7 +240,7 @@ pub fn help_sections() -> Vec<HelpSection> {
             bindings: &[
                 (
                     "Ctrl-Q",
-                    "Close a login shell, or hand a task back to autopilot",
+                    "Close a sign-in shell, or hand a task back to autopilot",
                 ),
                 (
                     "Ctrl-O",

@@ -132,7 +132,7 @@ impl App {
                 }
             }
         }
-        // A configuration that changed may carry a different login, so a question
+        // A configuration that changed may carry a different credential, so a question
         // already answered about an account is worth asking again. Only the
         // machines whose own configuration changed are asked.
         for (address, digest) in &digests {
@@ -153,9 +153,10 @@ impl App {
                 continue;
             };
             // A machine that still has a task of ours keeps its copy until the task
-            // is no longer there: its logins are what the task runs with, and the
+            // is no longer there: its credentials are what the task runs with, and the
             // bundle that would take them away is not sent yet.
-            if bundle.remove_logins && self.remote_tasks.iter().any(|held| held.address == address)
+            if bundle.wants_profiles_forgotten
+                && self.remote_tasks.iter().any(|held| held.address == address)
             {
                 continue;
             }

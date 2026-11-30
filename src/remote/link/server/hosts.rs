@@ -53,7 +53,11 @@ pub trait TaskHost: Send + Sync + 'static {
         task_id: String,
         body: String,
     ) -> BoxFuture<Result<(), String>>;
-    fn configure(&self, peer: EndpointId, forget_logins: bool) -> BoxFuture<Result<(), String>>;
+    fn configure(
+        &self,
+        peer: EndpointId,
+        wants_profiles_forgotten: bool,
+    ) -> BoxFuture<Result<(), String>>;
     fn run(&self, peer: EndpointId, request: TaskRequest) -> BoxFuture<Result<(), String>>;
     fn list(&self, peer: EndpointId) -> BoxFuture<Result<Vec<TaskSummary>, String>>;
     fn watch(&self, peer: EndpointId) -> BoxFuture<Result<TaskFeed, String>>;

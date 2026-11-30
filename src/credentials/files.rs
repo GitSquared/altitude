@@ -5,19 +5,19 @@ use std::{
 
 use crate::credentials::Service;
 
-pub(super) fn login_files(profile: &str) -> Option<&'static [&'static str]> {
+pub(super) fn credential_files(profile: &str) -> Option<&'static [&'static str]> {
     // A named identity has a suffix after the service it belongs to, but it
-    // keeps that service's login file in its own directory.
+    // keeps that service's credential file in its own directory.
     match Service::from_id(profile)? {
-        Service::Agent(kind) => Some(kind.login_files()),
-        Service::VersionControl(kind) => Some(kind.login_files()),
+        Service::Agent(kind) => Some(kind.credential_files()),
+        Service::VersionControl(kind) => Some(kind.credential_files()),
         // A tracker's sign-in is host-side, not a mounted profile.
         Service::Tracker(_) => None,
     }
 }
 
-pub(super) fn has_saved_login(directory: &Path, profile: &str) -> bool {
-    login_files(profile).is_some_and(|files| {
+pub(super) fn has_saved_credential(directory: &Path, profile: &str) -> bool {
+    credential_files(profile).is_some_and(|files| {
         files
             .iter()
             .any(|file| fs::metadata(directory.join(file)).is_ok_and(|metadata| metadata.len() > 0))
@@ -25,8 +25,8 @@ pub(super) fn has_saved_login(directory: &Path, profile: &str) -> bool {
 }
 
 pub(super) fn forget(directory: &Path, profile: &str) -> Result<(), String> {
-    let files = login_files(profile)
-        .ok_or_else(|| format!("no saved login is known for the {profile} profile"))?;
+    let files = credential_files(profile)
+        .ok_or_else(|| format!("no saved credential is known for the {profile} profile"))?;
     for file in files {
         remove(directory.join(*file))?;
     }
@@ -39,7 +39,7 @@ fn remove(path: PathBuf) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
-            "could not remove the saved login at {}: {error}",
+            "could not remove the saved credential at {}: {error}",
             path.display()
         )),
     }

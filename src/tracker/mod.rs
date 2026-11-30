@@ -1,9 +1,11 @@
+mod held_accounts;
 pub(crate) mod host;
-mod logins;
 pub(crate) mod providers;
 mod surface;
 
-pub(crate) use logins::{Login, claim_account, logins, logins_of, yield_account};
+pub(crate) use held_accounts::{
+    HeldAccount, claim_account, held_accounts, held_accounts_of, yield_account,
+};
 
 pub use host::TrackerReadiness;
 pub(crate) use host::{BoundTask, DelegatedWork, DelegatedWorkFuture, TrackerIntegration};
@@ -214,7 +216,7 @@ pub trait TrackerProvider: IssueReader {
 
     fn is_connected(&self) -> bool;
 
-    // A saved login, whether or not this process has opened a connection with it. The
+    // A saved sign-in, whether or not this process has opened a connection with it. The
     // machine that holds the profile can answer before anything starts.
     fn is_signed_in(&self) -> bool;
 

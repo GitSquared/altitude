@@ -371,7 +371,7 @@ where
                 },
                 // A check that will not run says nothing about the files it was meant to
                 // read, so the answer falls back to what they are.
-                _ => self.saved_login(&profile),
+                _ => self.saved_credential(&profile),
             };
             answers.push((profile, answer));
         }
@@ -393,12 +393,12 @@ where
         Ok((recipes, layer_image))
     }
 
-    fn saved_login(&self, profile: &str) -> CredentialAnswer {
-        let signed_in = files::has_saved_login(&self.profile_directory(profile), profile);
+    fn saved_credential(&self, profile: &str) -> CredentialAnswer {
+        let signed_in = files::has_saved_credential(&self.profile_directory(profile), profile);
         CredentialAnswer {
             signed_in,
             output: if signed_in {
-                "a saved login is here".to_owned()
+                "a saved credential is here".to_owned()
             } else {
                 String::new()
             },

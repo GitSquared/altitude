@@ -35,7 +35,7 @@ pub(crate) fn profile_connector(
     };
     let word = status.summary();
     let note = matches!(status, CredentialStatus::Saved).then(|| {
-        "A login is saved on this machine. Nothing has been built here to ask the \
+        "A credential is saved on this machine. Nothing has been built here to ask the \
          tool whether it still works."
             .to_owned()
     });
@@ -273,9 +273,9 @@ pub(crate) fn remote_connector(
         RemoteStatus::Reached if sync == Sync::Configuration => (
             Reach::Asking,
             "sending setup…",
-            // What is actually sent: the projects that run on it, and the logins
+            // What is actually sent: the projects that run on it, and the credentials
             // those projects use. Nothing else of this machine's goes.
-            Some("Sending the projects that run there, and the logins they use.".to_owned()),
+            Some("Sending the projects that run there, and the credentials they use.".to_owned()),
             None,
         ),
         // One project's environment, which a first push builds from nothing. It is
@@ -304,7 +304,7 @@ pub(crate) fn remote_connector(
         RemoteStatus::Syncing => (
             Reach::Asking,
             "sending setup…",
-            Some("Sending the projects that run there, and the logins they use.".to_owned()),
+            Some("Sending the projects that run there, and the credentials they use.".to_owned()),
             None,
         ),
         RemoteStatus::Changed => (

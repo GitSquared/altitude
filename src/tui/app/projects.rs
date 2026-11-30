@@ -55,7 +55,7 @@ impl App {
     ) where
         E: IsolationEngine + Clone + 'static,
     {
-        // The project says which login its repositories come from, the way it
+        // The project says which credential its repositories come from, the way it
         // says which agent drives it. Until a machine can hold more than one,
         // every project answers with the same one.
         let kind = {
@@ -511,7 +511,7 @@ impl App {
                         return false;
                     }
                     None => {
-                        if self.open_import_logins(Slot::Agent) {
+                        if self.open_import_credentials(Slot::Agent) {
                             return false;
                         }
                         panel.agent.open();
@@ -533,7 +533,7 @@ impl App {
                     // The provider list first, even with one provider in it: it
                     // is where a second one will appear, and the row already
                     // says which one is signed in.
-                    if self.open_import_logins(Slot::VersionControl) {
+                    if self.open_import_credentials(Slot::VersionControl) {
                         return false;
                     }
                     panel.vcs.open();
@@ -549,7 +549,7 @@ impl App {
                         return false;
                     }
                     if self.tracker_state != TrackerState::Connecting {
-                        if self.open_import_logins(Slot::Tracker) {
+                        if self.open_import_credentials(Slot::Tracker) {
                             return false;
                         }
                         panel.tracker.open();

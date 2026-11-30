@@ -95,12 +95,12 @@ pub async fn connect(
                     if let Err(error) =
                         refreshed_automation.replace_token(credentials.access_token().to_owned())
                     {
-                        tracing::warn!(%error, "Linear login needs attention");
+                        tracing::warn!(%error, "Linear sign-in needs attention");
                     }
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "Linear login refresh remains queued");
+                    tracing::warn!(%error, "Linear credential refresh remains queued");
                     // A refresh that failed did not move the expiry, so the next wait
                     // would be no wait at all.
                     time::sleep(time::Duration::from_secs(60)).await;

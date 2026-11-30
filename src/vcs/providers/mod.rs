@@ -29,8 +29,8 @@ impl VcsProviderKind {
         answering(self).account_markers()
     }
 
-    pub fn login_files(self) -> &'static [&'static str] {
-        answering(self).login_files()
+    pub fn credential_files(self) -> &'static [&'static str] {
+        answering(self).credential_files()
     }
 
     pub fn signing_key_instructions(self) -> (&'static str, &'static str) {

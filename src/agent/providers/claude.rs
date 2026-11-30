@@ -148,7 +148,7 @@ impl ClaudeStream {
                 .map(str::to_owned);
             if message.get("is_error").and_then(Value::as_bool) == Some(true) {
                 // What Claude said is the best account of why the turn ended, so the
-                // operator gets it rather than a sentence about an exit code. A login
+                // operator gets it rather than a sentence about an exit code. A sign-in
                 // that has lapsed is the one case worth naming, because the fix is a
                 // command.
                 let said = message
@@ -438,7 +438,7 @@ impl AgentEngine for ClaudeCode {
             // Claude Code writes this file when it is signed in, and its own CLI has
             // no way to be asked. Existence and size only: the contents are the
             // credential, and altitude does not read it.
-            status_command: "test -s .credentials.json && echo a login is here",
+            status_command: "test -s .credentials.json && echo a credential is here",
             sign_in_file: Some(".credentials.json"),
             read_sign_in_expiry: Some(claude_deadline_ms),
             sign_in_renewal: Some(RENEW_COMMAND),

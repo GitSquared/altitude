@@ -16,7 +16,7 @@ impl Settings {
             .as_deref()
             .is_none_or(|id| !known(id))
         {
-            // The operator chose a harness, so the login is that harness's: the
+            // The operator chose a harness, so the credential is that harness's: the
             // one it has, whether the operator named it or not. Two of them are
             // two to choose between, and the settings screen asks.
             self.defaults.agent_credential = self.defaults.agent.and_then(|agent| {
@@ -71,7 +71,7 @@ impl Settings {
         }
         // A project answers what it runs as soon as it is read, so no screen has
         // to work out an answer the file could have said. The identity decides
-        // it: a login for Pi is a project that runs Pi.
+        // it: a credential for Pi is a project that runs Pi.
         let installation = self.defaults.agent;
         for project in &mut self.projects {
             project.agent = project
@@ -79,7 +79,7 @@ impl Settings {
                 .or(agent_of(project.agent_credential.as_deref()));
             project.agent = project.agent.or(installation);
         }
-        // One login for a slot is that slot's default: there is nothing to choose
+        // One credential for a slot is that slot's default: there is nothing to choose
         // between, and a default nobody set is what makes a connected tracker look
         // like a feature the build does not have.
         for slot in [Slot::Agent, Slot::VersionControl, Slot::Tracker] {
@@ -95,7 +95,7 @@ impl Settings {
         }
     }
 
-    // The id of the one login that answers, when there is exactly one: a login a
+    // The id of the one credential that answers, when there is exactly one: a credential a
     // default can be worked out from, rather than one of several to choose.
     fn sole_credential(credentials: &[Credential], keep: impl Fn(&str) -> bool) -> Option<String> {
         let mut matching = credentials
@@ -279,9 +279,9 @@ impl Settings {
             named(&bound),
             if one { "binds" } else { "bind" },
             if one {
-                "the project's login"
+                "the project's credential"
             } else {
-                "their logins"
+                "their credentials"
             },
         ))
     }
@@ -291,7 +291,7 @@ impl Settings {
             return Err(SettingsError::Invalid(refusal));
         }
         // A tracker is optional, so its default may go with its last identity.
-        // An agent and a version-control login are what a task runs with, so
+        // An agent and a version-control credential are what a task runs with, so
         // those keep the default until another identity takes it over.
         if self.defaults.tracker_credential.as_deref() == Some(id) {
             self.defaults.tracker_credential = None;

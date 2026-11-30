@@ -9,7 +9,7 @@ pub(crate) mod sync;
 pub(crate) mod transfer;
 
 pub(crate) use acting::send;
-pub(crate) use bundle::{HeldConfig, Logins};
+pub(crate) use bundle::{HeldConfig, ProfilePush};
 pub(crate) use host::console;
 pub use host::serve;
 pub(crate) use host::start::{StartFuture, StartRefusal};

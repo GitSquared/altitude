@@ -103,7 +103,7 @@ static LINEAR: Guide = Guide {
             items: &[
                 Item::Text(
                     "Run this on the remote. It prints the URLs this machine expects, installs \
-                     the app, and saves the login there, which is the only machine that holds it.",
+                     the app, and saves the credential there, which is the only machine that holds it.",
                 ),
                 Item::Code("altitude serve connect linear"),
             ],
@@ -113,6 +113,6 @@ static LINEAR: Guide = Guide {
         "Then sign in here under Settings → Task tracker, choosing Linear: that account decides \
          which machine a delegated issue runs on.",
         "A remote with no shared app still runs work sent from altitude, and reports through each \
-         operator's own login.",
+         operator's own credential.",
     ],
 };

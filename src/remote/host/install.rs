@@ -84,7 +84,7 @@ pub async fn uninstall(_args: &ServeArgs, _base: &Config) -> Result<(), Box<dyn 
     let privileged = steps.iter().any(|step| step.privileged);
     println!();
     paragraph(
-        "This stops the remote and deletes what starts it. Your tasks, logins and settings \
+        "This stops the remote and deletes what starts it. Your tasks, credentials and settings \
          stay where they are.",
     );
     if privileged {
@@ -291,7 +291,7 @@ impl Service {
         match env::consts::OS {
             "macos" => {
                 paragraph(
-                    "A user service starts when you log in, and keeps the sandboxes and logins \
+                    "A user service starts when you log in, and keeps the sandboxes and credentials \
                      this machine already has. A machine service starts at boot with nobody \
                      logged in, runs as you, and needs the machine owner's permission once.",
                 );
@@ -299,7 +299,7 @@ impl Service {
             _ => {
                 paragraph(
                     "A user service starts at boot and runs without a session, keeping the \
-                     sandboxes and logins this machine already has. A machine service also \
+                     sandboxes and credentials this machine already has. A machine service also \
                      starts at boot, but is managed by the machine owner.",
                 );
             }
@@ -546,7 +546,7 @@ impl Plan {
         field("logs", &self.logs);
 
         let mut says = vec![
-            "It restarts if it stops, and runs as you so it uses the sandboxes and logins this \
+            "It restarts if it stops, and runs as you so it uses the sandboxes and credentials this \
              machine already has",
         ];
         if self.scope.privileged() {

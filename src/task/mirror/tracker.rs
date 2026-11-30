@@ -222,7 +222,7 @@ where
                 continue;
             }
             // A task is reported through the account of the peer that owns it,
-            // which is the login that peer pushed here.
+            // which is the credential that peer pushed here.
             let credential = task
                 .project()
                 .and_then(|project| project.tracker.as_ref())

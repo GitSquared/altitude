@@ -19,7 +19,7 @@ const SETUP_COMMAND: &str = concat!(
     "  echo \"this image does not provide $tool, which the GitHub profile needs\" >&2\n",
     "  exit 1\n",
     "done\n",
-    // The login this profile mounts is the GitHub CLI's, so git is pointed at the
+    // The credential this profile mounts is the GitHub CLI's, so git is pointed at the
     // same one. Without it an https clone of a private repository stops at a
     // username prompt, and the sandbox's own setup has nobody to answer it.
     "git config --global credential.https://github.com.helper '!gh auth git-credential'\n",
@@ -257,10 +257,10 @@ impl VcsProvider for GitHub {
     }
 
     fn purpose(&self) -> &'static str {
-        "The GitHub CLI login your tasks clone, push, and read pull requests with."
+        "The GitHub CLI credential your tasks clone, push, and read pull requests with."
     }
 
-    fn login_files(&self) -> &'static [&'static str] {
+    fn credential_files(&self) -> &'static [&'static str] {
         // The git identity, SSH keys, and signing keys are separate material and are
         // deliberately not touched.
         &["gh/hosts.yml"]

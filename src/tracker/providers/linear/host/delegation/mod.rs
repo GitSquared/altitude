@@ -5,7 +5,7 @@ use crate::{
 };
 use iroh::EndpointId;
 
-use crate::tracker::{Login, logins};
+use crate::tracker::{HeldAccount, held_accounts};
 
 use super::*;
 
@@ -75,10 +75,10 @@ impl RemoteTracker {
             if own_work.is_some() {
                 continue;
             }
-            let Some(login) = self.sole_login() else {
+            let Some(held_account) = self.sole_held_account() else {
                 tracing::info!(
                     issue = %reference.identifier,
-                    "an issue is delegated to this app and this machine holds several logins, \
+                    "an issue is delegated to this app and this machine holds several credentials, \
                      so it cannot tell whose work it is"
                 );
                 continue;
@@ -116,8 +116,8 @@ impl RemoteTracker {
                 .delegate(
                     &reference.id,
                     &session,
-                    &login.account.user_id,
-                    &login.account.display_name,
+                    &held_account.account.user_id,
+                    &held_account.account.display_name,
                     host,
                 )
                 .await;
@@ -137,8 +137,8 @@ impl RemoteTracker {
                     .delegate(
                         &reference.id,
                         &fresh,
-                        &login.account.user_id,
-                        &login.account.display_name,
+                        &held_account.account.user_id,
+                        &held_account.account.display_name,
                         host,
                     )
                     .await
@@ -516,11 +516,11 @@ impl RemoteTracker {
         Ok(())
     }
 
-    pub(super) fn sole_login(&self) -> Option<Login> {
-        let mut logins = logins(&self.config.operators_dir);
-        if logins.len() != 1 {
+    pub(super) fn sole_held_account(&self) -> Option<HeldAccount> {
+        let mut held = held_accounts(&self.config.operators_dir);
+        if held.len() != 1 {
             return None;
         }
-        logins.pop()
+        held.pop()
     }
 }

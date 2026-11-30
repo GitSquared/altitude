@@ -42,7 +42,7 @@ use popups::confirm::PendingConfirm;
 use popups::identity::{
     GitIdentityDecision, GitIdentitySetup, IdentityChoice, IdentitySetup, RenameIdentity,
 };
-use popups::import_logins::ImportLogins;
+use popups::import_credentials::ImportCredentials;
 use popups::message::MessagePrompt;
 use popups::new_task::{Hit as NewTaskHit, NewTask, SearchToken};
 use popups::send_task::SendTask;
@@ -68,7 +68,7 @@ pub(in crate::tui) enum Foreground {
     GitIdentity(Box<GitIdentitySetup>),
     SignIn(Box<SignIn>),
     GetStarted(Box<GetStarted>),
-    ImportLogins(Box<ImportLogins>),
+    ImportCredentials(Box<ImportCredentials>),
     Threads,
     Shell(ShellId),
     #[default]
@@ -104,7 +104,7 @@ impl Foreground {
     pub(in crate::tui) fn shows_get_started(&self) -> bool {
         match self {
             Self::GetStarted(_) => true,
-            Self::ImportLogins(_) => true,
+            Self::ImportCredentials(_) => true,
             Self::Keys(behind) => behind.shows_get_started(),
             _ => false,
         }
@@ -137,7 +137,7 @@ pub(in crate::tui) enum RemoteStatus {
     // in flight, which is what "syncing" used to say as well. What it is building
     // is the remote's own to say, and an older one says nothing.
     Preparing(Option<Phase>),
-    // This machine is sending it the projects that run there, and their logins.
+    // This machine is sending it the projects that run there, and their credentials.
     Syncing,
     Changed,
     Incompatible { local: String, remote: String },
@@ -204,7 +204,7 @@ impl CredentialStatus {
             Self::Checked {
                 signed_in: false, ..
             } => "not signed in",
-            Self::Saved => "saved login",
+            Self::Saved => "saved credential",
             Self::Unknown | Self::Unanswered => "not checked",
         }
     }
@@ -661,7 +661,7 @@ fn credential_status(answer: CredentialAnswer) -> CredentialStatus {
             output: answer.output,
         },
         (false, true) => CredentialStatus::Saved,
-        // No login file at all is an answer: there is nothing a task would mount.
+        // No credential file at all is an answer: there is nothing a task would mount.
         (false, false) => CredentialStatus::Checked {
             signed_in: false,
             output: String::new(),
@@ -731,7 +731,7 @@ async fn deliver_config(
     // the remote refreshed while nobody was looking.
     reconcile_sign_ins(client, peer.clone(), config).await;
     // What it already holds is asked over the authenticated link, not read off the
-    // unauthenticated announcement: a login is not something to send again because
+    // unauthenticated announcement: a credential is not something to send again because
     // a stranger said it was missing.
     let held = client
         .held_profiles(peer.clone())
@@ -744,7 +744,7 @@ async fn deliver_config(
         .await
         // A machine that answered with a reason is saying something about the
         // build it is running, and that is the first thing an operator needs to
-        // know when the two disagree about a login.
+        // know when the two disagree about a credential.
         .map_err(|error| {
             format!(
                 "{} (v{}) refused the configuration: {error}",

@@ -113,7 +113,10 @@ fn draw_columns(
         .map(|(index, row)| {
             // A discovered remote waits at the end of the list until it is
             // adopted, so it stays dim even while the list has the focus.
-            let tone = if matches!(row.kind, RowKind::Discovered(_) | RowKind::HostLogin(_)) {
+            let tone = if matches!(
+                row.kind,
+                RowKind::Discovered(_) | RowKind::HostCredential(_)
+            ) {
                 palette::muted()
             } else if list_focused || index == panel.selected() {
                 palette::primary()
@@ -266,7 +269,7 @@ fn detail(panel: &Panel, view: &View, tick: Option<usize>) -> Paragraph<'static>
             lines.push(section_heading("Task tracker"));
             lines.push(tracker_summary(trackers.as_deref(), tick));
             // Everything this machine gives the remote's tracker work, named: the
-            // remote holds the app, this side holds the login and the teams. The
+            // remote holds the app, this side holds the credential and the teams. The
             // values are the accent because they are what is being pointed at;
             // nothing here is a choice of this client's, since the app belongs to
             // the machine that runs it.
@@ -281,14 +284,14 @@ fn detail(panel: &Panel, view: &View, tick: Option<usize>) -> Paragraph<'static>
             }
             lines
         }
-        RowKind::HostLogin(login) => {
-            let service = login.service.label();
+        RowKind::HostCredential(host_credential) => {
+            let service = host_credential.service.label();
             vec![
                 heading(label),
                 Line::from(""),
                 Line::from(format!(
                     "Found at {}.",
-                    tilde(&login.source.display().to_string())
+                    tilde(&host_credential.source.display().to_string())
                 )),
                 Line::from(""),
                 Line::from(format!(

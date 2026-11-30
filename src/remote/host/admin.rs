@@ -6,13 +6,13 @@ use crate::{
     db::Database,
     remote::ClientRecord,
     task::TaskStore,
-    tracker::{Login, TrackerKind, logins_of},
+    tracker::{HeldAccount, TrackerKind, held_accounts_of},
 };
 
 pub struct KnownClient {
     pub key: String,
     pub services: Vec<String>,
-    pub accounts: Vec<Login>,
+    pub accounts: Vec<HeldAccount>,
 }
 
 pub async fn list(config: &Config) -> LinkResult<()> {
@@ -41,12 +41,12 @@ pub async fn list(config: &Config) -> LinkResult<()> {
         if client.accounts.is_empty() {
             println!("  tracker:  none");
         }
-        for login in &client.accounts {
+        for held in &client.accounts {
             println!(
                 "  tracker:  {} as {} ({})",
-                login.account.provider.label(),
-                login.account.display_name,
-                login.account.user_id
+                held.account.provider.label(),
+                held.account.display_name,
+                held.account.user_id
             );
         }
         println!("  tasks:    {owned}");
@@ -83,7 +83,7 @@ pub async fn evict(config: &Config, key: &str) -> LinkResult<()> {
         .map_err(|error| tracing::warn!(%error, "could not update the client record"))
         .is_ok();
     println!("Evicted {parsed}");
-    println!("  configuration and logins: removed");
+    println!("  configuration and credentials: removed");
     println!("  tasks:                    {}", owned.len());
     println!(
         "  client record:            {}",
@@ -145,13 +145,13 @@ fn services(operator_dir: &Path) -> io::Result<Vec<String>> {
     Ok(services)
 }
 
-fn accounts(operator_dir: &Path) -> Vec<Login> {
+fn accounts(operator_dir: &Path) -> Vec<HeldAccount> {
     let owner = operator_dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     TrackerKind::ALL
         .iter()
-        .flat_map(|provider| logins_of(operator_dir, &owner, *provider))
+        .flat_map(|provider| held_accounts_of(operator_dir, &owner, *provider))
         .collect()
 }

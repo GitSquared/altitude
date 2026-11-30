@@ -10,7 +10,7 @@ use super::{Credentials, Renewal};
 use crate::{config::Config, isolation::IsolationEngine};
 
 // A profile that failed is not asked again on the next tick: the first retry waits
-// this long, and each failure doubles it up to the cap. An operator fixing a login
+// this long, and each failure doubles it up to the cap. An operator fixing a credential
 // is not a race, and a storm of sandboxes helps nobody.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(60 * 30);

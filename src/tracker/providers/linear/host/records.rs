@@ -2,7 +2,7 @@ use super::ledger::{Cursor, Ledger, TerminatedSession};
 use crate::tracker::{IssueReference, TrackerKind};
 use std::sync::MutexGuard;
 
-use crate::tracker::logins;
+use crate::tracker::held_accounts;
 
 use super::*;
 
@@ -208,34 +208,34 @@ impl RemoteTracker {
     }
 
     pub(super) fn owner_for_user(&self, tracker_user_id: &str) -> Option<String> {
-        logins(&self.config.operators_dir)
+        held_accounts(&self.config.operators_dir)
             .into_iter()
-            .filter(|login| login.account.user_id == tracker_user_id)
+            .filter(|held| held.account.user_id == tracker_user_id)
             .max_by(|left, right| {
                 left.arrived
                     .cmp(&right.arrived)
                     .then_with(|| right.owner.cmp(&left.owner))
             })
-            .map(|login| login.owner)
+            .map(|held| held.owner)
     }
 
     pub(super) fn user_for_owner(&self, owner: &str) -> Option<String> {
-        logins(&self.config.operators_dir)
+        held_accounts(&self.config.operators_dir)
             .into_iter()
-            .find(|login| login.owner == owner)
-            .map(|login| login.account.user_id)
+            .find(|held| held.owner == owner)
+            .map(|held| held.account.user_id)
     }
 
     pub(super) fn name_for_user(&self, tracker_user_id: &str) -> Option<String> {
-        logins(&self.config.operators_dir)
+        held_accounts(&self.config.operators_dir)
             .into_iter()
-            .filter(|login| login.account.user_id == tracker_user_id)
+            .filter(|held| held.account.user_id == tracker_user_id)
             .max_by(|left, right| {
                 left.arrived
                     .cmp(&right.arrived)
                     .then_with(|| right.owner.cmp(&left.owner))
             })
-            .map(|login| login.account.display_name)
+            .map(|held| held.account.display_name)
             .filter(|name| !name.trim().is_empty())
     }
 }

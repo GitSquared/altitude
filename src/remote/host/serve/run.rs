@@ -236,27 +236,27 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         config.identity().map_err(io::Error::other)?,
     );
     // A remote with no tracker app of its own still reports task status, through
-    // the login the task's own peer synced here. When the app is configured,
+    // the credential the task's own peer synced here. When the app is configured,
     // agent sessions own reporting and this would be a second voice.
-    let reports_through_pushed_logins = tracker_integration.is_none();
+    let reports_through_pushed_credentials = tracker_integration.is_none();
     let mut tasks = tasks.with_issue_reader(
         tracker_integration
             .as_ref()
             .and_then(|integration| integration.issue_reader()),
     );
-    if reports_through_pushed_logins {
+    if reports_through_pushed_credentials {
         tasks = tasks.with_trackers(Arc::new(PushedTrackers::new(config.clone())));
     }
     // A remote with no tracker app of its own still reports task status, through
-    // the login the task's own peer synced here. When the app is configured,
+    // the credential the task's own peer synced here. When the app is configured,
     // agent sessions own reporting and this would be a second voice.
-    let reports_through_pushed_logins = tracker_integration.is_none();
+    let reports_through_pushed_credentials = tracker_integration.is_none();
     let mut tasks = tasks.with_issue_reader(
         tracker_integration
             .as_ref()
             .and_then(|integration| integration.issue_reader()),
     );
-    if reports_through_pushed_logins {
+    if reports_through_pushed_credentials {
         tasks = tasks.with_trackers(Arc::new(PushedTrackers::new(config.clone())));
     }
     let (task_loop, mut updates) = TaskEventLoop::waiting_for_runtime(tasks);
@@ -285,7 +285,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         // A task's history moving is what the tracker has to look at, so it is told
         // here rather than left to ask on a clock of its own.
         let tracker = tracker_integration.clone();
-        // The path that reports through the operator's own login has no tracker to
+        // The path that reports through the operator's own credential has no tracker to
         // wake, so it gets told the same way.
         let sync_signal = Arc::clone(&logout_sync);
         tokio::spawn(async move {
@@ -349,7 +349,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             }
         });
     }
-    if reports_through_pushed_logins {
+    if reports_through_pushed_credentials {
         let syncing = Arc::clone(&task_loop);
         tokio::spawn(async move {
             // What a task's history added is what has to be reported, so the queue is

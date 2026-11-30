@@ -11,8 +11,9 @@ use crate::{
     config::{Config, DEFAULT_PORT},
     isolation::IsolationEngine,
     remote::{
-        Compatibility, ConfigBundle, ConfigPush, Handover, LinkClient, Logins, RemoteKeyStatus,
-        RemoteKeys, Transfer, TransferPart, meet, protocol::TRANSFER_PIECE_BYTES, serve, transfer,
+        Compatibility, ConfigBundle, ConfigPush, Handover, LinkClient, ProfilePush,
+        RemoteKeyStatus, RemoteKeys, Transfer, TransferPart, meet, protocol::TRANSFER_PIECE_BYTES,
+        serve, transfer,
     },
     task::{HomeFuture, SendsTasksHome, Task, TaskEventLoop, TaskHistoryEvent},
 };
@@ -137,7 +138,7 @@ where
         config.data_dir(),
         &held,
         Some(address),
-        Logins::Always,
+        ProfilePush::Always,
     )
     .map_err(message)?;
     let config_bytes = serde_json::to_vec(&bundle).map_err(message)?;

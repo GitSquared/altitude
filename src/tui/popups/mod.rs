@@ -1,6 +1,6 @@
 pub mod confirm;
 pub mod identity;
-pub mod import_logins;
+pub mod import_credentials;
 pub mod message;
 pub mod new_task;
 pub mod repositories;

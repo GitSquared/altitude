@@ -14,7 +14,7 @@ use crate::{
 };
 
 use popups::confirm::PendingConfirm;
-use popups::import_logins::{Decision, ImportLogins};
+use popups::import_credentials::{Decision, ImportCredentials};
 use screens::settings::{Depth, RowKind, Section};
 
 use super::*;
@@ -157,7 +157,7 @@ impl App {
         }
         let tracker = Service::from_id(&id).is_some_and(|service| service.slot() == Slot::Tracker);
         let question = format!(
-            "Delete the {} identity? Its login and profile are forgotten here. {}",
+            "Delete the {} identity? Its sign-in and profile are forgotten here. {}",
             credential.label,
             if tracker {
                 "Projects must stop using it first."
@@ -284,9 +284,9 @@ impl App {
                 credential
             })
             .collect();
-        // Two logins that read the same tag are told apart by their ids: the tag
+        // Two credentials that read the same tag are told apart by their ids: the tag
         // has nothing left to say about them, and the id is the one thing in the
-        // file that differs. A named login never gets here — its name is its
+        // file that differs. A named credential never gets here — its name is its
         // identity, so naming it is what makes its tag its own.
         let tags: Vec<String> = described.iter().map(|one| one.label.clone()).collect();
         let mut told_apart: Vec<Option<String>> = vec![None; described.len()];
@@ -321,20 +321,20 @@ impl App {
             .collect();
     }
 
-    // Adopting a login the operator already has: the identity is recorded and its
+    // Adopting a credential the operator already has: the identity is recorded and its
     // profile is copied into, and the row that offered it is replaced by the one
     // it became, whose own check says whether the copy signs in.
-    pub(in crate::tui) async fn import_host_login<E>(
+    pub(in crate::tui) async fn import_host_credential<E>(
         &mut self,
-        login: host::HostLogin,
+        host_credential: host::HostCredential,
         task_service: &TaskService<E>,
         may_choose_agent: bool,
     ) -> bool
     where
         E: IsolationEngine + Clone + 'static,
     {
-        let service = login.service;
-        // The service's own profile, so an imported login is the one the setup
+        let service = host_credential.service;
+        // The service's own profile, so an imported credential is the one the setup
         // steps and the default identity read rather than a second identity
         // beside them.
         let id = service.id().to_owned();
@@ -353,11 +353,11 @@ impl App {
             self.problem(error.to_string());
             return false;
         }
-        // The login is copied before the file records it, so a copy that fails
+        // The credential is copied before the file records it, so a copy that fails
         // leaves no identity behind; a save that fails leaves an unrecorded
         // profile the next attempt fills in place.
-        if let Err(error) = host::import(&self.config, &login, &id) {
-            self.problem(format!("Could not import the login: {error}"));
+        if let Err(error) = host::import(&self.config, &host_credential, &id) {
+            self.problem(format!("Could not import the credential: {error}"));
             return false;
         }
         let Some(file) = self.settings_file.as_mut() else {
@@ -376,51 +376,56 @@ impl App {
         }
         self.panel.section = Section::for_service(service);
         self.reload_profiles(task_service);
-        // The imported login has not been asked about here yet, so it is checked
+        // The imported credential has not been asked about here yet, so it is checked
         // again rather than left on the answer the offer carried.
         self.credential_status.remove(&id);
         self.credential_checked_at.remove(&id);
         self.credential_checking.remove(&id);
         self.credentials_visible_since = None;
-        self.say(format!("Imported the {label} login"));
+        self.say(format!("Imported the {label} credential"));
         true
     }
 
-    // The sheet shown before a service picker opens on the card: the logins
+    // The sheet shown before a service picker opens on the card: the credentials
     // already on this machine for that slot, offered to adopt. Nothing is taken
     // without a key on a row, so the sheet itself is the consent.
-    pub(in crate::tui) fn open_import_logins(&mut self, slot: Slot) -> bool {
-        let logins: Vec<host::HostLogin> = host::logins(&self.config, &self.settings_credentials())
-            .into_iter()
-            .filter(|login| login.service.slot() == slot)
-            .collect();
-        if logins.is_empty() {
+    pub(in crate::tui) fn open_import_credentials(&mut self, slot: Slot) -> bool {
+        let found: Vec<host::HostCredential> =
+            host::credentials(&self.config, &self.settings_credentials())
+                .into_iter()
+                .filter(|host_credential| host_credential.service.slot() == slot)
+                .collect();
+        if found.is_empty() {
             return false;
         }
-        self.foreground = Foreground::ImportLogins(Box::new(ImportLogins::new(logins, slot)));
+        self.foreground =
+            Foreground::ImportCredentials(Box::new(ImportCredentials::new(found, slot)));
         true
     }
 
-    pub(in crate::tui) async fn import_logins_key<E>(
+    pub(in crate::tui) async fn import_credentials_key<E>(
         &mut self,
         key: KeyEvent,
         task_service: &TaskService<E>,
     ) where
         E: IsolationEngine + Clone + 'static,
     {
-        let Foreground::ImportLogins(mut modal) = mem::take(&mut self.foreground) else {
+        let Foreground::ImportCredentials(mut modal) = mem::take(&mut self.foreground) else {
             return;
         };
         match modal.handle_key(key) {
-            Decision::Still => self.foreground = Foreground::ImportLogins(modal),
-            Decision::Import(login) => {
-                let service = login.service;
-                if self.import_host_login(login, task_service, true).await {
+            Decision::Still => self.foreground = Foreground::ImportCredentials(modal),
+            Decision::Import(host_credential) => {
+                let service = host_credential.service;
+                if self
+                    .import_host_credential(host_credential, task_service, true)
+                    .await
+                {
                     // The row turning into "imported" is the answer; the notice
                     // that would cover the sheet is not.
                     self.alert = None;
                     modal.mark_imported(service);
-                    self.foreground = Foreground::ImportLogins(modal);
+                    self.foreground = Foreground::ImportCredentials(modal);
                 } else {
                     // A refusal is a message, and a message is read on the card
                     // rather than under the sheet that asked.
@@ -472,14 +477,15 @@ impl App {
                 output,
             } = &status
                 && let Some(Service::VersionControl(kind)) = Service::from_id(&profile)
-                && let Some(login) = format::identity_from_output(output, kind.account_markers())
+                && let Some(account_name) =
+                    format::identity_from_output(output, kind.account_markers())
             {
-                suggested = Some((profile.clone(), login));
+                suggested = Some((profile.clone(), account_name));
             }
             self.credential_status.insert(profile, status);
         }
-        if let Some((id, login)) = suggested {
-            self.adopt_identity_name(&id, &login);
+        if let Some((id, account_name)) = suggested {
+            self.adopt_identity_name(&id, &account_name);
         }
         if nothing_answered {
             self.credential_retry_at = Some(Instant::now() + CHECK_RETRY_AFTER);

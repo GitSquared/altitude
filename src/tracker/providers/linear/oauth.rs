@@ -72,7 +72,7 @@ impl AppCredentials {
         let text = fs::read_to_string(path).map_err(|error| {
             format!("Linear app is not connected: {error}. Run altitude serve connect linear on this host.")
         })?;
-        serde_json::from_str(&text).map_err(|_| "the saved Linear app login is invalid".into())
+        serde_json::from_str(&text).map_err(|_| "the saved Linear app credential is invalid".into())
     }
 
     pub async fn client(&self) -> Result<LinearAutomation, TrackerError> {
@@ -82,7 +82,7 @@ impl AppCredentials {
         Ok(client)
     }
 
-    // How long until this login is due to be refreshed. A token says when it expires,
+    // How long until this credential is due to be refreshed. A token says when it expires,
     // so the moment it has to be renewed is known: nothing has to ask a clock every
     // minute whether the moment has arrived.
     pub fn refresh_in(&self) -> Duration {
@@ -132,23 +132,23 @@ impl AppCredentials {
     fn save(&self, path: &Path) -> Result<(), String> {
         let parent = path
             .parent()
-            .ok_or("Linear login has no parent directory")?;
+            .ok_or("Linear credential has no parent directory")?;
         private_directory(parent).map_err(|error| error.to_string())?;
         let temporary = parent.join(format!(".oauth-{}", uuid::Uuid::new_v4()));
         let result = (|| {
             let bytes =
-                serde_json::to_vec(self).map_err(|_| "could not encode the Linear login")?;
+                serde_json::to_vec(self).map_err(|_| "could not encode the Linear credential")?;
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&temporary)
-                .map_err(|_| "could not save the Linear login")?;
+                .map_err(|_| "could not save the Linear credential")?;
             file.write_all(&bytes)
-                .map_err(|_| "could not save the Linear login")?;
+                .map_err(|_| "could not save the Linear credential")?;
             file.sync_all()
-                .map_err(|_| "could not save the Linear login")?;
-            fs::rename(&temporary, path).map_err(|_| "could not save the Linear login")?;
+                .map_err(|_| "could not save the Linear credential")?;
+            fs::rename(&temporary, path).map_err(|_| "could not save the Linear credential")?;
             Ok(())
         })();
         if result.is_err() {
@@ -289,7 +289,7 @@ async fn install(settings: &LinearSettings, code: &str) -> Result<AppCredentials
         .pointer("/data/viewer")
         .ok_or("Linear returned no app identity")?;
     if viewer.get("app").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err("Linear installed a personal login instead of the altitude app".into());
+        return Err("Linear installed a personal sign-in instead of the altitude app".into());
     }
     let app_user_id = viewer
         .get("id")

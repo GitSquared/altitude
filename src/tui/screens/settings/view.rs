@@ -42,7 +42,7 @@ impl App {
                 .collect(),
             Section::Remotes => self.remote_rows(),
         };
-        // Named as the pages print them: one form for a login everywhere, rather
+        // Named as the pages print them: one form for a credential everywhere, rather
         // than a page that has to describe what the list already decided.
         let credentials = self.described_credentials();
         let tracker_states = credentials
@@ -131,24 +131,27 @@ impl App {
                         .then(|| self.identity_row(credential, service))
                 }),
         );
-        rows.extend(self.host_login_rows(section));
+        rows.extend(self.host_credential_rows(section));
         rows
     }
 
-    // A login the operator already has on this machine is offered after the ones
+    // A credential the operator already has on this machine is offered after the ones
     // altitude knows, like a discovered remote: an offer to adopt, not a row of
     // this installation's yet.
-    fn host_login_rows(&self, section: Section) -> Vec<Row> {
-        host::logins(&self.config, &self.settings_credentials())
+    fn host_credential_rows(&self, section: Section) -> Vec<Row> {
+        host::credentials(&self.config, &self.settings_credentials())
             .into_iter()
-            .filter(|login| section.services().contains(&login.service))
-            .map(|login| Row {
-                label: format!("{} login on this machine", login.service.label()),
+            .filter(|host_credential| section.services().contains(&host_credential.service))
+            .map(|host_credential| Row {
+                label: format!(
+                    "{} credential on this machine",
+                    host_credential.service.label()
+                ),
                 detail: Some(format!(
                     "found at {}",
-                    tilde(&login.source.display().to_string())
+                    tilde(&host_credential.source.display().to_string())
                 )),
-                kind: RowKind::HostLogin(login),
+                kind: RowKind::HostCredential(host_credential),
             })
             .collect()
     }
@@ -293,7 +296,7 @@ impl App {
                 .cloned()
                 .unwrap_or(RemoteStatus::Unknown);
             let trackers = self.remote_trackers.get(&address).cloned();
-            // What this machine gives the remote's tracker work: the login that
+            // What this machine gives the remote's tracker work: the credential that
             // travels with the projects running there, and the team each project
             // claims. The remote holds the app; these are the other half of the
             // answer, and they are this machine's to know.
@@ -339,7 +342,7 @@ impl App {
                 continue;
             };
             if let Some(credential) = binding.credential.clone().or_else(|| default.clone()) {
-                // The account says whose login it is and which workspace it is
+                // The account says whose credential it is and which workspace it is
                 // in; the label says what the operator called it. Both are read
                 // here rather than asked over the network.
                 let label = self
@@ -356,7 +359,7 @@ impl App {
                 if !identities.contains(&identity) {
                     identities.push(identity);
                 }
-                // A name the login adopted carries its own workspace —
+                // A name the credential adopted carries its own workspace —
                 // `gaby@acme` — so it answers the question an account recorded
                 // before workspaces were fetched cannot.
                 if workspace.is_none() {

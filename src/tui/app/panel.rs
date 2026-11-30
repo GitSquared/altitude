@@ -189,8 +189,9 @@ impl App {
                     }
                 }
             }
-            Some(RowKind::HostLogin(login)) => {
-                self.foreground = Foreground::Confirm(PendingConfirm::importing_host_login(login));
+            Some(RowKind::HostCredential(host_credential)) => {
+                self.foreground =
+                    Foreground::Confirm(PendingConfirm::importing_host_credential(host_credential));
             }
             Some(RowKind::GitIdentity(identity)) => match identity.saved {
                 Some(commits) => self.open_saved_commit_identity(commits),

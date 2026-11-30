@@ -101,7 +101,7 @@ pub trait TrackerIntegration: Send + Sync + 'static {
     fn workspace_label(&self) -> &str;
     fn webhook_address(&self) -> &str;
     // A tracker integration that can read issues itself, for the machine's own
-    // queue and the work it starts. One that reports through pushed logins has none.
+    // queue and the work it starts. One that reports through pushed credentials has none.
     fn issue_reader(&self) -> Option<Arc<dyn IssueReader>>;
     // Anything that changed what the tracker owes: a delivery arrived, or a task's
     // history moved.

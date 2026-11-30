@@ -112,7 +112,7 @@ async fn replace(
     field("workspace", workspace(&installed.credentials));
     field("on", when(installed.installed_at));
     if !has_terminal() {
-        println!("\nRun this from a terminal to replace the login.");
+        println!("\nRun this from a terminal to replace the credential.");
         return Ok(());
     }
     if !ask("Replace it with a fresh install? [y/N]", false)? {
