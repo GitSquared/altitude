@@ -130,8 +130,8 @@ impl TrackerIntegration for LinearRuntime {
         Some(Arc::clone(&self.automation) as Arc<dyn IssueReader>)
     }
 
-    fn wake(&self) {
-        self.tracker.wake();
+    fn deliver_soon(&self) {
+        self.tracker.deliver_soon();
     }
 
     fn forget_task<'a>(&'a self, task_id: &'a str) -> HostTask<'a> {

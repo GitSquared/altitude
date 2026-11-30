@@ -269,10 +269,10 @@ pub(super) fn unread_messages(task: &Task) -> Vec<TaskHistoryEvent> {
     vec![queued(None)]
 }
 
-fn queued(wake: Option<String>) -> TaskHistoryEvent {
+fn queued(opening: Option<String>) -> TaskHistoryEvent {
     TaskHistoryEvent::ExecutionQueued {
         execution_status: TaskExecutionStatus::Pending,
-        wake,
+        opening,
     }
 }
 

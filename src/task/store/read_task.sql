@@ -181,15 +181,15 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
        ), 0)
      ORDER BY claim.sequence DESC LIMIT 1) AS start_claim,
     -- What the run that is about to start opens with, said by whatever queued the task.
-    (SELECT json_extract(queued.payload, '$.data.wake')
+    (SELECT json_extract(queued.payload, '$.data.opening')
      FROM task_event_logs AS queued
      WHERE queued.task_id = tasks.id
        AND queued.event_type = 'execution_queued'
-       AND json_extract(queued.payload, '$.data.wake') IS NOT NULL
+       AND json_extract(queued.payload, '$.data.opening') IS NOT NULL
        AND queued.sequence > COALESCE(
          (SELECT MAX(sequence) FROM task_event_logs
           WHERE task_id = tasks.id AND event_type = 'agent_run_started'), 0)
-     ORDER BY queued.sequence DESC LIMIT 1) AS wake_news,
+     ORDER BY queued.sequence DESC LIMIT 1) AS opening,
     -- What the operator said while the agent was working. Read by the next turn, so a
     -- message that arrives mid-run is answered rather than lost.
     COALESCE((SELECT json_group_array(json(input))

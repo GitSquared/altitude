@@ -19,7 +19,7 @@ impl TaskInput {
     pub fn is_instruction(&self) -> bool {
         matches!(
             self.source,
-            TaskInputSource::Altitude | TaskInputSource::PullRequests { .. }
+            TaskInputSource::Interface | TaskInputSource::PullRequests { .. }
         )
     }
 }
@@ -35,9 +35,10 @@ pub enum TaskInputAuthor {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskInputSource {
     TaskCreated,
-    Altitude,
+    // The operator's words, typed in altitude's own interface.
+    Interface,
     // altitude's own news rather than something the operator said: a machine that
-    // restarted under the work, a pull request that needs attention.
+    // restarted under the work.
     Notice,
     // An emoji or a note the operator added without saying anything to the task: it
     // is read by a run that is already going and starts none of its own.

@@ -182,7 +182,7 @@ pub enum TaskHistoryEvent {
         execution_status: TaskExecutionStatus,
         // What the run opens with, when something asked the task to move again.
         #[serde(default)]
-        wake: Option<String>,
+        opening: Option<String>,
     },
     SandboxRemoved {
         sandbox_available: bool,
@@ -227,17 +227,17 @@ impl TaskHistoryEvent {
     pub(crate) fn steer_or_wake(
         task: &Task,
         cue: Cue,
-        wake: impl FnOnce(&Cue) -> String,
+        opening: impl FnOnce(&Cue) -> String,
     ) -> Vec<Self> {
         if task.facts.is_awake() {
             return vec![Self::Steer { cue }];
         }
-        let wake = wake(&cue);
+        let opening = opening(&cue);
         vec![
             Self::Wake { cue },
             Self::ExecutionQueued {
                 execution_status: TaskExecutionStatus::Pending,
-                wake: Some(wake),
+                opening: Some(opening),
             },
         ]
     }

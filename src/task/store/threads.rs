@@ -89,7 +89,7 @@ impl TaskStore {
                 id: task.facts.operator_id.clone().unwrap_or_default(),
                 label: task.facts.operator_label.clone().unwrap_or_default(),
             },
-            source: TaskInputSource::Altitude,
+            source: TaskInputSource::Interface,
             body,
             external_id: None,
         };
@@ -266,7 +266,7 @@ impl TaskStore {
         task_id: &str,
         thread_id: &str,
         body: &str,
-        wake_news: String,
+        opening: String,
     ) -> Result<Task, TaskError> {
         self.thread_of(task_id, thread_id).await?;
         let mut transaction = self
@@ -290,7 +290,7 @@ impl TaskStore {
                 Cue::Reply {
                     thread_id: thread_id.to_owned(),
                 },
-                |_| wake_news,
+                |_| opening,
             ));
         }
         Self::write_events(&mut transaction, task_id, &events).await?;
@@ -498,7 +498,7 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
                         id: task.facts.operator_id.clone().unwrap_or_default(),
                         label: task.facts.operator_label.clone().unwrap_or_default(),
                     },
-                    source: TaskInputSource::Altitude,
+                    source: TaskInputSource::Interface,
                     body: body.clone(),
                     external_id: None,
                 });
@@ -524,7 +524,8 @@ fn render_inputs(inputs: &[TaskInput]) -> String {
     for input in inputs {
         let source = match &input.source {
             TaskInputSource::TaskCreated => "task created".to_owned(),
-            TaskInputSource::Altitude | TaskInputSource::Notice => "altitude".to_owned(),
+            TaskInputSource::Interface => "operator".to_owned(),
+            TaskInputSource::Notice => "altitude".to_owned(),
             TaskInputSource::Reaction => "operator reaction".to_owned(),
             TaskInputSource::PullRequests { .. } => "pull requests".to_owned(),
             TaskInputSource::TrackerComment { provider, .. } => {

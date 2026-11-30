@@ -291,7 +291,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
                 if let Some(tracker) = &tracker {
-                    tracker.wake();
+                    tracker.deliver_soon();
                 }
                 sync_signal.notify_one();
                 match update {
@@ -491,7 +491,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         // concluded sits in the history until something else happens to arrive, and
         // a task waiting on the operator says so only after they have written again.
         if let Some(tracker) = waking {
-            tracker.wake();
+            tracker.deliver_soon();
         }
         resumed.enable_admission();
         readiness.send_replace(Phase::Ready);

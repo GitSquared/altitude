@@ -77,7 +77,7 @@ pub(crate) struct WorkerFleet {
     token: String,
     ticket: Mutex<Option<String>>,
     state: Mutex<FleetState>,
-    wake: Notify,
+    changed: Notify,
 }
 
 impl WorkerFleet {
@@ -88,7 +88,7 @@ impl WorkerFleet {
             token,
             ticket: Mutex::new(None),
             state: Mutex::new(FleetState::default()),
-            wake: Notify::new(),
+            changed: Notify::new(),
         })
     }
 
@@ -106,7 +106,7 @@ impl WorkerFleet {
             state.stopping = true;
             state.provisioned.drain().collect()
         };
-        self.wake.notify_waiters();
+        self.changed.notify_waiters();
         let mut stopping = Vec::new();
         for name in names {
             let fleet = Arc::clone(self);
@@ -151,7 +151,7 @@ impl WorkerFleet {
             let mut state = self.state.lock().expect("worker fleet lock poisoned");
             state.demand += 1;
         }
-        self.wake.notify_waiters();
+        self.changed.notify_waiters();
         let deadline = Instant::now() + Duration::from_secs(self.settings.provision_timeout_secs);
         loop {
             {
@@ -173,7 +173,7 @@ impl WorkerFleet {
             }
             tokio::select! {
                 _ = time::sleep(Duration::from_millis(250)) => {}
-                _ = self.wake.notified() => {}
+                _ = self.changed.notified() => {}
             }
         }
     }
@@ -188,7 +188,7 @@ impl WorkerFleet {
             state.demand = state.demand.saturating_sub(1);
         }
         self.deprovision(name).await;
-        self.wake.notify_waiters();
+        self.changed.notify_waiters();
     }
 
     fn ticket(&self) -> String {
@@ -233,7 +233,7 @@ impl WorkerFleet {
             }
             tokio::select! {
                 _ = time::sleep(SUPERVISE_INTERVAL) => {}
-                _ = self.wake.notified() => {}
+                _ = self.changed.notified() => {}
             }
         }
     }
@@ -328,7 +328,7 @@ impl WorkerFleet {
                         let mut state = self.state.lock().expect("worker fleet lock poisoned");
                         state.provisioning.remove(&name);
                         state.provisioned.insert(name);
-                        self.wake.notify_waiters();
+                        self.changed.notify_waiters();
                         return;
                     }
                     tracing::warn!(
@@ -458,7 +458,7 @@ impl WorkerHost for WorkerFleet {
                 Ok(())
             }
         };
-        self.wake.notify_waiters();
+        self.changed.notify_waiters();
         Box::pin(async move { answer })
     }
 

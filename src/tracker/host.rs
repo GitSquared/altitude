@@ -109,7 +109,7 @@ pub trait TrackerIntegration: Send + Sync + 'static {
     fn issue_reader(&self) -> Option<Arc<dyn IssueReader>>;
     // Anything that changed what the tracker owes: a delivery arrived, or a task's
     // history moved.
-    fn wake(&self);
+    fn deliver_soon(&self);
     fn forget_task<'a>(&'a self, task_id: &'a str) -> HostTask<'a>;
     fn announce_shutdown<'a>(&'a self, work: &'a dyn DelegatedWork) -> HostTask<'a>;
     // Starts the webhook listener and the event loop. The caller has already built

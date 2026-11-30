@@ -185,7 +185,7 @@ fn system_prompt(base: &str, context: &TaskAgentTurnContext) -> String {
                     TaskInputAuthor::Operator { label, .. } if !label.trim().is_empty() => {
                         format!("the operator, {label}")
                     }
-                    _ => "altitude".to_owned(),
+                    _ => "the operator".to_owned(),
                 },
             };
             prompt.push_str(&format!("\n- {source}: {}", input.body.trim()));

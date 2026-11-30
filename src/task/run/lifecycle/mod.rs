@@ -196,7 +196,7 @@ where
                         // else is a paused capsule coming back, whose last turn may be
                         // days old, so the agent is told what happened to it rather than
                         // asked to resume.
-                        let prompt = snapshot.facts.wake_news.clone().unwrap_or_else(|| {
+                        let prompt = snapshot.facts.opening.clone().unwrap_or_else(|| {
                             if resume {
                                 "altitude paused this task and restored its sandbox from a snapshot. You \
                                  are continuing the same conversation, and the current time is in the \

@@ -129,7 +129,7 @@ where
                             );
                             let mut events = vec![TaskHistoryEvent::ExecutionQueued {
                                 execution_status: TaskExecutionStatus::Pending,
-                                wake: None,
+                                opening: None,
                             }];
                             events.extend(restart_events(
                                 &task,

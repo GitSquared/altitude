@@ -135,7 +135,7 @@ impl TaskStore {
             if let Some(wake) = wake {
                 events.push(TaskHistoryEvent::ExecutionQueued {
                     execution_status: TaskExecutionStatus::Pending,
-                    wake: Some(wake),
+                    opening: Some(wake),
                 });
             }
         }

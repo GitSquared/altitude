@@ -127,7 +127,7 @@ where
         let prompt = format!(
             "The operator closed the thread \"{title}\", so it needs nothing more from them. Read the task, carry on with the work, and say what you are doing in the thread if it is still worth saying."
         );
-        self.queue_wake(&task, prompt).await
+        self.queue_turn(&task, prompt).await
     }
 
     pub async fn reply_in_thread(
@@ -138,11 +138,11 @@ where
     ) -> Result<(), TaskServiceError> {
         // The turn reads the whole task and the thread; it does not receive a
         // pre-digested command.
-        let wake_news = format!(
+        let opening = format!(
             "The operator replied on thread {thread_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."
         );
         self.store
-            .reply_in_thread(task_id, thread_id, &reply, wake_news)
+            .reply_in_thread(task_id, thread_id, &reply, opening)
             .await
             .map_err(TaskServiceError::Task)?;
         Ok(())
@@ -151,12 +151,12 @@ where
     // Every way a person or a pull request puts a task back to work ends here: the
     // task is queued with what woke it, and admission decides when the machine has
     // room for its sandbox. A wake is never the thing that makes a sandbox.
-    async fn queue_wake(&self, task: &Task, prompt: String) -> Result<(), TaskServiceError> {
+    async fn queue_turn(&self, task: &Task, prompt: String) -> Result<(), TaskServiceError> {
         self.record(
             &task.id,
             &[TaskHistoryEvent::ExecutionQueued {
                 execution_status: TaskExecutionStatus::Pending,
-                wake: Some(prompt),
+                opening: Some(prompt),
             }],
         )
         .await?;

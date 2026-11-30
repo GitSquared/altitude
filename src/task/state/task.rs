@@ -133,7 +133,7 @@ pub struct TaskFacts {
     #[sqlx(json(nullable))]
     pub start_claim: Option<StartClaim>,
     // What the run that is starting opens with, said by whatever queued the task.
-    pub wake_news: Option<String>,
+    pub opening: Option<String>,
     #[sqlx(json)]
     pub pending_inputs: Vec<TaskInput>,
 }

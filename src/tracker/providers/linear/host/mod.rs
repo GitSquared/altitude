@@ -291,7 +291,7 @@ impl RemoteTracker {
 
     // Anything that changed what the tracker owes: a delivery arrived, or a task's
     // history moved.
-    pub fn wake(&self) {
+    pub fn deliver_soon(&self) {
         self.notify.notify_one();
     }
 
