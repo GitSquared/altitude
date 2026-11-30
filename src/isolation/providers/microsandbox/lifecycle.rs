@@ -45,7 +45,12 @@ impl MicrosandboxIsolation {
         tracing::debug!(sandbox_id = %id, network_enabled = options.network_enabled, cpus = ceiling.cpus, memory_mib = ceiling.memory_mib, "creating sandbox");
         let result = match options.restore_from {
             Some(restore_from) => {
+                // Every mount altitude still gives a sandbox is prepared before this
+                // and bound below, so a captured mount left without a binding is one
+                // a later release stopped giving (harness.md became rules.md). The
+                // capsule resumes without it instead of never resuming at all.
                 let mut restore = Sandbox::restore(restore_from)
+                    .allow_missing_resources()
                     .name(&id)
                     .cpus(ceiling.cpus)
                     .memory(ceiling.memory_mib);
