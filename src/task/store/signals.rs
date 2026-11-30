@@ -12,52 +12,128 @@ use crate::task::{
 };
 
 impl TaskStore {
-    pub async fn inputs(&self, task_id: &str) -> Result<Vec<TaskInput>, TaskError> {
-        let mut inputs = Vec::new();
-        for (at_ms, event) in self.events(task_id).await? {
-            match event {
-                TaskHistoryEvent::IntentExpressed {
-                    intent,
-                    identity_id,
-                    identity_label,
-                    ..
-                } if inputs.is_empty() => {
-                    inputs.push(TaskInput {
-                        id: format!("founding:{task_id}"),
-                        at_ms,
-                        author: TaskInputAuthor::Operator {
-                            id: identity_id,
-                            label: identity_label,
-                        },
-                        source: TaskInputSource::TaskCreated,
-                        body: intent,
-                        external_id: None,
-                    });
-                }
-                TaskHistoryEvent::TaskInputExpressed { input } => inputs.push(input),
-                TaskHistoryEvent::OperatorSignalMessage {
-                    signal_id,
-                    author: TaskAskAuthor::Operator,
-                    body,
-                } => {
-                    let task = self.get(task_id).await?;
-                    let Some(task) = task else { continue };
-                    inputs.push(TaskInput {
-                        id: format!("signal:{task_id}:{signal_id}:{at_ms}"),
-                        at_ms,
-                        author: TaskInputAuthor::Operator {
-                            id: task.facts.operator_id.unwrap_or_default(),
-                            label: task.facts.operator_label.unwrap_or_default(),
-                        },
-                        source: TaskInputSource::Altitude,
-                        body,
-                        external_id: None,
-                    });
-                }
-                _ => {}
-            }
+    // Only the events the wake prompt reads, in the order the log recorded them. A long
+    // task's log is mostly agent and run events the prompt never mentions, and a stopped
+    // task's message holds the writer while it is rendered: naming the three kinds it
+    // uses keeps that hold to the facts the prompt is made of.
+    async fn inputs_in(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task: &Task,
+    ) -> Result<Vec<TaskInput>, TaskError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            r#"
+            SELECT recorded_at_ms, payload
+            FROM task_event_logs
+            WHERE task_id = ?1
+              AND (
+                event_type IN ('intent_expressed', 'task_input_expressed')
+                OR (event_type = 'operator_signal_message'
+                    AND json_extract(payload, '$.data.author') = 'operator')
+              )
+            ORDER BY sequence
+            "#,
+        )
+        .bind(&task.id)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        let events = rows
+            .into_iter()
+            .map(|(recorded_at_ms, payload)| {
+                serde_json::from_str(&payload)
+                    .map(|event| (recorded_at_ms, event))
+                    .map_err(TaskError::HistoryData)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(inputs_from_events(task, &events))
+    }
+
+    // The operator's message and the turn it queues are one write. Apart, a process that
+    // stopped between them left the message visible on a stopped task with no
+    // continuation, and no watcher looks at a task that is not already moving. Whether
+    // the message steers a turn or queues one, and what that turn opens with, is read
+    // under the same lock that records it.
+    pub async fn express_operator_input(
+        &self,
+        task_id: &str,
+        body: String,
+    ) -> Result<Task, TaskError> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        let task = Self::read_task_optional(&mut transaction, task_id)
+            .await?
+            .ok_or(TaskError::OperationRejected(
+                "this task is no longer in play",
+            ))?;
+        if task.facts.accepted {
+            return Err(TaskError::OperationRejected(
+                "this task has already been accepted",
+            ));
         }
-        Ok(inputs)
+        if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
+            return Err(TaskError::OperationRejected(
+                "the task is awaiting transfer confirmation",
+            ));
+        }
+        let input = TaskInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            at_ms: now_ms(),
+            author: TaskInputAuthor::Operator {
+                id: task.facts.operator_id.clone().unwrap_or_default(),
+                label: task.facts.operator_label.clone().unwrap_or_default(),
+            },
+            source: TaskInputSource::Altitude,
+            body,
+            external_id: None,
+        };
+        let awake = matches!(
+            task.facts.execution_status,
+            TaskExecutionStatus::Running | TaskExecutionStatus::Pending
+        );
+        let taken = if awake {
+            TaskHistoryEvent::Steer
+        } else {
+            TaskHistoryEvent::Wake
+        };
+        let mut events = vec![
+            TaskHistoryEvent::TaskInputExpressed {
+                input: input.clone(),
+            },
+            taken,
+        ];
+        // A held review ends only where a turn is already guaranteed: a queued task has
+        // its wake, and a stopped task's hold is cleared with the queue that wakes it, in
+        // one write. A running task's ending reads the hold and pauses into it, so
+        // clearing it here would race that pause and leave a task stopped for a review
+        // that is no longer held, with no turn queued.
+        if !awake {
+            let mut intends = Self::inputs_in(&mut transaction, &task).await?;
+            intends.push(input);
+            let prompt = format!(
+                "The operator sent a new message. Read it and the task, answer through a signal              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",
+                render_inputs(&intends)
+            );
+            events.extend(TaskHistoryEvent::held_review_cleared(
+                &task,
+                "the operator asked this task to continue while its review was held",
+            ));
+            events.push(TaskHistoryEvent::ExecutionQueued {
+                execution_status: TaskExecutionStatus::Pending,
+                wake: Some(prompt),
+            });
+        } else if task.facts.execution_status == TaskExecutionStatus::Pending {
+            events.extend(TaskHistoryEvent::held_review_cleared(
+                &task,
+                "the operator asked this task to continue while its review was held",
+            ));
+        }
+        Self::write_events(&mut transaction, task_id, &events).await?;
+        let task = Self::read_task(&mut transaction, task_id).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
     }
 
     pub async fn unresolved_signal_threads(
@@ -452,4 +528,76 @@ impl TaskStore {
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
     }
+}
+
+// The operator's own words, in the order the log recorded them: the founding intent,
+// then every message they expressed, then what they said in a thread.
+fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<TaskInput> {
+    let task_id = task.id.as_str();
+    let mut inputs = Vec::new();
+    for (at_ms, event) in events {
+        match event {
+            TaskHistoryEvent::IntentExpressed {
+                intent,
+                identity_id,
+                identity_label,
+                ..
+            } if inputs.is_empty() => {
+                inputs.push(TaskInput {
+                    id: format!("founding:{task_id}"),
+                    at_ms: *at_ms,
+                    author: TaskInputAuthor::Operator {
+                        id: identity_id.clone(),
+                        label: identity_label.clone(),
+                    },
+                    source: TaskInputSource::TaskCreated,
+                    body: intent.clone(),
+                    external_id: None,
+                });
+            }
+            TaskHistoryEvent::TaskInputExpressed { input } => inputs.push(input.clone()),
+            TaskHistoryEvent::OperatorSignalMessage {
+                signal_id,
+                author: TaskAskAuthor::Operator,
+                body,
+            } => {
+                inputs.push(TaskInput {
+                    id: format!("signal:{task_id}:{signal_id}:{at_ms}"),
+                    at_ms: *at_ms,
+                    author: TaskInputAuthor::Operator {
+                        id: task.facts.operator_id.clone().unwrap_or_default(),
+                        label: task.facts.operator_label.clone().unwrap_or_default(),
+                    },
+                    source: TaskInputSource::Altitude,
+                    body: body.clone(),
+                    external_id: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    inputs
+}
+
+fn render_inputs(inputs: &[TaskInput]) -> String {
+    let mut text = String::new();
+    for input in inputs {
+        let source = match &input.source {
+            TaskInputSource::TaskCreated => "task created".to_owned(),
+            TaskInputSource::Altitude | TaskInputSource::Notice => "altitude".to_owned(),
+            TaskInputSource::TrackerComment { provider, .. } => {
+                format!("{} comment", provider.label())
+            }
+        };
+        text.push_str(&format!(
+            "- [{} · {source}] {}\n",
+            chrono::DateTime::from_timestamp_millis(input.at_ms)
+                .map(|at| at
+                    .with_timezone(&chrono::Local)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_default(),
+            input.body.trim()
+        ));
+    }
+    text
 }
