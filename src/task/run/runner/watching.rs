@@ -1,7 +1,5 @@
-use std::sync::Arc;
-
 use crate::{
-    agent::{AgentRefusal, TaskStreamDecoder},
+    agent::{AgentError, AgentRefusal, TaskStreamDecoder},
     isolation::{CommandEvent, IsolationEngine, RunningCommand},
     task::mirror::pull_requests::Look,
     task::{
@@ -15,22 +13,49 @@ use super::super::lifecycle::notice_event;
 use super::pull_requests::unread_messages;
 use super::{ActiveTurn, TaskExecutionUpdate, TaskRunner};
 
+// What observing a turn leaves behind.
+enum TurnObservation {
+    // The store records a durable outcome for the run: a pause, a completion, a
+    // failure, or a review wait.
+    Rested(Box<Task>),
+    // Another owner is settling the run this observer was watching — a suspension,
+    // a takeover, a supersede, a removal or a hand-back — so it stops without
+    // claiming a rest of its own.
+    SettledElsewhere,
+    // The next run started and must be observed in the same operation.
+    Continued(Box<(Task, Turn, RunningCommand)>),
+    // The successor run failed to start. The resident has already been told; the
+    // error is carried so the caller gets it instead of a stale task.
+    StartFailed(Box<TaskRecorderError>),
+}
+
+// What an awaitable run-to-rest hands its caller: a durable state this operation
+// recorded, or another owner settling the run it was observing. It never reports a
+// task as resting on the strength of an outcome that was not written.
+pub(crate) enum TurnRest {
+    Durable(Box<Task>),
+    SettledElsewhere,
+}
+
+fn at_rest(task: Task) -> TurnObservation {
+    TurnObservation::Rested(Box::new(task))
+}
+
+// The event channel owns what it carries and `TaskRecorderError` is not cloneable, so
+// a resident notification is told the same sentence through a fresh error while the
+// original stays with the caller that asked for a result. Only the message is read.
+fn restated(error: &TaskRecorderError) -> TaskRecorderError {
+    TaskRecorderError::Agent(AgentError::new(error.to_string()))
+}
+
 impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub(super) fn watch_turn(
-        &self,
-        result: Result<(Task, Turn, RunningCommand), TaskRecorderError>,
-    ) {
-        let (task, run, mut running) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::error!(error = %error, "task failed to start");
-                let _ = self.events.send(TaskExecutionUpdate::Started(Err(error)));
-                return;
-            }
-        };
+    // Announce a run and hold its command handle where a control request or a
+    // terminal keystroke can reach it. Every path that starts observing a run goes
+    // through here, so an operator run is only announced once it is registered.
+    pub(super) fn begin_turn(&self, task: &Task, run: &Turn, running: &RunningCommand) {
         self.terminal_output
             .lock()
             .expect("terminal output lock poisoned")
@@ -46,90 +71,172 @@ where
                 suspending: false,
             },
         );
+        if task.facts.execution_mode == TaskExecutionMode::Operator {
+            let _ = self
+                .events
+                .send(TaskExecutionUpdate::OperatorReady(task.clone()));
+        }
+    }
 
-        let mode = task.facts.execution_mode;
-        let recorder = self.recorder.clone();
-        let events = self.events.clone();
-        let current_activity = Arc::clone(&self.current_activity);
+    pub(super) fn announce_start_failure(&self, error: &TaskRecorderError) {
+        tracing::error!(error = %error, "task failed to start");
+        let _ = self
+            .events
+            .send(TaskExecutionUpdate::Started(Err(restated(error))));
+    }
+
+    // The resident host's way in: register the run, then pump it and every turn it
+    // starts implicitly in a task of its own. It is the same pump a caller without a
+    // scheduler awaits, so both observe a task exactly alike.
+    pub(super) fn watch_turn(
+        &self,
+        result: Result<(Task, Turn, RunningCommand), TaskRecorderError>,
+    ) {
+        let (task, run, running) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.announce_start_failure(&error);
+                return;
+            }
+        };
+        self.begin_turn(&task, &run, &running);
         let runner = self.clone();
         tokio::spawn(async move {
-            let mut stream = match mode {
-                TaskExecutionMode::Autopilot => recorder.stream_decoder(&task),
-                _ => None,
+            // The resident host reads the notifications the pump sends as it runs;
+            // the result is for a caller that awaits the operation itself.
+            let _ = runner.run_to_rest((task, run, running)).await;
+        });
+    }
+
+    // Observe one started run and every run that follows it implicitly, in the
+    // caller's own task, until the task rests. The first run must already be
+    // registered; each successor is registered here. A durable wait, a completion or
+    // a failure is the only thing that ends a continued task, so an operation that
+    // awaits this stops at the task's rest rather than at a harness exit.
+    pub(super) async fn run_to_rest(
+        &self,
+        started: (Task, Turn, RunningCommand),
+    ) -> Result<TurnRest, TaskRecorderError> {
+        let mut started = started;
+        loop {
+            let observation = match self.observe_turn(started).await {
+                Ok(observation) => observation,
+                Err(error) => {
+                    self.admit();
+                    return Err(error);
+                }
             };
-            let mut progress = match mode {
-                TaskExecutionMode::Autopilot => recorder.progress_decoder(&task),
-                _ => None,
-            };
-            loop {
-                let event = running.events.recv().await.unwrap_or_else(|| {
-                    CommandEvent::Failed(
-                        "command event channel closed without an exit status".into(),
-                    )
-                });
-                match event {
-                    CommandEvent::Output {
-                        stream: output,
-                        bytes,
-                    } => {
-                        if let Some(decoder) = &mut stream {
-                            decoder.process(&bytes);
-                        }
-                        if let Some(decoder) = &mut progress
-                            && let Some(activity) = {
-                                decoder.process(&bytes);
-                                decoder.take_activity()
-                            }
-                        {
-                            current_activity
-                                .lock()
-                                .expect("activity lock poisoned")
-                                .insert(task.id.clone(), activity.clone());
-                            let _ = events.send(TaskExecutionUpdate::Activity {
-                                task_id: task.id.clone(),
-                                activity,
-                            });
-                        }
-                        runner.cache_terminal_output(&task.id, &bytes);
-                        let _ = events.send(TaskExecutionUpdate::Output {
-                            task_id: task.id.clone(),
-                            stream: output,
-                            bytes,
-                        });
-                    }
-                    event => {
-                        // This run's entry, its control request and its suspension
-                        // reason are taken together: all three describe the run
-                        // that is ending now and mean nothing to the next one.
-                        let suspending = runner
-                            .take_active_run(&task.id, &run.id)
-                            .is_some_and(|active| active.suspending);
-                        let control = runner.take_control_request(&task.id, &run.id);
-                        if suspending {
-                            // The run taken above is this task's current one, and a
-                            // suspension is tearing its sandbox down, so its ports go
-                            // with it. A superseded run never reaches here and never
-                            // releases a sandbox a newer turn is still using.
-                            recorder.release_ports(&task);
-                            tracing::debug!(task_id = %task.id, "command ended during intentional suspension");
-                            return;
-                        }
-                        if let Err(error) = runner
-                            .settle_finished_run(task.clone(), &run, mode, control, stream, event)
-                            .await
-                        {
-                            let result = recorder
-                                .finish(&task, &run, CommandEvent::Failed(error.to_string()), None)
-                                .await;
-                            let _ = events.send(TaskExecutionUpdate::Finished(task.id, result));
-                        }
-                        // A run ending is the main way a slot frees.
-                        runner.admit();
-                        return;
-                    }
+            match observation {
+                TurnObservation::Rested(task) => {
+                    self.admit();
+                    return Ok(TurnRest::Durable(task));
+                }
+                TurnObservation::SettledElsewhere => {
+                    self.admit();
+                    return Ok(TurnRest::SettledElsewhere);
+                }
+                TurnObservation::Continued(next) => {
+                    let (task, run, running) = *next;
+                    self.begin_turn(&task, &run, &running);
+                    // A run ending is the main way a slot frees; the next one is
+                    // already registered by the time admission looks.
+                    self.admit();
+                    started = (task, run, running);
+                }
+                TurnObservation::StartFailed(error) => {
+                    self.admit();
+                    return Err(*error);
                 }
             }
-        });
+        }
+    }
+
+    // The pump itself: read the run's events into output, activity and the terminal
+    // cache, and settle the run when they end. Settling can hand back the next run;
+    // it is returned rather than started so the same operation owns observing it.
+    async fn observe_turn(
+        &self,
+        (task, run, mut running): (Task, Turn, RunningCommand),
+    ) -> Result<TurnObservation, TaskRecorderError> {
+        let mode = task.facts.execution_mode;
+        let mut stream = match mode {
+            TaskExecutionMode::Autopilot => self.recorder.stream_decoder(&task),
+            _ => None,
+        };
+        let mut progress = match mode {
+            TaskExecutionMode::Autopilot => self.recorder.progress_decoder(&task),
+            _ => None,
+        };
+        loop {
+            let event = running.events.recv().await.unwrap_or_else(|| {
+                CommandEvent::Failed("command event channel closed without an exit status".into())
+            });
+            match event {
+                CommandEvent::Output {
+                    stream: output,
+                    bytes,
+                } => {
+                    if let Some(decoder) = &mut stream {
+                        decoder.process(&bytes);
+                    }
+                    if let Some(decoder) = &mut progress
+                        && let Some(activity) = {
+                            decoder.process(&bytes);
+                            decoder.take_activity()
+                        }
+                    {
+                        self.current_activity
+                            .lock()
+                            .expect("activity lock poisoned")
+                            .insert(task.id.clone(), activity.clone());
+                        let _ = self.events.send(TaskExecutionUpdate::Activity {
+                            task_id: task.id.clone(),
+                            activity,
+                        });
+                    }
+                    self.cache_terminal_output(&task.id, &bytes);
+                    let _ = self.events.send(TaskExecutionUpdate::Output {
+                        task_id: task.id.clone(),
+                        stream: output,
+                        bytes,
+                    });
+                }
+                event => {
+                    // This run's entry, its control request and its suspension
+                    // reason are taken together: all three describe the run that is
+                    // ending now and mean nothing to the next one.
+                    let suspending = self
+                        .take_active_run(&task.id, &run.id)
+                        .is_some_and(|active| active.suspending);
+                    let control = self.take_control_request(&task.id, &run.id);
+                    if suspending {
+                        // The run taken above is this task's current one, and a
+                        // suspension is tearing its sandbox down, so its ports go
+                        // with it. A superseded run never reaches here and never
+                        // releases a sandbox a newer turn is still using.
+                        self.recorder.release_ports(&task);
+                        tracing::debug!(task_id = %task.id, "command ended during intentional suspension");
+                        return Ok(TurnObservation::SettledElsewhere);
+                    }
+                    return match self
+                        .settle_finished_run(task.clone(), &run, mode, control, stream, event)
+                        .await
+                    {
+                        Ok(observation) => Ok(observation),
+                        Err(error) => {
+                            // The ending could not be recorded as itself, so it is
+                            // recorded as the failure it now is rather than left
+                            // running with nothing behind it.
+                            let result = self
+                                .recorder
+                                .finish(&task, &run, CommandEvent::Failed(error.to_string()), None)
+                                .await;
+                            self.settled(&task, result)
+                        }
+                    };
+                }
+            }
+        }
     }
 
     pub(super) async fn observe_owner(&self, owner: &str, tasks: &[&Task]) {
@@ -142,7 +249,10 @@ where
                 continue;
             }
             match self.recorder.wait_on_pull_requests(task, None).await {
-                Ok(task) => watching.push(task),
+                Ok(Some(task)) => watching.push(task),
+                // A task with no turn to guard always writes its capsule, so this is
+                // the no-turn branch's shape rather than a refusal.
+                Ok(None) => watching.push((*task).clone()),
                 Err(error) => {
                     tracing::warn!(task_id = %task.id, %error, "could not release a task sandbox while watching its pull requests");
                 }
@@ -198,7 +308,43 @@ where
         }
     }
 
-    pub(super) async fn settle_finished_run(
+    // Record an ending's own result as the resident notification it is, and hand the
+    // caller the same sentence as a result. Only a written durable outcome is a rest;
+    // an outcome the guard refused because another ending won is `SettledElsewhere`,
+    // and a write that failed is an error.
+    fn settled(
+        &self,
+        task: &Task,
+        result: Result<Option<Task>, TaskRecorderError>,
+    ) -> Result<TurnObservation, TaskRecorderError> {
+        match result {
+            Ok(Some(rested)) => {
+                let _ = self.events.send(TaskExecutionUpdate::Finished(
+                    task.id.clone(),
+                    Ok(rested.clone()),
+                ));
+                Ok(at_rest(rested))
+            }
+            // The resident still gets its Finished, naming the task the record has,
+            // as it did before; only the awaited result distinguishes the no-op.
+            Ok(None) => {
+                let _ = self.events.send(TaskExecutionUpdate::Finished(
+                    task.id.clone(),
+                    Ok(task.clone()),
+                ));
+                Ok(TurnObservation::SettledElsewhere)
+            }
+            Err(error) => {
+                let _ = self.events.send(TaskExecutionUpdate::Finished(
+                    task.id.clone(),
+                    Err(restated(&error)),
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    async fn settle_finished_run(
         &self,
         task: Task,
         run: &Turn,
@@ -206,7 +352,7 @@ where
         control: Option<TaskExecutionMode>,
         mut stream: Option<Box<dyn TaskStreamDecoder>>,
         event: CommandEvent,
-    ) -> Result<(), TaskRecorderError> {
+    ) -> Result<TurnObservation, TaskRecorderError> {
         // The run that is ending must still be the task's current one and must not
         // have ended already. A callback can be delivered after a later attempt has
         // begun — a takeover, or a continuation launched from an earlier callback — or
@@ -218,7 +364,7 @@ where
         // at all.
         let task = match self.recorder.store.get(&task.id).await {
             Ok(Some(current)) => current,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(TurnObservation::SettledElsewhere),
             Err(error) => return Err(TaskRecorderError::Task(error)),
         };
         if !self.recorder.run_can_settle(run).await? {
@@ -227,7 +373,7 @@ where
                 run = %run.id,
                 "ignoring a superseded or already-settled run's ending"
             );
-            return Ok(());
+            return Ok(TurnObservation::SettledElsewhere);
         }
         // The run is the one that owns the sandbox, so its ports are this ending's
         // to release; a refused ending never gets here.
@@ -288,7 +434,7 @@ where
         };
         if let Some(target) = control {
             if !self.recorder.continue_turn(run).await? {
-                return Ok(());
+                return Ok(TurnObservation::SettledElsewhere);
             }
             // Handing control back ends the take over: the terminal closes before the
             // next run starts, so what the agent says next goes to the threads rather
@@ -299,20 +445,19 @@ where
             ));
             let result = match target {
                 TaskExecutionMode::Autopilot => {
-                    self.recorder.resume_autopilot_after_operator(task).await
+                    self.recorder
+                        .resume_autopilot_after_operator(task.clone())
+                        .await
                 }
-                TaskExecutionMode::Operator => self.recorder.start_operator(task).await,
+                TaskExecutionMode::Operator => self.recorder.start_operator(task.clone()).await,
             };
-            let operator_task = result
-                .as_ref()
-                .ok()
-                .filter(|(task, _, _)| task.facts.execution_mode == TaskExecutionMode::Operator)
-                .map(|(task, _, _)| task.clone());
-            self.watch_turn(result);
-            if let Some(task) = operator_task {
-                let _ = self.events.send(TaskExecutionUpdate::OperatorReady(task));
-            }
-            return Ok(());
+            return match result {
+                Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
+                Err(error) => {
+                    self.announce_start_failure(&error);
+                    Ok(TurnObservation::StartFailed(Box::new(error)))
+                }
+            };
         }
         if !matches!(event, CommandEvent::Exited(0)) {
             let refusal = stream.as_mut().and_then(|decoder| decoder.refusal());
@@ -332,10 +477,7 @@ where
                     .recorder
                     .hold_for_limit(&task, run, window.clone(), *clears_at_ms, exit_code)
                     .await;
-                let _ = self
-                    .events
-                    .send(TaskExecutionUpdate::Finished(task.id, result));
-                return Ok(());
+                return self.settled(&task, result);
             }
             // What the account said is a better account of the ending than the exit
             // code is, and it is the only sentence a stopped task has to offer.
@@ -349,10 +491,7 @@ where
                     .and_then(|decoder| decoder.failure_message())
             });
             let result = self.recorder.finish(&task, run, event, diagnostic).await;
-            let _ = self
-                .events
-                .send(TaskExecutionUpdate::Finished(task.id, result));
-            return Ok(());
+            return self.settled(&task, result);
         }
         match mode {
             TaskExecutionMode::Autopilot => {
@@ -370,25 +509,20 @@ where
                         .recorder
                         .await_operator(&task, run, TaskExecutionPauseReason::AwaitingOperator)
                         .await;
-                    let _ = self
-                        .events
-                        .send(TaskExecutionUpdate::Finished(task.id, result));
-                    return Ok(());
+                    return self.settled(&task, result);
                 }
                 // A turn that ends with nothing asked while its pull requests are
                 // still open has nothing to start the next one from but those pull
                 // requests, so the next one waits for them to say something.
                 if task.facts.pending_inputs.is_empty() && task.has_open_pull_requests() {
                     let result = self.recorder.wait_on_pull_requests(&task, Some(run)).await;
-                    let _ = self
-                        .events
-                        .send(TaskExecutionUpdate::Finished(task.id.clone(), result));
+                    let observation = self.settled(&task, result);
                     // A message that landed after the ending was read is still unread,
                     // and the wait would sit on it until the checks move: it wakes the
                     // task now, under the same lock any other ending of the wait takes.
                     self.record_pull_request_look(&task, |task, _| unread_messages(task))
                         .await;
-                    return Ok(());
+                    return observation;
                 }
                 if !task.facts.pending_inputs.is_empty() {
                     tracing::info!(
@@ -398,16 +532,22 @@ where
                     );
                 }
                 if !self.recorder.continue_turn(run).await? {
-                    return Ok(());
+                    return Ok(TurnObservation::SettledElsewhere);
                 }
-                self.watch_turn(self.recorder.continue_autopilot(task).await);
+                return match self.recorder.continue_autopilot(task.clone()).await {
+                    Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
+                    Err(error) => {
+                        self.announce_start_failure(&error);
+                        Ok(TurnObservation::StartFailed(Box::new(error)))
+                    }
+                };
             }
             // An operator's terminal ending is dropping the task off their desk,
             // which is the same thing as handing it back deliberately: the work
             // carries on under autopilot rather than the task being closed out.
             TaskExecutionMode::Operator => {
                 if !self.recorder.continue_turn(run).await? {
-                    return Ok(());
+                    return Ok(TurnObservation::SettledElsewhere);
                 }
                 // Exiting the harness is leaving the terminal: the take over is over,
                 // so the shell that was the operator's closes and the task carries on
@@ -424,7 +564,7 @@ where
                 // piloted where it is.
                 if task.facts.arrived_from.is_some() && self.sends_home().is_some() {
                     self.hand_back(task.clone());
-                    return Ok(());
+                    return Ok(TurnObservation::SettledElsewhere);
                 }
                 // The next turn is told what happened to it, so the agent picks up from
                 // the conversation rather than wondering why the operator went quiet.
@@ -445,9 +585,18 @@ where
                 {
                     tracing::warn!(task_id = %task.id, %error, "could not say the operator left a task");
                 }
-                self.watch_turn(self.recorder.resume_autopilot_after_operator(task).await);
+                return match self
+                    .recorder
+                    .resume_autopilot_after_operator(task.clone())
+                    .await
+                {
+                    Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
+                    Err(error) => {
+                        self.announce_start_failure(&error);
+                        Ok(TurnObservation::StartFailed(Box::new(error)))
+                    }
+                };
             }
         }
-        Ok(())
     }
 }

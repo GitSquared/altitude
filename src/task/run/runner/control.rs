@@ -3,7 +3,7 @@ use crate::{
     task::{Task, TaskExecutionMode},
 };
 
-use super::{ActiveTurn, RequestedControl, TaskExecutionUpdate, TaskRunner};
+use super::{ActiveTurn, RequestedControl, TaskRunner};
 
 impl<E> TaskRunner<E>
 where
@@ -23,12 +23,7 @@ where
     pub fn start_operator_control(&self, task: Task) {
         let runner = self.clone();
         tokio::spawn(async move {
-            let result = runner.recorder.start_operator(task).await;
-            let operator_task = result.as_ref().ok().map(|(task, _, _)| task.clone());
-            runner.watch_turn(result);
-            if let Some(task) = operator_task {
-                let _ = runner.events.send(TaskExecutionUpdate::OperatorReady(task));
-            }
+            runner.watch_turn(runner.recorder.start_operator(task).await);
         });
     }
 
