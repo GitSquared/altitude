@@ -263,10 +263,15 @@ impl RemoteTracker {
                     AgentActivityContent::Response {
                         body: pause_message(execution_pause_reason, &operator, asking),
                     }
+                } else if pause_keeps_working(execution_pause_reason) {
+                    // A thought, so the session still reads as working: the agent's turn
+                    // comes back when the checks settle. The keepalive breaks the quiet
+                    // before Linear calls it stale, and a session it does call stale
+                    // still takes the next line.
+                    AgentActivityContent::Thought {
+                        body: execution_pause_reason.notice().to_owned(),
+                    }
                 } else {
-                    // Still a response: a thought leaves the session active, and Linear
-                    // marks an active session that goes quiet stale, which the next
-                    // start then replaces with a new one.
                     AgentActivityContent::Response {
                         body: execution_pause_reason.notice().to_owned(),
                     }
@@ -657,8 +662,8 @@ impl RemoteTracker {
             // Whether this work came from a delegation is a fact about the task, not
             // a second record beside it: a delegation's work ends when the issue
             // stops being delegated, and a client's own work does not. Not compared
-            // with the report's session: a report moves to a new session when Linear
-            // lets the old one go stale, and the comparison then stopped this check
+            // with the report's session: a report moves to a new session when the old
+            // one can take nothing more, and the comparison then stopped this check
             // for good, so an issue taken back from altitude kept its task running.
             let delegated = host
                 .delegation_of(report.task_id.clone())

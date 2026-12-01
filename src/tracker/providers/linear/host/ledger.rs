@@ -2,7 +2,7 @@ use std::{cmp::Reverse, fs, io::ErrorKind, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use super::{DONE_RETENTION, MAX_DONE, MAX_TERMINATED, TERMINATED_RETENTION};
+use super::{DONE_RETENTION, KEEPALIVE_AFTER, MAX_DONE, MAX_TERMINATED, TERMINATED_RETENTION};
 use crate::tracker::TrackerStatus;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -112,6 +112,22 @@ pub(super) struct Cursor {
     pub(super) activities: u32,
     #[serde(default)]
     pub(super) activity_line: Option<String>,
+    // When this machine last wrote in the session, which is what Linear counts half an
+    // hour of quiet from before it calls a working session stale. Kept with the report
+    // like the count above, so a restart knows how long the session has been quiet.
+    #[serde(default)]
+    pub(super) session_written_at_ms: i64,
+}
+
+impl Cursor {
+    // A report that has not written yet has been quiet since it began.
+    pub(super) fn quiet_since_ms(&self) -> i64 {
+        self.session_written_at_ms.max(self.created_at_ms)
+    }
+
+    pub(super) fn keepalive_due_at_ms(&self) -> i64 {
+        self.quiet_since_ms() + KEEPALIVE_AFTER.as_millis() as i64
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

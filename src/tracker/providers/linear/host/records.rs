@@ -189,6 +189,15 @@ impl RemoteTracker {
         })
     }
 
+    pub(super) fn record_session_write(&self, task_id: &str) -> Result<(), String> {
+        let now = now_ms();
+        self.mutate(|ledger| {
+            if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {
+                report.session_written_at_ms = now;
+            }
+        })
+    }
+
     pub(super) fn advance_cursor(&self, task_id: &str, cursor: usize) -> Result<(), String> {
         self.mutate(|ledger| {
             if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {

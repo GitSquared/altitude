@@ -14,7 +14,17 @@ impl RemoteTracker {
         self.config
             .automation
             .create_activity(&report.session, activity_id, content)
-            .await
+            .await?;
+        self.stamp_session_write(report);
+        Ok(())
+    }
+
+    // Every line written through a report says the session is not quiet, so the
+    // keepalive counts from here and never has to know who spoke last.
+    fn stamp_session_write(&self, report: &Cursor) {
+        if let Err(error) = self.record_session_write(&report.task_id) {
+            tracing::warn!(task = %report.task_id, %error, "could not record when a session was written");
+        }
     }
 
     pub(in crate::tracker::providers::linear::host) async fn say_system(
@@ -64,7 +74,23 @@ impl RemoteTracker {
         self.config
             .automation
             .create_ephemeral_thought(&report.session, activity_id, body)
-            .await
+            .await?;
+        self.stamp_session_write(report);
+        Ok(())
+    }
+
+    async fn say_agent_continuing(
+        &self,
+        report: &Cursor,
+        activity_id: &str,
+        body: String,
+    ) -> Result<(), TrackerError> {
+        self.config
+            .automation
+            .create_continuing_response(&report.session, activity_id, body)
+            .await?;
+        self.stamp_session_write(report);
+        Ok(())
     }
 
     // The paths that write into a session before a report exists still sign the
@@ -96,9 +122,7 @@ impl RemoteTracker {
     // the operator watching the issue should not have to take the task over to find out
     // whether it is still working. They are different things and they are published
     // differently — what it says is part of the transcript, and what it is thinking is
-    // the state it is in, replaced by the next thing this machine says. Neither is a
-    // reply: nothing here is addressed to anybody and nothing here is news worth a
-    // notification.
+    // the state it is in, replaced by the next thing this machine says.
     pub(in crate::tracker::providers::linear::host) async fn report_activity(
         &self,
         host: &dyn DelegatedWork,
@@ -131,41 +155,31 @@ impl RemoteTracker {
                 &report.task_id,
                 &format!("activity-{}:{published}", self.started_at_ms),
             );
-            let published_activity = match activity.kind {
-                ActivityKind::Thinking => {
-                    self.say_agent_ephemerally(&report, &activity_id, activity.text.clone())
+            let body = activity.text.clone();
+            let working = still_working_line(&task.status, task.pause_reason.as_ref()).is_some();
+            let published_activity = match publication(activity.kind, working) {
+                Publication::EphemeralThought => {
+                    self.say_agent_ephemerally(&report, &activity_id, body)
                         .await
                 }
-                // What the agent says is what it has concluded, and a conclusion is
-                // the one thing in a run that is addressed to a person: as a message it
-                // is read where the operator already is, and in the tracker it stays in
-                // the session instead of being replaced like the reasoning is.
-                // The machine's own news is written where it does not read as a
-                // message, and it already carries the mountain.
-                ActivityKind::Altitude => {
+                Publication::SystemThought => {
                     self.say_system(
                         &report,
                         &activity_id,
-                        AgentActivityContent::Thought {
-                            body: activity.text.clone(),
-                        },
+                        AgentActivityContent::Thought { body },
                     )
                     .await
                 }
-                // A response finishes the session's turn, and a run says several things
-                // before it stops. So what the agent says while its run is still going
-                // is a thought that stays: the session reads as working, and the run's
-                // ending writes the one response, as every pause and failure does. An
-                // ephemeral note after each message used to keep the session active
-                // instead, and Linear kept a blank slot for every one it replaced.
-                ActivityKind::Speech | ActivityKind::Remote => {
-                    let body = activity.text.clone();
-                    let content = if task.status == TaskExecutionStatus::Running {
-                        AgentActivityContent::Thought { body }
-                    } else {
-                        AgentActivityContent::Response { body }
-                    };
-                    self.say_agent(&report, &activity_id, content).await
+                Publication::ContinuingResponse => {
+                    self.say_agent_continuing(&report, &activity_id, body).await
+                }
+                Publication::Response => {
+                    self.say_agent(
+                        &report,
+                        &activity_id,
+                        AgentActivityContent::Response { body },
+                    )
+                    .await
                 }
             };
             if let Err(error) = published_activity {
@@ -176,5 +190,93 @@ impl RemoteTracker {
                 tracing::warn!(task = %task.task_id, %error, "could not record what was said in a session");
             }
         }
+    }
+
+    // Linear decides what a session is from the last thing said in it, and calls a
+    // working session that has been quiet for half an hour stale. A long build, a queue
+    // or checks that take their time can say nothing for that long, so a session whose
+    // task is still working is told so before then. Ephemeral, because it is only where
+    // the task stands: the next real line replaces it. Answers when the next one is due.
+    pub(in crate::tracker::providers::linear::host) async fn keep_sessions_working(
+        &self,
+        host: &dyn DelegatedWork,
+    ) -> Option<Instant> {
+        let bound = match host.bound_tasks().await {
+            Ok(bound) => bound,
+            Err(error) => {
+                tracing::debug!(%error, "could not read bound tasks to keep sessions working");
+                return None;
+            }
+        };
+        let mut next = None;
+        for task in bound {
+            let Some(line) = still_working_line(&task.status, task.pause_reason.as_ref()) else {
+                continue;
+            };
+            let Some(report) = self
+                .report_for_task(&task.task_id)
+                .filter(|report| !report.finished)
+            else {
+                continue;
+            };
+            let due_in_ms = report.keepalive_due_at_ms() - now_ms();
+            let at = if due_in_ms > 0 {
+                Instant::now() + Duration::from_millis(due_in_ms as u64)
+            } else {
+                let mut body = line.to_owned();
+                if task.status == TaskExecutionStatus::Paused {
+                    let events = host.events(task.task_id.clone()).await.unwrap_or_default();
+                    append_pull_requests(&mut body, &pull_request_details(&events));
+                }
+                // Named by the quiet it breaks: a line Linear took whose write was not
+                // recorded is the same line the next pass tries, not a second one.
+                let activity_id = stable_id(
+                    &report.task_id,
+                    &format!("keepalive:{}", report.quiet_since_ms()),
+                );
+                match self
+                    .say_system_ephemerally(&report, &activity_id, body)
+                    .await
+                {
+                    Ok(()) => Instant::now() + KEEPALIVE_AFTER,
+                    Err(error) => {
+                        // A stale session takes the next line, so a missed one is only
+                        // late: tried again in a minute, not hammered.
+                        tracing::debug!(task = %task.task_id, %error, "could not keep a session working");
+                        Instant::now() + KEEPALIVE_RETRY
+                    }
+                }
+            };
+            next = Some(next.map_or(at, |held: Instant| held.min(at)));
+        }
+        next
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Publication {
+    EphemeralThought,
+    SystemThought,
+    ContinuingResponse,
+    Response,
+}
+
+fn publication(kind: ActivityKind, working: bool) -> Publication {
+    match kind {
+        ActivityKind::Thinking => Publication::EphemeralThought,
+        // The machine's own news is written where it does not read as a message, and it
+        // already carries the mountain.
+        ActivityKind::Altitude => Publication::SystemThought,
+        // What the agent says is what it has concluded, and a conclusion is addressed to
+        // a person: it stays in the session, expanded, instead of being folded away with
+        // the reasoning. A plain response would finish the session's turn while the run
+        // is still going, so one said mid-run asks Linear to keep the turn open; the
+        // run's ending writes what finishes it, as every pause and failure does. A line
+        // read once the task is only waiting on its checks is mid-run too. Neither
+        // a thought nor an ephemeral "Working…" after each message did this: a thought
+        // collapses under the work, and Linear kept a blank slot for every ephemeral it
+        // replaced.
+        ActivityKind::Speech | ActivityKind::Remote if working => Publication::ContinuingResponse,
+        ActivityKind::Speech | ActivityKind::Remote => Publication::Response,
     }
 }

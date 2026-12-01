@@ -101,11 +101,8 @@ impl LinearAutomation {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // `complete` is where a session rests once its last prompt has been answered, and
-        // it takes the next activity like any other: what cannot be spoken in is a session
-        // the operator dismissed, and the states Linear gives one that stopped working.
         Ok(SessionState {
-            can_receive: !dismissed && !matches!(status, "stopping" | "error" | "stale"),
+            can_receive: can_receive(dismissed, status),
             never_answered: session.get("lastAgentReplyAt").is_none_or(Value::is_null),
             made_at_ms: session
                 .get("createdAt")
@@ -124,8 +121,24 @@ impl LinearAutomation {
         activity_id: &str,
         content: AgentActivityContent,
     ) -> Result<(), TrackerError> {
-        self.create_activity_with(agent_session_id, activity_id, content, false)
+        self.create_activity_with(agent_session_id, activity_id, content, false, None)
             .await
+    }
+
+    pub async fn create_continuing_response(
+        &self,
+        agent_session_id: &str,
+        activity_id: &str,
+        body: String,
+    ) -> Result<(), TrackerError> {
+        self.create_activity_with(
+            agent_session_id,
+            activity_id,
+            AgentActivityContent::Response { body },
+            false,
+            Some("continue"),
+        )
+        .await
     }
 
     pub async fn create_ephemeral_thought(
@@ -139,6 +152,7 @@ impl LinearAutomation {
             activity_id,
             AgentActivityContent::Thought { body },
             true,
+            None,
         )
         .await
     }
@@ -149,13 +163,17 @@ impl LinearAutomation {
         activity_id: &str,
         content: AgentActivityContent,
         ephemeral: bool,
+        signal: Option<&str>,
     ) -> Result<(), TrackerError> {
-        let input = json!({
+        let mut input = json!({
             "agentSessionId": agent_session_id,
             "id": activity_id,
             "content": content,
             "ephemeral": ephemeral,
         });
+        if let Some(signal) = signal {
+            input["signal"] = json!(signal);
+        }
         let outcome = self
             .graphql(CREATE_ACTIVITY_MUTATION, json!({ "input": input }))
             .await
@@ -181,4 +199,14 @@ impl LinearAutomation {
         }
         Ok(())
     }
+}
+
+// `complete` is where a session rests once its last prompt has been answered, and it
+// takes the next activity like any other. So does `stale`: Linear calls a session that
+// went quiet for half an hour stale and lets the next activity bring it back, so
+// replacing it opened a second session on the issue for no reason. What cannot be
+// spoken in is a session the operator dismissed, and the states Linear gives one that
+// stopped working.
+fn can_receive(dismissed: bool, status: &str) -> bool {
+    !dismissed && !matches!(status, "stopping" | "error")
 }

@@ -66,6 +66,7 @@ impl RemoteTracker {
             unhooked_at: None,
             activities: 0,
             activity_line: None,
+            session_written_at_ms: 0,
         })?;
         // Work started on an issue is a new cycle: whatever ending was written for
         // the last task there does not bind this one, and the operator asked for
@@ -253,11 +254,18 @@ impl RemoteTracker {
                 self.config.host_label
             ),
         };
+        // A task that is running, queued or only watching its checks is still working,
+        // and a response would say the session's turn is over.
+        let content = if still_working_line(&task.status, task.pause_reason.as_ref()).is_some() {
+            AgentActivityContent::Thought { body }
+        } else {
+            AgentActivityContent::Response { body }
+        };
         if let Err(error) = self
             .say_system(
                 report,
                 &stable_id(&report.task_id, &format!("introduced:{}", report.session)),
-                AgentActivityContent::Response { body },
+                content,
             )
             .await
         {

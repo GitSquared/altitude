@@ -491,6 +491,7 @@ impl RemoteTracker {
             unhooked_at: None,
             activities: 0,
             activity_line: None,
+            session_written_at_ms: 0,
         })?;
         // New work on an issue is a new cycle: whatever ending was written for the
         // last task there is not this one's.

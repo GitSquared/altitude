@@ -54,6 +54,12 @@ const SIGNATURE_HEADER: &str = "linear-signature";
 // loop then.
 const SETTLE: Duration = Duration::from_secs(1);
 
+// Linear calls a working session that has been quiet for half an hour stale. A line a
+// few minutes short of that keeps it reading as working.
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(25 * 60);
+
+const KEEPALIVE_RETRY: Duration = Duration::from_secs(60);
+
 const QUEUE_NOTICE_INTERVAL: Duration = Duration::from_secs(300);
 
 const NEXT_UP_NOTICE_INTERVAL: Duration = Duration::from_secs(30);
@@ -127,6 +133,30 @@ fn failure_notice(error: &str, status: &TaskExecutionStatus) -> String {
 // putting that in the operator's inbox says someone needs them when nobody does.
 fn waits_on_a_person(reason: &TaskExecutionPauseReason) -> bool {
     matches!(reason, TaskExecutionPauseReason::AwaitingOperator)
+}
+
+// A task stopped to watch its pull request checks has not handed anything to anybody:
+// the agent's turn comes back when they settle, so in Linear it is still working.
+fn pause_keeps_working(reason: &TaskExecutionPauseReason) -> bool {
+    matches!(reason, TaskExecutionPauseReason::AwaitingReviewChecks)
+}
+
+// What a session says to stay working while nothing else is being said, and nothing for
+// a task Linear should read as done or waiting on someone.
+fn still_working_line(
+    status: &TaskExecutionStatus,
+    pause_reason: Option<&TaskExecutionPauseReason>,
+) -> Option<&'static str> {
+    match (status, pause_reason) {
+        (TaskExecutionStatus::Running, _) => Some("Still working…"),
+        (TaskExecutionStatus::Pending, _) => {
+            Some("Still queued; it starts when the machine has room.")
+        }
+        (TaskExecutionStatus::Paused, Some(reason)) if pause_keeps_working(reason) => {
+            Some("Still waiting for the pull request checks to settle.")
+        }
+        _ => None,
+    }
 }
 
 // The handoff, in the operator's own name: a tracker is shared with a team, and "you"
@@ -295,8 +325,9 @@ impl RemoteTracker {
 
     // Nothing here runs on a clock. A webhook, a task's history moving, or a moment
     // something already knows it has to happen at — a delivery that is being retried,
-    // a queue notice that is worth repeating — are the only reasons to do anything,
-    // and until one of them arrives this loop waits.
+    // a queue notice that is worth repeating, a working session about to go quiet for
+    // too long — are the only reasons to do anything, and until one of them arrives
+    // this loop waits.
     pub async fn run(self: Arc<Self>, host: Arc<dyn DelegatedWork>) {
         // The two things that are not events, both of them once: a delegation made
         // while this machine was not listening left no webhook to find, and a session a
@@ -331,6 +362,8 @@ impl RemoteTracker {
         let notice = self.report_queue_place(host).await;
         self.report_activity(host).await;
         self.poll_reports(host).await;
-        [retry, notice].into_iter().flatten().min()
+        // Last, so whatever the passes above wrote counts as the session not being quiet.
+        let keepalive = self.keep_sessions_working(host).await;
+        [retry, notice, keepalive].into_iter().flatten().min()
     }
 }
