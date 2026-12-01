@@ -252,6 +252,8 @@ where
 
     // The operator's reply, proven against the task's owner. A transport says who is
     // asking; the task says whether they may, so the rule lives below any one link.
+    // The store proves it in the same transaction that records the reply; the resident
+    // host adds the admission wake that only a driver has.
     pub async fn reply_for_operator(
         &self,
         operator: &str,
@@ -259,13 +261,17 @@ where
         thread_id: &str,
         answer: String,
     ) -> Result<(), TaskRecorderError> {
-        self.task_for_thread(operator, task_id, thread_id).await?;
-        self.reply(task_id, thread_id, answer).await
+        self.recorder
+            .reply_in_thread_as(operator, task_id, thread_id, answer)
+            .await?;
+        self.admit();
+        Ok(())
     }
 
     // The task a thread belongs to, proven to be the operator's and still in play. A
     // removed task keeps its threads readable, so being in the list is the check that
-    // it is still active.
+    // it is still active. This guards resolve and accept, whose own writes already ask
+    // for the state they need.
     pub async fn task_for_thread(
         &self,
         operator: &str,

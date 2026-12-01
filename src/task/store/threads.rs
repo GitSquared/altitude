@@ -273,25 +273,90 @@ impl TaskStore {
     // reads it from there. Recording it only as a task input put their words in front
     // of the agent and nowhere the operator could see them: the thread still ended
     // with the agent's question, so the task read as unanswered after being answered.
-    // The message and the work it sets moving are one write: apart, a process that
-    // stopped between them left the task visible as answered while still paused, with
-    // nothing to wake it. Whether the reply steers a run that is going or queues the
-    // turn that is not is decided from the state read under the same lock that records
-    // it.
+    // The message and the work it sets moving are one write, and whether the reply
+    // steers a run or queues one is read under that lock. This is the trusted path: the
+    // local interface and the tracker binding already established the operator.
     pub async fn reply_in_thread(
         &self,
         task_id: &str,
         thread_id: &str,
         body: &str,
-        opening: String,
     ) -> Result<Task, TaskError> {
-        self.thread_of(task_id, thread_id).await?;
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(TaskError::Database)?;
+        Self::thread_belongs_to_task(&mut transaction, task_id, thread_id).await?;
         let task = Self::read_task(&mut transaction, task_id).await?;
+        let task = Self::write_operator_reply(&mut transaction, task, thread_id, body).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
+    }
+
+    // The same reply, proven against the task under the lock that records it. The task
+    // must still be kept and the operator's, checked in the transaction rather than
+    // from a read a removal could overtake: a caller that holds only the store cannot
+    // queue a continuation for a task that is gone or belongs to somebody else. The
+    // trusted tracker path above skips the proof because the binding it arrived
+    // through established it.
+    pub async fn reply_in_thread_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<Task, TaskError> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        Self::thread_belongs_to_task(&mut transaction, task_id, thread_id).await?;
+        let Some(task) = Self::read_task_if_kept(&mut transaction, task_id).await? else {
+            return Err(TaskError::OperationRejected(
+                "this task is no longer active",
+            ));
+        };
+        if task.operator_id() != Some(operator) {
+            return Err(TaskError::OperationRejected(
+                "this task belongs to another operator",
+            ));
+        }
+        let task = Self::write_operator_reply(&mut transaction, task, thread_id, body).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
+    }
+
+    // The thread a reply names must be on the same task, checked under the write lock
+    // so the reply cannot land on a task the thread does not belong to.
+    async fn thread_belongs_to_task(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<(), TaskError> {
+        let known: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM task_threads WHERE task_id = ?1 AND id = ?2")
+                .bind(task_id)
+                .bind(thread_id)
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(TaskError::Database)?;
+        if known.is_none() {
+            return Err(TaskError::OperationRejected("no such thread on this task"));
+        }
+        Ok(())
+    }
+
+    // One write for both doors: the message, and the steer or wake decided from the
+    // task the caller read under this lock. The turn opens with the same words whether
+    // the reply came through the resident host or a caller holding only the store.
+    async fn write_operator_reply(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task: Task,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<Task, TaskError> {
         let mut events = vec![TaskHistoryEvent::ThreadMessagePosted {
             thread_id: thread_id.to_owned(),
             author: ThreadAuthor::Operator,
@@ -307,13 +372,11 @@ impl TaskStore {
                 Cue::Reply {
                     thread_id: thread_id.to_owned(),
                 },
-                |_| opening,
+                |_| reply_opening(thread_id),
             ));
         }
-        Self::write_events(&mut transaction, task_id, &events).await?;
-        let task = Self::read_task(&mut transaction, task_id).await?;
-        transaction.commit().await.map_err(TaskError::Database)?;
-        Ok(task)
+        Self::write_events(transaction, &task.id, &events).await?;
+        Self::read_task(transaction, &task.id).await
     }
 
     pub(super) async fn message_thread_as(
@@ -538,6 +601,14 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
         }
     }
     inputs
+}
+
+// What a reply opens the turn it queues with. It is built beside the write so a caller
+// holding only the store wakes the next run with the same words the resident host does.
+fn reply_opening(thread_id: &str) -> String {
+    format!(
+        "The operator replied on thread {thread_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."
+    )
 }
 
 // What a plain operator message opens the turn it queues with, in one place: a
