@@ -145,19 +145,32 @@ where
         self.queue_turn(&task, prompt).await
     }
 
+    // The turn reads the whole task and the thread; it does not receive a
+    // pre-digested command.
     pub async fn reply_in_thread(
         &self,
         task_id: &str,
         thread_id: &str,
         reply: String,
     ) -> Result<(), TaskRecorderError> {
-        // The turn reads the whole task and the thread; it does not receive a
-        // pre-digested command.
-        let opening = format!(
-            "The operator replied on thread {thread_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."
-        );
         self.store
-            .reply_in_thread(task_id, thread_id, &reply, opening)
+            .reply_in_thread(task_id, thread_id, &reply)
+            .await
+            .map_err(TaskRecorderError::Task)?;
+        Ok(())
+    }
+
+    // The same reply from a transport that already says who is asking: the store
+    // proves the task is still kept and theirs in the transaction that records it.
+    pub async fn reply_in_thread_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        thread_id: &str,
+        reply: String,
+    ) -> Result<(), TaskRecorderError> {
+        self.store
+            .reply_in_thread_as(operator, task_id, thread_id, &reply)
             .await
             .map_err(TaskRecorderError::Task)?;
         Ok(())
