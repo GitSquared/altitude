@@ -268,16 +268,27 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    // The unbounded part: provision and launch, then give the claim back if the run did
-    // not spend it. A start that failed or was cancelled releases its claim here rather
-    // than leaving a restart to clean it up, and a start that ran out of progress still
-    // releases it before failing the task.
+    // The unbounded part is now the bounded one's wrapper: the host still spawns one
+    // future per claim, and that future drives the task to its rest.
     async fn advance(&self, claimed: ClaimedTask) {
+        if let Err(error) = self.run_claimed(claimed).await {
+            tracing::warn!(%error, "a claimed task could not be driven to its rest");
+        }
+    }
+
+    // Start the task this caller claimed and drive it, and every turn it starts
+    // implicitly, to a durable rest. The claim is released once the start phase is
+    // over, whether or not a run began, so a caller that stops here leaves no claim
+    // behind. The resident host spawns this through `advance`; a caller with no
+    // scheduler awaits it.
+    pub(crate) async fn run_claimed(
+        &self,
+        claimed: ClaimedTask,
+    ) -> Result<Task, TaskRecorderError> {
         let ClaimedTask { task, claim_id } = claimed;
-        // A start is minutes of work with nothing to show for it until it is over,
-        // which is the state an operator and a log both need to see.
-        let began = Instant::now();
+        let resting = task.clone();
         let task_id = task.id.clone();
+        let began = Instant::now();
         // The first question asked of a machine that ran out of memory later.
         let room = self.recorder.isolation.sandbox_room();
         tracing::info!(
@@ -288,17 +299,19 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
             pressure = ?self.recorder.isolation.pressure(),
             "starting a task"
         );
-        match self.start_unless_wedged(&task).await {
-            Some(started) => {
-                tracing::info!(
-                    task = %task_id,
-                    elapsed_ms = began.elapsed().as_millis() as u64,
-                    started = started.is_ok(),
-                    "a task's start is over"
-                );
-                self.watch_turn(started);
-            }
-            None => self.give_up_starting(task).await,
+        let started = self.start_unless_wedged(&task).await;
+        if let Some(started) = &started {
+            tracing::info!(
+                task = %task_id,
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                started = started.is_ok(),
+                "a task's start is over"
+            );
+        }
+        // The run is registered before the claim is released, so a control request
+        // addressed to it is never refused while the release is in flight.
+        if let Some(Ok((task, run, running))) = &started {
+            self.begin_turn(task, run, running);
         }
         // A start that produced a run has already spent the claim; one that failed,
         // was cancelled, or ran out of progress gives it back so the next pass can try
@@ -313,6 +326,17 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
         // Provisioning may have freed or taken room for something else.
         self.admit();
+        match started {
+            Some(Ok(started)) => self.run_to_rest(started).await,
+            Some(Err(error)) => {
+                self.announce_start_failure(error);
+                Ok(self.task(&task_id).await?.unwrap_or(resting))
+            }
+            None => match self.give_up_starting(task).await {
+                Some(task) => Ok(task),
+                None => Ok(resting),
+            },
+        }
     }
 
     // The start future was dropped where it stood, so nothing it was doing will
@@ -321,18 +345,16 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
     // is released from the same record rather than from the future that made it. One
     // a record cannot name — a half-built environment — is removed by the next
     // attempt at that environment, which starts by clearing its own leftovers.
-    async fn give_up_starting(&self, task: Task) {
+    async fn give_up_starting(&self, task: Task) -> Option<Task> {
         let held = match self.recorder.list().await {
             Ok(tasks) => tasks.into_iter().find(|held| held.id == task.id),
             Err(error) => {
                 tracing::warn!(task = %task.id, %error, "could not read a task whose start ran out");
-                return;
+                return None;
             }
         };
         // A task deleted while it was starting has already said what it has to say.
-        let Some(held) = held else {
-            return;
-        };
+        let held = held?;
         let stage = self.starting_stage(&held.id, Some(&held));
         tracing::error!(
             task = %held.id,
@@ -349,7 +371,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
             Ok(failed) => failed,
             Err(error) => {
                 tracing::warn!(task = %held.id, %error, "could not end a task whose start ran out");
-                return;
+                return None;
             }
         };
         let held = match self.recorder.release_resources(&held).await {
@@ -359,9 +381,11 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
                 held
             }
         };
-        let _ = self
-            .events
-            .send(TaskExecutionUpdate::Finished(held.id.clone(), Ok(held)));
+        let _ = self.events.send(TaskExecutionUpdate::Finished(
+            held.id.clone(),
+            Ok(held.clone()),
+        ));
+        Some(held)
     }
 
     pub(crate) fn recorder(&self) -> &TaskRecorder<E> {
