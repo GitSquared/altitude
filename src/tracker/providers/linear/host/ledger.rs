@@ -117,6 +117,17 @@ pub(super) struct Cursor {
     // like the count above, so a restart knows how long the session has been quiet.
     #[serde(default)]
     pub(super) session_written_at_ms: i64,
+    // The agent's newest message while its turn is open, said only live so far: the line
+    // that ends the turn is the one Linear leaves expanded, and it carries this. Kept with
+    // the report so a restart neither loses it nor writes it twice.
+    #[serde(default)]
+    pub(super) held_message: Option<HeldMessage>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HeldMessage {
+    pub(super) activity_id: String,
+    pub(super) text: String,
 }
 
 impl Cursor {

@@ -1,4 +1,4 @@
-use super::ledger::{Cursor, Ledger, TerminatedSession};
+use super::ledger::{Cursor, HeldMessage, Ledger, TerminatedSession};
 use crate::tracker::{IssueReference, TrackerKind};
 use std::sync::MutexGuard;
 
@@ -185,6 +185,36 @@ impl RemoteTracker {
             if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {
                 report.activities = published;
                 report.activity_line = Some(line);
+            }
+        })
+    }
+
+    pub(super) fn held_message(&self, task_id: &str) -> Option<HeldMessage> {
+        self.report_for_task(task_id)
+            .and_then(|report| report.held_message)
+    }
+
+    // Held is said, as far as the next pass is concerned: the line it compares against
+    // moves with it, in the same write.
+    pub(super) fn record_held(
+        &self,
+        task_id: &str,
+        published: u32,
+        held: HeldMessage,
+    ) -> Result<(), String> {
+        self.mutate(|ledger| {
+            if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {
+                report.activities = published;
+                report.activity_line = Some(held.text.clone());
+                report.held_message = Some(held);
+            }
+        })
+    }
+
+    pub(super) fn forget_held(&self, task_id: &str) -> Result<(), String> {
+        self.mutate(|ledger| {
+            if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {
+                report.held_message = None;
             }
         })
     }

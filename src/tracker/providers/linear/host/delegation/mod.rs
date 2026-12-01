@@ -375,6 +375,7 @@ impl RemoteTracker {
                 continue;
             }
             if let Some(report) = self.report_for_task(&task.task_id) {
+                self.hold_last_words(host, &report).await;
                 let body = "A newer delegation replaced this one, so altitude stopped this \
                             task.";
                 if let Err(error) = self
@@ -492,6 +493,7 @@ impl RemoteTracker {
             activities: 0,
             activity_line: None,
             session_written_at_ms: 0,
+            held_message: None,
         })?;
         // New work on an issue is a new cycle: whatever ending was written for the
         // last task there is not this one's.

@@ -67,6 +67,7 @@ impl RemoteTracker {
             activities: 0,
             activity_line: None,
             session_written_at_ms: 0,
+            held_message: None,
         })?;
         // Work started on an issue is a new cycle: whatever ending was written for
         // the last task there does not bind this one, and the operator asked for

@@ -1,4 +1,6 @@
+use super::super::ledger::HeldMessage;
 use super::*;
+use crate::agent::Activity;
 
 impl RemoteTracker {
     // A write that fails is not a session that has ended: the line is only recorded once
@@ -27,14 +29,58 @@ impl RemoteTracker {
         }
     }
 
+    // A response ends the turn, and it is the one line of the turn Linear leaves expanded,
+    // so it carries the agent's held message above altitude's line instead of folding it
+    // away. Any other line would replace the live one and put the agent's words after
+    // it, so they are said first.
     pub(in crate::tracker::providers::linear::host) async fn say_system(
         &self,
         report: &Cursor,
         activity_id: &str,
         content: AgentActivityContent,
     ) -> Result<(), TrackerError> {
-        self.write_activity(report, activity_id, content.system())
-            .await
+        let Some(held) = self.held_message(&report.task_id) else {
+            return self
+                .write_activity(report, activity_id, content.system())
+                .await;
+        };
+        match content {
+            AgentActivityContent::Response { body } => {
+                let body = turn_ending_body(&held.text, &body);
+                self.write_activity(report, activity_id, AgentActivityContent::Response { body })
+                    .await?;
+                self.forget_held_message(report);
+            }
+            content => {
+                self.say_held_message(report, &held).await?;
+                self.write_activity(report, activity_id, content.system())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    // Named from the held message's own id rather than this process's start, so a
+    // restart between saying it and recording that it was said says it once.
+    async fn say_held_message(
+        &self,
+        report: &Cursor,
+        held: &HeldMessage,
+    ) -> Result<(), TrackerError> {
+        self.say_agent_continuing(
+            report,
+            &stable_id(&held.activity_id, "said"),
+            held.text.clone(),
+        )
+        .await?;
+        self.forget_held_message(report);
+        Ok(())
+    }
+
+    fn forget_held_message(&self, report: &Cursor) {
+        if let Err(error) = self.forget_held(&report.task_id) {
+            tracing::warn!(task = %report.task_id, %error, "could not record that a held message was said");
+        }
     }
 
     pub(in crate::tracker::providers::linear::host) async fn say_agent(
@@ -142,54 +188,130 @@ impl RemoteTracker {
             let Some(report) = self.report_for_task(&task.task_id) else {
                 continue;
             };
-            // The count and the last line are the report's own bookkeeping rather than
-            // this process's: naming an activity from a counter kept in memory meant a
-            // restart reused ids Linear already had, and every publish after it was
-            // accepted as a duplicate of something nobody could see.
-            let (said, last_line) = self.activity_state(&task.task_id);
-            if last_line.as_deref() == Some(activity.text.as_str()) {
+            // Said already, and asking the history below for every task that is not
+            // working would read it on every pass for nothing.
+            if self.activity_state(&task.task_id).1.as_deref() == Some(activity.text.as_str()) {
                 continue;
             }
-            let published = said.saturating_add(1);
-            let activity_id = stable_id(
-                &report.task_id,
-                &format!("activity-{}:{published}", self.started_at_ms),
-            );
-            let body = activity.text.clone();
-            let working = still_working_line(&task.status, task.pause_reason.as_ref()).is_some();
-            let published_activity = match publication(activity.kind, working) {
-                Publication::EphemeralThought => {
-                    self.say_agent_ephemerally(&report, &activity_id, body)
-                        .await
-                }
-                Publication::SystemThought => {
-                    self.say_system(
-                        &report,
-                        &activity_id,
-                        AgentActivityContent::Thought { body },
-                    )
-                    .await
-                }
-                Publication::ContinuingResponse => {
-                    self.say_agent_continuing(&report, &activity_id, body).await
-                }
-                Publication::Response => {
-                    self.say_agent(
-                        &report,
-                        &activity_id,
-                        AgentActivityContent::Response { body },
-                    )
-                    .await
-                }
-            };
-            if let Err(error) = published_activity {
-                tracing::debug!(task = %task.task_id, %error, "could not say what an agent is doing");
-                continue;
-            }
-            if let Err(error) = self.record_activity(&task.task_id, published, activity.text) {
-                tracing::warn!(task = %task.task_id, %error, "could not record what was said in a session");
-            }
+            // A run's last words reach its activity before its ending reaches its
+            // history, so a pass can read them after the run stopped and before the
+            // ending is reported. They are not late then: the ending is still to be
+            // written, and it is the line that carries them.
+            let is_turn_open = still_working_line(&task.status, task.pause_reason.as_ref())
+                .is_some()
+                || self.has_unreported_ending(host, &report).await;
+            self.follow_activity(&report, activity, is_turn_open).await;
         }
+    }
+
+    // The ending a pass reports is written after its run's last words were read, which
+    // is what keeps them from arriving a pass later as a second ending.
+    pub(in crate::tracker::providers::linear::host) async fn hold_last_words(
+        &self,
+        host: &dyn DelegatedWork,
+        report: &Cursor,
+    ) {
+        if let Ok(Some(activity)) = host.current_activity(report.task_id.clone()).await
+            && matches!(activity.kind, ActivityKind::Speech | ActivityKind::Remote)
+            && !activity.text.trim().is_empty()
+        {
+            self.follow_activity(report, activity, true).await;
+        }
+    }
+
+    async fn has_unreported_ending(&self, host: &dyn DelegatedWork, report: &Cursor) -> bool {
+        if report.finished {
+            return false;
+        }
+        host.events(report.task_id.clone())
+            .await
+            .is_ok_and(|events| {
+                events
+                    .iter()
+                    .skip(report.reported_events)
+                    .filter(|(recorded_at_ms, _)| *recorded_at_ms > report.created_at_ms)
+                    .any(|(_, event)| ends_a_run(event))
+            })
+    }
+
+    async fn follow_activity(&self, report: &Cursor, activity: Activity, is_turn_open: bool) {
+        // The count and the last line are the report's own bookkeeping rather than
+        // this process's: naming an activity from a counter kept in memory meant a
+        // restart reused ids Linear already had, and every publish after it was
+        // accepted as a duplicate of something nobody could see.
+        let (said, last_line) = self.activity_state(&report.task_id);
+        if last_line.as_deref() == Some(activity.text.as_str()) {
+            return;
+        }
+        let published = said.saturating_add(1);
+        let activity_id = stable_id(
+            &report.task_id,
+            &format!("activity-{}:{published}", self.started_at_ms),
+        );
+        let body = activity.text.clone();
+        let published_activity = match publication(activity.kind, is_turn_open) {
+            Publication::EphemeralThought => {
+                self.say_agent_ephemerally(report, &activity_id, body).await
+            }
+            Publication::SystemThought => {
+                self.say_system(report, &activity_id, AgentActivityContent::Thought { body })
+                    .await
+            }
+            Publication::Held => {
+                if let Err(error) = self.hold(report, activity_id, published, body).await {
+                    tracing::debug!(task = %report.task_id, %error, "could not hold what an agent said");
+                }
+                return;
+            }
+            Publication::Response => {
+                self.say_agent(
+                    report,
+                    &activity_id,
+                    AgentActivityContent::Response { body },
+                )
+                .await
+            }
+        };
+        if let Err(error) = published_activity {
+            tracing::debug!(task = %report.task_id, %error, "could not say what an agent is doing");
+            return;
+        }
+        if let Err(error) = self.record_activity(&report.task_id, published, activity.text) {
+            tracing::warn!(task = %report.task_id, %error, "could not record what was said in a session");
+        }
+    }
+
+    // The message before is said for good once there is a newer one to hold. The ledger
+    // is what is held; the session only shows it.
+    async fn hold(
+        &self,
+        report: &Cursor,
+        activity_id: String,
+        published: u32,
+        text: String,
+    ) -> Result<(), String> {
+        match self.held_message(&report.task_id) {
+            // The report moved to a new session, which forgets the line it compares
+            // against but not what is held: it is the same message, shown again.
+            Some(held) if held.text == text => {}
+            Some(held) => self
+                .say_held_message(report, &held)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => {}
+        }
+        self.record_held(
+            &report.task_id,
+            published,
+            HeldMessage {
+                activity_id: activity_id.clone(),
+                text: text.clone(),
+            },
+        )?;
+        if let Err(error) = self.say_agent_ephemerally(report, &activity_id, text).await {
+            tracing::debug!(task = %report.task_id, %error, "could not show a held message");
+        }
+        Ok(())
     }
 
     // Linear decides what a session is from the last thing said in it, and calls a
@@ -223,21 +345,31 @@ impl RemoteTracker {
             let at = if due_in_ms > 0 {
                 Instant::now() + Duration::from_millis(due_in_ms as u64)
             } else {
-                let mut body = line.to_owned();
-                if task.status == TaskExecutionStatus::Paused {
-                    let events = host.events(task.task_id.clone()).await.unwrap_or_default();
-                    append_pull_requests(&mut body, &pull_request_details(&events));
-                }
                 // Named by the quiet it breaks: a line Linear took whose write was not
                 // recorded is the same line the next pass tries, not a second one.
                 let activity_id = stable_id(
                     &report.task_id,
                     &format!("keepalive:{}", report.quiet_since_ms()),
                 );
-                match self
-                    .say_system_ephemerally(&report, &activity_id, body)
-                    .await
-                {
+                // Still working is what the agent's held message already says, and
+                // replacing it would leave the session showing altitude instead of it.
+                let written = match report.held_message.clone() {
+                    Some(held) => {
+                        self.say_agent_ephemerally(&report, &activity_id, held.text)
+                            .await
+                    }
+                    None => {
+                        let mut body = line.to_owned();
+                        if task.status == TaskExecutionStatus::Paused {
+                            let events =
+                                host.events(task.task_id.clone()).await.unwrap_or_default();
+                            append_pull_requests(&mut body, &pull_request_details(&events));
+                        }
+                        self.say_system_ephemerally(&report, &activity_id, body)
+                            .await
+                    }
+                };
+                match written {
                     Ok(()) => Instant::now() + KEEPALIVE_AFTER,
                     Err(error) => {
                         // A stale session takes the next line, so a missed one is only
@@ -257,26 +389,38 @@ impl RemoteTracker {
 enum Publication {
     EphemeralThought,
     SystemThought,
-    ContinuingResponse,
+    Held,
     Response,
 }
 
-fn publication(kind: ActivityKind, working: bool) -> Publication {
+fn publication(kind: ActivityKind, is_turn_open: bool) -> Publication {
     match kind {
         ActivityKind::Thinking => Publication::EphemeralThought,
         // The machine's own news is written where it does not read as a message, and it
         // already carries the mountain.
         ActivityKind::Altitude => Publication::SystemThought,
         // What the agent says is what it has concluded, and a conclusion is addressed to
-        // a person: it stays in the session, expanded, instead of being folded away with
-        // the reasoning. A plain response would finish the session's turn while the run
-        // is still going, so one said mid-run asks Linear to keep the turn open; the
-        // run's ending writes what finishes it, as every pause and failure does. A line
-        // read once the task is only waiting on its checks is mid-run too. Neither
-        // a thought nor an ephemeral "Working…" after each message did this: a thought
-        // collapses under the work, and Linear kept a blank slot for every ephemeral it
-        // replaced.
-        ActivityKind::Speech | ActivityKind::Remote if working => Publication::ContinuingResponse,
+        // a person. Within a turn Linear folds everything above the response that ends
+        // it, so the newest message is held, shown live, until either a newer one says
+        // it for good or the turn's ending carries it expanded. A plain response said
+        // mid-run would end the turn while the run is still going.
+        ActivityKind::Speech | ActivityKind::Remote if is_turn_open => Publication::Held,
         ActivityKind::Speech | ActivityKind::Remote => Publication::Response,
     }
+}
+
+fn ends_a_run(event: &TaskHistoryEvent) -> bool {
+    matches!(
+        event,
+        TaskHistoryEvent::ExecutionPaused { .. }
+            | TaskHistoryEvent::ExecutionFailed { .. }
+            | TaskHistoryEvent::ReviewAccepted { .. }
+            | TaskHistoryEvent::TaskCompleted { .. }
+    )
+}
+
+// Plain, with nothing around the mountain: emphasis there makes Linear draw it as a
+// colour emoji instead of its glyph.
+fn turn_ending_body(held: &str, altitude_line: &str) -> String {
+    format!("{held}\n\n---\n\n{}", brand::mark(altitude_line))
 }

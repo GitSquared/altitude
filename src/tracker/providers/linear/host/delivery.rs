@@ -237,6 +237,11 @@ impl RemoteTracker {
                 execution_pause_reason,
                 ..
             } => {
+                // Only the latest run's ending: the activity is one line, and it is
+                // that run's.
+                if is_latest_run(events, index) {
+                    self.hold_last_words(host, report).await;
+                }
                 let id = stable_id(&format!("{}-{index}", report.task_id), "paused");
                 // Per pause, not per task: a thread that says nothing the second time
                 // it waits is a thread the operator thinks is still thinking.
@@ -296,6 +301,9 @@ impl RemoteTracker {
                 execution_status,
                 error,
             } => {
+                if is_latest_run(events, index) {
+                    self.hold_last_words(host, report).await;
+                }
                 self.say_system(
                     report,
                     &stable_id(&format!("{}-{index}", report.task_id), "failed"),
@@ -607,6 +615,7 @@ impl RemoteTracker {
         {
             return;
         }
+        self.hold_last_words(host, report).await;
         if let Err(error) = self
             .say_system(
                 report,
@@ -722,6 +731,12 @@ fn pull_requests_named(references: &[String]) -> String {
         [one] => format!("PR {one}"),
         many => format!("PRs {}", many.join(", ")),
     }
+}
+
+fn is_latest_run(events: &[(i64, TaskHistoryEvent)], index: usize) -> bool {
+    !events[index + 1..]
+        .iter()
+        .any(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }))
 }
 
 fn wake_notice(events: &[(i64, TaskHistoryEvent)], index: usize) -> &'static str {

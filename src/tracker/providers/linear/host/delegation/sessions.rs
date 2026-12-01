@@ -60,6 +60,7 @@ impl RemoteTracker {
         {
             tracing::warn!(issue = %report.issue_id, %error, "could not release a stopped task's issue");
         }
+        self.hold_last_words(host, &report).await;
         self.say_system(
             &report,
             &stable_id(&report.task_id, "stopped"),
@@ -206,6 +207,7 @@ impl RemoteTracker {
             )
             .await?;
         }
+        self.hold_last_words(host, report).await;
         if let Err(error) = self
             .say_system(
                 report,
