@@ -454,7 +454,7 @@ where
         turn: &Turn,
         event: CommandEvent,
         diagnostic: Option<&str>,
-    ) -> Result<Task, TaskRecorderError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         let (exit_code, error) = match event {
             // A clean exit reached here is not an ending the task has words for: a
             // turn that exits without raising anything is resumed by the loop, so this
@@ -479,8 +479,11 @@ where
             suspension.workspace_report(task)
         )));
         match self.record_run_outcome(turn, &events).await? {
-            Some(updated) => Ok(updated),
-            None => Ok(task.clone()),
+            Some(updated) => Ok(Some(updated)),
+            // The run lost to another ending while its sandbox was being put away;
+            // nothing was written, and the caller is told so rather than handed back
+            // a task the record does not agree with.
+            None => Ok(None),
         }
     }
     // One sign-in write at a time: two tasks of the same operator can end together, and each

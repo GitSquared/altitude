@@ -339,9 +339,9 @@ where
         task: &Task,
         turn: &Turn,
         reason: TaskExecutionPauseReason,
-    ) -> Result<Task, TaskRecorderError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         if !self.run_can_settle(turn).await? {
-            return Ok(task.clone());
+            return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
         let events = match suspension.pause_event(task, reason) {
@@ -355,8 +355,9 @@ where
                 events
             }
         };
-        let updated = self.record_run_outcome_capsule(task, turn, &events).await?;
-        Ok(updated.unwrap_or_else(|| task.clone()))
+        // The final write asks the guard again: an ending that loses to another one
+        // while the sandbox is put away writes nothing, and says so with `None`.
+        self.record_run_outcome_capsule(task, turn, &events).await
     }
 
     // The account's limit is a wait, not a loss: the sandbox is given back so the
@@ -368,9 +369,9 @@ where
         window: AgentWindow,
         clears_at_ms: i64,
         exit_code: Option<i32>,
-    ) -> Result<Task, TaskRecorderError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         if !self.run_can_settle(turn).await? {
-            return Ok(task.clone());
+            return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
         let events = match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingLimit) {
@@ -388,19 +389,18 @@ where
                 events
             }
         };
-        let updated = self.record_run_outcome_capsule(task, turn, &events).await?;
-        Ok(updated.unwrap_or_else(|| task.clone()))
+        self.record_run_outcome_capsule(task, turn, &events).await
     }
 
     pub(crate) async fn wait_on_pull_requests(
         &self,
         task: &Task,
         turn: Option<&Turn>,
-    ) -> Result<Task, TaskRecorderError> {
+    ) -> Result<Option<Task>, TaskRecorderError> {
         if let Some(turn) = turn
             && !self.run_can_settle(turn).await?
         {
-            return Ok(task.clone());
+            return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
         let mut events = Vec::new();
@@ -419,11 +419,8 @@ where
             }
         }
         match turn {
-            Some(turn) => {
-                let updated = self.record_run_outcome_capsule(task, turn, &events).await?;
-                Ok(updated.unwrap_or_else(|| task.clone()))
-            }
-            None => self.record_capsule(task, &events).await,
+            Some(turn) => self.record_run_outcome_capsule(task, turn, &events).await,
+            None => self.record_capsule(task, &events).await.map(Some),
         }
     }
 

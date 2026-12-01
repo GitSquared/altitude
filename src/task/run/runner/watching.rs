@@ -231,22 +231,7 @@ where
                                 .recorder
                                 .finish(&task, &run, CommandEvent::Failed(error.to_string()), None)
                                 .await;
-                            match result {
-                                Ok(rested) => {
-                                    let _ = self.events.send(TaskExecutionUpdate::Finished(
-                                        task.id.clone(),
-                                        Ok(rested.clone()),
-                                    ));
-                                    Ok(at_rest(rested))
-                                }
-                                Err(error) => {
-                                    let _ = self.events.send(TaskExecutionUpdate::Finished(
-                                        task.id.clone(),
-                                        Err(restated(&error)),
-                                    ));
-                                    Err(error)
-                                }
-                            }
+                            self.settled(&task, result)
                         }
                     };
                 }
@@ -264,7 +249,10 @@ where
                 continue;
             }
             match self.recorder.wait_on_pull_requests(task, None).await {
-                Ok(task) => watching.push(task),
+                Ok(Some(task)) => watching.push(task),
+                // A task with no turn to guard always writes its capsule, so this is
+                // the no-turn branch's shape rather than a refusal.
+                Ok(None) => watching.push((*task).clone()),
                 Err(error) => {
                     tracing::warn!(task_id = %task.id, %error, "could not release a task sandbox while watching its pull requests");
                 }
@@ -321,24 +309,34 @@ where
     }
 
     // Record an ending's own result as the resident notification it is, and hand the
-    // caller the same sentence as a result. A written durable outcome is the only
-    // thing reported as a rest; an outcome that could not be written is an error.
+    // caller the same sentence as a result. Only a written durable outcome is a rest;
+    // an outcome the guard refused because another ending won is `SettledElsewhere`,
+    // and a write that failed is an error.
     fn settled(
         &self,
-        task_id: &str,
-        result: Result<Task, TaskRecorderError>,
+        task: &Task,
+        result: Result<Option<Task>, TaskRecorderError>,
     ) -> Result<TurnObservation, TaskRecorderError> {
         match result {
-            Ok(task) => {
+            Ok(Some(rested)) => {
                 let _ = self.events.send(TaskExecutionUpdate::Finished(
-                    task_id.to_owned(),
+                    task.id.clone(),
+                    Ok(rested.clone()),
+                ));
+                Ok(at_rest(rested))
+            }
+            // The resident still gets its Finished, naming the task the record has,
+            // as it did before; only the awaited result distinguishes the no-op.
+            Ok(None) => {
+                let _ = self.events.send(TaskExecutionUpdate::Finished(
+                    task.id.clone(),
                     Ok(task.clone()),
                 ));
-                Ok(at_rest(task))
+                Ok(TurnObservation::SettledElsewhere)
             }
             Err(error) => {
                 let _ = self.events.send(TaskExecutionUpdate::Finished(
-                    task_id.to_owned(),
+                    task.id.clone(),
                     Err(restated(&error)),
                 ));
                 Err(error)
@@ -479,7 +477,7 @@ where
                     .recorder
                     .hold_for_limit(&task, run, window.clone(), *clears_at_ms, exit_code)
                     .await;
-                return self.settled(&task.id, result);
+                return self.settled(&task, result);
             }
             // What the account said is a better account of the ending than the exit
             // code is, and it is the only sentence a stopped task has to offer.
@@ -493,7 +491,7 @@ where
                     .and_then(|decoder| decoder.failure_message())
             });
             let result = self.recorder.finish(&task, run, event, diagnostic).await;
-            return self.settled(&task.id, result);
+            return self.settled(&task, result);
         }
         match mode {
             TaskExecutionMode::Autopilot => {
@@ -511,14 +509,14 @@ where
                         .recorder
                         .await_operator(&task, run, TaskExecutionPauseReason::AwaitingOperator)
                         .await;
-                    return self.settled(&task.id, result);
+                    return self.settled(&task, result);
                 }
                 // A turn that ends with nothing asked while its pull requests are
                 // still open has nothing to start the next one from but those pull
                 // requests, so the next one waits for them to say something.
                 if task.facts.pending_inputs.is_empty() && task.has_open_pull_requests() {
                     let result = self.recorder.wait_on_pull_requests(&task, Some(run)).await;
-                    let observation = self.settled(&task.id, result);
+                    let observation = self.settled(&task, result);
                     // A message that landed after the ending was read is still unread,
                     // and the wait would sit on it until the checks move: it wakes the
                     // task now, under the same lock any other ending of the wait takes.
