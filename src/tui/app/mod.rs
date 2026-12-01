@@ -26,6 +26,7 @@ use crate::{
     task::{Task, TaskExecutionPauseReason, TaskRecorderError, Thread},
     tracker::{IssueCopy, IssueSummary, ScopeSummary, TrackerKind},
     tui::keys::{is_dismiss, is_remove},
+    tui::links::ShownLink,
     tui::popups,
     tui::screens,
     tui::widgets::{focus::FocusRing, layers::Behind, pointer::Targets, select::Select},
@@ -517,6 +518,9 @@ pub struct App {
     // What this terminal can draw, and the diagrams it has been asked for. Owned
     // here so a picture outlives the frame that first wanted it.
     pub(in crate::tui) pictures: Pictures,
+    // The links this frame drew, for the pass that makes them clickable once it is
+    // on screen. Emptied by every frame that is painted.
+    pub(in crate::tui) shown_links: Vec<ShownLink>,
     pub(in crate::tui) thread_activity_scroll: u16,
     pub(in crate::tui) thread_activity_scroll_max: u16,
     pub(in crate::tui) thread_activity_rows: u16,

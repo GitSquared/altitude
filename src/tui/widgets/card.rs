@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Block, BorderType, Padding, Paragraph, Widget},
 };
 
+use crate::tui::links::ShownLink;
 use crate::tui::widgets::{markdown, palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,7 @@ pub fn draw_clipped<'a>(
     full_height: u16,
     top_offset: u16,
     message: &Message<'a>,
+    shown_links: &mut Vec<ShownLink>,
 ) -> Vec<PictureSlot<'a>> {
     if visible.width == 0 || visible.height == 0 || full_height == 0 {
         return Vec::new();
@@ -169,6 +171,39 @@ pub fn draw_clipped<'a>(
         Paragraph::new(nested.lines.clone()).render(inside, &mut buffer);
     }
 
+    for anchor in &message.body.anchors {
+        // Only the rows copied below reach the screen, so a link scrolled out of
+        // view is not one.
+        let row = card_row(message, inner, anchor.line);
+        if row < usize::from(top_offset)
+            || row >= usize::from(top_offset) + usize::from(visible.height)
+        {
+            continue;
+        }
+        let first = usize::from(inner.x) + anchor.column;
+        let end = (first + anchor.width).min(usize::from(inner.right()));
+        let (Ok(row), Ok(first), Ok(end)) =
+            (u16::try_from(row), u16::try_from(first), u16::try_from(end))
+        else {
+            continue;
+        };
+        let Some(cells) = (first..end)
+            .map(|column| buffer.cell((column, row)).cloned())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if cells.is_empty() {
+            continue;
+        }
+        shown_links.push(ShownLink {
+            x: visible.x + first,
+            y: visible.y + row - top_offset,
+            cells,
+            link: anchor.link.clone(),
+        });
+    }
+
     let target = frame.buffer_mut();
     for row in 0..visible.height {
         for column in 0..visible.width {
@@ -177,6 +212,20 @@ pub fn draw_clipped<'a>(
         }
     }
     slots
+}
+
+// A body line's row in the card: below the border, and below every picture laid in
+// before it.
+fn card_row(message: &Message<'_>, inner: Rect, line: usize) -> usize {
+    let pictures_above: usize = message
+        .body
+        .pictures
+        .iter()
+        .zip(message.sizes)
+        .filter(|(picture, _)| picture.after <= line)
+        .map(|(_, size)| usize::from(size.height))
+        .sum();
+    usize::from(inner.y) + line + pictures_above
 }
 
 fn stamp_tick(buffer: &mut Buffer, tick: Tick) {

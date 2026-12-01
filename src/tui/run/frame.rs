@@ -14,6 +14,7 @@ use crate::tui::App;
 use crate::tui::app::{CredentialShellState, Foreground};
 use crate::tui::background::terrain;
 use crate::tui::keys::help_sections;
+use crate::tui::links;
 use crate::tui::{popups, screens, widgets};
 
 pub(super) struct Leaving {
@@ -77,6 +78,19 @@ pub(super) fn place_pictures(terminal: &mut DefaultTerminal, app: &mut App) -> i
     backend.flush()
 }
 
+// A link's words are made clickable after the frame that drew them, like a picture.
+pub(super) fn place_hyperlinks(
+    terminal: &mut DefaultTerminal,
+    hyperlinks: &[u8],
+) -> io::Result<()> {
+    if hyperlinks.is_empty() {
+        return Ok(());
+    }
+    let backend = terminal.backend_mut();
+    backend.write_all(hyperlinks)?;
+    backend.flush()
+}
+
 pub(super) fn draw_backdrop(
     terminal: &mut DefaultTerminal,
     drawn_frame: &mut Option<Buffer>,
@@ -105,6 +119,7 @@ pub(super) struct Drawing<'a> {
     pub(super) leaving: Option<&'a Leaving>,
     pub(super) effects: &'a mut EffectManager<()>,
     pub(super) elapsed: Duration,
+    pub(super) hyperlinks: &'a mut Vec<u8>,
 }
 
 impl Drawing<'_> {
@@ -313,5 +328,8 @@ impl Drawing<'_> {
         } else {
             *self.effects = EffectManager::default();
         }
+        // Last, so a link is judged against the cells this frame actually ends with.
+        let shown_links = mem::take(&mut self.app.shown_links);
+        *self.hyperlinks = links::hyperlinks(frame.buffer_mut(), &shown_links).unwrap_or_default();
     }
 }

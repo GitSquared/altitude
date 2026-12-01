@@ -15,6 +15,7 @@ use crate::{
     task::{ProjectProposal, Thread, ThreadAuthor, ThreadTransition},
     tui::{
         App, Pictures,
+        links::ShownLink,
         widgets::{
             button, card, empty,
             format::{ago, clock},
@@ -173,6 +174,7 @@ pub(super) fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         },
         &mut scroll,
         &mut app.pictures,
+        &mut app.shown_links,
     );
     app.thread_message_rows = conversation.rows;
     app.thread_scroll_max = conversation.scroll_max;
@@ -341,6 +343,7 @@ fn draw_messages(
     conversation: Conversation<'_>,
     scroll: &mut u16,
     pictures: &mut Pictures,
+    shown_links: &mut Vec<ShownLink>,
 ) -> ConversationLayout {
     let Conversation {
         thread,
@@ -470,6 +473,7 @@ fn draw_messages(
                     }),
                 sizes: &body.sizes,
             },
+            shown_links,
         );
         for slot in slots {
             pictures.draw(

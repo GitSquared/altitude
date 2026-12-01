@@ -89,6 +89,7 @@ impl App {
             git_identity_edit: None,
             git_identity_over_card: false,
             pictures,
+            shown_links: Vec::new(),
             thread_task_id: None,
             all_threads: Vec::new(),
             threads: Vec::new(),

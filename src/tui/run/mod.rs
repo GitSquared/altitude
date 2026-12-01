@@ -44,7 +44,7 @@ mod frame;
 
 pub use events::Feeds;
 use events::{EventReplies, handle_event};
-use frame::{Drawing, Leaving, draw_backdrop, draw_when, exit, place_pictures};
+use frame::{Drawing, Leaving, draw_backdrop, draw_when, exit, place_hyperlinks, place_pictures};
 
 pub async fn run<E>(
     terminal: &mut DefaultTerminal,
@@ -343,6 +343,7 @@ where
         // A copied message flashes for a moment and then stops on its own, so the
         // frame is where it ends rather than anything remembering to end it.
         app.expire_message_flash();
+        let mut hyperlinks = Vec::new();
         let painted = draw_when(&mut redraw, terminal, |target| {
             Drawing {
                 app: &mut app,
@@ -353,12 +354,14 @@ where
                 leaving: leaving.as_ref(),
                 effects: &mut effects,
                 elapsed,
+                hyperlinks: &mut hyperlinks,
             }
             .draw(target);
         })?;
         // A frame that was not painted decided nothing about where pictures go, so
         // its placements are left exactly as they were.
         if painted {
+            place_hyperlinks(terminal, &hyperlinks)?;
             place_pictures(terminal, &mut app)?;
         }
         // A modal has finished leaving once nothing is drawing it out.

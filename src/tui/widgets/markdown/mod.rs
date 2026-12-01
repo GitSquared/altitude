@@ -12,6 +12,7 @@ mod table;
 use self::table::Table;
 use super::palette;
 use crate::task::picture;
+use crate::tui::links::{self, Link};
 
 // A body as a surface draws it: its lines, and the pictures it carries at the place
 // it names them — a mermaid fence, or a reference to a picture the host has already
@@ -20,6 +21,7 @@ use crate::task::picture;
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub pictures: Vec<Picture>,
+    pub anchors: Vec<Anchor>,
 }
 
 pub struct Picture {
@@ -27,6 +29,15 @@ pub struct Picture {
     pub after: usize,
     // What a surface draws, or keeps where it was written, as the source it was.
     pub source: String,
+}
+
+// Where a link's words landed, one run per line they wrap onto: the cells a surface
+// makes clickable once the frame holding them is on screen.
+pub struct Anchor {
+    pub line: usize,
+    pub column: usize,
+    pub width: usize,
+    pub link: Link,
 }
 
 // `draws_pictures` says whether the surface this is for draws the pictures a body
@@ -81,6 +92,9 @@ struct Block {
     table: Option<Table>,
     is_table_head: bool,
     link: Option<String>,
+    clickable: Option<Link>,
+    link_words: String,
+    anchors: Vec<Anchor>,
     image: Option<String>,
     // Whether the surface draws the pictures this body carries, and the mermaid source
     // of the fence being read: a fence is a picture, not text, once it is one.
@@ -110,6 +124,9 @@ impl Block {
             table: None,
             is_table_head: false,
             link: None,
+            clickable: None,
+            link_words: String::new(),
+            anchors: Vec::new(),
             image: None,
             draws_pictures,
             fence: None,
@@ -132,6 +149,7 @@ impl Block {
         Rendered {
             lines: self.lines,
             pictures: self.pictures,
+            anchors: self.anchors,
         }
     }
 
@@ -245,7 +263,9 @@ impl Block {
                 self.push_style(palette::muted().add_modifier(Modifier::CROSSED_OUT));
             }
             Tag::Link { dest_url, .. } => {
+                self.clickable = Link::parse(&dest_url);
                 self.link = Some(dest_url.to_string());
+                self.link_words.clear();
                 self.push_style(palette::accent().add_modifier(Modifier::UNDERLINED));
             }
             Tag::Image { dest_url, .. } => self.image = Some(dest_url.to_string()),
@@ -312,8 +332,9 @@ impl Block {
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => self.pop_style(),
             TagEnd::Link => {
                 self.pop_style();
+                let is_clickable = self.clickable.take().is_some();
                 if let Some(url) = self.link.take()
-                    && !url.is_empty()
+                    && links::wants_written_target(&url, &self.link_words, is_clickable)
                 {
                     self.emit(&format!(" ({url})"), palette::muted());
                 }
@@ -440,13 +461,39 @@ impl Block {
         if text.is_empty() {
             return;
         }
+        let column = self.used;
         self.used = self.used.saturating_add(text.width());
         self.spans.push(Span::styled(text.to_owned(), style));
+        if let Some(link) = &self.clickable {
+            self.anchor(column, text.width(), link.clone());
+        }
+    }
+
+    // A link styled in pieces, bold in the middle say, is still one run of cells.
+    fn anchor(&mut self, column: usize, width: usize, link: Link) {
+        let line = self.lines.len();
+        if let Some(last) = self.anchors.last_mut()
+            && last.line == line
+            && last.column + last.width == column
+            && last.link == link
+        {
+            last.width += width;
+            return;
+        }
+        self.anchors.push(Anchor {
+            line,
+            column,
+            width,
+            link,
+        });
     }
 
     fn emit(&mut self, text: &str, style: Style) {
         if text.is_empty() {
             return;
+        }
+        if self.link.is_some() {
+            self.link_words.push_str(text);
         }
         self.open();
         let mut rest = text;
