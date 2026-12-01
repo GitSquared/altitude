@@ -203,22 +203,69 @@ impl VcsProvider for GitHub {
         format!("NO_COLOR=1 gh api graphql -f query={}", shell_quote(&query))
     }
 
+    fn remaining_checks_command(
+        &self,
+        pull_requests: &[PullRequest],
+        output: &str,
+    ) -> Option<String> {
+        let response: PullRequestQuery = serde_json::from_str(output).ok()?;
+        let resources = response.data?;
+        // Under the same alias as the first answer, so each page lands on the pull
+        // request it belongs to. `--paginate` follows the cursor to the last page.
+        let reads: Vec<String> = pull_requests
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pull_request)| {
+                let cursor = resources
+                    .get(&format!("c{index}"))?
+                    .as_ref()?
+                    .unread_checks()?
+                    .end_cursor
+                    .as_deref()?;
+                let query = format!(
+                    "query($endCursor: String) {{\n  c{index}: resource(url: {}) {{\n{REMAINING_CHECKS_FIELDS}\n  }}\n}}",
+                    graphql_string(&pull_request.url)
+                );
+                Some(format!(
+                    "NO_COLOR=1 gh api graphql --paginate -f endCursor={} -f query={}",
+                    shell_quote(cursor),
+                    shell_quote(&query)
+                ))
+            })
+            .collect();
+        (!reads.is_empty()).then(|| reads.join(" && "))
+    }
+
     fn pull_request_observations(
         &self,
         pull_requests: &[PullRequest],
         output: &str,
     ) -> Option<Vec<PullRequestObservation>> {
-        let response: PullRequestQuery = serde_json::from_str(output).ok()?;
-        let resources = response.data?;
+        let mut answers = serde_json::Deserializer::from_str(output);
+        let response = PullRequestQuery::deserialize(&mut answers).ok()?;
+        let mut resources = response.data?;
+        for page in answers.into_iter::<RemainingChecks>() {
+            for (alias, checks) in page.ok()?.data? {
+                let more = checks
+                    .and_then(|checks| checks.status_check_rollup)
+                    .and_then(|rollup| rollup.contexts);
+                if let (Some(Some(view)), Some(more)) = (resources.get_mut(&alias), more) {
+                    view.add_checks(more);
+                }
+            }
+        }
         let mut observations = Vec::with_capacity(pull_requests.len());
         let mut unresolved = Vec::new();
         for (index, pull_request) in pull_requests.iter().enumerate() {
             // A pull request the provider cannot resolve answers null, which is
             // not a state to decide anything from. It is also not a reason to
             // throw away the ones it did resolve: one dead link used to fail every
-            // review its owner was watching.
+            // review its owner was watching. Nor is one whose checks were not all
+            // read: the ones left out could be the failing ones.
             match resources.get(&format!("c{index}")) {
-                Some(Some(view)) => observations.push(observation_of(pull_request, view)),
+                Some(Some(view)) if view.unread_checks().is_none() => {
+                    observations.push(observation_of(pull_request, view))
+                }
                 _ => unresolved.push(pull_request.url.clone()),
             }
         }
@@ -229,7 +276,7 @@ impl VcsProvider for GitHub {
         if !unresolved.is_empty() {
             tracing::warn!(
                 unresolved = unresolved.join(", "),
-                "the provider resolved none of these pull requests"
+                "the provider did not answer for these pull requests in full"
             );
         }
         Some(observations)
@@ -274,7 +321,25 @@ impl VcsProvider for GitHub {
     }
 }
 
-const PULL_REQUEST_FIELDS: &str = r#"    ... on PullRequest {
+// What a check says about itself, wherever it is read: a check past the first page
+// is the same kind of check as one on it.
+macro_rules! check_fields {
+    () => {
+        r#"pageInfo { hasNextPage endCursor }
+          nodes {
+            ... on CheckRun {
+              name
+              conclusion
+              startedAt
+              checkSuite { app { slug } workflowRun { event workflow { name } } }
+            }
+            ... on StatusContext { context state }
+          }"#
+    };
+}
+
+const PULL_REQUEST_FIELDS: &str = concat!(
+    r#"    ... on PullRequest {
       headRefOid
       createdAt
       updatedAt
@@ -284,13 +349,10 @@ const PULL_REQUEST_FIELDS: &str = r#"    ... on PullRequest {
       isDraft
       state
       statusCheckRollup {
-        state
         contexts(first: 100) {
-          pageInfo { hasNextPage }
-          nodes {
-            ... on CheckRun { name conclusion }
-            ... on StatusContext { context state }
-          }
+          "#,
+    check_fields!(),
+    r#"
         }
       }
       comments(last: 10) {
@@ -312,7 +374,20 @@ const PULL_REQUEST_FIELDS: &str = r#"    ... on PullRequest {
           author { login __typename }
         }
       }
-    }"#;
+    }"#
+);
+
+const REMAINING_CHECKS_FIELDS: &str = concat!(
+    r#"    ... on PullRequest {
+      statusCheckRollup {
+        contexts(first: 100, after: $endCursor) {
+          "#,
+    check_fields!(),
+    r#"
+        }
+      }
+    }"#
+);
 
 fn graphql_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
@@ -327,14 +402,17 @@ fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullReq
     let mut checks_passing = 0;
     let mut checks_failing = 0;
     let mut checks_pending = 0;
+    let mut checks_cancelled = 0;
     let mut failing_checks = Vec::new();
     let mut pending_checks = Vec::new();
-    let rollup = view.status_check_rollup.as_ref();
-    for check in rollup
+    let mut cancelled_checks = Vec::new();
+    let entries = view
+        .status_check_rollup
+        .as_ref()
         .and_then(|rollup| rollup.contexts.as_ref())
         .map(|contexts| contexts.nodes.as_slice())
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    for check in latest_runs(entries) {
         match check.outcome() {
             CheckOutcome::Passing => checks_passing += 1,
             CheckOutcome::Failing => {
@@ -345,31 +423,21 @@ fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullReq
                 checks_pending += 1;
                 push_name(&mut pending_checks, check.name());
             }
+            CheckOutcome::Cancelled => {
+                checks_cancelled += 1;
+                push_name(&mut cancelled_checks, check.name());
+            }
         }
     }
     // The list is a pointer, not a report, so it is sorted and cut where a reader
     // stops reading; the counts beside it are still the whole truth.
-    failing_checks.sort();
-    pending_checks.sort();
-    failing_checks.truncate(CHECK_NAMES_KEPT);
-    pending_checks.truncate(CHECK_NAMES_KEPT);
-    // The checks past the queried page are judged by the rollup's own state, which
-    // the provider computes over every check: a pull request with more than a page
-    // of checks would otherwise never settle.
-    if rollup
-        .and_then(|rollup| rollup.contexts.as_ref())
-        .and_then(|contexts| contexts.page_info.as_ref())
-        .is_some_and(|page| page.has_next_page)
-    {
-        match rollup.and_then(|rollup| rollup.state.as_deref()) {
-            Some("SUCCESS") => {}
-            Some("FAILURE" | "ERROR") => {
-                if checks_failing == 0 {
-                    checks_failing += 1;
-                }
-            }
-            _ => checks_pending += 1,
-        }
+    for names in [
+        &mut failing_checks,
+        &mut pending_checks,
+        &mut cancelled_checks,
+    ] {
+        names.sort();
+        names.truncate(CHECK_NAMES_KEPT);
     }
     let merge_state = merge_state(view);
     let latest_review = view.latest_review();
@@ -386,7 +454,12 @@ fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullReq
         .or_else(|| view.head_committed_at());
     let mut summary = format!(
         "{} · {}",
-        check_summary(checks_failing, checks_pending, checks_passing),
+        check_summary(
+            checks_failing,
+            checks_cancelled,
+            checks_pending,
+            checks_passing
+        ),
         merge_state.label(),
     );
     if let Some(review) = &latest_review {
@@ -400,12 +473,14 @@ fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullReq
             checks_passing,
             checks_failing,
             checks_pending,
+            checks_cancelled,
             merge_state,
             checks_settle_by_ms: head_at
                 .map(|arrived| arrived + CHECKS_APPEAR_WITHIN_MS)
                 .unwrap_or_default(),
             failing_checks,
             pending_checks,
+            cancelled_checks,
             latest_review,
             comment_count: view
                 .comments
@@ -512,8 +587,6 @@ struct PullRequestView {
 #[derive(Deserialize)]
 struct CheckRollup {
     #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
     contexts: Option<CheckContexts>,
 }
 
@@ -529,6 +602,19 @@ struct CheckContexts {
 struct PageInfo {
     #[serde(rename = "hasNextPage", default)]
     has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemainingChecks {
+    data: Option<HashMap<String, Option<RemainingChecksView>>>,
+}
+
+#[derive(Deserialize)]
+struct RemainingChecksView {
+    #[serde(rename = "statusCheckRollup", default)]
+    status_check_rollup: Option<CheckRollup>,
 }
 
 #[derive(Deserialize)]
@@ -612,6 +698,27 @@ struct CheckSuite {
 }
 
 impl PullRequestView {
+    fn unread_checks(&self) -> Option<&PageInfo> {
+        self.status_check_rollup
+            .as_ref()?
+            .contexts
+            .as_ref()?
+            .page_info
+            .as_ref()
+            .filter(|page| page.has_next_page)
+    }
+
+    fn add_checks(&mut self, more: CheckContexts) {
+        if let Some(contexts) = self
+            .status_check_rollup
+            .as_mut()
+            .and_then(|rollup| rollup.contexts.as_mut())
+        {
+            contexts.nodes.extend(more.nodes);
+            contexts.page_info = more.page_info;
+        }
+    }
+
     fn head_committed_at(&self) -> Option<i64> {
         self.commits
             .as_ref()?
@@ -707,6 +814,38 @@ struct CheckRollupEntry {
     name: Option<String>,
     #[serde(default)]
     context: Option<String>,
+    #[serde(rename = "startedAt", default)]
+    started_at: Option<String>,
+    #[serde(rename = "checkSuite", default)]
+    check_suite: Option<CheckRunSuite>,
+}
+
+#[derive(Deserialize)]
+struct CheckRunSuite {
+    #[serde(default)]
+    app: Option<CheckRunApp>,
+    #[serde(rename = "workflowRun", default)]
+    workflow_run: Option<WorkflowRun>,
+}
+
+#[derive(Deserialize)]
+struct CheckRunApp {
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRun {
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    workflow: Option<Workflow>,
+}
+
+#[derive(Deserialize)]
+struct Workflow {
+    #[serde(default)]
+    name: Option<String>,
 }
 
 impl CheckRollupEntry {
@@ -714,19 +853,66 @@ impl CheckRollupEntry {
     fn name(&self) -> Option<&str> {
         self.name.as_deref().or(self.context.as_deref())
     }
+
+    // The name alone is not it: a dozen workflows can each have a job called the
+    // same thing, and a workflow that runs on both a push and a pull request is two
+    // checks that may disagree.
+    fn which_check(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        let suite = self.check_suite.as_ref();
+        let workflow_run = suite.and_then(|suite| suite.workflow_run.as_ref());
+        let event = workflow_run.and_then(|run| run.event.as_deref());
+        let source = workflow_run
+            .and_then(|run| run.workflow.as_ref())
+            .and_then(|workflow| workflow.name.as_deref())
+            .or_else(|| suite?.app.as_ref()?.slug.as_deref());
+        (event, source, self.name())
+    }
+
+    // A run that has not started yet is the newest there is: it is the rerun
+    // queued behind the one it replaces.
+    fn is_newer_than(&self, other: &Self) -> bool {
+        let started = |run: &Self| {
+            let is_queued = run.started_at.is_none() && run.conclusion.is_none();
+            (is_queued, run.started_at.clone())
+        };
+        started(self) > started(other)
+    }
+}
+
+// The rollup lists every run on the commit, including the ones a rerun
+// superseded. A run cancelled so its workflow could start again is not a verdict
+// on the pull request: counted, it reported a failure the rerun had already
+// answered, and so does the rollup's own state, which is why that is not read.
+fn latest_runs(entries: &[CheckRollupEntry]) -> Vec<&CheckRollupEntry> {
+    let mut latest: HashMap<_, &CheckRollupEntry> = HashMap::new();
+    for entry in entries {
+        latest
+            .entry(entry.which_check())
+            .and_modify(|kept| {
+                if entry.is_newer_than(kept) {
+                    *kept = entry;
+                }
+            })
+            .or_insert(entry);
+    }
+    latest.into_values().collect()
 }
 
 enum CheckOutcome {
     Passing,
     Failing,
     Pending,
+    Cancelled,
 }
 
 impl CheckRollupEntry {
     fn outcome(&self) -> CheckOutcome {
         match self.conclusion.as_deref() {
             Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => CheckOutcome::Passing,
-            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE") => {
+            // Nobody's verdict: someone or something stopped it, and only the agent
+            // can say whether it should run again.
+            Some("CANCELLED") => CheckOutcome::Cancelled,
+            Some("FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE") => {
                 CheckOutcome::Failing
             }
             // An unrecognized conclusion is surfaced rather than counted as a
@@ -744,13 +930,16 @@ impl CheckRollupEntry {
     }
 }
 
-fn check_summary(failing: u32, pending: u32, passing: u32) -> String {
-    if failing + pending + passing == 0 {
+fn check_summary(failing: u32, cancelled: u32, pending: u32, passing: u32) -> String {
+    if failing + cancelled + pending + passing == 0 {
         return "no checks reported".to_owned();
     }
     let mut parts = Vec::new();
     if failing > 0 {
         parts.push(format!("{failing} failing"));
+    }
+    if cancelled > 0 {
+        parts.push(format!("{cancelled} cancelled"));
     }
     if pending > 0 {
         parts.push(format!("{pending} pending"));

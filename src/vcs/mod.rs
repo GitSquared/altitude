@@ -69,6 +69,15 @@ pub trait VcsProvider: Send + Sync {
 
     fn observation_command(&self, pull_requests: &[PullRequest]) -> String;
 
+    // What to ask next when the first answer said there was more to read, so the
+    // usual look stays one request and only a pull request with more checks than a
+    // page holds costs another.
+    fn remaining_checks_command(
+        &self,
+        pull_requests: &[PullRequest],
+        output: &str,
+    ) -> Option<String>;
+
     fn pull_request_observations(
         &self,
         pull_requests: &[PullRequest],
@@ -136,6 +145,8 @@ pub struct PullRequestState {
     pub checks_passing: u32,
     pub checks_failing: u32,
     pub checks_pending: u32,
+    #[serde(default)]
+    pub checks_cancelled: u32,
     pub merge_state: MergeState,
     pub checks_settle_by_ms: i64,
     // The jobs that are not passing, by name: a count tells the agent something is
@@ -144,6 +155,8 @@ pub struct PullRequestState {
     pub failing_checks: Vec<String>,
     #[serde(default)]
     pub pending_checks: Vec<String>,
+    #[serde(default)]
+    pub cancelled_checks: Vec<String>,
     // A review or a comment is news even when it changes no verdict: the agent
     // cannot answer feedback it was never told about. What was said is readable
     // where it was said, so only which one landed and who wrote it is kept.
@@ -234,6 +247,10 @@ impl ProviderBatch {
 
     pub fn command(&self) -> String {
         answering(self.kind).observation_command(&self.pull_requests)
+    }
+
+    pub fn remaining_checks_command(&self, output: &str) -> Option<String> {
+        answering(self.kind).remaining_checks_command(&self.pull_requests, output)
     }
 
     pub fn observations(&self, output: &str) -> Option<Vec<PullRequestObservation>> {

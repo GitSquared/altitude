@@ -29,6 +29,7 @@ mod terminal;
 mod transfer;
 mod watching;
 
+use pull_requests::LastLook;
 pub use shell::ShellOpening;
 use shell::TaskShells;
 use terminal::CachedTerminalOutput;
@@ -91,6 +92,9 @@ pub struct TaskRunner<E> {
     // lets a claim left behind be attributed to the run that made it.
     start_owner: Arc<str>,
     watchers: Arc<PullRequestWatchers<E>>,
+    // Kept in memory only: a restart forgets a change still settling, and the first
+    // look after it shows the change at once.
+    last_looks: Arc<Mutex<HashMap<String, LastLook>>>,
     sends_home: Arc<Mutex<Option<Arc<dyn SendsTasksHome>>>>,
 }
 
@@ -150,6 +154,7 @@ where
             current_activity: Arc::new(Mutex::new(HashMap::new())),
             start_owner: Arc::from(Uuid::new_v4().to_string()),
             watchers,
+            last_looks: Arc::new(Mutex::new(HashMap::new())),
             sends_home: Arc::new(Mutex::new(None)),
         };
         (runner, receiver)

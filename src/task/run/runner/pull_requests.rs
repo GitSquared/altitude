@@ -56,6 +56,10 @@ where
             .iter()
             .filter(|task| task.watches_pull_requests() && task.has_open_pull_requests())
             .collect();
+        self.last_looks
+            .lock()
+            .expect("pull request look lock poisoned")
+            .retain(|task_id, _| watching.iter().any(|task| &task.id == task_id));
         let owners: HashSet<String> = watching
             .iter()
             .filter_map(|task| watcher_key(task))
@@ -111,8 +115,17 @@ where
             .iter()
             .any(|observation| observation.state.has_checks_running(now));
         let current = shown_pull_requests(&task.pull_requests, &read, now);
+        let is_settled = {
+            let mut last_looks = self
+                .last_looks
+                .lock()
+                .expect("pull request look lock poisoned");
+            let (is_settled, look) = settle(last_looks.remove(&task.id), &current, now);
+            last_looks.insert(task.id.clone(), look);
+            is_settled
+        };
         self.record_pull_request_look(&task, |task, history| {
-            pull_requests_seen(task, history, now, &current, checks_running)
+            pull_requests_seen(task, history, now, &current, checks_running, is_settled)
         })
         .await;
     }
@@ -121,7 +134,7 @@ where
         let current = unreadable_pull_requests(reason);
         let now = now_ms();
         self.record_pull_request_look(task, |task, history| {
-            pull_requests_seen(task, history, now, &current, false)
+            pull_requests_seen(task, history, now, &current, false, true)
         })
         .await;
     }
@@ -167,6 +180,32 @@ where
 // its own, and the next word from altitude is the next change.
 const QUIET_BEFORE_A_NUDGE_MS: i64 = 30 * 60 * 1000;
 
+// How long pull requests may keep moving before the agent is shown them anyway.
+const SETTLING_AT_MOST_MS: i64 = 2 * 60 * 1000;
+
+pub(super) struct LastLook {
+    pull_requests: String,
+    moving_since_ms: Option<i64>,
+}
+
+// A change is shown once a look reads the same as the one before it: a bot that
+// comments, reviews and finishes its checks within a minute is one piece of news,
+// not three. Pull requests that never hold still are shown once they have moved for
+// long enough, because waiting for them would hide them for good.
+fn settle(last: Option<LastLook>, current: &str, now_ms: i64) -> (bool, LastLook) {
+    let moving_since_ms = match last {
+        Some(last) if last.pull_requests != current => last.moving_since_ms.or(Some(now_ms)),
+        _ => None,
+    };
+    let is_settled =
+        moving_since_ms.is_none_or(|since_ms| now_ms - since_ms >= SETTLING_AT_MOST_MS);
+    let look = LastLook {
+        pull_requests: current.to_owned(),
+        moving_since_ms: moving_since_ms.filter(|_| !is_settled),
+    };
+    (is_settled, look)
+}
+
 // What a look at a stopped task's pull requests ends with, decided from the task and its
 // history as the write lock reads them. Nothing is the watch going on.
 fn pull_requests_seen(
@@ -175,6 +214,7 @@ fn pull_requests_seen(
     now_ms: i64,
     current: &str,
     checks_running: bool,
+    is_settled: bool,
 ) -> Vec<TaskHistoryEvent> {
     if !task.facts.is_awake() {
         let woken = unread_messages(task);
@@ -186,6 +226,7 @@ fn pull_requests_seen(
         history,
         now_ms,
         current,
+        is_settled,
         !checks_running && task.waits_on_pull_requests(),
     ) else {
         return Vec::new();
@@ -218,12 +259,13 @@ fn pull_requests_seen(
 }
 
 // Whether the agent is shown its pull requests now, whether as a nudge, and which of
-// them the news is about: shown when they differ from what it was last shown, nudged
-// once when they have sat still.
+// them the news is about: shown when they differ from what it was last shown and have
+// settled, nudged once when they have sat still.
 fn what_to_show(
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
     current: &str,
+    is_settled: bool,
     may_nudge: bool,
 ) -> Option<(bool, Vec<String>, String)> {
     let last_shown = history.iter().rev().find_map(|(at_ms, event)| match event {
@@ -233,6 +275,10 @@ fn what_to_show(
         } => Some((*at_ms, pull_requests.as_str(), *is_nudge)),
         _ => None,
     });
+    // A change still settling is not shown yet, and it is not a quiet spell either.
+    if !is_settled && last_shown.is_none_or(|(_, previous, _)| previous != current) {
+        return None;
+    }
     match last_shown {
         None => Some((
             false,

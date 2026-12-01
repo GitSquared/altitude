@@ -163,22 +163,11 @@ where
     ) -> Result<Vec<PullRequestObservation>, String> {
         let mut observations = Vec::with_capacity(pull_requests.len());
         for batch in ProviderBatch::of(pull_requests) {
-            let command = batch.command();
-            let read = match time::timeout(
-                READ_TIMEOUT,
-                self.recorder.run_captured(sandbox_id, command),
-            )
-            .await
-            {
-                Ok(Ok(read)) => read,
-                Ok(Err(error)) => return Err(error.to_string()),
-                Err(_) => {
-                    return Err(format!(
-                        "the provider did not answer within {}s",
-                        READ_TIMEOUT.as_secs()
-                    ));
-                }
-            };
+            let mut read = self.ask(sandbox_id, batch.command()).await?;
+            if let Some(command) = batch.remaining_checks_command(&read) {
+                read.push('\n');
+                read.push_str(&self.ask(sandbox_id, command).await?);
+            }
             // What came back is the provider's words, so a reply this machine
             // cannot read is quoted rather than summarised as "unreadable".
             let parsed = batch.observations(&read).ok_or_else(|| {
@@ -190,6 +179,22 @@ where
             observations.extend(parsed);
         }
         Ok(observations)
+    }
+
+    async fn ask(&self, sandbox_id: &str, command: String) -> Result<String, String> {
+        match time::timeout(
+            READ_TIMEOUT,
+            self.recorder.run_captured(sandbox_id, command),
+        )
+        .await
+        {
+            Ok(Ok(read)) => Ok(read),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(format!(
+                "the provider did not answer within {}s",
+                READ_TIMEOUT.as_secs()
+            )),
+        }
     }
 
     async fn remove(&self, id: &str) {
@@ -225,14 +230,21 @@ pub(crate) fn shown_pull_requests(
             else {
                 return json!({ "pull_request": reference, "read": false });
             };
+            let mut checks = json!({
+                "running": state.has_checks_running(now_ms),
+                "failing": state.failing_checks,
+            });
+            // Left out rather than empty: a pull request nothing was cancelled on
+            // reads exactly as it did before there was a word for it, so a watch
+            // that spans an upgrade is not woken for a field that says nothing.
+            if !state.cancelled_checks.is_empty() {
+                checks["cancelled"] = json!(state.cancelled_checks);
+            }
             json!({
                 "pull_request": reference,
                 "head": state.head_sha.chars().take(7).collect::<String>(),
                 "merge_state": state.merge_state.label(),
-                "checks": {
-                    "running": state.has_checks_running(now_ms),
-                    "failing": state.failing_checks,
-                },
+                "checks": checks,
                 "last_review": state.latest_review.as_ref().map(|review| json!({
                     "state": review.verdict,
                     "author": review.author,
