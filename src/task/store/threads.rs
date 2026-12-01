@@ -56,7 +56,8 @@ impl TaskStore {
     // stopped between them left the message visible on a stopped task with no
     // continuation, and no watcher looks at a task that is not already moving. Whether
     // the message steers a turn or queues one, and what that turn opens with, is read
-    // under the same lock that records it.
+    // under the same lock that records it. This is the trusted path: the local interface
+    // and the tracker binding already established the operator.
     pub async fn express_operator_input(
         &self,
         task_id: &str,
@@ -72,6 +73,51 @@ impl TaskStore {
             .ok_or(TaskError::OperationRejected(
                 "this task is no longer in play",
             ))?;
+        let task = Self::write_operator_input(&mut transaction, task, body).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
+    }
+
+    // The same message, proven against the task under the lock that records it. The
+    // task must still be kept and the operator's, checked in the transaction rather
+    // than from a list a removal could overtake: a caller that holds only the store
+    // cannot queue a continuation for a task that is gone or belongs to somebody else.
+    // Both refusals say the same words: a peer learns nothing about whether a task it
+    // does not own exists here.
+    pub async fn express_operator_input_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        body: String,
+    ) -> Result<Task, TaskError> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        let Some(task) = Self::read_task_if_kept(&mut transaction, task_id).await? else {
+            return Err(TaskError::OperationRejected(
+                "this task is not active under your identity",
+            ));
+        };
+        if task.operator_id() != Some(operator) {
+            return Err(TaskError::OperationRejected(
+                "this task is not active under your identity",
+            ));
+        }
+        let task = Self::write_operator_input(&mut transaction, task, body).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
+    }
+
+    // One write for both doors: the message, and the steer or wake decided from the
+    // task the caller read under this lock. The turn opens with the same words whether
+    // the message came through the resident host or a caller holding only the store.
+    async fn write_operator_input(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task: Task,
+        body: String,
+    ) -> Result<Task, TaskError> {
         if task.facts.accepted {
             return Err(TaskError::OperationRejected(
                 "this task has already been accepted",
@@ -96,17 +142,15 @@ impl TaskStore {
         let intends = if task.facts.is_awake() {
             Vec::new()
         } else {
-            Self::inputs_in(&mut transaction, &task).await?
+            Self::inputs_in(transaction, &task).await?
         };
         let events = TaskHistoryEvent::steer_or_wake(&task, Cue::Input { input }, |cue| {
             let mut intends = intends;
             intends.extend(cue.input().cloned());
             instruction_wake(&intends)
         });
-        Self::write_events(&mut transaction, task_id, &events).await?;
-        let task = Self::read_task(&mut transaction, task_id).await?;
-        transaction.commit().await.map_err(TaskError::Database)?;
-        Ok(task)
+        Self::write_events(transaction, &task.id, &events).await?;
+        Self::read_task(transaction, &task.id).await
     }
 
     pub async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {

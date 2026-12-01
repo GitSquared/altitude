@@ -33,6 +33,21 @@ where
         Ok(())
     }
 
+    // The same message from a transport that already says who is asking: the store
+    // proves the task is still kept and theirs in the transaction that records it.
+    pub async fn express_input_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        body: String,
+    ) -> Result<(), TaskRecorderError> {
+        self.store
+            .express_operator_input_as(operator, task_id, body)
+            .await
+            .map_err(TaskRecorderError::Task)?;
+        Ok(())
+    }
+
     // A reaction is not an instruction: it is read by a run that is already going, and a
     // task that is not working has not asked for a sandbox to be built so it can hear
     // about an emoji. Nothing is said in the thread either, because an operator's message
