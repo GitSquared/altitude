@@ -106,6 +106,8 @@ impl TaskHost for OwnTasks {
         })
     }
 
+    // The message from a peer, proven against the task's owner and kept state under
+    // the same transaction that records it.
     fn input(
         &self,
         peer: EndpointId,
@@ -114,17 +116,9 @@ impl TaskHost for OwnTasks {
     ) -> BoxFuture<Result<(), String>> {
         let runner = Arc::clone(&self.runner);
         Box::pin(async move {
-            let task = runner
-                .list()
-                .await
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|task| {
-                    task.id == task_id && task.operator_id() == Some(peer.to_string().as_str())
-                })
-                .ok_or("this task is not active under your identity")?;
+            let operator = peer.to_string();
             runner
-                .express_input(&task.id, body)
+                .express_input_for_operator(&operator, &task_id, body)
                 .await
                 .map_err(|error| error.to_string())
         })

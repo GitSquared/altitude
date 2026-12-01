@@ -321,6 +321,22 @@ where
         Ok(())
     }
 
+    // The same plain message from a transport that says who is asking. The store
+    // proves the task is still kept and theirs in the transaction that records the
+    // message; the resident host adds the admission wake that only a driver has.
+    pub async fn express_input_for_operator(
+        &self,
+        operator: &str,
+        task_id: &str,
+        body: String,
+    ) -> Result<(), TaskRecorderError> {
+        self.recorder
+            .express_input_as(operator, task_id, body)
+            .await?;
+        self.admit();
+        Ok(())
+    }
+
     // Accepting is the end of a task whichever door it came through, and the ending is
     // announced here rather than by whoever asked for it: every surface watching learns
     // that the task finished, rather than reading a card until something refreshes.
