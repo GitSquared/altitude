@@ -7,9 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
 use iroh::EndpointAddr;
 use tempfile::NamedTempFile;
-use tokio::{fs::File as AsyncFile, io::AsyncWriteExt};
+use tokio::{
+    fs::File as AsyncFile,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+};
 use tokio::{sync::watch, time};
 
 use crate::{
@@ -205,14 +209,27 @@ impl WorkersIsolation {
         let file = AsyncFile::open(capsule)
             .await
             .map_err(|error| phase(format!("{capsule}: {error}")))?;
+        let mut source = BufReader::new(file);
+        // A host restores the plain archive it captured, so the master undoes its own
+        // compression on the way out. Capsules parked before it compressed them are
+        // still on disk for tasks that have not resumed, and those go out as they are.
+        let compressed = source
+            .fill_buf()
+            .await
+            .map_err(|error| phase(format!("{capsule}: {error}")))?
+            .starts_with(&ZSTD_MAGIC);
         let request = WorkerRequest {
             token: self.fleet.token().to_owned(),
             call: WorkerCall::Restore { id: id.to_owned() },
         };
-        self.client
-            .worker_deliver(peer, &request, file)
-            .await
-            .map_err(|error| phase(error.to_string()))
+        let delivered = if compressed {
+            self.client
+                .worker_deliver(peer, &request, ZstdDecoder::new(source))
+                .await
+        } else {
+            self.client.worker_deliver(peer, &request, source).await
+        };
+        delivered.map_err(|error| phase(error.to_string()))
     }
 
     // The host a sandbox lives on, for a call that must reach it directly.
@@ -296,6 +313,9 @@ fn extract_tree(tar_path: &Path, destination: &Path) -> Result<(), String> {
         .unpack(destination)
         .map_err(|error| error.to_string())
 }
+
+// The first four bytes of every zstd frame.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 async fn sync_directory(path: &Path) -> Result<(), IsolationError> {
     AsyncFile::open(path)
@@ -668,9 +688,10 @@ impl IsolationEngine for WorkersIsolation {
         // a file a resume would trust, and must not disturb a capsule already kept.
         let partial = NamedTempFile::new_in(&capsules_dir)
             .map_err(|error| IsolationError::new(error.to_string()))?;
-        let mut sink = AsyncFile::create(partial.path())
+        let file = AsyncFile::create(partial.path())
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
+        let mut sink = ZstdEncoder::new(file);
         let peer = self.peer_for(&id)?;
         let request = WorkerRequest {
             token: self.fleet.token().to_owned(),
@@ -682,13 +703,15 @@ impl IsolationEngine for WorkersIsolation {
             .worker_collect(peer, &request, &mut sink)
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
-        sink.flush()
+        // Ends the compressed stream; without it the last block never reaches the file.
+        sink.shutdown()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
-        sink.sync_all()
+        let file = sink.into_inner();
+        file.sync_all()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
-        drop(sink);
+        drop(file);
         partial
             .persist(&destination)
             .map_err(|error| IsolationError::new(error.to_string()))?;

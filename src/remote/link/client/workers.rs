@@ -3,7 +3,10 @@ use std::{
     time::Instant,
 };
 
-use tokio::{io::AsyncReadExt, time};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    time,
+};
 
 use super::*;
 
@@ -205,12 +208,12 @@ impl LinkClient {
         &self,
         peer: impl Into<EndpointAddr>,
         request: &WorkerRequest,
-        mut file: AsyncFile,
+        mut source: impl AsyncRead + Unpin,
     ) -> LinkResult<()> {
         let dial = self.dial(peer, Conversation::Worker).await?;
         let (mut send, mut recv) = dial.0.open_bi().await?;
         write_frame(&mut send, request).await?;
-        copy(&mut file, &mut send).await?;
+        copy(&mut source, &mut send).await?;
         send.finish()?;
         match read_frame::<_, WorkerReply>(&mut recv).await? {
             WorkerReply::Ok => Ok(()),
@@ -226,7 +229,7 @@ impl LinkClient {
         &self,
         peer: impl Into<EndpointAddr>,
         request: &WorkerRequest,
-        sink: &mut AsyncFile,
+        sink: &mut (impl AsyncWrite + Unpin),
     ) -> LinkResult<(u64, u64)> {
         let dial = self.dial(peer, Conversation::Worker).await?;
         let (mut send, mut recv) = dial.0.open_bi().await?;

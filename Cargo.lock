@@ -116,6 +116,7 @@ name = "altitude"
 version = "0.10.1"
 dependencies = [
  "arboard",
+ "async-compression",
  "async-trait",
  "axum",
  "base64 0.23.1",
