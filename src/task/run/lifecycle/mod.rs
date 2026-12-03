@@ -14,7 +14,7 @@ use futures_util::future::join_all;
 
 static SIGN_IN_WRITE: Mutex<()> = Mutex::new(());
 
-use crate::isolation::EnvironmentProgressSink;
+use crate::isolation::{EnvironmentProgressSink, ProfileRecipe};
 use std::{fs, path::Path, path::PathBuf, sync::Mutex, time::Instant};
 use uuid::Uuid;
 
@@ -268,6 +268,7 @@ where
             task = self.record(&task.id, &events).await?;
         }
         if task.facts.has_sandbox {
+            scoped.hand_agent_sign_in(&isolation, &task).await;
             return Ok(task);
         }
         let sandbox_id = format!("altitude-{}", Uuid::new_v4());
@@ -498,47 +499,16 @@ where
     // that stopped before it refreshed must not put an older sign-in back, and neither may a
     // copy that arrived from a machine that has been away.
     pub(crate) async fn keep_agent_sign_in(&self, task: &Task) {
-        let (Some(sandbox), Some(project), Some(kind)) = (
-            task.facts.sandbox_id.clone(),
-            task.project(),
-            task.agent_kind,
-        ) else {
-            return;
-        };
-        let profile = project
-            .agent_credential
-            .clone()
-            .unwrap_or_else(|| kind.profile().to_owned());
-        let Ok(recipe) = self.credentials.recipe(&profile) else {
-            return;
-        };
-        let Some(root) = recipe
-            .directories
-            .first()
-            .map(|directory| match directory.guest_path {
-                GuestPath::Absolute(path) | GuestPath::HomeRelative(path) => path.to_owned(),
-            })
+        let Some(SignInPlace {
+            sandbox,
+            profile,
+            recipe,
+            root,
+            directory,
+        }) = self.sign_in_place(task)
         else {
             return;
         };
-        if recipe.sign_in_files.is_empty() {
-            return;
-        }
-        let scope = match task.operator_id() {
-            Some(owner) => match self.credentials.config().for_operator(owner) {
-                Ok(scope) => scope,
-                Err(error) => {
-                    tracing::warn!(task = %task.id, %error, "a refreshed sign-in has no profile to go back to");
-                    return;
-                }
-            },
-            None => self.credentials.config().clone(),
-        };
-        let directory = scope.scoped_data_dir().join(&profile).join("profile");
-        if let Err(error) = fs::create_dir_all(&directory) {
-            tracing::warn!(task = %task.id, %error, "a refreshed sign-in has nowhere to go");
-            return;
-        }
         // Collected first, compared and put in place after: the wait for a file is not a
         // reason to hold the one lock that orders two tasks' writes.
         let mut arriving = Vec::new();
@@ -583,6 +553,113 @@ where
         }
     }
 
+    // Where a task's agent keeps its sign-in, in its sandbox and in the operator's
+    // profile on this machine. None when the task has no agent sign-in to move.
+    fn sign_in_place(&self, task: &Task) -> Option<SignInPlace> {
+        let (Some(sandbox), Some(project), Some(kind)) = (
+            task.facts.sandbox_id.clone(),
+            task.project(),
+            task.agent_kind,
+        ) else {
+            return None;
+        };
+        let profile = project
+            .agent_credential
+            .clone()
+            .unwrap_or_else(|| kind.profile().to_owned());
+        let Ok(recipe) = self.credentials.recipe(&profile) else {
+            return None;
+        };
+        let root = recipe
+            .directories
+            .first()
+            .map(|directory| match directory.guest_path {
+                GuestPath::Absolute(path) | GuestPath::HomeRelative(path) => path.to_owned(),
+            })?;
+        if recipe.sign_in_files.is_empty() {
+            return None;
+        }
+        let scope = match task.operator_id() {
+            Some(owner) => match self.credentials.config().for_operator(owner) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    tracing::warn!(task = %task.id, %error, "a refreshed sign-in has no profile to go back to");
+                    return None;
+                }
+            },
+            None => self.credentials.config().clone(),
+        };
+        let directory = scope.scoped_data_dir().join(&profile).join("profile");
+        if let Err(error) = fs::create_dir_all(&directory) {
+            tracing::warn!(task = %task.id, %error, "a refreshed sign-in has nowhere to go");
+            return None;
+        }
+        Some(SignInPlace {
+            sandbox,
+            profile,
+            recipe,
+            root,
+            directory,
+        })
+    }
+
+    // A sandbox kept between turns holds the sign-in it was given when it was made,
+    // and a renewal since then, here or in another task, spent that copy's refresh:
+    // the next turn in it would start signed out. So before a turn reuses a sandbox,
+    // the profile's copy goes in when it lasts longer than the one already there.
+    // A provider that mounts this machine's profile sees the profile itself, and has
+    // nothing to be handed.
+    pub(crate) async fn hand_agent_sign_in(&self, isolation: &E, task: &Task) {
+        if isolation.shares_host_paths() {
+            return;
+        }
+        let Some(SignInPlace {
+            sandbox,
+            profile,
+            recipe,
+            root,
+            directory,
+        }) = self.sign_in_place(task)
+        else {
+            return;
+        };
+        let deadline_of = |path: &Path| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|contents| (recipe.read_sign_in_expiry?)(&contents))
+        };
+        for name in recipe.sign_in_files {
+            let guest = format!("{root}/{name}");
+            let profile_file = directory.join(name);
+            let Some(here) = deadline_of(&profile_file) else {
+                continue;
+            };
+            let staged = directory.join(format!(".{name}.{}.inside", Uuid::new_v4()));
+            let inside = match isolation
+                .collect_file(sandbox.clone(), guest.clone(), staged.clone())
+                .await
+            {
+                Ok(_) => deadline_of(&staged),
+                Err(_) => None,
+            };
+            let _ = fs::remove_file(&staged);
+            if inside.is_some_and(|inside| inside >= here) {
+                continue;
+            }
+            match isolation
+                .deliver_file(sandbox.clone(), profile_file, guest)
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(task = %task.id, %profile, "handed a kept sandbox the newer sign-in")
+                }
+                Err(error) => {
+                    tracing::warn!(task = %task.id, %error, %profile, "a kept sandbox could not be handed the newer sign-in")
+                }
+            }
+        }
+    }
+
     pub async fn remove(&self, task: Task) -> Result<(), TaskRecorderError> {
         // Record cancellation before cleanup so a concurrent provision cannot resume the work.
         self.store
@@ -598,6 +675,14 @@ where
         self.release_resources(&task).await?;
         Ok(())
     }
+}
+
+struct SignInPlace {
+    sandbox: String,
+    profile: String,
+    recipe: ProfileRecipe,
+    root: String,
+    directory: PathBuf,
 }
 
 // The machine telling the agent something it has to know at its next turn: what it is

@@ -469,4 +469,3 @@ where
         self.isolation.base_description()
     }
 }
-
