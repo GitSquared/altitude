@@ -37,6 +37,9 @@ mod state;
 
 use agent::tools::TaskAgentTools;
 pub use run::runner::{ShellOpening, TaskExecutionUpdate, TaskRunner};
+// What an awaitable run-to-rest hands back, so a one-shot caller can report the
+// durable state it recorded without reaching into the runner's private modules.
+pub(crate) use run::runner::TurnRest;
 
 pub type HomeFuture = BoxFuture<'static, Result<(), String>>;
 

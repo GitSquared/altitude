@@ -73,6 +73,8 @@ pub struct ProbeArgs {
     pub patience: u64,
 }
 
+const ONCE_MODE: &str = "Claim at most one task this machine may start, drive it and every turn it starts to a durable rest, print one line saying where it came to rest, and exit. Ordinary admission stays off, so nothing else starts and nothing is left running. A one-shot caller — a timer, a queue trigger, a serverless invocation — runs a remote's work without keeping the server up: 0 means the invocation completed (nothing was due, or the task rested, including a failure it recorded), 1 means it could not.";
+
 const SERVE_AFTER_HELP: &str = "\
 A remote can run work delegated from a task tracker. That needs, on this machine:
 \x20 1. an OAuth application in the tracker, owned by whoever administers it here
@@ -120,6 +122,8 @@ pub enum ServeCommand {
     },
     Install,
     Uninstall,
+    #[command(long_about = ONCE_MODE)]
+    Once,
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]
