@@ -16,7 +16,7 @@ pub(super) enum Suspension {
     Kept { sandbox: String, error: String },
     // Kept for the same reason, with the cause named: there was no room to save it.
     // Nothing is wrong with the work, and what unblocks it is space, not a retry.
-    KeptForLackOfDisk { sandbox: String, detail: String },
+    KeptForLackOfDisk { detail: String },
     // The engine says it is not there, so there is nothing left to keep.
     Gone { error: String },
 }
@@ -90,11 +90,9 @@ impl Suspension {
                 "{error}, so it was kept as {sandbox} rather than thrown away; replying to this \
                  task resumes the work where it is."
             ),
-            Self::KeptForLackOfDisk { sandbox, detail } => format!(
-                "altitude's server ran out of disk saving its workspace ({detail}). Nothing \
-                 was lost: its sandbox is kept as {sandbox}. Every paused task keeps its \
-                 workspace there until it is accepted or removed, so finishing some frees \
-                 the room; then reply to this task to resume it."
+            Self::KeptForLackOfDisk { detail } => format!(
+                "Error: {detail}. The work is kept; reply to this task to resume it once \
+                 space is freed."
             ),
             Self::Gone { error } if task.facts.has_capsule => {
                 format!("{error}; replying to this task resumes it from the capsule it last kept.")
@@ -171,7 +169,6 @@ where
                     "no room to save a task's sandbox; it is kept rather than released"
                 );
                 Suspension::KeptForLackOfDisk {
-                    sandbox: sandbox_id,
                     detail: error.to_string(),
                 }
             }

@@ -137,7 +137,6 @@ where
                         }
                         Err(error) if error.is_out_of_disk() => {
                             let kept = Suspension::KeptForLackOfDisk {
-                                sandbox: sandbox_id.clone(),
                                 detail: error.to_string(),
                             };
                             recorder

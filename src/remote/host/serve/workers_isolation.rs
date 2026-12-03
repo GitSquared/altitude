@@ -357,11 +357,12 @@ impl CaptureRoom {
             return Ok(());
         }
         self.capturing_bytes.fetch_sub(len, Ordering::AcqRel);
-        Err(Box::new(IsolationError::out_of_disk(format!(
-            "{} needed, {} free",
-            gigabytes(needed),
-            gigabytes(free.saturating_sub(others))
-        ))))
+        tracing::warn!(
+            needed = %gigabytes(needed),
+            free = %gigabytes(free.saturating_sub(others)),
+            "no room to save a workspace"
+        );
+        Err(Box::new(out_of_disk()))
     }
 }
 
@@ -392,10 +393,20 @@ fn saving_error(error: io::Error, directory: &Path) -> IsolationError {
     ) {
         return IsolationError::new(error.to_string());
     }
-    IsolationError::out_of_disk(match available_bytes(directory) {
-        Some(free) => format!("the disk filled part way, {} free", gigabytes(free)),
-        None => "the disk filled part way".to_owned(),
-    })
+    tracing::warn!(
+        free = ?available_bytes(directory).map(gigabytes),
+        "the disk filled while a workspace was being saved"
+    );
+    out_of_disk()
+}
+
+// What the operator reads: which machine is full. The figures behind it are in the log.
+fn out_of_disk() -> IsolationError {
+    let host = whoami::hostname()
+        .ok()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "server".to_owned());
+    IsolationError::out_of_disk(format!("altitude instance {host} is out of disk space"))
 }
 
 fn gigabytes(bytes: u64) -> String {
