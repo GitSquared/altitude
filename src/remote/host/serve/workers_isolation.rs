@@ -1,9 +1,12 @@
 use std::{
     collections::HashMap,
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,10 +26,11 @@ use crate::{
         EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
         IsolationStatus, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand,
         SandboxCeiling, SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
+        capacity::available_bytes,
         worker_protocol::{WorkerCall, WorkerProfile, WorkerReply, WorkerRequest},
     },
     project::Project,
-    remote::{LinkClient, layers::ArchiveKind},
+    remote::{LinkClient, LinkError, LinkResult, layers::ArchiveKind},
 };
 
 use crate::remote::bundle::ProfileBundle;
@@ -46,6 +50,10 @@ pub(crate) struct WorkersIsolation {
     config: Config,
     placements: Arc<Mutex<HashMap<String, String>>>,
     owner: Option<String>,
+    // Bytes promised to captures still arriving. Several tasks are put away at once on a
+    // shutdown or a burst of reviews, and each would otherwise be admitted against the
+    // same free space.
+    capturing_bytes: Arc<AtomicU64>,
 }
 
 impl WorkersIsolation {
@@ -56,6 +64,7 @@ impl WorkersIsolation {
             config: config.clone(),
             placements: Arc::new(Mutex::new(HashMap::new())),
             owner: None,
+            capturing_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -316,6 +325,82 @@ fn extract_tree(tar_path: &Path, destination: &Path) -> Result<(), String> {
 
 // The first four bytes of every zstd frame.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+// What a capsule must leave free on the master: its database and the other tasks' writes
+// share this disk, and they fail with it when it fills.
+const CAPSULE_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+// Room held for one capture while it arrives, given back when it is dropped.
+struct CaptureRoom {
+    capturing_bytes: Arc<AtomicU64>,
+    held: AtomicU64,
+}
+
+impl CaptureRoom {
+    fn new(capturing_bytes: &Arc<AtomicU64>) -> Self {
+        Self {
+            capturing_bytes: Arc::clone(capturing_bytes),
+            held: AtomicU64::new(0),
+        }
+    }
+
+    // A workspace is admitted at its uncompressed size. How well it compresses is only
+    // known once it has arrived, and a guess that is wrong fills the disk halfway through.
+    fn admit(&self, directory: &Path, len: u64) -> LinkResult<()> {
+        let Some(free) = available_bytes(directory) else {
+            return Ok(());
+        };
+        let others = self.capturing_bytes.fetch_add(len, Ordering::AcqRel);
+        let needed = len.saturating_add(CAPSULE_HEADROOM_BYTES);
+        if free.saturating_sub(others) >= needed {
+            self.held.store(len, Ordering::Release);
+            return Ok(());
+        }
+        self.capturing_bytes.fetch_sub(len, Ordering::AcqRel);
+        Err(Box::new(IsolationError::out_of_disk(format!(
+            "{} needed, {} free",
+            gigabytes(needed),
+            gigabytes(free.saturating_sub(others))
+        ))))
+    }
+}
+
+impl Drop for CaptureRoom {
+    fn drop(&mut self) {
+        self.capturing_bytes
+            .fetch_sub(*self.held.get_mut(), Ordering::AcqRel);
+    }
+}
+
+// A refusal from `CaptureRoom::admit` comes back through the link as itself; a disk that
+// filled anyway is named for what it is rather than as an operating system error.
+fn capture_error(error: LinkError, directory: &Path) -> IsolationError {
+    let error = match error.downcast::<IsolationError>() {
+        Ok(refused) => return *refused,
+        Err(error) => error,
+    };
+    match error.downcast::<io::Error>() {
+        Ok(io) => saving_error(*io, directory),
+        Err(error) => IsolationError::new(error.to_string()),
+    }
+}
+
+fn saving_error(error: io::Error, directory: &Path) -> IsolationError {
+    if !matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+    ) {
+        return IsolationError::new(error.to_string());
+    }
+    IsolationError::out_of_disk(match available_bytes(directory) {
+        Some(free) => format!("the disk filled part way, {} free", gigabytes(free)),
+        None => "the disk filled part way".to_owned(),
+    })
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
 
 async fn sync_directory(path: &Path) -> Result<(), IsolationError> {
     AsyncFile::open(path)
@@ -687,10 +772,10 @@ impl IsolationEngine for WorkersIsolation {
         // whole and on this machine's disk: a transfer that stops halfway must not leave
         // a file a resume would trust, and must not disturb a capsule already kept.
         let partial = NamedTempFile::new_in(&capsules_dir)
-            .map_err(|error| IsolationError::new(error.to_string()))?;
+            .map_err(|error| saving_error(error, &capsules_dir))?;
         let file = AsyncFile::create(partial.path())
             .await
-            .map_err(|error| IsolationError::new(error.to_string()))?;
+            .map_err(|error| saving_error(error, &capsules_dir))?;
         let mut sink = ZstdEncoder::new(file);
         let peer = self.peer_for(&id)?;
         let request = WorkerRequest {
@@ -699,22 +784,25 @@ impl IsolationEngine for WorkersIsolation {
         };
         // The host is released only once the archive is whole and flushed, so a crash
         // mid-capture leaves the task rebuildable rather than silent.
+        let room = CaptureRoom::new(&self.capturing_bytes);
         self.client
-            .worker_collect(peer, &request, &mut sink)
+            .worker_collect(peer, &request, &mut sink, |len| {
+                room.admit(&capsules_dir, len)
+            })
             .await
-            .map_err(|error| IsolationError::new(error.to_string()))?;
+            .map_err(|error| capture_error(error, &capsules_dir))?;
         // Ends the compressed stream; without it the last block never reaches the file.
         sink.shutdown()
             .await
-            .map_err(|error| IsolationError::new(error.to_string()))?;
+            .map_err(|error| saving_error(error, &capsules_dir))?;
         let file = sink.into_inner();
         file.sync_all()
             .await
-            .map_err(|error| IsolationError::new(error.to_string()))?;
+            .map_err(|error| saving_error(error, &capsules_dir))?;
         drop(file);
         partial
             .persist(&destination)
-            .map_err(|error| IsolationError::new(error.to_string()))?;
+            .map_err(|error| saving_error(error.error, &capsules_dir))?;
         // A name is durable only once the directory that holds it is, and the host
         // holding the only other copy of this tree is released after this.
         if let Err(error) = sync_directory(&capsules_dir).await {
@@ -779,7 +867,7 @@ impl IsolationEngine for WorkersIsolation {
         };
         let (files, bytes) = self
             .client
-            .worker_collect(peer, &request, &mut sink)
+            .worker_collect(peer, &request, &mut sink, |_| Ok(()))
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         extract_tree(tar.path(), &destination).map_err(IsolationError::new)?;
@@ -802,7 +890,7 @@ impl IsolationEngine for WorkersIsolation {
         };
         let (_files, bytes) = self
             .client
-            .worker_collect(peer, &request, &mut sink)
+            .worker_collect(peer, &request, &mut sink, |_| Ok(()))
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         Ok(bytes)
@@ -852,3 +940,4 @@ impl IsolationEngine for WorkersIsolation {
         Ok(tally)
     }
 }
+

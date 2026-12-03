@@ -435,6 +435,7 @@ pub enum OutputStream {
 pub struct IsolationError {
     message: String,
     is_missing_sandbox: bool,
+    is_out_of_disk: bool,
 }
 
 impl IsolationError {
@@ -442,6 +443,7 @@ impl IsolationError {
         Self {
             message: message.into(),
             is_missing_sandbox: false,
+            is_out_of_disk: false,
         }
     }
 
@@ -450,13 +452,26 @@ impl IsolationError {
     // reach that sandbox are done rather than refused.
     pub(crate) fn missing_sandbox(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
             is_missing_sandbox: true,
+            ..Self::new(message)
+        }
+    }
+
+    // The machine had no room for what it was asked to keep. Nothing about the work
+    // is wrong, so the operator is told what to free rather than what failed.
+    pub(crate) fn out_of_disk(message: impl Into<String>) -> Self {
+        Self {
+            is_out_of_disk: true,
+            ..Self::new(message)
         }
     }
 
     pub(crate) fn is_missing_sandbox(&self) -> bool {
         self.is_missing_sandbox
+    }
+
+    pub(crate) fn is_out_of_disk(&self) -> bool {
+        self.is_out_of_disk
     }
 }
 

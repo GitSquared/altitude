@@ -14,6 +14,9 @@ pub(super) enum Suspension {
     Saved(String),
     // Still on this host with nothing archived: the work in it is the only copy.
     Kept { sandbox: String, error: String },
+    // Kept for the same reason, with the cause named: there was no room to save it.
+    // Nothing is wrong with the work, and what unblocks it is space, not a retry.
+    KeptForLackOfDisk { sandbox: String, detail: String },
     // The engine says it is not there, so there is nothing left to keep.
     Gone { error: String },
 }
@@ -37,7 +40,7 @@ impl Suspension {
                 task.facts.has_capsule,
                 task.facts.capsule_path.clone().unwrap_or_default(),
             ),
-            Self::Kept { .. } => return None,
+            Self::Kept { .. } | Self::KeptForLackOfDisk { .. } => return None,
         };
         Some(TaskHistoryEvent::ExecutionPaused {
             execution_status: TaskExecutionStatus::Paused,
@@ -70,7 +73,7 @@ impl Suspension {
                 has_capsule: true,
                 capsule_path: path.clone(),
             }],
-            Self::Kept { .. } => Vec::new(),
+            Self::Kept { .. } | Self::KeptForLackOfDisk { .. } => Vec::new(),
             Self::Gone { .. } => vec![TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
         }
     }
@@ -86,6 +89,12 @@ impl Suspension {
             Self::Kept { sandbox, error } => format!(
                 "{error}, so it was kept as {sandbox} rather than thrown away; replying to this \
                  task resumes the work where it is."
+            ),
+            Self::KeptForLackOfDisk { sandbox, detail } => format!(
+                "altitude's server ran out of disk saving its workspace ({detail}). Nothing \
+                 was lost: its sandbox is kept as {sandbox}. Every paused task keeps its \
+                 workspace there until it is accepted or removed, so finishing some frees \
+                 the room; then reply to this task to resume it."
             ),
             Self::Gone { error } if task.facts.has_capsule => {
                 format!("{error}; replying to this task resumes it from the capsule it last kept.")
@@ -154,6 +163,18 @@ where
             Err(error) if error.is_missing_sandbox() => Suspension::Gone {
                 error: format!("Its sandbox is gone ({error})"),
             },
+            Err(error) if error.is_out_of_disk() => {
+                tracing::error!(
+                    task_id = %task.id,
+                    capsules = %self.capsules_dir.display(),
+                    %error,
+                    "no room to save a task's sandbox; it is kept rather than released"
+                );
+                Suspension::KeptForLackOfDisk {
+                    sandbox: sandbox_id,
+                    detail: error.to_string(),
+                }
+            }
             // A host that did not answer is not a tree that is gone. Reporting it as
             // one would take the only copy of the work away from a task whose sandbox
             // may still be there, so the sandbox is kept and the failure says why.

@@ -230,6 +230,7 @@ impl LinkClient {
         peer: impl Into<EndpointAddr>,
         request: &WorkerRequest,
         sink: &mut (impl AsyncWrite + Unpin),
+        admit: impl FnOnce(u64) -> LinkResult<()>,
     ) -> LinkResult<(u64, u64)> {
         let dial = self.dial(peer, Conversation::Worker).await?;
         let (mut send, mut recv) = dial.0.open_bi().await?;
@@ -240,6 +241,9 @@ impl LinkClient {
             // completeness there is: a stream that ended early looks exactly like one
             // that ended, so what arrives is counted against the length declared.
             WorkerReply::Blob { len, files, bytes } => {
+                // Before the first byte: a blob refused here costs nothing, and one
+                // refused by a full disk halfway costs every other writer on it.
+                admit(len)?;
                 let copied = copy(&mut recv.take(len), sink).await?;
                 if copied != len {
                     return Err(

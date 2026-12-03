@@ -290,15 +290,22 @@ impl HostPressure {
         // The filesystem holding the sandboxes, which is the one that fills when they
         // do. Anything unreadable is treated as having room rather than as pressure:
         // a machine that cannot answer is not a machine to stop taking work for.
-        let Ok(disks) = Disks::new_with_refreshed_list() else {
-            return u64::MAX;
-        };
-        disks
-            .iter()
-            .filter(|disk| self.data_dir.starts_with(disk.mount_point()))
-            .max_by_key(|disk| disk.mount_point().as_os_str().len())
-            .map_or(u64::MAX, |disk| disk.available_space() / (1024 * 1024))
+        available_bytes(&self.data_dir).map_or(u64::MAX, |bytes| bytes / (1024 * 1024))
     }
+}
+
+// What the filesystem holding `path` can still take, or nothing when it cannot be read.
+pub fn available_bytes(path: &Path) -> Option<u64> {
+    // Mount points are absolute, so a relative path would match none of them.
+    let path = path.canonicalize().ok()?;
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return None;
+    };
+    disks
+        .iter()
+        .filter(|disk| path.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .map(|disk| disk.available_space())
 }
 
 impl Default for HostPressure {

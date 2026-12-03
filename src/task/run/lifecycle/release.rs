@@ -1,3 +1,4 @@
+use crate::task::run::suspension::Suspension;
 use super::events::{restart_events, resumed, was_running, woke_up_saying};
 use super::*;
 
@@ -133,6 +134,22 @@ where
                                  again from the project's repository.",
                             ));
                             task = recorder.record(&task.id, &events).await?;
+                        }
+                        Err(error) if error.is_out_of_disk() => {
+                            let kept = Suspension::KeptForLackOfDisk {
+                                sandbox: sandbox_id.clone(),
+                                detail: error.to_string(),
+                            };
+                            recorder
+                                .fail(
+                                    &task,
+                                    format!(
+                                        "This task could not be saved after the restart. {}",
+                                        kept.workspace_report(&task)
+                                    ),
+                                )
+                                .await?;
+                            return Err(TaskRecorderError::Isolation(error));
                         }
                         Err(error) => {
                             recorder
