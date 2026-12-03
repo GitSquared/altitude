@@ -18,6 +18,7 @@ use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
 
@@ -112,6 +113,14 @@ fn failure_events(error: String) -> [TaskHistoryEvent; 1] {
 
 fn capsule_name(task_id: &str) -> String {
     format!("task-{task_id}-{}", Uuid::new_v4())
+}
+
+// The task a capsule's file name says it was written for.
+fn capsule_owner(name: &str) -> Option<&str> {
+    let task_and_uuid = name.strip_prefix("task-")?;
+    let split = task_and_uuid.len().checked_sub(37)?;
+    let (task_id, uuid) = task_and_uuid.split_at(split);
+    (uuid.starts_with('-') && Uuid::parse_str(&uuid[1..]).is_ok()).then_some(task_id)
 }
 
 fn run_ended(turn: &Turn, outcome: TurnOutcome, exit_code: Option<i32>) -> TaskHistoryEvent {
@@ -308,6 +317,111 @@ where
         })
     }
 
+    // A capsule is the task's only while the task names it, and a few endings write one
+    // that nothing goes on to name: a turn that lost to a stop, a write that failed after
+    // the file was whole, a machine that went down between the two. The record says which
+    // capsules are live, so the rest are what is left over.
+    //
+    // Only files altitude named, and only by name: the providers that write a capsule as
+    // one file own it outright, while a microVM snapshot is a directory its runtime
+    // indexes, beside lock files of its own; and a data directory that moved keeps its
+    // names but not its paths. A file written since `written_before` may be a capsule
+    // whose task has not named it yet, and so may one newer than everything its task has
+    // recorded: a machine that stopped between keeping a capsule and recording it leaves
+    // the only copy of that work, which waits until the task moves on.
+    pub async fn sweep_capsules(
+        &self,
+        written_before: SystemTime,
+    ) -> Result<usize, TaskRecorderError> {
+        let mut named = HashSet::new();
+        let mut last_moved_ms = HashMap::new();
+        for task in self.list().await? {
+            last_moved_ms.insert(task.id.clone(), task.facts.shown_updated_at_ms);
+            let Some(path) = task
+                .facts
+                .capsule_path
+                .clone()
+                .filter(|_| task.facts.has_capsule)
+            else {
+                continue;
+            };
+            // Work the tracker ended is never resumed, and an ending from before that was
+            // understood still holds its workspace. Releasing it here is the same
+            // retirement a new ending gets, minus failing a task whose capsule cannot be
+            // found: that capsule is gone either way.
+            if task
+                .facts
+                .execution_pause_reason
+                .as_ref()
+                .is_some_and(TaskExecutionPauseReason::is_out_of_play)
+            {
+                match self.isolation.remove_capsule(PathBuf::from(&path)).await {
+                    Ok(()) => {
+                        self.record(
+                            &task.id,
+                            &[TaskHistoryEvent::CapsuleRemoved { has_capsule: false }],
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(task_id = %task.id, %error, "could not release the capsule of work the tracker ended");
+                    }
+                }
+            }
+            if let Some(name) = Path::new(&path).file_name() {
+                named.insert(name.to_owned());
+            }
+        }
+        let entries = match fs::read_dir(&self.capsules_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => {
+                return Err(TaskRecorderError::Isolation(IsolationError::new(format!(
+                    "{}: {error}",
+                    self.capsules_dir.display()
+                ))));
+            }
+        };
+        let mut swept = 0;
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name_text) = name.to_str() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            let superseded = match capsule_owner(name_text) {
+                Some(task_id) => last_moved_ms.get(task_id).is_none_or(|moved_ms| {
+                    modified
+                        .duration_since(UNIX_EPOCH)
+                        .is_ok_and(|age| (age.as_millis() as i64) < *moved_ms)
+                }),
+                // A capture still arriving is written beside the capsules under a
+                // temporary name.
+                None => name_text.starts_with(".tmp"),
+            };
+            let left_over = metadata.is_file()
+                && !named.contains(&name)
+                && modified < written_before
+                && superseded;
+            if !left_over {
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => swept += 1,
+                Err(error) => {
+                    tracing::warn!(%error, path = %entry.path().display(), "could not sweep a capsule nothing names")
+                }
+            }
+        }
+        Ok(swept)
+    }
+
     pub(crate) fn bind_agent_channel(&self, task_id: &str) -> Result<PathBuf, TaskRecorderError> {
         self.agent_channels
             .bind(task_id, self.agent_tools(task_id))
@@ -355,3 +469,4 @@ where
         self.isolation.base_description()
     }
 }
+

@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 
 use uuid::Uuid;
@@ -96,6 +97,9 @@ pub struct TaskRunner<E> {
     // look after it shows the change at once.
     last_looks: Arc<Mutex<HashMap<String, LastLook>>>,
     sends_home: Arc<Mutex<Option<Arc<dyn SendsTasksHome>>>>,
+    // Whatever this process writes is newer than this, which is how a sweep tells a
+    // capsule left by an earlier run from one a stop is writing now.
+    started_at: SystemTime,
 }
 
 struct ActiveTurn {
@@ -131,6 +135,11 @@ where
             Ok(swept) => tracing::info!(swept, "swept pictures nothing names"),
             Err(error) => tracing::warn!(%error, "pictures could not be swept"),
         }
+        match self.recorder.sweep_capsules(self.started_at).await {
+            Ok(0) => {}
+            Ok(swept) => tracing::info!(swept, "swept capsules nothing names"),
+            Err(error) => tracing::warn!(%error, "capsules could not be swept"),
+        }
         let recovered = self.recorder.recover_all().await;
         self.enable_admission();
         recovered
@@ -156,6 +165,7 @@ where
             watchers,
             last_looks: Arc::new(Mutex::new(HashMap::new())),
             sends_home: Arc::new(Mutex::new(None)),
+            started_at: SystemTime::now(),
         };
         (runner, receiver)
     }
