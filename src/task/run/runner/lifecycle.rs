@@ -250,6 +250,9 @@ where
             self.suspend(task, reason).await?;
             return Ok(());
         }
+        if reason.is_out_of_play() {
+            return self.recorder.retire(&task, reason).await;
+        }
         self.recorder
             .record(
                 &task.id,

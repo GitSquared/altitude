@@ -273,9 +273,9 @@ async fn read_history<'e>(
 }
 
 // The predicate an outcome write consumes and a preflight reads: the task's newest
-// started run is this one, and it carries no TurnEnded yet. The newest run is
-// read from the same events that record it, and the ended marker is the outcome
-// itself, so nothing new has to be kept in step.
+// started run is this one, it carries no TurnEnded yet, and the tracker has not ended
+// the work since it started. The newest run is read from the same events that record
+// it, and the ended marker is the outcome itself, so nothing new has to be kept in step.
 async fn run_can_settle(
     transaction: &mut Transaction<'_, Sqlite>,
     task_id: &str,
@@ -311,7 +311,39 @@ async fn run_can_settle(
     .fetch_optional(&mut **transaction)
     .await
     .map_err(TaskError::Database)?;
-    Ok(already_ended.is_none())
+    if already_ended.is_some() {
+        return Ok(false);
+    }
+    // A stop from the tracker does not end the turn it interrupts, and that turn's own
+    // ending can still arrive after it. Settling it then would write a pause over the
+    // tracker's, and put back in play a task nothing adopts again.
+    let paused_since_start: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT payload
+        FROM task_event_logs
+        WHERE task_id = ?1
+          AND event_type = 'execution_paused'
+          AND sequence > (
+            SELECT MAX(sequence) FROM task_event_logs
+            WHERE task_id = ?1 AND event_type = 'turn_started'
+          )
+        ORDER BY sequence DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(task_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(TaskError::Database)?;
+    let ended_in_tracker = match paused_since_start {
+        Some(payload) => matches!(
+            serde_json::from_str(&payload).map_err(TaskError::HistoryData)?,
+            TaskHistoryEvent::ExecutionPaused { execution_pause_reason, .. }
+                if execution_pause_reason.is_out_of_play()
+        ),
+        None => false,
+    };
+    Ok(!ended_in_tracker)
 }
 
 // The endings an operator's message already wakes after the fact: an unanswered

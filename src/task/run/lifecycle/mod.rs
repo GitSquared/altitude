@@ -483,7 +483,10 @@ where
             // The run lost to another ending while its sandbox was being put away;
             // nothing was written, and the caller is told so rather than handed back
             // a task the record does not agree with.
-            None => Ok(None),
+            None => {
+                self.remove_unrecorded_capsule(task, &events).await;
+                Ok(None)
+            }
         }
     }
     // One sign-in write at a time: two tasks of the same operator can end together, and each

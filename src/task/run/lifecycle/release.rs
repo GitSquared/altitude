@@ -1,6 +1,6 @@
-use crate::task::run::suspension::Suspension;
 use super::events::{restart_events, resumed, was_running, woke_up_saying};
 use super::*;
+use crate::task::run::suspension::Suspension;
 
 impl<E> TaskRecorder<E>
 where
@@ -266,6 +266,9 @@ where
         task: &Task,
         reason: TaskExecutionPauseReason,
     ) -> Result<(), TaskRecorderError> {
+        if reason.is_out_of_play() {
+            return self.retire(task, reason).await;
+        }
         let suspension = self.suspend_sandbox(task).await;
         // A sandbox that could not be put away keeps the work in it. A machine on its
         // way down leaves the record alone for the boot that follows to read, but
@@ -301,6 +304,72 @@ where
         Ok(())
     }
 
+    // Work the tracker ended is a record from here on: it is left out of the task lists
+    // and never adopted again, so nothing would resume its workspace. It is released
+    // rather than archived, which is gigabytes a capsule would keep for no one.
+    //
+    // Nothing here fails the task. A sandbox or capsule that will not go is left, and the
+    // record says it is still there; the ending is the tracker's, and a worker that was
+    // slow to answer does not make it a failure. What is recorded follows the task as it
+    // was handed in, as `put_away` does, so a turn's ending that lands meanwhile does not
+    // decide whether the tracker's pause is written.
+    pub(crate) async fn retire(
+        &self,
+        task: &Task,
+        reason: TaskExecutionPauseReason,
+    ) -> Result<(), TaskRecorderError> {
+        self.release_agent_channel(&task.id);
+        self.release_ports(task);
+        let mut has_sandbox = task.facts.has_sandbox;
+        if has_sandbox && let Some(sandbox_id) = task.facts.sandbox_id.clone() {
+            self.keep_agent_sign_in(task).await;
+            match self.isolation.remove(sandbox_id).await {
+                Ok(()) => has_sandbox = false,
+                Err(error) if error.is_missing_sandbox() => has_sandbox = false,
+                Err(error) => {
+                    tracing::warn!(task_id = %task.id, %error, "the sandbox of work the tracker ended would not go");
+                }
+            }
+        }
+        let mut has_capsule = task.facts.has_capsule;
+        if has_capsule && let Some(path) = &task.facts.capsule_path {
+            match self.isolation.remove_capsule(PathBuf::from(path)).await {
+                Ok(()) => has_capsule = false,
+                Err(error) => {
+                    tracing::warn!(task_id = %task.id, %error, "the capsule of work the tracker ended would not go");
+                }
+            }
+        }
+        // A task that failed is not a pause: the failure stays the thing the operator
+        // reads, and only what was released is recorded.
+        let events = if task.facts.execution_status == TaskExecutionStatus::Failed {
+            let mut released = Vec::new();
+            if task.facts.has_sandbox && !has_sandbox {
+                released.push(TaskHistoryEvent::SandboxRemoved { has_sandbox: false });
+            }
+            if task.facts.has_capsule && !has_capsule {
+                released.push(TaskHistoryEvent::CapsuleRemoved { has_capsule: false });
+            }
+            released
+        } else {
+            vec![TaskHistoryEvent::ExecutionPaused {
+                execution_status: TaskExecutionStatus::Paused,
+                has_sandbox,
+                has_capsule,
+                execution_pause_reason: reason,
+                capsule_path: if has_capsule {
+                    task.facts.capsule_path.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                },
+            }]
+        };
+        if !events.is_empty() {
+            self.record(&task.id, &events).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn record_capsule(
         &self,
         task: &Task,
@@ -322,10 +391,35 @@ where
         events: &[TaskHistoryEvent],
     ) -> Result<Option<Task>, TaskRecorderError> {
         let Some(updated) = self.record_run_outcome(turn, events).await? else {
+            self.remove_unrecorded_capsule(task, events).await;
             return Ok(None);
         };
         self.remove_superseded_capsule(task, &updated).await;
         Ok(Some(updated))
+    }
+
+    // The capsule a refused ending archived. A pause that kept the task's earlier
+    // capsule names that one, which is still the task's, so only a new path is removed.
+    pub(super) async fn remove_unrecorded_capsule(&self, task: &Task, events: &[TaskHistoryEvent]) {
+        let written = events.iter().find_map(|event| match event {
+            TaskHistoryEvent::ExecutionPaused {
+                has_capsule: true,
+                capsule_path,
+                ..
+            }
+            | TaskHistoryEvent::CapsuleSaved {
+                has_capsule: true,
+                capsule_path,
+                ..
+            } => Some(capsule_path),
+            _ => None,
+        });
+        if let Some(path) = written
+            && task.facts.capsule_path.as_ref() != Some(path)
+            && let Err(error) = self.isolation.remove_capsule(PathBuf::from(path)).await
+        {
+            tracing::warn!(task_id = %task.id, %error, "could not remove the capsule of an ending that lost");
+        }
     }
 
     async fn remove_superseded_capsule(&self, task: &Task, updated: &Task) {
