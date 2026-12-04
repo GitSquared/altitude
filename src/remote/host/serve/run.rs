@@ -33,7 +33,7 @@ use crate::{
     remote::{
         InstallationKey, LinkClient, LinkServer, TrackerConnection,
         announce::{Phase, TrackerReadiness},
-        layers::ArchiveStore,
+        caches::CacheStore,
         protocol::builder,
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
@@ -47,7 +47,7 @@ use super::pushed_trackers::PushedTrackers;
 use super::settings::ServeSettings;
 use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
-use super::{worker, workers::WorkerFleet};
+use super::{worker, workers, workers::WorkerFleet};
 use crate::remote::host::{admin, install};
 
 // A machine stopped for host maintenance gives its guest a minute to shut down.
@@ -79,6 +79,12 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                 admin::evict(&config, key)
                     .await
                     .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+            ServeCommand::WorkerToken { name } => {
+                let token = workers::token_for_host(config.data_dir(), name)
+                    .map_err(|error| error.to_string())?;
+                println!("{token}");
                 return Ok(());
             }
             // A service definition carries this machine's own paths, so it is
@@ -389,15 +395,13 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         workers: fleet
             .as_ref()
             .map(|fleet| Arc::clone(fleet) as Arc<dyn WorkerHost>),
-        agent_channels: fleet.as_ref().map(|fleet| AgentChannelAccess {
+        agent_channels: fleet.as_ref().map(|_| AgentChannelAccess {
             directory: config.agent_channel_dir(),
-            token: fleet.token().to_owned(),
         }),
-        layers: match &fleet {
-            // A layer store is only worth keeping where hosts exist to share it with:
-            // a remote that runs its own sandboxes builds them once anyway.
-            Some(fleet) => Some(Arc::new(
-                ArchiveStore::open(&config, fleet.token().to_owned()).map_err(io::Error::other)?,
+        caches: match &fleet {
+            // A cache store is only worth keeping where hosts exist to share it with.
+            Some(_) => Some(Arc::new(
+                CacheStore::open(&config).map_err(io::Error::other)?,
             )),
             None => None,
         },

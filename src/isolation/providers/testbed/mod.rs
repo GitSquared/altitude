@@ -6,22 +6,18 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder};
-use tempfile::NamedTempFile;
-use tokio::task::spawn_blocking;
 // `tokio`'s, not `std`'s, because it is held across running a step.
 use tokio::sync::Mutex as LayerBuild;
 
 use crate::{
     config::Config,
     isolation::{
-        BaseSandboxRecipe, EnvironmentProgress, EnvironmentProgressSink, HostLayers,
-        IsolationError, LAYER_MARKER, LayerImage, LayerView, SetupStep, capacity::HostPressure,
-        private_directory,
+        BaseSandboxRecipe, EnvironmentProgress, EnvironmentProgressSink, IsolationError,
+        LAYER_MARKER, LayerImage, LayerView, SetupStep, capacity::HostPressure, private_directory,
     },
 };
 
@@ -56,10 +52,9 @@ pub struct TestbedIsolation {
     // A layer's steps run in a sandbox directory of their own, so two layers
     // building at once would share one view and each see the other's work.
     layer_build: Arc<LayerBuild<()>>,
-    // Where a built installs layer goes, when this host has somewhere to leave it. It is
-    // also what says the machine is a disposable worker's own: only then is the account's
-    // home the workspace's, rather than a person's.
-    layers: Option<Arc<dyn HostLayers>>,
+    // Whether the machine is a disposable worker's own: only then is the account's home
+    // the workspace's, rather than a person's.
+    is_worker_host: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,13 +86,12 @@ impl TestbedIsolation {
                 .unwrap_or_else(|| PathBuf::from("/root")),
             host_pressure: Arc::new(Mutex::new(HostPressure::new(&config.isolation_data_dir()))),
             layer_build: Arc::new(LayerBuild::new(())),
-            layers: None,
+            is_worker_host: false,
         }
     }
 
-    // A host that can leave what it builds, and restore what another host left.
-    pub fn with_host_layers(mut self, layers: Arc<dyn HostLayers>) -> Self {
-        self.layers = Some(layers);
+    pub fn into_worker_host(mut self) -> Self {
+        self.is_worker_host = true;
         self
     }
 
@@ -198,30 +192,6 @@ impl TestbedIsolation {
         if marker.is_file() {
             return Ok(Self::layer_image(marker, &layer));
         }
-        // An installs layer is the host's own software, and what it writes is a home
-        // directory: every profile installs into $HOME and nowhere else. So a host
-        // that finds it already built restores it instead of running the commands.
-        let installs_tag = self.installs_layer_tag(&layer);
-        if let (Some(layers), Some(tag)) = (&self.layers, installs_tag.as_deref())
-            && let Some(archive) = layers.fetch(tag).await
-        {
-            match self.restore_home(&archive).await {
-                Ok(()) => {
-                    private_directory(&layer.images_dir)?;
-                    fs::write(&marker, b"built\n")
-                        .map_err(|error| IsolationError::new(error.to_string()))?;
-                    tracing::info!(tag, "restored an installs layer another host built");
-                    let _ = fs::remove_file(&archive);
-                    return Ok(Self::layer_image(marker, &layer));
-                }
-                // A layer that will not unpack is not a reason to fail the task: build
-                // it, as this host would have without the store.
-                Err(error) => {
-                    tracing::warn!(%error, tag, "a stored installs layer would not restore");
-                    let _ = fs::remove_file(&archive);
-                }
-            }
-        }
         private_directory(&layer.images_dir)?;
         let steps: Vec<&SetupStep> = layer
             .steps
@@ -235,13 +205,6 @@ impl TestbedIsolation {
             self.run_layer(view, &steps, progress).await?;
         }
         fs::write(&marker, b"built\n").map_err(|error| IsolationError::new(error.to_string()))?;
-        if let (Some(layers), Some(tag)) = (&self.layers, installs_tag.as_deref())
-            && let Err(error) = self.store_home(layers, tag).await
-        {
-            // The layer is built and this host is ready; the next host simply builds
-            // its own, which is what every host did before any of this existed.
-            tracing::warn!(%error, tag, "could not leave this installs layer for the next host");
-        }
         Ok(Self::layer_image(marker, &layer))
     }
 
@@ -308,99 +271,11 @@ impl TestbedIsolation {
         }
     }
 
-    // What is worth handing on is the installs layer: the agent and version-control
-    // software, the same whatever project runs. A project's own layer builds its
-    // environment inside the task's checkout, which belongs to that task.
-    fn installs_layer_tag(&self, layer: &BaseSandboxRecipe) -> Option<String> {
-        let machine = self.config.installs_images_dir();
-        if layer.images_dir.parent() != Some(machine.as_path()) {
-            return None;
-        }
-        layer
-            .images_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    }
-
-    // The home as this host holds it, minus altitude's own state, which is the whole of
-    // an installs layer: the profile directories and project caches are mounted into the
-    // layer's view from the master, so taking the home from outside that view leaves them
-    // out. An entry this account cannot read fails the pack, like a checkpoint's: a layer
-    // that lacks something its steps installed would be restored on the next host and
-    // recorded as built. A link is archived as a link, never opened, which is how an
-    // installer's absolute link into the guest's `/root` (unreadable from here) is packed.
-    // A host that could not store its layer is only a host the next one does not save time on.
-    async fn store_home(
-        &self,
-        layers: &Arc<dyn HostLayers>,
-        tag: &str,
-    ) -> Result<(), IsolationError> {
-        let entry = self.home_name()?;
-        let archive = NamedTempFile::new().map_err(io_error)?;
-        let packing = archive.path().to_path_buf();
-        let home = self.home.clone();
-        let skipped = self.altitude_dirs();
-        let began = Instant::now();
-        spawn_blocking(move || -> Result<(), String> {
-            let file = fs::File::create(&packing).map_err(|error| error.to_string())?;
-            let mut builder = Builder::new(file);
-            archive_whole_tree(&mut builder, &entry, &home, &skipped)?;
-            builder.finish().map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| IsolationError::new(error.to_string()))?
-        .map_err(IsolationError::new)?;
-        tracing::info!(
-            tag,
-            elapsed_ms = began.elapsed().as_millis() as u64,
-            "packed this host's home into a layer"
-        );
-        layers.store(tag, archive.path().to_path_buf()).await;
-        Ok(())
-    }
-
-    async fn restore_home(&self, archive: &Path) -> Result<(), IsolationError> {
-        let parent = self.home_parent()?;
-        let stored = archive.to_path_buf();
-        let began = Instant::now();
-        spawn_blocking(move || -> Result<(), String> {
-            let file = fs::File::open(&stored).map_err(|error| error.to_string())?;
-            let mut tar = Archive::new(file);
-            tar.unpack(&parent).map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| IsolationError::new(error.to_string()))?
-        .map_err(IsolationError::new)?;
-        tracing::info!(
-            elapsed_ms = began.elapsed().as_millis() as u64,
-            "unpacked an installs layer into this host's home"
-        );
-        Ok(())
-    }
-
-    // An archive of the home holds one top-level directory, named after the home
-    // itself, so unpacking it into the home's parent puts it back where it was.
-    fn home_name(&self) -> Result<String, IsolationError> {
-        self.home
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| IsolationError::new("this host's home has no name to archive"))
-    }
-
-    fn home_parent(&self) -> Result<PathBuf, IsolationError> {
-        self.home
-            .parent()
-            .map(Path::to_path_buf)
-            .filter(|path| !path.as_os_str().is_empty())
-            .ok_or_else(|| IsolationError::new("this host's home has no parent"))
-    }
-
     // A host that is about to be destroyed has no machine to come back to, so a
     // capsule is the workspace, and a resume neither clones nor runs setup. It has three
     // kinds of section: `root/`, the sandbox's own tree (task-local state, the
     // transcript); `checkout/`, the project's checkout directory and nothing else of the
-    // account's home, since the rest is what the installs layer restores first; and
+    // account's home, since the rest is what the installs layer builds first; and
     // `caches/<guest path>/`, the contents of each project cache mount. Credentials, memory
     // and altitude's own state are the machine's, not the workspace's, and are left out.
     // Everything is carried or the archive is not made: the caller keeps the sandbox when
@@ -581,7 +456,7 @@ impl TestbedIsolation {
     // machine it is a person's account, shared with every other task of the project, and
     // archiving or restoring it would read or overwrite what they work on.
     fn workspace_home(&self) -> Result<&Path, IsolationError> {
-        if self.layers.is_none() {
+        if !self.is_worker_host {
             return Err(IsolationError::new(
                 "a testbed sandbox's home is this machine's own account unless the machine is a worker, \
                  so its workspace is neither checkpointed nor restored here",

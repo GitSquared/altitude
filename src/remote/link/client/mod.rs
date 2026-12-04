@@ -9,7 +9,7 @@ use tokio::io::copy;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::remote::layers::{ArchiveReply, ArchiveRequest};
+use crate::remote::caches::{CACHE_PATIENCE, CacheReply, CacheRequest};
 use crate::remote::protocol::Conversation;
 use crate::task::Thread;
 use crate::task::picture;
@@ -45,7 +45,7 @@ pub struct LinkClient {
     endpoint: Endpoint,
     // One connection per peer and conversation, kept for as long as it holds. A dial per
     // message is a handshake per message, and two handshakes to one peer at the same
-    // moment — a heartbeat and a host's own layer fetch — is what starved a provision:
+    // moment — a heartbeat and a host's own cache fetch — is what starved a provision:
     // the second never got a usable path, so its stream was never sent.
     peers: Arc<Mutex<HashMap<Held, Connection>>>,
 }
@@ -76,7 +76,7 @@ impl LinkClient {
     }
 
     // A conversation is what a dial starts: a client's tasks, a host's sandboxes, a
-    // host's layers, a host's cache.
+    // host's cache.
     pub(super) async fn dial(
         &self,
         peer: impl Into<EndpointAddr>,

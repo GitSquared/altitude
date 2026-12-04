@@ -16,17 +16,15 @@ pub struct ServerParts {
     // Where the agent channels live and the token that may reach them, when this
     // machine lets its workers carry an agent's channel through.
     pub agent_channels: Option<AgentChannelAccess>,
-    // The install layers its hosts built, when this machine keeps them for the next
-    // host rather than making every host build its own.
-    pub layers: Option<Arc<ArchiveStore>>,
+    // The project caches its hosts left, when this machine keeps them for the next host.
+    pub caches: Option<Arc<CacheStore>>,
 }
 
-// A worker is trusted to carry the connections an agent inside its sandbox makes,
-// and to name the channel it carries them to. The token says which remote may.
+// A worker is trusted to carry the connections an agent inside its sandbox makes, to
+// the channels this machine handed that worker and no others.
 #[derive(Clone)]
 pub struct AgentChannelAccess {
     pub directory: PathBuf,
-    pub token: String,
 }
 
 // The other half of the link that is not about tasks: a provisioned worker
@@ -41,6 +39,9 @@ pub trait WorkerHost: Send + Sync + 'static {
         capacity: WorkerReport,
     ) -> BoxFuture<Result<(), String>>;
     fn worker_heartbeat(&self, peer: EndpointId, name: String) -> BoxFuture<Result<(), String>>;
+    // Whether `peer` is a joined host and `token` is that host's own.
+    fn is_joined_host(&self, peer: EndpointId, token: &str) -> bool;
+    fn may_carry_channel(&self, peer: EndpointId, token: &str, socket: &Path) -> bool;
 }
 
 pub trait TaskHost: Send + Sync + 'static {

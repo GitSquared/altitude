@@ -38,7 +38,7 @@ use crate::{
 use super::workers::HEARTBEAT_INTERVAL;
 
 use cache::CacheLease;
-use layers::LinkLayers;
+use master_caches::MasterCaches;
 
 // The other end of the fleet contract: an empty host that knows nothing but who
 // made it. It registers, says it is still there, and answers the master's calls
@@ -72,16 +72,16 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
     // needs no nested microVM: the host is the boundary. The host engine is the
     // closest thing we have — a chroot over the machine, not a microVM.
     //
-    // It is given the link too, because the software a task's sandbox expects is the
-    // one thing worth fetching rather than building: an installs layer another of this
-    // master's hosts built is restored here, and this host leaves its own for the next.
-    let layers = LinkLayers::new(
+    // It is given the link too, because a project's cache is worth fetching rather than
+    // rebuilding: the one a previous host left is restored here, and this host leaves its
+    // own when the sandbox ends.
+    let master_caches = MasterCaches::new(
         client.clone(),
         peer.clone(),
         args.token.clone(),
-        host_image().unwrap_or_else(|| layers::UNDECLARED.to_owned()),
+        host_image().unwrap_or_else(|| master_caches::UNDECLARED.to_owned()),
     );
-    let engine = TestbedIsolation::new(&base).with_host_layers(Arc::new(layers.clone()));
+    let engine = TestbedIsolation::new(&base).into_worker_host();
     // Preparing is quick for a host engine, but it can still fail (no unprivileged
     // user namespaces, say). A host that cannot make sandboxes must not register and
     // take work it will fail, so it prepares before it dials the master.
@@ -113,7 +113,7 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
         client: client.clone(),
         master: peer.clone(),
         channels: Arc::new(Mutex::new(HashMap::new())),
-        layers,
+        master_caches,
         caches: Arc::new(Mutex::new(HashMap::new())),
     };
     let worker_addr = endpoint.addr();
@@ -179,7 +179,7 @@ struct WorkerService {
     master: EndpointAddr,
     // The loopback listeners carrying each sandbox's agent channel to the master.
     channels: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
-    layers: LinkLayers,
+    master_caches: MasterCaches,
     // The project cache each sandbox restored and has yet to hand back.
     caches: Arc<Mutex<HashMap<String, CacheLease>>>,
 }
@@ -283,7 +283,7 @@ impl WorkerService {
 
 mod cache;
 mod files;
-mod layers;
+mod master_caches;
 mod service;
 
 use service::Narrator;

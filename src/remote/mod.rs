@@ -1,9 +1,9 @@
 mod acting;
 pub(crate) mod archive;
 mod bundle;
+pub(crate) mod caches;
 pub(crate) mod host;
 pub(crate) mod identity;
-pub(crate) mod layers;
 mod link;
 pub(crate) mod sync;
 pub(crate) mod transfer;

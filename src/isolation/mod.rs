@@ -4,7 +4,6 @@ use std::{
     fmt, fs,
     future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
     time::Duration,
 };
 
@@ -391,23 +390,6 @@ pub struct LayerView {
 // on it: a note rather than an image, in the layer's own image directory.
 pub(crate) const LAYER_MARKER: &str = "testbed-built";
 
-// The installs layer a host built, kept somewhere the next host can find it. A host
-// with nowhere to put one builds every layer itself, as it always did.
-pub trait HostLayers: Send + Sync {
-    // The archive for this host's own environment, if one is held.
-    fn fetch<'a>(
-        &'a self,
-        tag: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<PathBuf>> + Send + 'a>>;
-    // This host's copy, for whoever comes next. A failure leaves the layer built and
-    // the next host to build its own, so it is logged rather than fatal.
-    fn store<'a>(
-        &'a self,
-        tag: &'a str,
-        archive: PathBuf,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
-}
-
 // What the image a host runs is, when its operator says so. A layer is built on a
 // machine and is only valid for that machine, so the tag it is stored under has to
 // name what the machine is: an image that changes invalidates it by construction,
@@ -621,7 +603,7 @@ pub trait IsolationEngine: Send + Sync {
     // snapshot (microsandbox) has all of that. A host checkpoint (testbed) archives its
     // project checkout and the sandbox's tree, and the contents of the project cache mounts
     // too, since a resume lands on another machine; the rest of the home is what the
-    // installs layer restores first. A microVM
+    // installs layer builds first. A microVM
     // resumes on the machine that holds its cache directories, which persist and are
     // shared, so its capsule leaves them (an operator who clears a cache clears it for a
     // resume too). Mounts that are credentials, memory or altitude's own notes belong to

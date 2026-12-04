@@ -6,7 +6,8 @@
 #
 # The remote does not start this itself: it runs the provision script in serve.toml,
 # and that script is where the worker is launched. Running this file by hand is the
-# same thing with the arguments supplied by hand:
+# same thing with the arguments supplied by hand. A token is good for one name, and
+# `altitude serve worker-token --name demo-1` on the remote prints it:
 #
 #   ALTITUDE_WORKER_IMAGE=demo ALTITUDE_VERSION=0.9.0 \
 #     docker compose -f compose.worker.example.yaml run --rm worker \

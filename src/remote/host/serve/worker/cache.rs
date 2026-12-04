@@ -8,7 +8,7 @@ use tar::{Archive, Builder};
 use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time};
 
-use crate::remote::layers::ArchiveKind;
+use crate::remote::caches::{CACHE_MAX_BYTES, CACHE_PATIENCE};
 
 use super::WorkerService;
 
@@ -27,7 +27,7 @@ pub(super) struct CacheLease {
 impl WorkerService {
     pub(super) async fn restore_cache(&self, project: &str) {
         let directory = self.config.project_cache_dir(project);
-        let Some(archive) = self.layers.fetch_archive(ArchiveKind::Cache, project).await else {
+        let Some(archive) = self.master_caches.fetch(project).await else {
             return;
         };
         let began = Instant::now();
@@ -74,7 +74,7 @@ impl WorkerService {
             return;
         };
         let project = lease.project.clone();
-        let bound = ArchiveKind::Cache.store_patience();
+        let bound = CACHE_PATIENCE;
         if time::timeout(bound, self.upload_cache(lease, Instant::now() + bound))
             .await
             .is_err()
@@ -90,8 +90,8 @@ impl WorkerService {
             spawn_blocking(move || pack_if_changed(&directory, restored_at, deadline)).await;
         match packed {
             Ok(Ok(Some(archive))) => {
-                self.layers
-                    .send_archive(ArchiveKind::Cache, &lease.project, archive.path())
+                self.master_caches
+                    .send(&lease.project, archive.path())
                     .await;
             }
             Ok(Ok(None)) => tracing::info!(
@@ -130,7 +130,7 @@ fn pack_if_changed(
     builder.follow_symlinks(false);
     // An entry that cannot be packed (a socket, a file nobody may read) is left out and
     // said aloud: one of them is not a reason for every host after this one to start cold.
-    let limit = ArchiveKind::Cache.max_bytes();
+    let limit = CACHE_MAX_BYTES;
     let mut total = 0;
     let mut pending = vec![(directory.to_path_buf(), String::from("."))];
     while let Some((path, name)) = pending.pop() {

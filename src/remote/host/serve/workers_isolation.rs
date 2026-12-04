@@ -32,7 +32,7 @@ use crate::{
         worker_protocol::{WorkerCall, WorkerProfile, WorkerReply, WorkerRequest},
     },
     project::Project,
-    remote::{LinkClient, LinkError, LinkResult, layers::ArchiveKind},
+    remote::{LinkClient, LinkError, LinkResult, caches::CACHE_PATIENCE},
 };
 
 use crate::remote::bundle::ProfileBundle;
@@ -110,7 +110,7 @@ impl WorkersIsolation {
     async fn call_on(&self, worker: &str, call: WorkerCall) -> Result<WorkerReply, IsolationError> {
         let peer = self.peer_of(worker)?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token: self.fleet.host_token(worker),
             call,
         };
         self.client
@@ -128,7 +128,7 @@ impl WorkersIsolation {
     ) -> Result<WorkerReply, IsolationError> {
         let peer = self.peer_of(worker)?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token: self.fleet.host_token(worker),
             call,
         };
         let body =
@@ -172,13 +172,21 @@ impl WorkersIsolation {
         self.call_on(&worker, call).await
     }
 
-    async fn provision_host(&self, id: &str) -> Result<String, IsolationError> {
+    // A host is given the agent channels of the sandbox it will hold, and may carry no
+    // others.
+    async fn provision_host(
+        &self,
+        id: &str,
+        vsock: &[VsockRoute],
+    ) -> Result<String, IsolationError> {
         let worker = self
             .fleet
             .provision_worker()
             .await
             .map_err(IsolationError::new)?;
         self.place(id, &worker);
+        self.fleet
+            .grant_channels(&worker, vsock.iter().map(|route| route.host_socket.clone()));
         Ok(worker)
     }
 
@@ -196,7 +204,7 @@ impl WorkersIsolation {
         let Some(worker) = self.placements.lock().ok().and_then(|mut p| p.remove(id)) else {
             return Ok(());
         };
-        let bound = ArchiveKind::Cache.store_patience() + REMOVE_MARGIN;
+        let bound = CACHE_PATIENCE + REMOVE_MARGIN;
         let result = match time::timeout(
             bound,
             self.call_on(&worker, WorkerCall::Remove { id: id.to_owned() }),
@@ -216,7 +224,7 @@ impl WorkersIsolation {
     async fn restore_workspace(&self, id: &str, capsule: &str) -> Result<(), IsolationError> {
         let phase =
             |error: String| IsolationError::new(format!("restoring the parked workspace: {error}"));
-        let peer = self.peer_for(id)?;
+        let (peer, token) = self.host_for(id)?;
         let file = AsyncFile::open(capsule)
             .await
             .map_err(|error| phase(format!("{capsule}: {error}")))?;
@@ -230,7 +238,7 @@ impl WorkersIsolation {
             .map_err(|error| phase(format!("{capsule}: {error}")))?
             .starts_with(&ZSTD_MAGIC);
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token,
             call: WorkerCall::Restore { id: id.to_owned() },
         };
         let delivered = if compressed {
@@ -243,12 +251,13 @@ impl WorkersIsolation {
         delivered.map_err(|error| phase(error.to_string()))
     }
 
-    // The host a sandbox lives on, for a call that must reach it directly.
-    fn peer_for(&self, id: &str) -> Result<EndpointAddr, IsolationError> {
+    // The host a sandbox lives on and the token it answers to, for a call that must
+    // reach it directly.
+    fn host_for(&self, id: &str) -> Result<(EndpointAddr, String), IsolationError> {
         let worker = self.placement(id).ok_or_else(|| {
             IsolationError::missing_sandbox(format!("sandbox {id} is not on a worker"))
         })?;
-        self.peer_of(&worker)
+        Ok((self.peer_of(&worker)?, self.fleet.host_token(&worker)))
     }
 
     // The operator's files for these recipes, gathered as the remote push gathers
@@ -520,7 +529,7 @@ impl IsolationEngine for WorkersIsolation {
         });
         // The host is fresh, so the operator's profile files travel with the spawn.
         let profiles = self.profile_bundles(&recipes, SignInCopy::WithoutRenewal)?;
-        let worker = self.provision_host(&id).await?;
+        let worker = self.provision_host(&id, &vsock).await?;
         progress.report(EnvironmentProgress {
             label: "getting the worker ready".to_owned(),
             completed: 0,
@@ -590,7 +599,7 @@ impl IsolationEngine for WorkersIsolation {
         profile: &str,
         progress: &dyn EnvironmentProgressSink,
     ) -> Result<String, IsolationError> {
-        let worker = self.provision_host(&sandbox.id).await?;
+        let worker = self.provision_host(&sandbox.id, &sandbox.vsock).await?;
         let call = WorkerCall::CredentialShell {
             id: sandbox.id.clone(),
             layer_image: sandbox.layer_image,
@@ -631,7 +640,7 @@ impl IsolationEngine for WorkersIsolation {
         recipes: Vec<ProfileRecipe>,
         progress: &dyn EnvironmentProgressSink,
     ) -> Result<(), IsolationError> {
-        let worker = self.provision_host(&id).await?;
+        let worker = self.provision_host(&id, &[]).await?;
 
         let call = WorkerCall::Watcher {
             id: id.clone(),
@@ -679,7 +688,7 @@ impl IsolationEngine for WorkersIsolation {
             .restore_from
             .take()
             .filter(|path| !path.is_empty() && kind == SandboxKind::Task);
-        let worker = self.provision_host(&id).await?;
+        let worker = self.provision_host(&id, &options.vsock).await?;
 
         let call = WorkerCall::Create {
             id: id.clone(),
@@ -745,7 +754,7 @@ impl IsolationEngine for WorkersIsolation {
         })?;
         let peer = self.peer_of(&worker)?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token: self.fleet.host_token(&worker),
             call: WorkerCall::RunCommand { id, command },
         };
         self.client
@@ -805,9 +814,9 @@ impl IsolationEngine for WorkersIsolation {
             .await
             .map_err(|error| saving_error(error, &capsules_dir))?;
         let mut sink = ZstdEncoder::new(file);
-        let peer = self.peer_for(&id)?;
+        let (peer, token) = self.host_for(&id)?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token,
             call: WorkerCall::Capture { id: id.clone() },
         };
         // The host is released only once the archive is whole and flushed, so a crash
@@ -884,13 +893,13 @@ impl IsolationEngine for WorkersIsolation {
         destination: PathBuf,
         _progress: &dyn FileTransferSink,
     ) -> Result<FileTally, IsolationError> {
-        let peer = self.peer_for(&id)?;
+        let (peer, token) = self.host_for(&id)?;
         let tar = NamedTempFile::new().map_err(|error| IsolationError::new(error.to_string()))?;
         let mut sink = AsyncFile::create(tar.path())
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token,
             call: WorkerCall::CollectFiles { id, root, excluded },
         };
         let (files, bytes) = self
@@ -908,12 +917,12 @@ impl IsolationEngine for WorkersIsolation {
         guest_path: String,
         host_path: PathBuf,
     ) -> Result<u64, IsolationError> {
-        let peer = self.peer_for(&id)?;
+        let (peer, token) = self.host_for(&id)?;
         let mut sink = AsyncFile::create(&host_path)
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token,
             call: WorkerCall::CollectFile { id, guest_path },
         };
         let (_files, bytes) = self
@@ -930,12 +939,12 @@ impl IsolationEngine for WorkersIsolation {
         host_path: PathBuf,
         guest_path: String,
     ) -> Result<(), IsolationError> {
-        let peer = self.peer_for(&id)?;
+        let (peer, token) = self.host_for(&id)?;
         let file = AsyncFile::open(&host_path)
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token,
             call: WorkerCall::DeliverFile { id, guest_path },
         };
         self.client
@@ -951,14 +960,14 @@ impl IsolationEngine for WorkersIsolation {
         root: String,
         _progress: &dyn FileTransferSink,
     ) -> Result<FileTally, IsolationError> {
-        let peer = self.peer_for(&id)?;
+        let (peer, token) = self.host_for(&id)?;
         let tar = NamedTempFile::new().map_err(|error| IsolationError::new(error.to_string()))?;
         let tally = tar_directory(&source, tar.path()).map_err(IsolationError::new)?;
         let file = AsyncFile::open(tar.path())
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let request = WorkerRequest {
-            token: self.fleet.token().to_owned(),
+            token,
             call: WorkerCall::DeliverFiles { id, root },
         };
         self.client

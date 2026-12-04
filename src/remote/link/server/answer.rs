@@ -327,6 +327,11 @@ pub(super) async fn answer(
             addr,
         } => {
             let response = match &handler.workers {
+                // The address a host joins with is where this machine will send its
+                // sandbox, so it has to be the endpoint asking.
+                Some(_) if addr.id != peer => LinkResponse::Rejected {
+                    reason: "a host registers its own address".into(),
+                },
                 Some(workers) => match workers.register_worker(addr, token, name, capacity).await {
                     Ok(()) => LinkResponse::Accepted,
                     Err(reason) => LinkResponse::Rejected { reason },
@@ -361,7 +366,10 @@ pub(super) async fn answer(
                 return Ok(());
             };
             let path = Path::new(&socket);
-            let allowed = token == access.token
+            let allowed = handler
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.may_carry_channel(peer, &token, path))
                 && path.starts_with(&access.directory)
                 && path.extension().and_then(|kind| kind.to_str()) == Some("sock");
             let channel = if allowed {

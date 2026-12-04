@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
-    path::Path,
+    fs, io, mem,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -21,6 +21,9 @@ use super::settings::WorkersSettings;
 pub(crate) const MASTER_TICKET_ENV: &str = "ALTITUDE_MASTER_TICKET";
 pub(crate) const WORKER_TOKEN_ENV: &str = "ALTITUDE_WORKER_TOKEN";
 pub(crate) const WORKER_NAME_ENV: &str = "ALTITUDE_WORKER_NAME";
+
+// What every host's token is made from. It never leaves this machine.
+const SECRET_FILE: &str = "workers.secret";
 
 // The cadence the worker says it is alive at, and the silence that means it is
 // not: three missed beats. The worker role and this master have to agree on the
@@ -62,6 +65,12 @@ struct FleetState {
     // Boxes a sandbox has been placed on, so a second sandbox is not given the
     // same host.
     assigned: HashSet<String>,
+    // Every name that was ever given a sandbox. A host holds one sandbox in its life, so
+    // a name that comes back after holding one is not a host this machine can trust with
+    // another: it would be handed the next task's provision.
+    spent: HashSet<String>,
+    // The agent channel sockets each host was given, and the only ones it may carry.
+    channels: HashMap<String, HashSet<PathBuf>>,
     // Boxes the isolation provider is waiting for. It is raised when a sandbox
     // needs compute and lowered when one ends; nothing raises it yet.
     demand: usize,
@@ -74,7 +83,7 @@ struct FleetState {
 // and the same host.
 pub(crate) struct WorkerFleet {
     settings: WorkersSettings,
-    token: String,
+    secret: String,
     ticket: Mutex<Option<String>>,
     state: Mutex<FleetState>,
     changed: Notify,
@@ -82,10 +91,10 @@ pub(crate) struct WorkerFleet {
 
 impl WorkerFleet {
     pub(crate) fn open(settings: WorkersSettings, data_dir: &Path) -> io::Result<Self> {
-        let token = load_or_create_token(&data_dir.join("workers.token"))?;
+        let secret = new_secret(&data_dir.join(SECRET_FILE))?;
         Ok(Self {
             settings,
-            token,
+            secret,
             ticket: Mutex::new(None),
             state: Mutex::new(FleetState::default()),
             changed: Notify::new(),
@@ -101,10 +110,14 @@ impl WorkerFleet {
     }
 
     pub(crate) async fn shutdown(self: &Arc<Self>) {
-        let names: Vec<String> = {
+        let names: HashSet<String> = {
             let mut state = self.state.lock().expect("worker fleet lock poisoned");
             state.stopping = true;
-            state.provisioned.drain().collect()
+            // A spare the pool made is not one this machine provisioned, but once it
+            // holds a sandbox it is this machine's to remove like any other.
+            let mut names = mem::take(&mut state.provisioned);
+            names.extend(state.assigned.drain());
+            names
         };
         self.changed.notify_waiters();
         let mut stopping = Vec::new();
@@ -117,9 +130,39 @@ impl WorkerFleet {
         }
     }
 
-    // The shared secret a host was provisioned with, sent on every call.
-    pub(crate) fn token(&self) -> &str {
-        &self.token
+    // What a host named `name` is provisioned with and sends on every call.
+    pub(crate) fn host_token(&self, name: &str) -> String {
+        host_token(&self.secret, name).to_hex().to_string()
+    }
+
+    fn holds_token(&self, name: &str, token: &str) -> bool {
+        blake3::Hash::from_hex(token).is_ok_and(|token| token == host_token(&self.secret, name))
+    }
+
+    // The host a connection comes from, by the endpoint it joined with, and only if the
+    // token it sent is the one made for that host's name.
+    fn joined_name(&self, peer: EndpointId, token: &str) -> Option<String> {
+        let name = self
+            .state
+            .lock()
+            .expect("worker fleet lock poisoned")
+            .connected
+            .iter()
+            .find(|(_, worker)| worker.peer.id == peer)
+            .map(|(name, _)| name.clone())?;
+        self.holds_token(&name, token).then_some(name)
+    }
+
+    // Only a socket handed to a host may be reached through it, so one host cannot
+    // speak on another sandbox's channel.
+    pub(crate) fn grant_channels(&self, name: &str, sockets: impl IntoIterator<Item = PathBuf>) {
+        self.state
+            .lock()
+            .expect("worker fleet lock poisoned")
+            .channels
+            .entry(name.to_owned())
+            .or_default()
+            .extend(sockets);
     }
 
     pub(crate) fn peer(&self, name: &str) -> Option<EndpointAddr> {
@@ -163,6 +206,7 @@ impl WorkerFleet {
                     .cloned()
                 {
                     state.assigned.insert(name.clone());
+                    state.spent.insert(name.clone());
                     return Ok(name);
                 }
             }
@@ -185,6 +229,7 @@ impl WorkerFleet {
             state.assigned.remove(name);
             state.provisioned.remove(name);
             state.connected.remove(name);
+            state.channels.remove(name);
             state.demand = state.demand.saturating_sub(1);
         }
         self.deprovision(name).await;
@@ -202,7 +247,7 @@ impl WorkerFleet {
     fn script_env(&self, name: &str) -> Vec<(String, String)> {
         vec![
             (MASTER_TICKET_ENV.to_owned(), self.ticket()),
-            (WORKER_TOKEN_ENV.to_owned(), self.token.clone()),
+            (WORKER_TOKEN_ENV.to_owned(), self.host_token(name)),
             (WORKER_NAME_ENV.to_owned(), name.to_owned()),
         ]
     }
@@ -418,8 +463,19 @@ impl WorkerHost for WorkerFleet {
         let answer = {
             let mut state = self.state.lock().expect("worker fleet lock poisoned");
             let ceiling = self.settings.ceiling();
-            if token != self.token {
-                Err("this worker does not hold this machine's token".to_owned())
+            if !self.holds_token(&name, &token) {
+                Err("this host's token was not made for its name".to_owned())
+            } else if state
+                .connected
+                .get(&name)
+                .is_some_and(|known| known.peer.id != peer.id)
+            {
+                // The host itself registers again after a missed heartbeat, from the
+                // endpoint it joined with. Anyone else under a joined name holds a
+                // token copied off that host.
+                Err("this name is already joined from another endpoint".to_owned())
+            } else if state.spent.contains(&name) && !state.connected.contains_key(&name) {
+                Err("a host holds one sandbox, and this one already held it".to_owned())
             } else if state.stopping {
                 Err("this machine is stopping".to_owned())
             } else if state.connected.len() >= ceiling && !state.connected.contains_key(&name) {
@@ -436,17 +492,6 @@ impl WorkerHost for WorkerFleet {
                         "an isolation worker joined"
                     );
                 }
-                // A host joins once, as it starts, and a host that starts holds no
-                // sandbox. Whatever this machine last gave this name is on a machine that
-                // is gone, and holding it would keep the host busy forever: the reaper
-                // spares an assigned host so it can survive a provision, which means an
-                // assignment outlives the host that never answered again.
-                if state.assigned.remove(&name) {
-                    tracing::warn!(
-                        worker = %name,
-                        "a host joined again with a sandbox this machine still believed in"
-                    );
-                }
                 state.connected.insert(
                     name,
                     ConnectedWorker {
@@ -460,6 +505,22 @@ impl WorkerHost for WorkerFleet {
         };
         self.changed.notify_waiters();
         Box::pin(async move { answer })
+    }
+
+    fn is_joined_host(&self, peer: EndpointId, token: &str) -> bool {
+        self.joined_name(peer, token).is_some()
+    }
+
+    fn may_carry_channel(&self, peer: EndpointId, token: &str, socket: &Path) -> bool {
+        let Some(name) = self.joined_name(peer, token) else {
+            return false;
+        };
+        self.state
+            .lock()
+            .expect("worker fleet lock poisoned")
+            .channels
+            .get(&name)
+            .is_some_and(|sockets| sockets.contains(socket))
     }
 
     fn worker_heartbeat(&self, peer: EndpointId, name: String) -> BoxFuture<Result<(), String>> {
@@ -488,22 +549,40 @@ fn provision_backoff(attempt: usize) -> Duration {
     Duration::from_secs(5 * attempt as u64)
 }
 
-fn load_or_create_token(path: &Path) -> io::Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
-        Ok(_) => Err(io::Error::other("the worker token file is empty")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Two UUIDs are 256 bits of randomness without a second source of it.
-            let token = format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            );
-            write_private(path, &format!("{token}\n")).map_err(io::Error::other)?;
-            Ok(token)
-        }
-        Err(error) => Err(error),
-    }
+// A host's token is keyed on its name, so the secret stays on this machine and a token
+// read off one host is good for that host and no other.
+fn host_token(secret: &str, name: &str) -> blake3::Hash {
+    blake3::keyed_hash(blake3::hash(secret.as_bytes()).as_bytes(), name.as_bytes())
+}
+
+// What `altitude serve worker-token` prints: the token a host made outside this
+// process, by the pool or by hand, has to be made from the running remote's secret.
+pub(crate) fn token_for_host(data_dir: &Path, name: &str) -> io::Result<String> {
+    let path = data_dir.join(SECRET_FILE);
+    let secret = fs::read_to_string(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{}: {error}; a remote that takes workers writes it when it starts",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(host_token(secret.trim(), name).to_hex().to_string())
+}
+
+// A new secret every time this machine starts. Whatever a host held before is then
+// worthless, so a token copied off a host, or a name this process gave a sandbox and
+// has since forgotten, cannot be brought back after a restart.
+fn new_secret(path: &Path) -> io::Result<String> {
+    // Two UUIDs are 256 bits of randomness without a second source of it.
+    let secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    write_private(path, &format!("{secret}\n")).map_err(io::Error::other)?;
+    Ok(secret)
 }
 
 async fn run_script(

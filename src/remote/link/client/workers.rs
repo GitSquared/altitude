@@ -11,26 +11,26 @@ use tokio::{
 use super::*;
 
 impl LinkClient {
-    // What another host left, fetched by this one: the archive is copied into the sink,
-    // and `false` says the master has nothing for this kind, environment and tag.
-    // An archive is an optimisation and a host that cannot fetch one does without, so the
-    // fetch is bounded: a conversation that stalls costs this host a build or a cold
-    // start, not the ten minutes a connection's idle window takes to end it.
-    pub(crate) async fn archive_fetch(
+    // What another host left, fetched by this one: the cache is copied into the sink,
+    // and `false` says the master has nothing for this image and project.
+    // A cache is an optimisation and a host that cannot fetch one does without, so the
+    // fetch is bounded: a conversation that stalls costs this host a cold start, not the
+    // ten minutes a connection's idle window takes to end it.
+    pub(crate) async fn cache_fetch(
         &self,
         peer: impl Into<EndpointAddr>,
-        request: &ArchiveRequest,
+        request: &CacheRequest,
         mut sink: AsyncFile,
     ) -> LinkResult<bool> {
         let peer = peer.into();
-        let patience = request.kind.fetch_patience();
+        let patience = CACHE_PATIENCE;
         // How far the fetch got, so a timeout says whether the connection or the transfer
         // is what stalled.
         let reached = AtomicU8::new(0);
         let began = Instant::now();
         match time::timeout(
             patience,
-            self.download_archive(peer, request, &mut sink, &reached),
+            self.download_cache(peer, request, &mut sink, &reached),
         )
         .await
         {
@@ -40,76 +40,75 @@ impl LinkClient {
                     0 => "connecting",
                     1 => "opening a stream",
                     2 => "waiting for the answer",
-                    _ => "receiving the archive",
+                    _ => "receiving the cache",
                 };
                 tracing::warn!(
                     ?patience,
-                    kind = ?request.kind,
                     stage,
                     elapsed_ms = began.elapsed().as_millis() as u64,
-                    "asking the master for an archive timed out; this host does without"
+                    "asking the master for a cache timed out; this host does without"
                 );
                 Ok(false)
             }
         }
     }
 
-    async fn download_archive(
+    async fn download_cache(
         &self,
         peer: EndpointAddr,
-        request: &ArchiveRequest,
+        request: &CacheRequest,
         sink: &mut AsyncFile,
         reached: &AtomicU8,
     ) -> LinkResult<bool> {
-        let dial = self.dial(peer, Conversation::Layers).await?;
+        let dial = self.dial(peer, Conversation::Caches).await?;
         reached.store(1, Relaxed);
         let (mut send, mut recv) = dial.0.open_bi().await?;
         write_frame(&mut send, request).await?;
         send.finish()?;
         reached.store(2, Relaxed);
-        match read_frame::<_, ArchiveReply>(&mut recv).await? {
-            ArchiveReply::Blob { .. } => {
+        match read_frame::<_, CacheReply>(&mut recv).await? {
+            CacheReply::Blob { .. } => {
                 reached.store(3, Relaxed);
                 copy(&mut recv, sink).await?;
                 sink.sync_all().await?;
                 Ok(true)
             }
-            ArchiveReply::Missing => Ok(false),
-            ArchiveReply::Failed(reason) => Err(reason.into()),
+            CacheReply::Missing => Ok(false),
+            CacheReply::Failed(reason) => Err(reason.into()),
             other => Err(format!("unexpected answer: {other:?}").into()),
         }
     }
 
     // This host's copy, left for the next one. A failure is the caller's to log and
-    // forget: an archive that cannot be shared is one the next host does without.
+    // forget: a cache that cannot be shared is one the next host does without.
     // Bounded as a whole, dial and upload and answer: nothing else ends a conversation
     // whose peer stays connected and says nothing, short of the connection's idle window.
-    pub(crate) async fn archive_store(
+    pub(crate) async fn cache_store(
         &self,
         peer: impl Into<EndpointAddr>,
-        request: &ArchiveRequest,
-        mut archive: AsyncFile,
+        request: &CacheRequest,
+        mut cache: AsyncFile,
     ) -> LinkResult<()> {
         let peer = peer.into();
-        let patience = request.kind.store_patience();
+        let patience = CACHE_PATIENCE;
         let stored = time::timeout(patience, async {
-            let dial = self.dial(peer, Conversation::Layers).await?;
+            let dial = self.dial(peer, Conversation::Caches).await?;
             let (mut send, mut recv) = dial.0.open_bi().await?;
             let sent: LinkResult<()> = async {
                 write_frame(&mut send, request).await?;
-                copy(&mut archive, &mut send).await?;
+                copy(&mut cache, &mut send).await?;
                 send.finish()?;
                 Ok(())
             }
             .await;
-            // A master that refuses a layer answers before it has read the archive and
+            // A master that refuses a cache answers before it has read it and
             // stops the stream, so the write fails with "stopped by peer" while the
             // reason it stopped is already waiting in the reply.
-            match read_frame::<_, ArchiveReply>(&mut recv).await {
-                Ok(ArchiveReply::Failed(reason)) => {
-                    Err(format!("the master refused the archive: {reason}").into())
+            match read_frame::<_, CacheReply>(&mut recv).await {
+                Ok(CacheReply::Failed(reason)) => {
+                    Err(format!("the master refused the cache: {reason}").into())
                 }
-                Ok(ArchiveReply::Stored) => sent,
+                Ok(CacheReply::Stored) => sent,
                 Ok(other) => Err(format!("unexpected answer: {other:?}").into()),
                 Err(error) => sent.and(Err(error)),
             }
@@ -117,7 +116,7 @@ impl LinkClient {
         .await;
         match stored {
             Ok(result) => result,
-            Err(_) => Err(format!("storing an archive took longer than {patience:?}").into()),
+            Err(_) => Err(format!("storing a cache took longer than {patience:?}").into()),
         }
     }
 

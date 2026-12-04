@@ -31,7 +31,7 @@ use crate::task::ProjectMemoryFile;
 use crate::task::memory;
 use crate::task::picture;
 
-use crate::remote::layers::{ArchiveHandler, ArchiveStore, LAYER_ALPN};
+use crate::remote::caches::{CACHE_ALPN, CacheHandler, CacheStore};
 use crate::task::Thread;
 
 use crate::remote::{
@@ -115,7 +115,7 @@ impl fmt::Debug for LinkHandler {
 impl ProtocolHandler for LinkHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         // A connection carries a conversation, and a conversation is any number of
-        // messages: a host's heartbeats, a client's tasks, a host's layers. They are
+        // messages: a host's heartbeats, a client's tasks, a host's caches. They are
         // taken one at a time, in the order they arrive, and the connection is the
         // client's to keep.
         loop {
@@ -375,8 +375,9 @@ impl LinkServer {
             tasks,
             workers,
             agent_channels,
-            layers,
+            caches,
         } = parts;
+        let cache_hosts = workers.clone();
         let handler = LinkHandler {
             id: identity.id(),
             data_dir,
@@ -386,8 +387,8 @@ impl LinkServer {
             agent_channels,
         };
         let mut alpns = vec![LINK_ALPN.to_vec()];
-        if layers.is_some() {
-            alpns.push(LAYER_ALPN.to_vec());
+        if caches.is_some() {
+            alpns.push(CACHE_ALPN.to_vec());
         }
         let endpoint = bind(
             builder()
@@ -399,8 +400,8 @@ impl LinkServer {
         .await
         .map_err(|error| format!("UDP task bind at {listen}: {error}"))?;
         let mut router = Router::builder(endpoint).accept(LINK_ALPN, handler);
-        if let Some(layers) = layers {
-            router = router.accept(LAYER_ALPN, ArchiveHandler::new(layers));
+        if let (Some(caches), Some(hosts)) = (caches, cache_hosts) {
+            router = router.accept(CACHE_ALPN, CacheHandler::new(caches, hosts));
         }
         let router = router.spawn();
         // Announced on the same address, over TCP, so that a client which has

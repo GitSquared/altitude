@@ -23,7 +23,7 @@ use crate::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::isolation::worker_protocol::WORKER_ALPN;
-use crate::remote::layers::LAYER_ALPN;
+use crate::remote::caches::CACHE_ALPN;
 use crate::remote::{
     LinkError, LinkResult,
     announce::{self, Announcement},
@@ -39,7 +39,7 @@ pub const LINK_ALPN: &[u8] = b"altitude/link/1";
 pub(crate) enum Conversation {
     Link,
     Worker,
-    Layers,
+    Caches,
 }
 
 impl Conversation {
@@ -47,7 +47,7 @@ impl Conversation {
         match self {
             Self::Link => LINK_ALPN,
             Self::Worker => WORKER_ALPN,
-            Self::Layers => LAYER_ALPN,
+            Self::Caches => CACHE_ALPN,
         }
     }
 }

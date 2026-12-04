@@ -120,6 +120,11 @@ pub enum ServeCommand {
     Evict {
         key: String,
     },
+    #[command(about = WORKER_TOKEN_ABOUT)]
+    WorkerToken {
+        #[arg(long, value_name = "NAME")]
+        name: String,
+    },
     Install,
     Uninstall,
     #[command(long_about = ONCE_MODE)]
@@ -129,6 +134,9 @@ pub enum ServeCommand {
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]
     Worker(WorkerArgs),
 }
+
+const WORKER_TOKEN_ABOUT: &str =
+    "Print the token a host named NAME joins this remote with, for a host made outside it";
 
 const WORKER_MODE: &str =
     "Run altitude serve as a disposable host that runs one task's sandbox for a remote.";
@@ -142,7 +150,7 @@ nothing inside it needs a nested isolation. The remote does not provision it
 itself; it runs the scripts in serve.toml, which are handed:
 
   ALTITUDE_MASTER_TICKET   the address to dial (this worker's --master)
-  ALTITUDE_WORKER_TOKEN    the shared secret (this worker's --token)
+  ALTITUDE_WORKER_TOKEN    this host's own token (this worker's --token)
   ALTITUDE_WORKER_NAME     the name it registers under (this worker's --name)
 
 To set workers up on a remote:
@@ -173,12 +181,11 @@ To set workers up on a remote:
     The Dockerfile's worker target and compose.worker.example.yaml are a starting
     point.
  6. Say what the image is. Set ALTITUDE_WORKER_IMAGE to the image's own name.
-    A host builds the installs layer - the agent harness, git and gh - the first time
-    one runs it, and leaves it on its master; the next host of that image restores it
-    instead of building it. The name is part of what that layer is called, so a
-    rebuilt image builds its own rather than restore software from the one before.
+    Each host builds its own installs layer - the agent harness, git and gh - the
+    first time it runs a task. The name keys the project caches a host restores from
+    its master, so a rebuilt image starts from its own rather than the one before.
 
-A project's caches travel the same way: the host restores them from its master when
+A project's caches travel through the master: the host restores them from its master when
 its sandbox starts, and leaves them there when the sandbox ends if the task changed
 them. The task does not wait for that upload, but the host is destroyed only once it
 finishes, for at most ten minutes.
@@ -200,7 +207,7 @@ pub struct WorkerArgs {
         long,
         value_name = "TOKEN",
         display_order = 2,
-        help = "The master's worker token, from its data directory if not given in the script"
+        help = "This host's token: ALTITUDE_WORKER_TOKEN, or `altitude serve worker-token --name NAME` on the remote"
     )]
     pub token: String,
 

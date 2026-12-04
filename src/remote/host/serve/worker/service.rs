@@ -31,7 +31,7 @@ use crate::{
 use super::{WorkerService, cache::CacheLease};
 
 // What a host says while it works, and the answer it ends with. A provision is minutes
-// of work — an installs layer is built or restored inside it — so the host keeps
+// of work — an installs layer is built inside it — so the host keeps
 // talking instead of going quiet and looking dead.
 pub(super) enum Statement {
     Progress(String),
