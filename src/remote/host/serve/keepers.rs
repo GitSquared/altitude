@@ -23,6 +23,7 @@ where
     E: IsolationEngine + Clone + 'static,
 {
     let mut keepers: HashMap<String, Keeper<E>> = HashMap::new();
+    let mut handed_deadlines: HashMap<String, Vec<(String, Option<i64>)>> = HashMap::new();
     loop {
         for owner in operators(&config) {
             if keepers.contains_key(&owner) {
@@ -38,8 +39,14 @@ where
             }
         }
         let mut wake = Instant::now() + DISCOVER;
-        for keeper in keepers.values_mut() {
+        for (owner, keeper) in &mut keepers {
             wake = wake.min(keeper.poll().await);
+            // A renewal by a task's start is seen here too, on the next pass.
+            let deadlines = keeper.sign_in_deadlines();
+            if handed_deadlines.get(owner) != Some(&deadlines) {
+                recorder.hand_sign_in_to_sandboxes(owner).await;
+                handed_deadlines.insert(owner.clone(), deadlines);
+            }
         }
         time::sleep_until(wake.max(Instant::now())).await;
     }

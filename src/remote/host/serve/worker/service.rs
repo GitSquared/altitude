@@ -21,7 +21,7 @@ use crate::{
     credentials::profile_recipe,
     isolation::{
         CommandEvent, CredentialSandbox, EnvironmentProgress, EnvironmentProgressSink,
-        IsolationEngine, ProfileRecipe, Unwatched, VsockRoute, private_directory,
+        IsolationEngine, ProfileRecipe, SignInCopy, Unwatched, VsockRoute, private_directory,
         worker_protocol::{CommandFrame, WorkerCall, WorkerProfile, WorkerReply},
     },
     logging,
@@ -273,6 +273,7 @@ impl WorkerService {
                     recipes,
                     layer_image,
                     vsock,
+                    sign_in_copy: SignInCopy::AsKept,
                 };
                 match self
                     .engine

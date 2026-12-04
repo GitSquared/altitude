@@ -26,6 +26,26 @@ fn claude_deadline_ms(contents: &str) -> Option<i64> {
     file.get("claudeAiOauth")?.get("expiresAt")?.as_i64()
 }
 
+// Without a refresh token Claude Code uses the access token it has and never refreshes,
+// and it rereads the file when it changes, so a copy handed in later takes over. A copy
+// with nothing to remove comes back as it was, which is how a caller tells the two apart.
+fn claude_sign_in_without_renewal(contents: &str) -> Option<String> {
+    let mut file: serde_json::Value = serde_json::from_str(contents).ok()?;
+    let sign_in = file.get_mut("claudeAiOauth")?.as_object_mut()?;
+    if sign_in.remove("refreshToken").is_none() {
+        return Some(contents.to_owned());
+    }
+    sign_in.remove("refreshTokenExpiresAt");
+    serde_json::to_string(&file).ok()
+}
+
+fn claude_sign_in_due_now(contents: &str) -> Option<String> {
+    let mut file: serde_json::Value = serde_json::from_str(contents).ok()?;
+    let already_expired = chrono::Utc::now().timestamp_millis() - 60_000;
+    *file.get_mut("claudeAiOauth")?.get_mut("expiresAt")? = already_expired.into();
+    serde_json::to_string(&file).ok()
+}
+
 #[derive(Clone)]
 pub struct ClaudeCode;
 
@@ -443,6 +463,8 @@ impl AgentEngine for ClaudeCode {
             read_sign_in_expiry: Some(claude_deadline_ms),
             sign_in_renewal: Some(RENEW_COMMAND),
             sign_in_files: &[".credentials.json", ".claude.json"],
+            sign_in_without_renewal: Some(claude_sign_in_without_renewal),
+            sign_in_due_now: Some(claude_sign_in_due_now),
             label: "installing Claude Code",
             setup_command: Self::install_command(),
             directories: vec![

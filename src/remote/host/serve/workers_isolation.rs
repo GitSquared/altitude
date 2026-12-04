@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use iroh::EndpointAddr;
 use tempfile::NamedTempFile;
 use tokio::{
@@ -25,7 +26,8 @@ use crate::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgress,
         EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
         IsolationStatus, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand,
-        SandboxCeiling, SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
+        SandboxCeiling, SandboxKind, SandboxOptions, SandboxRoom, SignInCopy, TaskCapsule,
+        VsockRoute,
         capacity::available_bytes,
         worker_protocol::{WorkerCall, WorkerProfile, WorkerReply, WorkerRequest},
     },
@@ -254,6 +256,7 @@ impl WorkersIsolation {
     fn profile_bundles(
         &self,
         recipes: &[ProfileRecipe],
+        sign_in_copy: SignInCopy,
     ) -> Result<Vec<WorkerProfile>, IsolationError> {
         let scope = match &self.owner {
             Some(owner) => self
@@ -269,13 +272,27 @@ impl WorkersIsolation {
             // Said here, before a host exists: a credential that cannot renew itself
             // would otherwise cost a machine, a clone and a setup before the agent
             // discovered it could not sign in.
+            let rewrite = match sign_in_copy {
+                SignInCopy::AsKept => None,
+                SignInCopy::WithoutRenewal => recipe.sign_in_without_renewal,
+                SignInCopy::DueNow => recipe.sign_in_due_now,
+            };
             profiles.push(WorkerProfile {
                 profile: bundle.profile,
                 files: bundle
                     .files
                     .into_iter()
-                    .map(|file| (file.path, file.contents))
-                    .collect(),
+                    .map(|file| {
+                        let is_sign_in = recipe.sign_in_file == Some(file.path.as_str());
+                        let contents = match rewrite {
+                            Some(rewrite) if is_sign_in => {
+                                rewritten_sign_in(&file.contents, rewrite)?
+                            }
+                            _ => file.contents,
+                        };
+                        Ok((file.path, contents))
+                    })
+                    .collect::<Result<_, IsolationError>>()?,
             });
         }
         Ok(profiles)
@@ -502,7 +519,7 @@ impl IsolationEngine for WorkersIsolation {
             total: 0,
         });
         // The host is fresh, so the operator's profile files travel with the spawn.
-        let profiles = self.profile_bundles(&recipes)?;
+        let profiles = self.profile_bundles(&recipes, SignInCopy::WithoutRenewal)?;
         let worker = self.provision_host(&id).await?;
         progress.report(EnvironmentProgress {
             label: "getting the worker ready".to_owned(),
@@ -581,7 +598,7 @@ impl IsolationEngine for WorkersIsolation {
             profile: profile.to_owned(),
         };
         // A call that never got an answer still made a host, and nothing else knows it.
-        let answer = match self.profile_bundles(&sandbox.recipes) {
+        let answer = match self.profile_bundles(&sandbox.recipes, sandbox.sign_in_copy) {
             Ok(profiles) => self.provision_on(&worker, call, &profiles, progress).await,
             Err(error) => Err(error),
         };
@@ -620,7 +637,7 @@ impl IsolationEngine for WorkersIsolation {
             id: id.clone(),
             project,
         };
-        let answer = match self.profile_bundles(&recipes) {
+        let answer = match self.profile_bundles(&recipes, SignInCopy::WithoutRenewal) {
             Ok(profiles) => self.provision_on(&worker, call, &profiles, progress).await,
             Err(error) => Err(error),
         };
@@ -950,4 +967,17 @@ impl IsolationEngine for WorkersIsolation {
             .map_err(|error| IsolationError::new(error.to_string()))?;
         Ok(tally)
     }
+}
+
+// A sign-in that cannot be rewritten is not sent as it is: the copy it would have
+// replaced is the one that spends this machine's refresh.
+fn rewritten_sign_in(
+    encoded: &str,
+    rewrite: fn(&str) -> Option<String>,
+) -> Result<String, IsolationError> {
+    let refused = || IsolationError::new("the sign-in could not be prepared for a sandbox");
+    let contents = BASE64.decode(encoded).map_err(|_| refused())?;
+    let contents = String::from_utf8(contents).map_err(|_| refused())?;
+    let rewritten = rewrite(&contents).ok_or_else(refused)?;
+    Ok(BASE64.encode(rewritten))
 }

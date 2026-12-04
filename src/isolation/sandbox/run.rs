@@ -63,6 +63,7 @@ pub(crate) async fn credential_shell(
         recipes,
         layer_image,
         vsock,
+        sign_in_copy: _,
     } = sandbox;
     let command = recipes
         .iter()

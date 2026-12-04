@@ -12,10 +12,8 @@ use crate::{
 };
 use futures_util::future::join_all;
 
-static SIGN_IN_WRITE: Mutex<()> = Mutex::new(());
-
 use crate::isolation::{EnvironmentProgressSink, ProfileRecipe};
-use std::{fs, path::Path, path::PathBuf, sync::Mutex, time::Instant};
+use std::{fs, path::Path, path::PathBuf, time::Instant};
 use uuid::Uuid;
 
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
@@ -382,6 +380,9 @@ where
                     .await
                     .map_err(TaskRecorderError::Task)?
                 {
+                    // Its copy was taken when the sandbox started to be made, minutes ago,
+                    // or came back with a capsule: a renewal since then has to reach it.
+                    scoped.hand_agent_sign_in(&isolation, &task).await;
                     Ok(task)
                 } else {
                     self.release_resources(&task).await?;
@@ -490,68 +491,6 @@ where
             }
         }
     }
-    // One sign-in write at a time: two tasks of the same operator can end together, and each
-    // wants to compare its own copy against the profile before replacing it.
-    // A turn refreshes the agent's sign-in inside its sandbox, and that copy is the one that
-    // was actually spent: a host's profile copy dies with the host, so the profile the next
-    // task starts from would keep a sign-in whose refresh already happened elsewhere. What the
-    // sandbox left is written over the profile only when its own deadline is later: a task
-    // that stopped before it refreshed must not put an older sign-in back, and neither may a
-    // copy that arrived from a machine that has been away.
-    pub(crate) async fn keep_agent_sign_in(&self, task: &Task) {
-        let Some(SignInPlace {
-            sandbox,
-            profile,
-            recipe,
-            root,
-            directory,
-        }) = self.sign_in_place(task)
-        else {
-            return;
-        };
-        // Collected first, compared and put in place after: the wait for a file is not a
-        // reason to hold the one lock that orders two tasks' writes.
-        let mut arriving = Vec::new();
-        for name in recipe.sign_in_files {
-            let guest = format!("{root}/{name}");
-            let profile_file = directory.join(name);
-            let staged = directory.join(format!(".{name}.arriving"));
-            match self
-                .isolation
-                .collect_file(sandbox.clone(), guest, staged.clone())
-                .await
-            {
-                Ok(_) => arriving.push((staged, profile_file)),
-                Err(error) => {
-                    tracing::warn!(task = %task.id, %error, %profile, "a refreshed sign-in did not come back out of the sandbox");
-                    let _ = fs::remove_file(&staged);
-                }
-            }
-        }
-        let _one_at_a_time = SIGN_IN_WRITE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (staged, profile_file) in arriving {
-            let deadline_of = |path: &Path| {
-                fs::read_to_string(path)
-                    .ok()
-                    .and_then(|contents| (recipe.read_sign_in_expiry?)(&contents))
-            };
-            let newer = match (deadline_of(&staged), deadline_of(&profile_file)) {
-                (Some(arriving), Some(here)) => arriving > here,
-                (Some(_), None) => true,
-                _ => false,
-            };
-            if newer {
-                if let Err(error) = fs::rename(&staged, &profile_file) {
-                    tracing::warn!(task = %task.id, %error, "a refreshed sign-in did not take its place");
-                    let _ = fs::remove_file(&staged);
-                }
-            } else {
-                let _ = fs::remove_file(&staged);
-            }
-        }
-    }
 
     // Where a task's agent keeps its sign-in, in its sandbox and in the operator's
     // profile on this machine. None when the task has no agent sign-in to move.
@@ -603,12 +542,11 @@ where
         })
     }
 
-    // A sandbox kept between turns holds the sign-in it was given when it was made,
-    // and a renewal since then, here or in another task, spent that copy's refresh:
-    // the next turn in it would start signed out. So before a turn reuses a sandbox,
-    // the profile's copy goes in when it lasts longer than the one already there.
-    // A provider that mounts this machine's profile sees the profile itself, and has
-    // nothing to be handed.
+    // A sandbox holds the sign-in it was given when it was made, without the means to
+    // renew it, so a renewal here is what keeps it working: before a turn reuses a
+    // sandbox, and after this machine renews, the profile's copy goes in when it lasts
+    // longer than the one already there. A provider that mounts this machine's profile
+    // sees the profile itself, and has nothing to be handed.
     pub(crate) async fn hand_agent_sign_in(&self, isolation: &E, task: &Task) {
         if isolation.shares_host_paths() {
             return;
@@ -623,6 +561,9 @@ where
         else {
             return;
         };
+        // Beside the profile rather than in it: everything in the profile travels to the
+        // next sandbox made from it.
+        let staging = directory.parent().unwrap_or(&directory);
         let deadline_of = |path: &Path| {
             fs::read_to_string(path)
                 .ok()
@@ -634,29 +575,72 @@ where
             let Some(here) = deadline_of(&profile_file) else {
                 continue;
             };
-            let staged = directory.join(format!(".{name}.{}.inside", Uuid::new_v4()));
+            let staged = staging.join(format!(".{name}.{}.inside", Uuid::new_v4()));
             let inside = match isolation
                 .collect_file(sandbox.clone(), guest.clone(), staged.clone())
                 .await
             {
-                Ok(_) => deadline_of(&staged),
+                Ok(_) => fs::read_to_string(&staged).ok(),
                 Err(_) => None,
             };
             let _ = fs::remove_file(&staged);
-            if inside.is_some_and(|inside| inside >= here) {
+            // A copy that can still renew is replaced whatever its deadline: a capsule from
+            // before sandboxes were given copies without one brings it back.
+            let inside_can_renew = inside.as_deref().is_some_and(|contents| {
+                recipe
+                    .sign_in_without_renewal
+                    .and_then(|without_renewal| without_renewal(contents))
+                    .is_some_and(|stripped| stripped != contents)
+            });
+            let inside_deadline = inside
+                .as_deref()
+                .and_then(|contents| (recipe.read_sign_in_expiry?)(contents));
+            if !inside_can_renew && inside_deadline.is_some_and(|inside| inside >= here) {
                 continue;
             }
-            match isolation
-                .deliver_file(sandbox.clone(), profile_file, guest)
-                .await
-            {
+            let Some(handed) = fs::read_to_string(&profile_file).ok().and_then(|contents| {
+                match recipe.sign_in_without_renewal {
+                    Some(without_renewal) => without_renewal(&contents),
+                    None => Some(contents),
+                }
+            }) else {
+                continue;
+            };
+            let outgoing = staging.join(format!(".{name}.{}.handed", Uuid::new_v4()));
+            if fs::write(&outgoing, handed).is_err() {
+                let _ = fs::remove_file(&outgoing);
+                continue;
+            }
+            let delivered = isolation
+                .deliver_file(sandbox.clone(), outgoing.clone(), guest)
+                .await;
+            let _ = fs::remove_file(&outgoing);
+            match delivered {
                 Ok(()) => {
-                    tracing::info!(task = %task.id, %profile, "handed a kept sandbox the newer sign-in")
+                    tracing::info!(task = %task.id, %profile, "handed a sandbox the newer sign-in")
                 }
                 Err(error) => {
-                    tracing::warn!(task = %task.id, %error, %profile, "a kept sandbox could not be handed the newer sign-in")
+                    tracing::warn!(task = %task.id, %error, %profile, "a sandbox could not be handed the newer sign-in")
                 }
             }
+        }
+    }
+
+    // None of an operator's sandboxes can renew the sign-in they hold, so a renewal here is
+    // handed to every one of them, mid-turn included: the agent rereads the file when it
+    // changes.
+    pub(crate) async fn hand_sign_in_to_sandboxes(&self, owner: &str) {
+        let Ok(scoped) = self.as_operator(owner) else {
+            return;
+        };
+        let Ok(tasks) = self.store.list().await else {
+            return;
+        };
+        let holding_a_sandbox = tasks.iter().filter(|task| {
+            task.facts.has_sandbox && task.facts.operator_id.as_deref() == Some(owner)
+        });
+        for task in holding_a_sandbox {
+            scoped.hand_agent_sign_in(&scoped.isolation, task).await;
         }
     }
 

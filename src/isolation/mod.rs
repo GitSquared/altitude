@@ -119,6 +119,17 @@ pub struct CredentialSandbox {
     pub recipes: Vec<ProfileRecipe>,
     pub layer_image: Option<String>,
     pub vsock: Vec<VsockRoute>,
+    pub sign_in_copy: SignInCopy,
+}
+
+// Which copy of a sign-in a sandbox that keeps its own is given. Only an engine that
+// copies profiles out to its sandboxes reads it; one that mounts the profile shares the
+// one file every holder refreshes in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInCopy {
+    AsKept,
+    WithoutRenewal,
+    DueNow,
 }
 
 impl SetupStep {

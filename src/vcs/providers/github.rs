@@ -50,6 +50,8 @@ impl VcsProvider for GitHub {
             read_sign_in_expiry: None,
             sign_in_renewal: None,
             sign_in_files: &[],
+            sign_in_without_renewal: None,
+            sign_in_due_now: None,
             label: "installing GitHub tools",
             setup_command: SETUP_COMMAND,
             directories: vec![

@@ -157,6 +157,16 @@ where
         }
     }
 
+    pub fn sign_in_deadlines(&self) -> Vec<(String, Option<i64>)> {
+        profiles(self.credentials.config())
+            .into_iter()
+            .map(|profile| {
+                let deadline = self.credentials.sign_in_expiry(&profile);
+                (profile, deadline)
+            })
+            .collect()
+    }
+
     // The next moment this keeper has anything to do: the earliest deadline, less
     // the lead that makes renewing worth doing, and never sooner than a retry a
     // profile that failed is waiting on.

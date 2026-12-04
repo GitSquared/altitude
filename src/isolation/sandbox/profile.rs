@@ -30,6 +30,14 @@ pub struct ProfileRecipe {
     pub read_sign_in_expiry: Option<fn(&str) -> Option<i64>>,
     pub sign_in_renewal: Option<&'static str>,
     pub sign_in_files: &'static [&'static str],
+    // A sandbox that keeps its own copy is given the sign-in without what renews it, so
+    // only the machine holding the profile ever spends a refresh: one copy refreshing
+    // would leave every other copy holding a refresh that no longer works. A sign-in with
+    // nothing to remove comes back unchanged.
+    pub sign_in_without_renewal: Option<fn(&str) -> Option<String>>,
+    // The copy a renewal is handed, stated as already expired: the harness refreshes
+    // only close to the deadline, and the machine renews well ahead of it.
+    pub sign_in_due_now: Option<fn(&str) -> Option<String>>,
     pub label: &'static str,
     pub setup_command: &'static str,
     pub directories: Vec<PersistentDirectory>,

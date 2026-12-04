@@ -55,6 +55,8 @@ pub fn scripted_vcs_recipe() -> ProfileRecipe {
         read_sign_in_expiry: None,
         sign_in_renewal: None,
         sign_in_files: &[],
+        sign_in_without_renewal: None,
+        sign_in_due_now: None,
         label: "the scripted version control",
         setup_command: "",
         directories: Vec::new(),
@@ -79,6 +81,8 @@ impl AgentEngine for ScriptedAgent {
             read_sign_in_expiry: None,
             sign_in_renewal: None,
             sign_in_files: &[],
+            sign_in_without_renewal: None,
+            sign_in_due_now: None,
             label: "the scripted agent",
             setup_command: "",
             directories: vec![PersistentDirectory::root(
@@ -250,6 +254,8 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
             read_sign_in_expiry: Some(deadline),
             sign_in_renewal: Some(renew),
             sign_in_files: &[SIGN_IN_FILE],
+            sign_in_without_renewal: None,
+            sign_in_due_now: None,
             label: "the fixture harness",
             setup_command: "",
             directories: vec![PersistentDirectory::root(

@@ -10,7 +10,7 @@ use crate::{
     credentials::{Credentials, CredentialsError},
     isolation::{
         CREDENTIAL_PREFIX, Command, CommandEvent, CredentialSandbox, EnvironmentProgress,
-        EnvironmentProgressSink, IsolationEngine, IsolationError,
+        EnvironmentProgressSink, IsolationEngine, IsolationError, SignInCopy,
     },
 };
 
@@ -133,6 +133,7 @@ where
             recipes,
             layer_image,
             vsock,
+            sign_in_copy: SignInCopy::AsKept,
         };
         let command = self
             .isolation

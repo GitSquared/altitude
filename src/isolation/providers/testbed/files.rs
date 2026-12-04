@@ -144,11 +144,24 @@ pub(super) fn copy_file(source: &Path, target: &Path) -> Result<u64, IsolationEr
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(io_error)?;
     }
-    // A link where the file goes would have the write land on whatever it points
-    // at, so the name is cleared first.
-    let _ = fs::remove_file(target);
-    let bytes = fs::copy(source, target).map_err(io_error)?;
-    fs::set_permissions(target, fs::Permissions::from_mode(0o600)).map_err(io_error)?;
+    // Written beside the target and renamed over it, so a process reading the file while
+    // it is replaced sees the old one or the new one and never neither. A rename replaces a
+    // link in the target's place rather than writing through it.
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| IsolationError::new(format!("{} names no file", target.display())))?;
+    let arriving = target.with_file_name(format!(
+        ".{}.{}.arriving",
+        file_name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let bytes = fs::copy(source, &arriving).map_err(io_error)?;
+    let placed = fs::set_permissions(&arriving, fs::Permissions::from_mode(0o600))
+        .and_then(|()| fs::rename(&arriving, target));
+    if let Err(error) = placed {
+        let _ = fs::remove_file(&arriving);
+        return Err(io_error(error));
+    }
     Ok(bytes)
 }
 

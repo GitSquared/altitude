@@ -58,7 +58,7 @@ use crate::{
     config::Config,
     isolation::{
         CredentialSandbox, GuestPath, HarnessRun, IsolationEngine, IsolationError, IsolationStatus,
-        PortRelays, ProfileRecipe, ProfileSummary, Unwatched, mounts, renew_sign_in,
+        PortRelays, ProfileRecipe, ProfileSummary, SignInCopy, Unwatched, mounts, renew_sign_in,
     },
     project::Project,
 };
@@ -308,7 +308,7 @@ where
                     .map(|name| {
                         (
                             format!("{root}/{name}"),
-                            self.config.profile_dir(profile).join(name),
+                            renewed_sign_in_path(&self.config, profile, name),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -319,6 +319,7 @@ where
             recipes,
             layer_image,
             vsock: Vec::new(),
+            sign_in_copy: SignInCopy::DueNow,
         };
         let harness_run = renew_sign_in(
             &self.isolation,
@@ -329,6 +330,7 @@ where
         )
         .await
         .map_err(CredentialsError::Isolation)?;
+        self.adopt_renewed_sign_in(profile, &recipe);
         // What the command said about itself is not the question. The profile's own file
         // is: a renewal that leaves the deadline where it was has not renewed anything.
         if self.sign_in_expiry(profile) == before {
@@ -343,6 +345,43 @@ where
             });
         }
         Ok(Renewal::Renewed)
+    }
+
+    // The one way a renewal's files replace the profile's: only a sign-in that can still
+    // renew and lasts longer than the one here. Anything else coming back would leave this
+    // machine holding a refresh that was already spent, or none at all.
+    fn adopt_renewed_sign_in(&self, profile: &str, recipe: &ProfileRecipe) {
+        let directory = self.config.profile_dir(profile);
+        let renewed_path = |name: &str| renewed_sign_in_path(&self.config, profile, name);
+        let read = |path: &Path| fs::read_to_string(path).ok();
+        let deadline_of =
+            |path: &Path| read(path).and_then(|contents| (recipe.read_sign_in_expiry?)(&contents));
+        let can_renew = |path: &Path| match (recipe.sign_in_without_renewal, read(path)) {
+            (Some(without_renewal), Some(contents)) => {
+                without_renewal(&contents).is_some_and(|stripped| stripped != contents)
+            }
+            (None, contents) => contents.is_some(),
+            (Some(_), None) => false,
+        };
+        let is_better = recipe.sign_in_file.is_some_and(|name| {
+            let renewed = renewed_path(name);
+            can_renew(&renewed)
+                && match (deadline_of(&renewed), deadline_of(&directory.join(name))) {
+                    (Some(renewed), Some(here)) => renewed > here,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+        });
+        for name in recipe.sign_in_files {
+            let renewed = renewed_path(name);
+            if !renewed.exists() {
+                continue;
+            }
+            if is_better && fs::rename(&renewed, directory.join(name)).is_ok() {
+                continue;
+            }
+            let _ = fs::remove_file(&renewed);
+        }
     }
 
     async fn answer_batch(
@@ -495,6 +534,16 @@ pub fn stored_outlasts(
         return false;
     };
     here.outlasts(arriving)
+}
+
+// Beside the profile rather than in it: everything in the profile travels to the next
+// sandbox made from it.
+fn renewed_sign_in_path(config: &Config, profile: &str, name: &str) -> PathBuf {
+    let directory = config.profile_dir(profile);
+    directory
+        .parent()
+        .unwrap_or(&directory)
+        .join(format!(".{name}.renewed"))
 }
 
 // Prefixed like every throwaway profile sandbox, so one left by a crash is recognisable and

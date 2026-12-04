@@ -16,9 +16,6 @@ where
                 .sandbox_id
                 .clone()
                 .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
-            // The sandbox is about to go: take the sign-in it refreshed back to the profile
-            // that will hand the next one out.
-            self.keep_agent_sign_in(&task).await;
             if let Err(error) = self.isolation.remove(id).await {
                 if !task.facts.accepted {
                     self.fail(&task, error.to_string()).await?;
@@ -321,7 +318,6 @@ where
         self.release_ports(task);
         let mut has_sandbox = task.facts.has_sandbox;
         if has_sandbox && let Some(sandbox_id) = task.facts.sandbox_id.clone() {
-            self.keep_agent_sign_in(task).await;
             match self.isolation.remove(sandbox_id).await {
                 Ok(()) => has_sandbox = false,
                 Err(error) if error.is_missing_sandbox() => has_sandbox = false,

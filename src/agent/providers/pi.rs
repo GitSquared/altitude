@@ -281,6 +281,8 @@ impl AgentEngine for PiCode {
             read_sign_in_expiry: None,
             sign_in_renewal: None,
             sign_in_files: &[],
+            sign_in_without_renewal: None,
+            sign_in_due_now: None,
             profile: AgentKind::Pi.profile().to_owned(),
             display: "Pi",
             sign_in: "Use /login in Pi to connect your provider.",
