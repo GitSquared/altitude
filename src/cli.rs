@@ -73,7 +73,7 @@ pub struct ProbeArgs {
     pub patience: u64,
 }
 
-const ONCE_MODE: &str = "Claim at most one task this machine may start, drive it and every turn it starts to a durable rest, print one line saying where it came to rest, and exit. Ordinary admission stays off, so nothing else starts and nothing is left running. A one-shot caller — a timer, a queue trigger, a serverless invocation — runs a remote's work without keeping the server up: 0 means the invocation completed (nothing was due, or the task rested, including a failure it recorded), 1 means it could not.";
+const ONCE_MODE: &str = "Claim at most one task this machine may start, drive it and every turn it starts to a durable rest, print one line saying what happened, and exit. Ordinary admission stays off, so it starts nothing else. It runs this remote's own sandbox; a remote configured with [workers] is refused. 0 means the invocation completed — nothing was due, a task rested (including a failure it recorded), its next turn is already queued, or another owner settled it; 1 means it could not.";
 
 const SERVE_AFTER_HELP: &str = "\
 A remote can run work delegated from a task tracker. That needs, on this machine:
