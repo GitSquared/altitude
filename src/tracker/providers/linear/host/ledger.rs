@@ -1,8 +1,11 @@
-use std::{cmp::Reverse, fs, io::ErrorKind, path::Path};
+use std::{cmp::Reverse, fs, io::ErrorKind, path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use super::{DONE_RETENTION, KEEPALIVE_AFTER, MAX_DONE, MAX_TERMINATED, TERMINATED_RETENTION};
+use super::{
+    DONE_RETENTION, KEEPALIVE_AFTER, MAX_DONE, MAX_TERMINATED, RETRY, RETRY_ATTEMPTS,
+    RETRY_CEILING, TERMINATED_RETENTION,
+};
 use crate::tracker::TrackerStatus;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -69,12 +72,34 @@ impl Ledger {
     }
 }
 
+impl Delivery {
+    // Every attempt costs calls to the tracker, and one that keeps failing is usually
+    // one that always will: a task that can no longer take the message, say. So each
+    // retry waits twice as long as the one before, and after the last the delivery is
+    // dropped rather than tried for as long as the machine runs. Answers how long until
+    // the next attempt, or None when there is none.
+    pub(super) fn record_failure(&mut self, now: i64) -> Option<Duration> {
+        self.failures += 1;
+        if self.failures >= RETRY_ATTEMPTS {
+            self.done = true;
+            return None;
+        }
+        let backoff = RETRY
+            .saturating_mul(1 << (self.failures - 1).min(16))
+            .min(RETRY_CEILING);
+        self.next_attempt_at_ms = now + backoff.as_millis() as i64;
+        Some(backoff)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Delivery {
     pub(super) key: String,
     pub(super) received_at_ms: i64,
     pub(super) next_attempt_at_ms: i64,
     pub(super) done: bool,
+    #[serde(default)]
+    pub(super) failures: u32,
     pub(super) event: StoredEvent,
 }
 

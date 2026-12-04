@@ -70,6 +70,11 @@ const UNHOOK_GRACE_MS: i64 = 60_000;
 
 const RETRY: Duration = Duration::from_secs(10);
 
+// With the doubling from RETRY, the last attempt is about twenty minutes after the first.
+const RETRY_ATTEMPTS: u32 = 8;
+
+const RETRY_CEILING: Duration = Duration::from_secs(600);
+
 const DONE_RETENTION: Duration = Duration::from_secs(600);
 
 const TERMINATED_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);

@@ -24,6 +24,7 @@ impl RemoteTracker {
                 received_at_ms: now,
                 next_attempt_at_ms: now,
                 done: false,
+                failures: 0,
                 event,
             });
             true
@@ -56,12 +57,14 @@ impl RemoteTracker {
         })
     }
 
-    pub(super) fn defer_delivery(&self, key: &str) -> Result<(), String> {
-        let retry_at = now_ms() + RETRY.as_millis() as i64;
+    pub(super) fn defer_delivery(&self, key: &str) -> Result<Option<Duration>, String> {
+        let now = now_ms();
         self.mutate(|ledger| {
-            if let Some(delivery) = ledger.deliveries.iter_mut().find(|d| d.key == key) {
-                delivery.next_attempt_at_ms = retry_at;
-            }
+            ledger
+                .deliveries
+                .iter_mut()
+                .find(|d| d.key == key)
+                .and_then(|delivery| delivery.record_failure(now))
         })
     }
 
@@ -86,13 +89,21 @@ impl RemoteTracker {
                         tracing::error!(delivery = %delivery.key, %error, "could not record a completed Linear delivery; it stays queued");
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(delivery = %delivery.key, %error, "a Linear delivery will be retried");
-                    if let Err(persist_error) = self.defer_delivery(&delivery.key) {
-                        tracing::error!(delivery = %delivery.key, %persist_error, "could not record a deferred Linear delivery");
+                Err(error) => match self.defer_delivery(&delivery.key) {
+                    Ok(Some(wait)) => {
+                        tracing::warn!(delivery = %delivery.key, %error, retry_in_s = wait.as_secs(), "a Linear delivery will be retried");
+                        let at = Instant::now() + wait;
+                        retry = Some(retry.map_or(at, |held: Instant| held.min(at)));
                     }
-                    retry = Some(Instant::now() + RETRY);
-                }
+                    Ok(None) => {
+                        tracing::error!(delivery = %delivery.key, %error, "a Linear delivery failed every attempt and is dropped");
+                    }
+                    Err(persist_error) => {
+                        tracing::error!(delivery = %delivery.key, %error, %persist_error, "could not record a failed Linear delivery");
+                        let at = Instant::now() + RETRY_CEILING;
+                        retry = Some(retry.map_or(at, |held: Instant| held.min(at)));
+                    }
+                },
             }
         }
         retry
