@@ -55,7 +55,8 @@ FROM node:22-bookworm-slim AS worker
 ARG ALTITUDE_WORKER_IMAGE
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash build-essential ca-certificates clang cmake curl gh git gnupg \
+        bash build-essential ca-certificates chromium-headless-shell clang cmake curl \
+        fonts-liberation fonts-noto-color-emoji gh git gnupg libatk-bridge2.0-0 \
         jq libssl-dev openssh-client perl pkg-config python3 ripgrep \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g --no-fund --no-audit --no-progress @tobilu/qmd@2 \

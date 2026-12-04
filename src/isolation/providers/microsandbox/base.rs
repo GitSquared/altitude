@@ -50,6 +50,13 @@ const WORKSPACE_PACKAGES: &[&str] = &[
     "cmake",
     "clang",
     "perl",
+    // A headless browser, so an agent can look at the pages it changes. With
+    // libatk-bridge, its libraries are all a browser Playwright downloads needs too, and
+    // the fonts are what either renders text with.
+    "chromium-headless-shell",
+    "libatk-bridge2.0-0",
+    "fonts-liberation",
+    "fonts-noto-color-emoji",
 ];
 
 fn workspace_setup() -> String {
