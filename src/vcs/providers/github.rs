@@ -81,11 +81,6 @@ impl VcsProvider for GitHub {
                 // prompt waiting for an operator who is not there. Failing instead
                 // is the same answer, in the place the operator can read it.
                 ("GIT_TERMINAL_PROMPT", "0"),
-                // The token this profile holds is a gh token, and gh knows how to
-                // answer git for it. Without this a clone of an https repository asks
-                // for a username nobody can type into a sandbox, and fails before the
-                // agent has started. Injected rather than written into the operator's
-                // config, which is theirs to edit.
                 ("GIT_CONFIG_COUNT", "1"),
                 ("GIT_CONFIG_KEY_0", "credential.helper"),
                 ("GIT_CONFIG_VALUE_0", "!gh auth git-credential"),
