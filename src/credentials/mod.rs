@@ -23,14 +23,11 @@ use crate::vcs;
 
 pub use model::{Credential, Service, Slot, agent_of, describe, new_id};
 
-// What came of trying to renew a profile: the harness was used and its sign-in is
-// newer, there was nothing for it to renew, or it refused and said why.
 #[derive(Clone, Debug)]
 pub enum Renewal {
     Renewed,
     // A caller asked under the lock and found the deadline had already moved.
     NotDue,
-    // The profile's provider renews nothing, so no clock can help it.
     NothingToRenew,
     // The profile's sign-in file is not there: there is no grant to refresh.
     NoSignIn,
@@ -205,7 +202,7 @@ impl<E> Credentials<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub fn build_ready(&self, profile: &str) -> bool {
+    pub fn is_build_ready(&self, profile: &str) -> bool {
         self.credential_build(profile)
             .is_ok_and(|(_, layer_image)| layer_image.is_some())
     }
@@ -323,7 +320,7 @@ where
             layer_image,
             vsock: Vec::new(),
         };
-        let used = renew_sign_in(
+        let harness_run = renew_sign_in(
             &self.isolation,
             sandbox,
             command.to_owned(),
@@ -335,7 +332,7 @@ where
         // What the command said about itself is not the question. The profile's own file
         // is: a renewal that leaves the deadline where it was has not renewed anything.
         if self.sign_in_expiry(profile) == before {
-            return Ok(match used {
+            return Ok(match harness_run {
                 HarnessRun::Exited(0) => Renewal::Unchanged,
                 HarnessRun::Exited(_) => {
                     Renewal::Refused("its harness refused to renew; a sign-in is needed".to_owned())
@@ -414,11 +411,8 @@ where
     }
 }
 
-// What a profile's files say about its sign-in, read from the directory the operator's
-// copy lives in so the list says the same thing the check would find out later.
-// The same answer, for files that have travelled instead of staying on this machine: a
-// host is handed a profile's files, and asking whether they still work uses the provider
-// that made them.
+// For files that have travelled instead of staying on this machine: a host is handed a
+// profile's files, and asking whether they still work uses the provider that made them.
 pub fn freshness_of(
     profile: &str,
     agents: &AgentEngines,
@@ -433,6 +427,8 @@ pub fn freshness_of(
     (recipe.read_sign_in_expiry?)(contents).map(freshness::Expiry::new)
 }
 
+// Read from the directory the operator's copy lives in, so the list says the same thing
+// the check would find out later.
 fn expiry_of(credentials: &Credentials<impl IsolationEngine>, profile: &str) -> Option<String> {
     credentials
         .sign_in_expiry(profile)
@@ -440,8 +436,6 @@ fn expiry_of(credentials: &Credentials<impl IsolationEngine>, profile: &str) -> 
         .map(|expiry| expiry.describe(can_renew(profile, credentials.agents())))
 }
 
-// Whether a profile's provider can renew its sign-in at all: asked of the provider, which
-// answers with the command that does it, or with nothing.
 pub fn can_renew(profile: &str, agents: &AgentEngines) -> bool {
     profile_recipe(profile, agents).is_ok_and(|recipe| recipe.sign_in_renewal.is_some())
 }
@@ -455,8 +449,6 @@ impl<E: IsolationEngine> Credentials<E> {
         profile_recipe(profile, &self.agents)
     }
 
-    // Whether this profile's provider can renew its sign-in at all: the provider knows,
-    // and answers with the command that does it or with nothing.
     pub fn can_renew(&self, profile: &str) -> bool {
         self.recipe(profile)
             .is_ok_and(|recipe| recipe.sign_in_renewal.is_some())

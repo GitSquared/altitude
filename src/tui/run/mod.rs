@@ -347,7 +347,7 @@ where
         let painted = draw_when(&mut redraw, terminal, |target| {
             Drawing {
                 app: &mut app,
-                scan_running: scan.is_some(),
+                is_scan_running: scan.is_some(),
                 wants_drawn_frame,
                 drawn_frame: &mut drawn_frame,
                 modal_cells: &mut modal_cells,

@@ -10,10 +10,6 @@ use std::{
 use crate::brand;
 use crate::version::VERSION;
 
-// A machine stopped for host maintenance gives its guest a minute to shut down.
-// Announcing the stop, parking every task and closing the links have to fit inside
-// that, so the parking half gets the smaller share of it.
-const STOP_BUDGET: Duration = Duration::from_secs(45);
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use crate::remote::send::IncomingTransfers;
@@ -52,6 +48,11 @@ use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, sum
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
 use super::{worker, workers::WorkerFleet};
 use crate::remote::host::{admin, install};
+
+// A machine stopped for host maintenance gives its guest a minute to shut down.
+// Announcing the stop, parking every task and closing the links have to fit inside
+// that, so parking gets most of it and the rest is left to close the links.
+const PARKING_BUDGET: Duration = Duration::from_secs(45);
 
 pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let base = match &args.data_dir {
@@ -203,7 +204,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let identity = InstallationKey::load_or_create(config.data_dir().join("identity.key"))
         .map_err(io::Error::other)?;
     let label = config.identity().map_err(io::Error::other)?.label;
-    let keeper_isolation = match &fleet {
+    let serve_isolation = match &fleet {
         Some(fleet) => {
             // A remote that has hosts speaks to them on a link of its own; it
             // needs no sandbox runtime here. That link has a key of its own too: the
@@ -218,7 +219,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         }
         None => ServeIsolation::Microsandbox(MicrosandboxIsolation::new(&config)),
     };
-    let isolation = keeper_isolation.clone();
+    let isolation = serve_isolation.clone();
     let prepared = isolation::prepare(isolation.clone());
     // This machine's own answer to "can you be given work", which is not the same
     // question as "is the runtime up": it is ready once its runtime can make
@@ -264,7 +265,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             }
         });
     }
-    let logout_sync = Arc::new(Notify::new());
+    let tracker_sync = Arc::new(Notify::new());
     {
         let watchers = Arc::clone(&watchers);
         let tasks = Arc::clone(&runner);
@@ -273,7 +274,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         let tracker = tracker_integration.clone();
         // The path that reports through the operator's own credential has no tracker to
         // wake, so it gets told the same way.
-        let sync_signal = Arc::clone(&logout_sync);
+        let sync_signal = Arc::clone(&tracker_sync);
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
                 if let Some(tracker) = &tracker {
@@ -341,7 +342,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             // What a task's history added is what has to be reported, so the queue is
             // drained when it moves rather than every ten seconds whether it did.
             loop {
-                logout_sync.notified().await;
+                tracker_sync.notified().await;
                 if let Err(error) = syncing.recorder().sync_tracker().await {
                     tracing::warn!(%error, "tracker updates remain queued");
                 }
@@ -363,9 +364,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         tracker: tracker_integration.clone(),
         delegation_paused: settings.pause_delegated_work,
     });
-    let mut waking = None;
+    let mut tracker_to_wake = None;
     if let Some(integration) = tracker_integration {
-        waking = Some(Arc::clone(&integration));
+        tracker_to_wake = Some(Arc::clone(&integration));
         let delegated_work: Arc<dyn DelegatedWork> = host.clone();
         integration.run(delegated_work);
     }
@@ -430,9 +431,6 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let mut runtime = host.runtime.clone();
     let readiness = host.readiness.clone();
     let resumed = host.runner.clone();
-    // The remote keeps each operator's sign-ins alive while that operator's client is
-    // away. It is started once the runtime can make a sandbox, so a renewal is not
-    // what builds the base image.
     let keeper_runner = Arc::clone(&host.runner);
     let keeper_config = config.clone();
     let preparation = async {
@@ -475,10 +473,13 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         // and the tracker wakes on a run's updates: without this, what a restart
         // concluded sits in the history until something else happens to arrive, and
         // a task waiting on the operator says so only after they have written again.
-        if let Some(tracker) = waking {
+        if let Some(tracker) = tracker_to_wake {
             tracker.deliver_soon();
         }
         readiness.send_replace(Phase::Ready);
+        // The remote keeps each operator's sign-ins alive while that operator's client is
+        // away. It is started once the runtime can make a sandbox, so a renewal is not
+        // what builds the base image.
         {
             let recorder = keeper_runner.recorder().clone();
             let config = keeper_config.clone();
@@ -539,11 +540,11 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // loss than work that never reached a capsule. The budget is what keeps the
     // wind-down ours: a host that is going away gives a guest a minute, and being
     // cut off inside a suspend is worse than a task that starts again afterwards.
-    let suspended = match timeout(STOP_BUDGET, host.runner.suspend_all()).await {
+    let suspended = match timeout(PARKING_BUDGET, host.runner.suspend_all()).await {
         Ok(suspended) => suspended,
         Err(_) => {
             tracing::warn!(
-                budget_s = STOP_BUDGET.as_secs(),
+                budget_s = PARKING_BUDGET.as_secs(),
                 "stopping took longer than the wind-down has; tasks that were not parked are picked up after the restart"
             );
             Ok(())
@@ -569,13 +570,12 @@ pub(super) async fn wait_until_ready(
             IsolationStatus::Failed(error) => return Err(error.clone()),
             _ => {}
         }
-        runtime.changed().await.map_err(|e| e.to_string())?;
+        runtime.changed().await.map_err(|error| error.to_string())?;
     }
 }
 
-// Build the environment each project of a pushed configuration runs in. A first
-// push builds them from nothing, so each one is what the machine says it is doing
-// while it lasts.
+// A first push builds each project's environment from nothing, so each one is what
+// the machine says it is doing while it lasts.
 pub(super) async fn prepare_projects(
     tasks: &TaskRunner<ServeIsolation>,
     owner: &str,
@@ -590,7 +590,7 @@ pub(super) async fn prepare_projects(
         tasks
             .prepare_project_as_operator(owner, project, agent, &Unwatched)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

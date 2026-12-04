@@ -82,7 +82,7 @@ fn bind(builder: Builder, listen: SocketAddr) -> LinkResult<Builder> {
         .clear_ip_transports()
         .bind_addr(listen)
         .map_err(|error| format!("UDP task bind at {listen}: {error}"))?;
-    if listen.ip().is_unspecified() && listen.is_ipv4() && ipv6_available() {
+    if listen.ip().is_unspecified() && listen.is_ipv4() && is_ipv6_available() {
         let anywhere = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen.port());
         return Ok(builder
             .bind_addr(anywhere)
@@ -91,7 +91,7 @@ fn bind(builder: Builder, listen: SocketAddr) -> LinkResult<Builder> {
     Ok(builder)
 }
 
-fn ipv6_available() -> bool {
+fn is_ipv6_available() -> bool {
     UdpSocket::bind("[::]:0").is_ok()
 }
 
@@ -439,10 +439,10 @@ impl LinkServer {
     }
 
     pub fn ticket(&self) -> LinkResult<RemoteTicket> {
-        RemoteTicket::new(self.addr())
+        RemoteTicket::new(self.address())
     }
 
-    fn addr(&self) -> EndpointAddr {
+    fn address(&self) -> EndpointAddr {
         self.router.endpoint().addr()
     }
 

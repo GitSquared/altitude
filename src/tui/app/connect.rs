@@ -381,7 +381,7 @@ impl App {
         let id = credential_shell_id();
         // A built environment is a wait of a moment, so it gets no wait to look at:
         // the box appears only when there is an install to watch.
-        let progress = (!recorder.credentials().build_ready(&profile))
+        let progress = (!recorder.credentials().is_build_ready(&profile))
             .then(|| "Preparing your sign-in…".to_owned());
         self.credential_shell = CredentialShellState::Opening {
             id: id.clone(),

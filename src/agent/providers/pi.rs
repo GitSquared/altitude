@@ -75,8 +75,6 @@ impl PiStream {
             return;
         };
         match event.get("type").and_then(Value::as_str) {
-            // A run can end without a tool call, and Pi still exits successfully.
-            // The assistant message is where that failure is visible.
             Some("message_end") => {
                 let message = event.get("message");
                 if message
@@ -104,6 +102,8 @@ impl PiStream {
                 let stop_reason = message
                     .and_then(|message| message.get("stopReason"))
                     .and_then(Value::as_str);
+                // A run can end without a tool call, and Pi still exits successfully.
+                // The assistant message is where that failure is visible.
                 if matches!(stop_reason, Some("error") | Some("aborted")) {
                     let detail = message
                         .and_then(|message| message.get("errorMessage"))

@@ -169,13 +169,13 @@ impl VcsProvider for GitHub {
         // The URL is not: GitHub resolves a `resource(url:)` by its exact owner, so
         // a link rewritten to lowercase comes back as nothing at all — which reads
         // as a pull request that does not exist rather than as a case mismatch.
-        let naming = format!("{owner}/{repository}").to_ascii_lowercase();
+        let lowercase_repository = format!("{owner}/{repository}").to_ascii_lowercase();
         let canonical_url = format!("https://{forge}/{owner}/{repository}/pull/{number}");
         Some(PullRequest {
             id: canonical_url.to_ascii_lowercase(),
             provider: VcsProviderKind::GitHub,
             forge: forge.to_owned(),
-            repository: naming,
+            repository: lowercase_repository,
             reference: number.to_string(),
             url: canonical_url,
         })
@@ -449,8 +449,8 @@ fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullReq
     // date is the last resort, for a provider that says neither.
     let head_at = view
         .head_pushed_at()
-        .or_else(|| view.updated_at.as_deref().and_then(created_at_ms))
-        .or_else(|| view.created_at.as_deref().and_then(created_at_ms))
+        .or_else(|| view.updated_at.as_deref().and_then(timestamp_ms))
+        .or_else(|| view.created_at.as_deref().and_then(timestamp_ms))
         .or_else(|| view.head_committed_at());
     let mut summary = format!(
         "{} · {}",
@@ -552,7 +552,7 @@ impl PullRequestView {
     }
 }
 
-fn is_bot(author: Option<&Reviewer>) -> bool {
+fn is_bot(author: Option<&Author>) -> bool {
     author.and_then(|author| author.kind.as_deref()) == Some("Bot")
 }
 
@@ -632,7 +632,7 @@ struct Review {
     #[serde(default)]
     commit: Option<ReviewedCommit>,
     #[serde(default)]
-    author: Option<Reviewer>,
+    author: Option<Author>,
 }
 
 #[derive(Deserialize)]
@@ -641,7 +641,7 @@ struct ReviewedCommit {
 }
 
 #[derive(Deserialize)]
-struct Reviewer {
+struct Author {
     #[serde(default)]
     login: Option<String>,
     #[serde(rename = "__typename", default)]
@@ -663,7 +663,7 @@ struct Comment {
     #[serde(rename = "createdAt", default)]
     created_at: Option<String>,
     #[serde(default)]
-    author: Option<Reviewer>,
+    author: Option<Author>,
 }
 
 #[derive(Deserialize)]
@@ -674,11 +674,11 @@ struct CommitConnection {
 
 #[derive(Deserialize)]
 struct CommitNode {
-    commit: CommitDate,
+    commit: HeadCommit,
 }
 
 #[derive(Deserialize)]
-struct CommitDate {
+struct HeadCommit {
     #[serde(rename = "committedDate", default)]
     committed_date: Option<String>,
     #[serde(rename = "checkSuites", default)]
@@ -727,7 +727,7 @@ impl PullRequestView {
             .commit
             .committed_date
             .as_deref()
-            .and_then(created_at_ms)
+            .and_then(timestamp_ms)
     }
 
     // When the head reached GitHub, as near as it says: a commit's date is its
@@ -745,17 +745,17 @@ impl PullRequestView {
             .as_ref()?
             .nodes
             .iter()
-            .filter_map(|suite| suite.created_at.as_deref().and_then(created_at_ms))
+            .filter_map(|suite| suite.created_at.as_deref().and_then(timestamp_ms))
             .min()
     }
 }
 
 const CHECKS_APPEAR_WITHIN_MS: i64 = 60_000;
 
-fn created_at_ms(created_at: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(created_at)
+fn timestamp_ms(timestamp: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
         .ok()
-        .map(|created| created.timestamp_millis())
+        .map(|parsed| parsed.timestamp_millis())
 }
 
 fn merge_state(view: &PullRequestView) -> MergeState {
@@ -915,9 +915,9 @@ impl CheckRollupEntry {
             Some("FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE") => {
                 CheckOutcome::Failing
             }
+            Some("") => CheckOutcome::Pending,
             // An unrecognized conclusion is surfaced rather than counted as a
             // pass, so a new GitHub verdict cannot hide behind a green build.
-            Some("") => CheckOutcome::Pending,
             Some(_) => CheckOutcome::Failing,
             // A check run with no conclusion has not finished; a status context
             // carries its state here instead.

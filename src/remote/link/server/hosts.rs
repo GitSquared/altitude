@@ -16,7 +16,7 @@ pub struct ServerParts {
     // Where the agent channels live and the token that may reach them, when this
     // machine lets its workers carry an agent's channel through.
     pub agent_channels: Option<AgentChannelAccess>,
-    // The installs layers its hosts built, when this machine keeps them for the next
+    // The install layers its hosts built, when this machine keeps them for the next
     // host rather than making every host build its own.
     pub layers: Option<Arc<ArchiveStore>>,
 }

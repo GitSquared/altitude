@@ -18,7 +18,7 @@ pub async fn list(config: &Config) -> LinkResult<()> {
     let database = Database::open(config).await?;
     let store = TaskStore::new(&database);
     let tasks = store.list().await?;
-    let known = archive(config.data_dir())?;
+    let known = known_clients(config.data_dir())?;
     if known.is_empty() {
         println!("No client has used this remote.");
         return Ok(());
@@ -81,7 +81,7 @@ pub async fn evict(config: &Config, key: &str) -> LinkResult<()> {
     Ok(())
 }
 
-fn archive(data_dir: &Path) -> io::Result<Vec<KnownClient>> {
+fn known_clients(data_dir: &Path) -> io::Result<Vec<KnownClient>> {
     let root = data_dir.join("operators");
     let mut clients = Vec::new();
     let entries = match fs::read_dir(&root) {

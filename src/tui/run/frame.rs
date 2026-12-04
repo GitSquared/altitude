@@ -42,8 +42,8 @@ impl Leaving {
     }
 }
 
-pub(super) fn exit(panel: bool, area: Rect) -> Effect {
-    if panel {
+pub(super) fn exit(is_panel: bool, area: Rect) -> Effect {
+    if is_panel {
         fx::coalesce((110, Interpolation::QuadOut))
             .with_pattern(InvertedPattern::new(SweepPattern::down_to_up(12)))
     } else {
@@ -112,7 +112,7 @@ pub(super) fn draw_backdrop(
 // a drawing is one pass over the interface, not a value the loop keeps.
 pub(super) struct Drawing<'a> {
     pub(super) app: &'a mut App,
-    pub(super) scan_running: bool,
+    pub(super) is_scan_running: bool,
     pub(super) wants_drawn_frame: bool,
     pub(super) drawn_frame: &'a mut Option<Buffer>,
     pub(super) modal_cells: &'a mut Option<Leaving>,
@@ -126,31 +126,31 @@ impl Drawing<'_> {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let hints = self.app.hints();
         let content = widgets::chrome::draw(frame, &hints, self.app.shows_keyboard_hints());
+        // A credential terminal opened from the card sits on the card, not on
+        // the settings list: the card is what asked for it.
+        let shows_first_run = self.app.foreground.shows_get_started()
+            || self.app.credentials_over_card()
+            || self.app.git_identity_over_card();
+        let shows_settings = self.app.foreground.shows_settings() && !shows_first_run;
+        let shows_screen = shows_settings || self.app.foreground.shows_threads() || shows_first_run;
         // A screen replaces the grid rather than lying over it, so the grid is
         // not drawn underneath one. The field is one layer under every screen,
         // so moving between screens does not restart it or give it a new
         // origin. Each screen marks the cells it has not covered, and the
         // field is painted into what is left once everything above it is drawn.
-        // A credential terminal opened from the card sits on the card, not on
-        // the settings list: the card is what asked for it.
-        let first_run = self.app.foreground.shows_get_started()
-            || self.app.credentials_over_card()
-            || self.app.git_identity_over_card();
-        let settings = self.app.foreground.shows_settings() && !first_run;
-        let screen = settings || self.app.foreground.shows_threads() || first_run;
-        if screen {
+        if shows_screen {
             frame.render_widget(Clear, content);
         }
         if self.app.backdrop_animates() {
             self.app.terrain.mark(frame.buffer_mut(), content);
         }
-        if !screen {
+        if !shows_screen {
             screens::tasks::draw(frame, content, &mut *self.app);
         }
         // What the modal in front occupied, so the transition animates what
         // was actually drawn rather than a size written down a second time.
         let mut modal: Option<Rect> = None;
-        if settings {
+        if shows_settings {
             // Fullscreen: it is the screen, not something over it.
             let view = self.app.settings_view();
             let tick = self.app.animation_tick();
@@ -160,7 +160,7 @@ impl Drawing<'_> {
                 &mut self.app.panel,
                 &view,
                 tick,
-                self.scan_running,
+                self.is_scan_running,
                 &mut self.app.settings_targets,
             ));
             if let CredentialShellState::Opening {
@@ -188,7 +188,7 @@ impl Drawing<'_> {
             // drawn over it, so the thread it is about stays in view.
             screens::threads::draw(frame, content, &mut *self.app);
             modal = Some(content);
-        } else if first_run {
+        } else if shows_first_run {
             let setup = self.app.setup();
             let tick = self.app.animation_tick();
             if let Foreground::GetStarted(panel) = &mut self.app.foreground {
