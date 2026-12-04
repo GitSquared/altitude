@@ -1,5 +1,6 @@
 use super::events::{restart_events, resumed, was_running, woke_up_saying};
 use super::*;
+use crate::isolation::IsolationError;
 use crate::task::run::suspension::Suspension;
 
 impl<E> TaskRecorder<E>
@@ -97,19 +98,39 @@ where
                     if let Err(error) = recorder.isolation.stop_work(sandbox_id.clone()).await {
                         tracing::warn!(%error, "could not stop the sandbox before archiving it");
                     }
+                    let name = capsule_name(&task.id);
                     match recorder
                         .isolation
-                        .suspend(
+                        .stage_capsule(
                             sandbox_id.clone(),
-                            capsule_name(&task.id),
-                            recorder.capsules_dir.clone(),
+                            name.clone(),
+                            recorder.checkpoints.staging_dir().to_path_buf(),
                         )
                         .await
                     {
-                        Ok(path) => {
+                        Ok(staged) => {
                             recorder.release_agent_channel(&task.id);
-                            let event = resumed(&task, path.to_string_lossy().into_owned());
+                            // The restart holds the run open, so there is no stale-attempt
+                            // guard to lose: the record names the capsule and only then is
+                            // the sandbox released.
+                            let capsule = match recorder.checkpoints.put(staged, &name).await {
+                                Ok(capsule) => capsule,
+                                Err(error) => {
+                                    recorder
+                                        .fail(&task, format!("could not store the task's recovered sandbox: {error}"))
+                                        .await?;
+                                    return Err(TaskRecorderError::Isolation(IsolationError::new(
+                                        error.to_string(),
+                                    )));
+                                }
+                            };
+                            let suspension = Suspension::Staged {
+                                sandbox: sandbox_id.clone(),
+                                capsule: capsule.clone(),
+                            };
+                            let event = resumed(&task, capsule.to_string_lossy().into_owned());
                             task = recorder.record_capsule(&task, &[event]).await?;
+                            suspension.release_source(&recorder.isolation).await;
                         }
                         Err(error) if error.is_missing_sandbox() => {
                             // The machine went away under this task and its sandbox
@@ -153,7 +174,7 @@ where
                                     &task,
                                     format!(
                                         "could not recover the task sandbox from {}: {error}",
-                                        recorder.capsules_dir.display()
+                                        recorder.checkpoints.staging_dir().display()
                                     ),
                                 )
                                 .await?;
@@ -296,6 +317,7 @@ where
         };
         if !events.is_empty() {
             self.record_capsule(task, &events).await?;
+            suspension.release_source(&self.isolation).await;
         }
         Ok(())
     }
@@ -379,16 +401,18 @@ where
     // review, a limit or the operator is a terminal outcome like any other, so it is
     // refused once the run has ended or the task has moved past it, and no capsule
     // is left behind for a pause that was not recorded.
-    pub(crate) async fn record_run_outcome_capsule(
+    pub(in crate::task::run) async fn record_run_outcome_capsule(
         &self,
         task: &Task,
         turn: &Turn,
+        suspension: &Suspension,
         events: &[TaskHistoryEvent],
     ) -> Result<Option<Task>, TaskRecorderError> {
         let Some(updated) = self.record_run_outcome(turn, events).await? else {
             self.remove_unrecorded_capsule(task, events).await;
             return Ok(None);
         };
+        suspension.release_source(&self.isolation).await;
         self.remove_superseded_capsule(task, &updated).await;
         Ok(Some(updated))
     }

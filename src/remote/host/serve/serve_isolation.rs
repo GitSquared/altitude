@@ -253,7 +253,7 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
-    fn suspend(
+    fn stage_capsule(
         &self,
         id: String,
         capsule_name: String,
@@ -261,8 +261,10 @@ impl IsolationEngine for ServeIsolation {
     ) -> impl Future<Output = Result<PathBuf, IsolationError>> + Send {
         async move {
             match self {
-                Self::Microsandbox(engine) => engine.suspend(id, capsule_name, capsules_dir).await,
-                Self::Workers(engine) => engine.suspend(id, capsule_name, capsules_dir).await,
+                Self::Microsandbox(engine) => {
+                    engine.stage_capsule(id, capsule_name, capsules_dir).await
+                }
+                Self::Workers(engine) => engine.stage_capsule(id, capsule_name, capsules_dir).await,
             }
         }
     }

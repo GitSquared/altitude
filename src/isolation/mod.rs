@@ -608,8 +608,12 @@ pub trait IsolationEngine: Send + Sync {
     // shared, so its capsule leaves them (an operator who clears a cache clears it for a
     // resume too). Mounts that are credentials, memory or altitude's own notes belong to
     // the machine and are never carried. A workspace that cannot be captured whole fails
-    // the suspend, and the sandbox is left running.
-    fn suspend(
+    // the staging, and the sandbox is left running.
+    //
+    // The sandbox is left in place: a capture is only a task's once the record names it,
+    // and the caller removes the sandbox after that write lands. A staging that fails on
+    // its own leaves nothing a resume would trust.
+    fn stage_capsule(
         &self,
         id: String,
         name: String,

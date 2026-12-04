@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::isolation::ProfileRecipe;
 
 mod agent;
+pub(crate) mod checkpoint;
 pub(crate) mod memory;
 mod mirror;
 pub mod picture;
@@ -72,7 +73,7 @@ pub struct TaskArrival {
 pub struct TaskRecorder<E> {
     store: TaskStore,
     isolation: E,
-    capsules_dir: PathBuf,
+    checkpoints: Arc<dyn checkpoint::CheckpointStore>,
     attachments_dir: PathBuf,
     agents: AgentEngines,
     identity: InstallationIdentity,
@@ -218,7 +219,7 @@ where
         let port_relays = PortRelays::new(config.agent_channel_dir());
         Self {
             store,
-            capsules_dir: config.capsules_dir(),
+            checkpoints: Arc::new(checkpoint::LocalStore::new(config.capsules_dir())),
             attachments_dir: config.attachments_dir(),
             agent_channels: AgentChannels::new(config.agent_channel_dir()),
             port_relays: port_relays.clone(),
@@ -268,6 +269,15 @@ where
     #[cfg(any(test, debug_assertions, feature = "testkit"))]
     pub fn override_recipe(&mut self, profile: &str, recipe: ProfileRecipe) {
         self.credentials.override_recipe(profile, recipe);
+    }
+
+    // Stand in a checkpoint store that stage-and-store failures can be exercised
+    // against, the way a project's recipe can be replaced above.
+    #[cfg(any(test, debug_assertions, feature = "testkit"))]
+    #[allow(dead_code)]
+    pub fn with_checkpoint_store(mut self, store: Arc<dyn checkpoint::CheckpointStore>) -> Self {
+        self.checkpoints = store;
+        self
     }
 
     pub fn with_issue_reader(mut self, reader: Option<Arc<dyn IssueReader>>) -> Self {
@@ -376,13 +386,13 @@ where
                 named.insert(name.to_owned());
             }
         }
-        let entries = match fs::read_dir(&self.capsules_dir) {
+        let entries = match fs::read_dir(self.checkpoints.staging_dir()) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => {
                 return Err(TaskRecorderError::Isolation(IsolationError::new(format!(
                     "{}: {error}",
-                    self.capsules_dir.display()
+                    self.checkpoints.staging_dir().display()
                 ))));
             }
         };

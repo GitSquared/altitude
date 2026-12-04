@@ -292,7 +292,7 @@ impl IsolationEngine for TestbedIsolation {
         }
     }
 
-    async fn suspend(
+    async fn stage_capsule(
         &self,
         id: String,
         name: String,
@@ -308,15 +308,14 @@ impl IsolationEngine for TestbedIsolation {
         if let Some(parent) = path.parent() {
             private_directory(parent)?;
         }
-        // The archive takes its name only once it is whole, and the sandbox is removed
-        // only after that: an archive that fails leaves the sandbox and no file a
-        // resume would trust.
+        // The archive takes its name only once it is whole. The sandbox is left for
+        // the caller to remove once the record names the archive: a capture this
+        // process cannot name is one a crash would lose.
         let partial = NamedTempFile::new_in(&directory).map_err(io_error)?;
         self.archive_sandbox(&id, partial.path())?;
         partial
             .persist(&path)
             .map_err(|error| io_error(error.error))?;
-        self.remove(id).await?;
         Ok(path)
     }
 

@@ -357,7 +357,8 @@ where
         };
         // The final write asks the guard again: an ending that loses to another one
         // while the sandbox is put away writes nothing, and says so with `None`.
-        self.record_run_outcome_capsule(task, turn, &events).await
+        self.record_run_outcome_capsule(task, turn, &suspension, &events)
+            .await
     }
 
     // The account's limit is a wait, not a loss: the sandbox is given back so the
@@ -389,7 +390,8 @@ where
                 events
             }
         };
-        self.record_run_outcome_capsule(task, turn, &events).await
+        self.record_run_outcome_capsule(task, turn, &suspension, &events)
+            .await
     }
 
     pub(crate) async fn wait_on_pull_requests(
@@ -419,8 +421,15 @@ where
             }
         }
         match turn {
-            Some(turn) => self.record_run_outcome_capsule(task, turn, &events).await,
-            None => self.record_capsule(task, &events).await.map(Some),
+            Some(turn) => {
+                self.record_run_outcome_capsule(task, turn, &suspension, &events)
+                    .await
+            }
+            None => {
+                let updated = self.record_capsule(task, &events).await.map(Some)?;
+                suspension.release_source(&self.isolation).await;
+                Ok(updated)
+            }
         }
     }
 

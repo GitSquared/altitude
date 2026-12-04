@@ -480,7 +480,7 @@ where
             "{error}. {}",
             suspension.workspace_report(task)
         )));
-        self.record_run_outcome_capsule(task, turn, &events).await
+        self.record_run_outcome_capsule(task, turn, &suspension, &events).await
     }
 
     // Where a task's agent keeps its sign-in, in its sandbox and in the operator's
