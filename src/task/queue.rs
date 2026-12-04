@@ -26,10 +26,16 @@ pub enum Start {
 // the claim that starts one. A task named due in two places is a task whose second
 // answer is the bug.
 pub(crate) fn is_due(task: &Task) -> bool {
-    task.facts.execution_status == TaskExecutionStatus::Pending
+    is_due_facts(&task.facts.execution_status, task.facts.is_borrowed())
+}
+
+// The same rule for a caller that has only the facts, so a store projecting a subset
+// of a task decides eligibility exactly as the queue does.
+pub(crate) fn is_due_facts(execution_status: &TaskExecutionStatus, borrowed: bool) -> bool {
+    *execution_status == TaskExecutionStatus::Pending
         // A borrowed task is worked at a desk or not at all, so it never enters a
         // queue: scheduling it would be this machine running someone else's work.
-        && !task.facts.is_borrowed()
+        && !borrowed
 }
 
 pub fn tasks_waiting_to_start(tasks: &[Task]) -> Vec<&Task> {
