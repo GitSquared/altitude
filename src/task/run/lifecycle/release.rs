@@ -94,21 +94,13 @@ where
     }
 
     // A `SandboxReleasing` the record still carries: remove its sandbox and answer the
-    // obligation. A provider that cannot name a sandbox from a previous process keeps
-    // it (and the record) rather than claiming a release it could not confirm.
+    // obligation. The identity is durable, so the retry names the same source; a
+    // removal that cannot be confirmed leaves the obligation for the next attempt.
     pub(super) async fn release_recorded_source(
         &self,
         task: &Task,
     ) -> Result<Task, TaskRecorderError> {
         if task.facts.releasing_sandbox_id.is_none() {
-            return Ok(task.clone());
-        }
-        if !self.isolation.release_survives_restart() {
-            tracing::warn!(
-                task = %task.id,
-                sandbox = %task.facts.releasing_sandbox_id.as_deref().unwrap_or_default(),
-                "a source sandbox is owed a release this provider cannot confirm after a restart; keeping the record"
-            );
             return Ok(task.clone());
         }
         let mut updated = task.clone();
@@ -130,6 +122,22 @@ where
             }
         }
         Ok(updated)
+    }
+
+    // A host that confirmed the sandbox is gone takes nothing with it but the work
+    // that was only in it: the task is put back in line, and told what happened.
+    async fn record_sandbox_lost(&self, task: &Task) -> Result<Task, TaskRecorderError> {
+        tracing::info!(task_id = %task.id, "a task's sandbox did not survive the restart");
+        let mut events = vec![TaskHistoryEvent::ExecutionQueued {
+            execution_status: TaskExecutionStatus::Pending,
+            opening: None,
+        }];
+        events.extend(restart_events(
+            task,
+            "This task's sandbox did not survive the restart, so it starts again from the \
+             project's repository.",
+        ));
+        self.record(&task.id, &events).await
     }
 
     pub async fn recover_all(&self) -> Vec<Result<Task, TaskRecorderError>> {
@@ -161,6 +169,15 @@ where
                 if let Some(sandbox_id) = &task.facts.sandbox_id
                     && task.facts.has_sandbox
                 {
+                    // A host that answers is trusted to say the sandbox is gone; one
+                    // that cannot be asked leaves the record alone, and the work with it.
+                    let exited = matches!(
+                        recorder.isolation.sandbox_liveness(sandbox_id.clone()).await,
+                        SandboxLiveness::Exited
+                    );
+                    if exited {
+                        task = recorder.record_sandbox_lost(&task).await?;
+                    } else {
                     if let Err(error) = recorder.isolation.stop_work(sandbox_id.clone()).await {
                         tracing::warn!(%error, "could not stop the sandbox before archiving it");
                     }
@@ -201,25 +218,7 @@ where
                             recorder.release_staged_source(&task, &suspension).await;
                         }
                         Err(error) if error.is_missing_sandbox() => {
-                            // The machine went away under this task and its sandbox
-                            // with it: there is nothing to save and nothing to
-                            // resume from. Leaving it Running is how a task ends up
-                            // claiming to work with nothing running behind it, so it
-                            // is queued instead, and told what happened to it.
-                            tracing::info!(
-                                task_id = %task.id,
-                                "a task's sandbox did not survive the restart"
-                            );
-                            let mut events = vec![TaskHistoryEvent::ExecutionQueued {
-                                execution_status: TaskExecutionStatus::Pending,
-                                opening: None,
-                            }];
-                            events.extend(restart_events(
-                                &task,
-                                "This task's sandbox did not survive the restart, so it starts \
-                                 again from the project's repository.",
-                            ));
-                            task = recorder.record(&task.id, &events).await?;
+                            task = recorder.record_sandbox_lost(&task).await?;
                         }
                         Err(error) if error.is_out_of_disk() => {
                             let kept = Suspension::KeptForLackOfDisk {
@@ -248,6 +247,7 @@ where
                                 .await?;
                             return Err(TaskRecorderError::Isolation(error));
                         }
+                    }
                     }
                 } else if task.facts.has_capsule
                     && task.facts.execution_pause_reason

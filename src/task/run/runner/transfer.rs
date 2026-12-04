@@ -158,18 +158,24 @@ where
             );
             return Ok(());
         }
-        if let Err(error) = isolation.remove(sandbox_id).await {
-            tracing::warn!(%error, "could not remove the sandbox a task was packed from");
-        }
-        if let Err(error) = self
-            .recorder
-            .record(
-                &task.id,
-                &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
-            )
-            .await
-        {
-            tracing::warn!(task = %task.id, %error, "could not record that a packed sandbox is gone");
+        // Only a confirmed removal is recorded: a host that could not be reached may
+        // still hold the tree, and the record must not say it is gone.
+        match isolation.remove(sandbox_id.clone()).await {
+            Ok(()) => {
+                if let Err(error) = self
+                    .recorder
+                    .record(
+                        &task.id,
+                        &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
+                    )
+                    .await
+                {
+                    tracing::warn!(task = %task.id, %error, "could not record that a packed sandbox is gone");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(task = %task.id, sandbox_id = %sandbox_id, %error, "could not remove the sandbox a task was packed from");
+            }
         }
         self.recorder.release_agent_channel(&task.id);
         packed

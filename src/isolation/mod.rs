@@ -424,6 +424,16 @@ pub enum OutputStream {
     Stderr,
 }
 
+// What a runtime can say about a sandbox without being asked to change it. `Unknown`
+// is not an absence: the machine that would know could not be asked, and a caller
+// that would destroy the only copy of a workspace must not read it as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxLiveness {
+    Live,
+    Exited,
+    Unknown,
+}
+
 #[derive(Debug)]
 pub struct IsolationError {
     message: String,
@@ -583,17 +593,23 @@ pub trait IsolationEngine: Send + Sync {
 
     fn remove(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send;
 
-    // Whether this engine can find and release a sandbox this process did not place.
-    // A host engine names its sandbox by a path or id that outlives the process; a
-    // worker keeps its placement in memory, so until its identity is durable (#151) a
-    // retried release cannot be confirmed and must not be recorded as one.
-    fn release_survives_restart(&self) -> bool {
-        true
-    }
-
     // Whether the runtime still has this sandbox. A record can name one that a hard
     // stop took with it, and asking is cheaper than building a new one to find out.
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send;
+
+    // What the runtime can say about a sandbox, three-valued. Most engines hold the
+    // sandbox themselves, so a `false` answer is an absence; an engine that asks a
+    // machine it may not reach must answer `Unknown` instead, and its callers must
+    // keep the workspace rather than build it again.
+    fn sandbox_liveness(&self, id: String) -> impl Future<Output = SandboxLiveness> + Send {
+        async move {
+            if self.has_sandbox(id).await {
+                SandboxLiveness::Live
+            } else {
+                SandboxLiveness::Exited
+            }
+        }
+    }
 
     // Stop everything the sandbox is running. Archiving a tree that is still being written
     // is how a capsule fails, and a turn's processes are not the whole of what writes: a

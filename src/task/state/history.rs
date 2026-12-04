@@ -45,6 +45,13 @@ pub enum TaskHistoryEvent {
         has_sandbox: bool,
         sandbox_id: String,
     },
+    // A sandbox whose host is about to be grown, recorded before the script runs so
+    // the identity survives a crash in the window between the mint and the record.
+    // The name is the sandbox id, so a retry asks for the same host instead of
+    // starting a second one for the same work.
+    SandboxProvisioning {
+        sandbox_id: String,
+    },
     TurnStarted {
         execution_status: TaskExecutionStatus,
         turn_id: String,

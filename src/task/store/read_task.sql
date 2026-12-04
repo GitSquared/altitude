@@ -85,6 +85,17 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
                  = json_extract(releasing.payload, '$.data.sandbox_id')
              AND released.sequence > releasing.sequence)
      ORDER BY releasing.sequence DESC LIMIT 1) AS releasing_sandbox_id,
+    -- A launch whose outcome is not recorded: the identity to reuse for a retry,
+    -- as long as no provision or removal has superseded it.
+    (SELECT payload ->> '$.data.sandbox_id'
+     FROM task_event_logs
+     WHERE task_id = tasks.id
+       AND event_type = 'sandbox_provisioning'
+       AND sequence > COALESCE(
+         (SELECT MAX(sequence) FROM task_event_logs
+          WHERE task_id = tasks.id
+            AND event_type IN ('sandbox_provisioned', 'sandbox_removed')), 0)
+     ORDER BY sequence DESC LIMIT 1) AS launching_sandbox_id,
     (SELECT payload ->> '$.data.has_sandbox'
      FROM task_event_logs
      WHERE task_id = tasks.id
