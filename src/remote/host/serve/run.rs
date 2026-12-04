@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     error::Error,
-    fs, io,
+    io,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -14,7 +14,6 @@ use crate::version::VERSION;
 // Announcing the stop, parking every task and closing the links have to fit inside
 // that, so the parking half gets the smaller share of it.
 const STOP_BUDGET: Duration = Duration::from_secs(45);
-const RETIRED_CLIENT_RECORD: &str = "clients.json";
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use crate::remote::send::IncomingTransfers;
@@ -203,7 +202,6 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 
     let identity = InstallationKey::load_or_create(config.data_dir().join("identity.key"))
         .map_err(io::Error::other)?;
-    let _ = fs::remove_file(config.data_dir().join(RETIRED_CLIENT_RECORD));
     let label = config.identity().map_err(io::Error::other)?.label;
     let keeper_isolation = match &fleet {
         Some(fleet) => {

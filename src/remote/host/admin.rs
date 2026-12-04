@@ -77,8 +77,7 @@ pub async fn evict(config: &Config, key: &str) -> LinkResult<()> {
     fs::remove_dir_all(&directory)?;
     println!("Evicted {parsed}");
     println!("  configuration and credentials: removed");
-    println!("  tasks:                    {}", owned.len());
-    println!("Stop the remote before evicting: a running one keeps its own state.");
+    println!("  tasks:                         {}", owned.len());
     Ok(())
 }
 
