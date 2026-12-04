@@ -34,6 +34,7 @@ use pull_requests::LastLook;
 pub use shell::ShellOpening;
 use shell::TaskShells;
 use terminal::CachedTerminalOutput;
+pub(crate) use watching::TurnRest;
 
 pub enum TaskExecutionUpdate {
     HandingBack {

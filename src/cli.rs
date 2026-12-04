@@ -73,6 +73,8 @@ pub struct ProbeArgs {
     pub patience: u64,
 }
 
+const ONCE_MODE: &str = "Claim at most one task this machine may start, drive it and every turn it starts to a durable rest, print one line saying what happened, and exit. Ordinary admission stays off, so it starts nothing else. It runs this remote's own sandbox; a remote configured with [workers] is refused. 0 means the invocation completed — nothing was due, a task rested (including a failure it recorded), its next turn is already queued, or another owner settled it; 1 means it could not.";
+
 const SERVE_AFTER_HELP: &str = "\
 A remote can run work delegated from a task tracker. That needs, on this machine:
 \x20 1. an OAuth application in the tracker, owned by whoever administers it here
@@ -120,6 +122,8 @@ pub enum ServeCommand {
     },
     Install,
     Uninstall,
+    #[command(long_about = ONCE_MODE)]
+    Once,
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]

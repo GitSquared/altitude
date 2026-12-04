@@ -42,6 +42,7 @@ use crate::{
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
 };
 
+use super::once;
 use super::pushed_trackers::PushedTrackers;
 use super::settings::ServeSettings;
 use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
@@ -101,6 +102,13 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             }
             ServeCommand::Worker(worker_args) => {
                 return worker::run(worker_args, base).await;
+            }
+            // One-shot work is not serving: it parses the same settings the resident
+            // reads, checks the boundary of this first slice, drives a single task to
+            // its rest, and exits.
+            ServeCommand::Once => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                return once::run(&config, &settings).await;
             }
         }
     }
