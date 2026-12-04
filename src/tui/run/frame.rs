@@ -300,10 +300,9 @@ impl Drawing<'_> {
         }
         // Keep what the interface looks like before the field goes in. That
         // is the frame a later field-only tick starts from, so it never has to
-        // lay the interface out again just to move the contours.
-        if self.wants_drawn_frame {
-            *self.drawn_frame = Some(frame.buffer_mut().clone());
-        }
+        // lay the interface out again just to move the contours. A draw that is
+        // not kept drops the older frame, which no longer shows what is on screen.
+        *self.drawn_frame = self.wants_drawn_frame.then(|| frame.buffer_mut().clone());
         // Paint the field into whatever every screen and modal left open.
         // Nothing has to tell it where those cells are: a widget that means to
         // be opaque writes them, and one that means to show the field does not.
