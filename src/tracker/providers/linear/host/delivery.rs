@@ -438,6 +438,7 @@ impl RemoteTracker {
                 thread_id,
                 author: ThreadAuthor::Agent,
                 body,
+                ..
             } => {
                 self.post_thread_reply(report, thread_id, body).await;
             }

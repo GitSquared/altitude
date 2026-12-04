@@ -88,6 +88,11 @@ pub enum TaskHistoryEvent {
         thread_id: String,
         author: ThreadAuthor,
         body: String,
+        // The durable identity of one reply, taken from the caller so a lost
+        // acknowledgment can be retried without the message landing twice. Messages
+        // the agent posts and the display's own ordering carry no such id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     ThreadResolved {
         thread_id: String,
@@ -244,11 +249,11 @@ impl TaskHistoryEvent {
     // reply in a thread and the pull requests changing all take this one path, so none
     // can reach the agent where the others would not.
     pub(crate) fn steer_or_wake(
-        task: &Task,
+        is_awake: bool,
         cue: Cue,
         opening: impl FnOnce(&Cue) -> String,
     ) -> Vec<Self> {
-        if task.facts.is_awake() {
+        if is_awake {
             return vec![Self::Steer { cue }];
         }
         let opening = opening(&cue);
@@ -268,8 +273,17 @@ impl TaskHistoryEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Cue {
-    Input { input: TaskInput },
-    Reply { thread_id: String },
+    Input {
+        input: TaskInput,
+    },
+    Reply {
+        thread_id: String,
+        // The reply's own durable identity, shared with its message, so the
+        // continuation a reply queued is discoverable from the reply itself rather
+        // than by where it happens to sit in the log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_id: Option<String>,
+    },
 }
 
 impl Cue {
