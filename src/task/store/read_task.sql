@@ -66,6 +66,9 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      FROM task_event_logs
      WHERE task_id = tasks.id
        AND json_type(payload, '$.data.sandbox_id') IS NOT NULL
+       -- The release bookkeeping names a source sandbox, not the one the task holds:
+       -- a retried release landing after a resume must not overwrite it.
+       AND event_type NOT IN ('sandbox_releasing', 'sandbox_released')
      ORDER BY sequence DESC LIMIT 1) AS sandbox_id,
     -- A source sandbox this machine still owes a release: the newest
     -- `sandbox_releasing` whose id no later `sandbox_released` has answered. It is
