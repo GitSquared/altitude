@@ -44,8 +44,8 @@ impl VcsProvider for GitHub {
             // and the terminal with it.
             sign_in_command: SignInCommand::Direct("exec gh auth login"),
             // The one profile whose CLI can be asked, and answers with the account and
-            // the token's scopes.
-            status_command: "gh auth status",
+            // the token's scopes. It runs on the host, where its config is `gh/`.
+            status_command: "GH_CONFIG_DIR=\"$PWD/gh\" gh auth status",
             sign_in_file: None,
             read_sign_in_expiry: None,
             sign_in_renewal: None,

@@ -364,6 +364,9 @@ where
                 .env("CLAUDE_CONFIG_DIR", &directory)
                 .output();
             let answer = match timeout(CHECK_PATIENCE, check).await {
+                Ok(Ok(output)) if output.status.code() == Some(SHELL_COMMAND_NOT_FOUND) => {
+                    self.saved_credential(&profile)
+                }
                 Ok(Ok(output)) => CredentialAnswer {
                     signed_in: output.status.success(),
                     output: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -519,3 +522,4 @@ fn renewal_id(config: &Config, profile: &str) -> String {
 // A status command is a file test or a version probe: one that has not answered by now has
 // told us what it is going to.
 const CHECK_PATIENCE: Duration = Duration::from_secs(30);
+const SHELL_COMMAND_NOT_FOUND: i32 = 127;

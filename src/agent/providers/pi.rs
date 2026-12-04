@@ -287,8 +287,9 @@ impl AgentEngine for PiCode {
             // Pi has no sign-in command: the provider is chosen in its own interface.
             sign_in_command: SignInCommand::Interactive("exec pi"),
             // Pi keeps one credential per provider in auth.json, and writes an empty
-            // object when there are none, so the question is whether it has any.
-            status_command: "jq -e 'length > 0' /altitude/pi/auth.json >/dev/null \
+            // object when there are none, so the question is whether it has any. It
+            // runs on the host, in the directory a sandbox mounts at /altitude/pi.
+            status_command: "jq -e 'length > 0' auth.json >/dev/null \
                              && echo a provider is logged in",
             label: "installing Pi",
             setup_command: INSTALL_COMMAND,
