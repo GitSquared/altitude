@@ -67,6 +67,21 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      WHERE task_id = tasks.id
        AND json_type(payload, '$.data.sandbox_id') IS NOT NULL
      ORDER BY sequence DESC LIMIT 1) AS sandbox_id,
+    -- A source sandbox this machine still owes a release: the newest
+    -- `sandbox_releasing` whose id no later `sandbox_released` has answered. It is
+    -- kept apart from `sandbox_id`, which a resume overwrites with the new sandbox.
+    (SELECT releasing.payload ->> '$.data.sandbox_id'
+     FROM task_event_logs AS releasing
+     WHERE releasing.task_id = tasks.id
+       AND releasing.event_type = 'sandbox_releasing'
+       AND NOT EXISTS (
+           SELECT 1 FROM task_event_logs AS released
+           WHERE released.task_id = tasks.id
+             AND released.event_type = 'sandbox_released'
+             AND json_extract(released.payload, '$.data.sandbox_id')
+                 = json_extract(releasing.payload, '$.data.sandbox_id')
+             AND released.sequence > releasing.sequence)
+     ORDER BY releasing.sequence DESC LIMIT 1) AS releasing_sandbox_id,
     (SELECT payload ->> '$.data.has_sandbox'
      FROM task_event_logs
      WHERE task_id = tasks.id

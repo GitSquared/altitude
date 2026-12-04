@@ -583,6 +583,14 @@ pub trait IsolationEngine: Send + Sync {
 
     fn remove(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send;
 
+    // Whether this engine can find and release a sandbox this process did not place.
+    // A host engine names its sandbox by a path or id that outlives the process; a
+    // worker keeps its placement in memory, so until its identity is durable (#151) a
+    // retried release cannot be confirmed and must not be recorded as one.
+    fn release_survives_restart(&self) -> bool {
+        true
+    }
+
     // Whether the runtime still has this sandbox. A record can name one that a hard
     // stop took with it, and asking is cheaper than building a new one to find out.
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send;

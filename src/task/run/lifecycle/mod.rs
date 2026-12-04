@@ -250,6 +250,19 @@ where
         // stop would otherwise be provisioned for the sandbox it says it has, and
         // every later step would be reaching for something that is not there.
         let mut task = task;
+        // A source sandbox the record still owes a release: retry it before a new one
+        // is minted, so a machine that can name the source does not wait for a restart.
+        // A failure leaves the obligation recorded and the next start retries it.
+        if task.facts.releasing_sandbox_id.is_some() {
+            match self.release_recorded_source(&task).await {
+                Ok(released) => task = released,
+                Err(error) => tracing::warn!(
+                    task = %task.id,
+                    %error,
+                    "a source sandbox is still owed a release"
+                ),
+            }
+        }
         if task.facts.has_sandbox
             && let Some(sandbox_id) = task.facts.sandbox_id.clone()
             && !isolation.has_sandbox(sandbox_id).await
@@ -480,7 +493,9 @@ where
             "{error}. {}",
             suspension.workspace_report(task)
         )));
-        self.record_run_outcome_capsule(task, turn, &suspension, &events).await
+        events.extend(suspension.release_pending_event());
+        self.record_run_outcome_capsule(task, turn, &suspension, &events)
+            .await
     }
 
     // Where a task's agent keeps its sign-in, in its sandbox and in the operator's

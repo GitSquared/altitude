@@ -244,6 +244,13 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
+    fn release_survives_restart(&self) -> bool {
+        match self {
+            Self::Microsandbox(engine) => engine.release_survives_restart(),
+            Self::Workers(engine) => engine.release_survives_restart(),
+        }
+    }
+
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send {
         async move {
             match self {

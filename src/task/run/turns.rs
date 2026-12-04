@@ -344,7 +344,7 @@ where
             return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
-        let events = match suspension.pause_event(task, reason) {
+        let mut events = match suspension.pause_event(task, reason) {
             Some(pause) => vec![
                 run_ended(turn, TurnOutcome::AwaitingOperator, Some(0)),
                 pause,
@@ -355,6 +355,7 @@ where
                 events
             }
         };
+        events.extend(suspension.release_pending_event());
         // The final write asks the guard again: an ending that loses to another one
         // while the sandbox is put away writes nothing, and says so with `None`.
         self.record_run_outcome_capsule(task, turn, &suspension, &events)
@@ -375,7 +376,8 @@ where
             return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
-        let events = match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingLimit) {
+        let mut events = match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingLimit)
+        {
             Some(pause) => vec![
                 run_ended(turn, TurnOutcome::Limited, exit_code),
                 pause,
@@ -390,6 +392,7 @@ where
                 events
             }
         };
+        events.extend(suspension.release_pending_event());
         self.record_run_outcome_capsule(task, turn, &suspension, &events)
             .await
     }
@@ -420,6 +423,7 @@ where
                 events.extend(suspension.unpaused_events(task, "This turn could not be paused."));
             }
         }
+        events.extend(suspension.release_pending_event());
         match turn {
             Some(turn) => {
                 self.record_run_outcome_capsule(task, turn, &suspension, &events)
@@ -427,7 +431,7 @@ where
             }
             None => {
                 let updated = self.record_capsule(task, &events).await.map(Some)?;
-                suspension.release_source(&self.isolation).await;
+                self.release_staged_source(task, &suspension).await;
                 Ok(updated)
             }
         }

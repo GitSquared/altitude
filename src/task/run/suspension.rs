@@ -2,7 +2,7 @@ use crate::{
     isolation::IsolationEngine,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorder,
-        capsule_name, failure_events,
+        TaskRecorderError, capsule_name, failure_events,
     },
 };
 use std::path::PathBuf;
@@ -55,20 +55,16 @@ impl Suspension {
         })
     }
 
-    // The sandbox a staged capsule came from is released here, once the record names
-    // the capsule. A sandbox released for a checkpoint nothing recorded is a task whose
-    // only copy is an unreferenced file, which is the failure this ordering is for.
-    pub(super) async fn release_source<E: IsolationEngine>(&self, isolation: &E) {
+    // The durable obligation to remove the sandbox a staged capsule came from. It is
+    // written with the pause, before the removal, so a crash in that window leaves a
+    // record a later start retries rather than a sandbox nothing names.
+    pub(super) fn release_pending_event(&self) -> Option<TaskHistoryEvent> {
         let Self::Staged { sandbox, .. } = self else {
-            return;
+            return None;
         };
-        if let Err(error) = isolation.remove(sandbox.clone()).await {
-            tracing::warn!(
-                sandbox = %sandbox,
-                %error,
-                "a parked task's source sandbox did not release"
-            );
-        }
+        Some(TaskHistoryEvent::SandboxReleasing {
+            sandbox_id: sandbox.clone(),
+        })
     }
 
     // A stop or a pause that did not happen, with a workspace that would not be put
@@ -229,5 +225,38 @@ where
                 }
             }
         }
+    }
+
+    // Release the sandbox a staged capsule came from and record that it is gone. A
+    // failure leaves the `SandboxReleasing` written with the pause, so a later start
+    // retries it rather than the sandbox leaking with nothing to name it.
+    pub(super) async fn release_staged_source(&self, task: &Task, suspension: &Suspension) {
+        let Suspension::Staged { sandbox, .. } = suspension else {
+            return;
+        };
+        match self.confirm_source_release(&task.id, sandbox.clone()).await {
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                task = %task.id,
+                sandbox = %sandbox,
+                %error,
+                "a parked task's source sandbox did not release; the release is recorded and retried"
+            ),
+        }
+    }
+
+    // The removal a `SandboxReleasing` asked for, confirmed: the sandbox is gone and
+    // the obligation is answered. Anything but a returned `Ok` leaves it outstanding.
+    pub(super) async fn confirm_source_release(
+        &self,
+        task_id: &str,
+        sandbox_id: String,
+    ) -> Result<Task, TaskRecorderError> {
+        self.isolation
+            .remove(sandbox_id.clone())
+            .await
+            .map_err(TaskRecorderError::Isolation)?;
+        self.record(task_id, &[TaskHistoryEvent::SandboxReleased { sandbox_id }])
+            .await
     }
 }

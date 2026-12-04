@@ -76,12 +76,78 @@ where
         .await
     }
 
+    // Every source sandbox the record still owes a release, oldest first. A task can
+    // hold more than one when releases failed across a resume; the projection carries
+    // only the newest, so the retry drains the history instead.
+    async fn outstanding_releases(&self, task_id: &str) -> Result<Vec<String>, TaskRecorderError> {
+        let mut owed: Vec<String> = Vec::new();
+        for (_, event) in self.events(task_id).await? {
+            match event {
+                TaskHistoryEvent::SandboxReleasing { sandbox_id } => owed.push(sandbox_id),
+                TaskHistoryEvent::SandboxReleased { sandbox_id } => {
+                    owed.retain(|id| id != &sandbox_id)
+                }
+                _ => {}
+            }
+        }
+        Ok(owed)
+    }
+
+    // A `SandboxReleasing` the record still carries: remove its sandbox and answer the
+    // obligation. A provider that cannot name a sandbox from a previous process keeps
+    // it (and the record) rather than claiming a release it could not confirm.
+    pub(super) async fn release_recorded_source(
+        &self,
+        task: &Task,
+    ) -> Result<Task, TaskRecorderError> {
+        if task.facts.releasing_sandbox_id.is_none() {
+            return Ok(task.clone());
+        }
+        if !self.isolation.release_survives_restart() {
+            tracing::warn!(
+                task = %task.id,
+                sandbox = %task.facts.releasing_sandbox_id.as_deref().unwrap_or_default(),
+                "a source sandbox is owed a release this provider cannot confirm after a restart; keeping the record"
+            );
+            return Ok(task.clone());
+        }
+        let mut updated = task.clone();
+        for sandbox_id in self.outstanding_releases(&task.id).await? {
+            match self
+                .confirm_source_release(&task.id, sandbox_id.clone())
+                .await
+            {
+                Ok(released) => updated = released,
+                Err(error) => {
+                    tracing::warn!(
+                        task = %task.id,
+                        sandbox = %sandbox_id,
+                        %error,
+                        "a source sandbox still could not be released; the record keeps the obligation"
+                    );
+                    return Err(error);
+                }
+            }
+        }
+        Ok(updated)
+    }
+
     pub async fn recover_all(&self) -> Vec<Result<Task, TaskRecorderError>> {
         let tasks = match self.list().await {
             Ok(tasks) => tasks,
             Err(error) => return vec![Err(error)],
         };
-        join_all(tasks.into_iter().filter(should_resume).map(|task| {
+        // A source sandbox a pause recorded but whose removal was never confirmed:
+        // retry it before anything is admitted, so the identity the record carries is
+        // the one removed and no resumed sandbox can be mistaken for the old source.
+        let mut results = Vec::new();
+        for task in tasks
+            .iter()
+            .filter(|task| task.facts.releasing_sandbox_id.is_some())
+        {
+            results.push(self.release_recorded_source(task).await);
+        }
+        let resume_results = join_all(tasks.into_iter().filter(should_resume).map(|task| {
             let recorder = self.clone();
             async move {
                 let mut task = task;
@@ -128,9 +194,11 @@ where
                                 sandbox: sandbox_id.clone(),
                                 capsule: capsule.clone(),
                             };
-                            let event = resumed(&task, capsule.to_string_lossy().into_owned());
-                            task = recorder.record_capsule(&task, &[event]).await?;
-                            suspension.release_source(&recorder.isolation).await;
+                            let mut events =
+                                vec![resumed(&task, capsule.to_string_lossy().into_owned())];
+                            events.extend(suspension.release_pending_event());
+                            task = recorder.record_capsule(&task, &events).await?;
+                            recorder.release_staged_source(&task, &suspension).await;
                         }
                         Err(error) if error.is_missing_sandbox() => {
                             // The machine went away under this task and its sandbox
@@ -249,7 +317,9 @@ where
                 Ok(task)
             }
         }))
-        .await
+        .await;
+        results.extend(resume_results);
+        results
     }
     pub async fn events(
         &self,
@@ -310,14 +380,15 @@ where
         };
         // A task that failed is not a pause: what it keeps is where its work went, and
         // the failure it stopped on stays the thing the operator reads.
-        let events = if task.facts.execution_status == TaskExecutionStatus::Failed {
+        let mut events = if task.facts.execution_status == TaskExecutionStatus::Failed {
             suspension.workspace_events()
         } else {
             vec![pause]
         };
+        events.extend(suspension.release_pending_event());
         if !events.is_empty() {
             self.record_capsule(task, &events).await?;
-            suspension.release_source(&self.isolation).await;
+            self.release_staged_source(task, &suspension).await;
         }
         Ok(())
     }
@@ -412,7 +483,7 @@ where
             self.remove_unrecorded_capsule(task, events).await;
             return Ok(None);
         };
-        suspension.release_source(&self.isolation).await;
+        self.release_staged_source(&updated, suspension).await;
         self.remove_superseded_capsule(task, &updated).await;
         Ok(Some(updated))
     }

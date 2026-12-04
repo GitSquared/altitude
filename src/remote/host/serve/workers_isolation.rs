@@ -784,6 +784,12 @@ impl IsolationEngine for WorkersIsolation {
         // Boxes are destroyed with their sandbox, so there is nothing left here.
     }
 
+    fn release_survives_restart(&self) -> bool {
+        // A placement is this process's memory until #151 names the worker by the
+        // sandbox id, so a release recorded from here could not be confirmed.
+        false
+    }
+
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
         self.release_host(&id).await
     }
