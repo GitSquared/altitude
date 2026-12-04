@@ -25,7 +25,6 @@ pub use {
     client::LinkClient,
     compat::{Compatibility, LOCAL_VERSION},
     discovery::{DiscoveredRemote, DiscoveryEvent, Scan},
-    host::clients::ClientRecord,
     identity::InstallationKey,
     known::{RemoteKeyStatus, meet},
     protocol::{

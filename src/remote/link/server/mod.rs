@@ -31,7 +31,6 @@ use crate::task::ProjectMemoryFile;
 use crate::task::memory;
 use crate::task::picture;
 
-use crate::remote::host::clients::{ClientLog, ClientRecord};
 use crate::remote::layers::{ArchiveHandler, ArchiveStore, LAYER_ALPN};
 use crate::task::Thread;
 
@@ -368,7 +367,6 @@ impl LinkServer {
     pub async fn serve(parts: ServerParts) -> LinkResult<Self> {
         let ServerParts {
             identity,
-            clients,
             listen,
             label,
             data_dir,
@@ -387,9 +385,6 @@ impl LinkServer {
             workers,
             agent_channels,
         };
-        let log = ClientLog {
-            record: clients.clone(),
-        };
         let mut alpns = vec![LINK_ALPN.to_vec()];
         if layers.is_some() {
             alpns.push(LAYER_ALPN.to_vec());
@@ -397,8 +392,7 @@ impl LinkServer {
         let endpoint = bind(
             builder()
                 .secret_key(identity.secret_key().clone())
-                .alpns(alpns)
-                .hooks(log),
+                .alpns(alpns),
             listen,
         )?
         .bind()

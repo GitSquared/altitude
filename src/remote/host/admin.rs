@@ -4,7 +4,6 @@ use crate::remote::LinkResult;
 use crate::{
     config::Config,
     db::Database,
-    remote::ClientRecord,
     task::TaskStore,
     tracker::{HeldAccount, TrackerKind, held_accounts_of},
 };
@@ -76,23 +75,9 @@ pub async fn evict(config: &Config, key: &str) -> LinkResult<()> {
         store.forget(id).await?;
     }
     fs::remove_dir_all(&directory)?;
-    // The record is who has been here, not what they left: failing to read it is
-    // not a reason to leave the rest behind.
-    let forgotten = ClientRecord::open(config.data_dir().join("clients.json"))
-        .and_then(|record| record.forget(parsed))
-        .map_err(|error| tracing::warn!(%error, "could not update the client record"))
-        .is_ok();
     println!("Evicted {parsed}");
     println!("  configuration and credentials: removed");
     println!("  tasks:                    {}", owned.len());
-    println!(
-        "  client record:            {}",
-        if forgotten {
-            "removed"
-        } else {
-            "was not listed"
-        }
-    );
     println!("Stop the remote before evicting: a running one keeps its own state.");
     Ok(())
 }

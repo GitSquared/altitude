@@ -2,7 +2,6 @@ use super::*;
 
 pub struct ServerParts {
     pub identity: InstallationKey,
-    pub clients: ClientRecord,
     pub listen: SocketAddr,
     pub label: String,
     pub data_dir: PathBuf,
