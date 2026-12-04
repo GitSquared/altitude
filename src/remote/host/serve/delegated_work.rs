@@ -260,6 +260,7 @@ impl DelegatedWork for OwnTasks {
                     delegation: task.facts.tracker_delegation.clone(),
                     session_agent: task.session_agent(),
                     status: task.facts.execution_status,
+                    accepted: task.facts.accepted,
                     pause_reason: task.facts.execution_pause_reason.clone(),
                     ask: task.facts.leading_thread.as_ref().map(|ask| ask.kind),
                 })
@@ -335,6 +336,7 @@ impl DelegatedWork for OwnTasks {
                         delegation: task.facts.tracker_delegation.clone(),
                         session_agent: task.session_agent(),
                         status: task.facts.execution_status,
+                        accepted: task.facts.accepted,
                         pause_reason: task.facts.execution_pause_reason.clone(),
                         ask: task.facts.leading_thread.as_ref().map(|ask| ask.kind),
                     })

@@ -40,6 +40,7 @@ pub struct BoundTask {
     pub delegation: Option<String>,
     pub session_agent: Option<String>,
     pub status: TaskExecutionStatus,
+    pub accepted: bool,
     pub pause_reason: Option<TaskExecutionPauseReason>,
     pub ask: Option<ThreadKind>,
 }

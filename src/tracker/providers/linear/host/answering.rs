@@ -44,6 +44,12 @@ impl RemoteTracker {
             tracing::info!(comment = %site.comment_id, task = %task.task_id, "a Linear comment reached a task that is gone");
             return Ok(None);
         }
+        // An accepted task takes no more messages, and its issue's next work is a new
+        // delegation's.
+        if task.accepted {
+            tracing::info!(comment = %site.comment_id, task = %task.task_id, "a Linear comment reached a task that is accepted");
+            return Ok(None);
+        }
         Ok(Some(task))
     }
 

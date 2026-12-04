@@ -19,7 +19,12 @@ impl RemoteTracker {
         // The task holding the issue is what a mention is for. Asking for the report
         // as well made the message reach nothing whenever a task existed but this
         // machine was not reporting on it yet.
-        let Some(task) = host.work_for_issue(issue_id.to_owned(), Vec::new()).await? else {
+        // A mention on an accepted task's issue asks for new work, which is a delegation.
+        let Some(task) = host
+            .work_for_issue(issue_id.to_owned(), Vec::new())
+            .await?
+            .filter(|task| !task.accepted)
+        else {
             return Ok(false);
         };
         if let Some(source_comment_id) = event
