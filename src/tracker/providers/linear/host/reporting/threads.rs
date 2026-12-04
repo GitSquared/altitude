@@ -73,11 +73,20 @@ impl RemoteTracker {
                 return;
             }
         }
+        // The id comes from the body as the task recorded it: a hosted picture's address
+        // is new on every upload, and resolving the thread derives the same id from the
+        // recorded body.
         let id = thread_reply_id(&report.task_id, thread_id, body);
+        let hosted = self.hosted_body(body).await;
         if let Err(error) = self
             .config
             .automation
-            .answer_thread(&self.issue_reference(&report.issue_id), &marker, &id, body)
+            .answer_thread(
+                &self.issue_reference(&report.issue_id),
+                &marker,
+                &id,
+                &hosted,
+            )
             .await
         {
             tracing::warn!(
