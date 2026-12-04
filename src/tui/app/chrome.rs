@@ -341,10 +341,17 @@ impl App {
                     | Foreground::NewTask(_)
                     | Foreground::Panel
                     | Foreground::Setup(_)
+                    | Foreground::ConnectSetup(_)
+                    | Foreground::RenameLabel(_)
                     | Foreground::SignIn(_)
                     | Foreground::Threads
                     | Foreground::Message(_)
             )
+            || self.shows_git_identity_over_settings()
+    }
+
+    fn shows_git_identity_over_settings(&self) -> bool {
+        matches!(self.foreground, Foreground::GitIdentity(_)) && !self.git_identity_over_card()
     }
 
     pub(in crate::tui) fn scroll_mouse(&mut self, mouse: MouseEvent) {
