@@ -10,11 +10,17 @@ impl TaskFacts {
     // A task whose turn is running or about to: what reaches it now is read by that
     // turn rather than starting one of its own.
     pub fn is_awake(&self) -> bool {
-        matches!(
-            self.execution_status,
-            TaskExecutionStatus::Running | TaskExecutionStatus::Pending
-        )
+        is_awake_facts(&self.execution_status)
     }
+}
+
+// The same rule for a caller that has only the status, so a store projecting a subset
+// of a task decides whether a reply steers or wakes exactly as a whole task does.
+pub(crate) fn is_awake_facts(execution_status: &TaskExecutionStatus) -> bool {
+    matches!(
+        execution_status,
+        TaskExecutionStatus::Running | TaskExecutionStatus::Pending
+    )
 }
 
 #[derive(Clone, Debug)]
