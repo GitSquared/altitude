@@ -13,6 +13,7 @@ use crate::{
     vcs::{PullRequest, PullRequestObservation},
 };
 
+mod commit;
 mod events;
 mod memory;
 mod reports;
@@ -25,6 +26,7 @@ struct TaskRow {
     id: String,
     agent_kind: Option<AgentKind>,
     host: String,
+    last_event_sequence: i64,
     pull_requests: Json<Vec<PullRequest>>,
     observations: Json<Vec<PullRequestObservation>>,
     #[sqlx(flatten)]
