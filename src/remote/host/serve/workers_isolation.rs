@@ -1,10 +1,9 @@
 use std::{
-    collections::HashMap,
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -26,8 +25,8 @@ use crate::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgress,
         EnvironmentProgressSink, FileTally, FileTransferSink, IsolationEngine, IsolationError,
         IsolationStatus, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand,
-        SandboxCeiling, SandboxKind, SandboxOptions, SandboxRoom, SignInCopy, TaskCapsule,
-        VsockRoute,
+        SandboxCeiling, SandboxKind, SandboxLiveness, SandboxOptions, SandboxRoom, SignInCopy,
+        TaskCapsule, VsockRoute,
         capacity::available_bytes,
         worker_protocol::{WorkerCall, WorkerProfile, WorkerReply, WorkerRequest},
     },
@@ -50,7 +49,6 @@ pub(crate) struct WorkersIsolation {
     fleet: Arc<WorkerFleet>,
     client: LinkClient,
     config: Config,
-    placements: Arc<Mutex<HashMap<String, String>>>,
     owner: Option<String>,
     // Bytes promised to captures still arriving. Several tasks are put away at once on a
     // shutdown or a burst of reviews, and each would otherwise be admitted against the
@@ -64,40 +62,39 @@ impl WorkersIsolation {
             fleet,
             client,
             config: config.clone(),
-            placements: Arc::new(Mutex::new(HashMap::new())),
             owner: None,
             capturing_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn placement(&self, id: &str) -> Option<String> {
-        self.placements.lock().ok()?.get(id).cloned()
-    }
-
-    fn place(&self, id: &str, worker: &str) {
-        if let Ok(mut placements) = self.placements.lock() {
-            placements.insert(id.to_owned(), worker.to_owned());
+    // Unanswered is not absent: only a host that answers can say it does not hold
+    // this sandbox. A host that is not connected may join again with the sandbox
+    // still on it, so the question is left open rather than answered for it.
+    async fn sandbox_liveness_of(&self, id: &str) -> SandboxLiveness {
+        if self.fleet.peer(id).is_none() {
+            return SandboxLiveness::Unknown;
         }
-    }
-
-    // An unanswered question must not destroy the work it was about, so a host that cannot
-    // be asked is not a host that lost its sandbox.
-    async fn sandbox_is_there(&self, worker: &str, id: &str) -> bool {
         match self
-            .call_on(worker, WorkerCall::HasSandbox { id: id.to_owned() })
+            .call_on(id, WorkerCall::HasSandbox { id: id.to_owned() })
             .await
         {
-            Ok(WorkerReply::Bool(present)) => present,
+            Ok(WorkerReply::Bool(true)) => SandboxLiveness::Live,
+            Ok(WorkerReply::Bool(false)) => SandboxLiveness::Exited,
             answer => {
                 tracing::warn!(
-                    worker,
                     sandbox = %id,
                     answer = ?answer,
                     "a host did not say whether it still holds a sandbox"
                 );
-                true
+                SandboxLiveness::Unknown
             }
         }
+    }
+
+    // An unanswered question must not destroy the work it was about, so a host that
+    // cannot be asked is not a host that lost its sandbox.
+    async fn sandbox_is_there(&self, id: &str) -> bool {
+        !matches!(self.sandbox_liveness_of(id).await, SandboxLiveness::Exited)
     }
 
     // Unreachable is not gone: only this master's own record can say a host is.
@@ -166,14 +163,12 @@ impl WorkersIsolation {
     }
 
     async fn call(&self, id: &str, call: WorkerCall) -> Result<WorkerReply, IsolationError> {
-        let worker = self.placement(id).ok_or_else(|| {
-            IsolationError::missing_sandbox(format!("sandbox {id} is not on a worker"))
-        })?;
-        self.call_on(&worker, call).await
+        self.call_on(id, call).await
     }
 
     // A host is given the agent channels of the sandbox it will hold, and may carry no
-    // others.
+    // others. The host is named for the sandbox, so a master that restarts asks for the
+    // name the record already carries.
     async fn provision_host(
         &self,
         id: &str,
@@ -181,43 +176,48 @@ impl WorkersIsolation {
     ) -> Result<String, IsolationError> {
         let worker = self
             .fleet
-            .provision_worker()
+            .provision_worker(id.to_owned())
             .await
             .map_err(IsolationError::new)?;
-        self.place(id, &worker);
         self.fleet
             .grant_channels(&worker, vsock.iter().map(|route| route.host_socket.clone()));
         Ok(worker)
     }
 
     async fn deprovision_host(&self, id: &str) {
-        let worker = self.placements.lock().ok().and_then(|mut p| p.remove(id));
-        if let Some(worker) = worker {
-            self.fleet.deprovision_worker(&worker).await;
-        }
+        let _ = self.fleet.deprovision_worker(id).await;
     }
 
     // The end of a sandbox's host, for a removal and for a park alike: the host hands its
-    // project cache back and the master destroys it. The call is bounded as a whole, and
-    // the host is destroyed whatever it answers, so none outlives its sandbox unbounded.
+    // project cache back and the master destroys it. Only a host that confirmed the
+    // sandbox gone is destroyed, and the host is a second thing from the sandbox: a
+    // teardown that fails leaves a billable machine, so the failure is returned rather
+    // than reported and dropped. A caller that answers a durable release keeps the
+    // obligation instead, and the retry's `Remove` is safe because the sandbox is gone.
     async fn release_host(&self, id: &str) -> Result<(), IsolationError> {
-        let Some(worker) = self.placements.lock().ok().and_then(|mut p| p.remove(id)) else {
-            return Ok(());
-        };
         let bound = CACHE_PATIENCE + REMOVE_MARGIN;
-        let result = match time::timeout(
+        let removed = match time::timeout(
             bound,
-            self.call_on(&worker, WorkerCall::Remove { id: id.to_owned() }),
+            self.call_on(id, WorkerCall::Remove { id: id.to_owned() }),
         )
         .await
         {
             Ok(answer) => answer.and_then(expect_ok),
             Err(_) => Err(IsolationError::new(format!(
-                "isolation worker {worker} did not remove sandbox {id} within {bound:?}"
+                "isolation worker {id} did not remove sandbox {id} within {bound:?}"
             ))),
         };
-        self.fleet.deprovision_worker(&worker).await;
-        result
+        // The sandbox was not confirmed gone, so the host is left untouched: it may
+        // still hold the only copy.
+        removed?;
+        // The sandbox is confirmed empty; the host is the machine to take down now. A
+        // failure there is a billable host this process's memory would forget, so it is
+        // returned and the durable obligation is not answered over it.
+        self.fleet.deprovision_worker(id).await.map_err(|error| {
+            IsolationError::new(format!(
+                "sandbox {id} was removed but its host was not: {error}"
+            ))
+        })
     }
 
     // The archive a parked task left on the master, put back on its new host.
@@ -254,10 +254,7 @@ impl WorkersIsolation {
     // The host a sandbox lives on and the token it answers to, for a call that must
     // reach it directly.
     fn host_for(&self, id: &str) -> Result<(EndpointAddr, String), IsolationError> {
-        let worker = self.placement(id).ok_or_else(|| {
-            IsolationError::missing_sandbox(format!("sandbox {id} is not on a worker"))
-        })?;
-        Ok((self.peer_of(&worker)?, self.fleet.host_token(&worker)))
+        Ok((self.peer_of(id)?, self.fleet.host_token(id)))
     }
 
     // The operator's files for these recipes, gathered as the remote push gathers
@@ -530,6 +527,27 @@ impl IsolationEngine for WorkersIsolation {
         // The host is fresh, so the operator's profile files travel with the spawn.
         let profiles = self.profile_bundles(&recipes, SignInCopy::WithoutRenewal)?;
         let worker = self.provision_host(&id, &vsock).await?;
+        // The host this name reached may already be running the sandbox: a master that
+        // restarted reconciles a launch by the same name, and the host that answers is
+        // the one that was running it. Asking first is what keeps the provision from
+        // being a second, destructive one — a host engine's create removes the root it
+        // finds, and the work with it.
+        match self.sandbox_liveness_of(&id).await {
+            SandboxLiveness::Exited => {}
+            SandboxLiveness::Live => {
+                progress.report(EnvironmentProgress {
+                    label: "reattaching to the sandbox".to_owned(),
+                    completed: 0,
+                    total: 0,
+                });
+                return Ok(());
+            }
+            SandboxLiveness::Unknown => {
+                return Err(IsolationError::new(format!(
+                    "could not confirm whether sandbox {id} is already on its host"
+                )));
+            }
+        }
         progress.report(EnvironmentProgress {
             label: "getting the worker ready".to_owned(),
             completed: 0,
@@ -555,7 +573,7 @@ impl IsolationEngine for WorkersIsolation {
             // sandbox is there is a fact only the host holds, and asking it is cheaper
             // than failing a task over a lost frame — and cheaper than throwing away a
             // host that has the sandbox a task is waiting for.
-            if !self.sandbox_is_there(&worker, &id).await {
+            if !self.sandbox_is_there(&id).await {
                 self.deprovision_host(&id).await;
                 return Err(error);
             }
@@ -690,6 +708,18 @@ impl IsolationEngine for WorkersIsolation {
             .filter(|path| !path.is_empty() && kind == SandboxKind::Task);
         let worker = self.provision_host(&id, &options.vsock).await?;
 
+        // A host that already holds this sandbox is the one that was running it: it is
+        // reattached, not created again, because creating removes the root it finds.
+        match self.sandbox_liveness_of(&id).await {
+            SandboxLiveness::Exited => {}
+            SandboxLiveness::Live => return Ok(()),
+            SandboxLiveness::Unknown => {
+                return Err(IsolationError::new(format!(
+                    "could not confirm whether sandbox {id} is already on its host"
+                )));
+            }
+        }
+
         let call = WorkerCall::Create {
             id: id.clone(),
             options,
@@ -749,12 +779,9 @@ impl IsolationEngine for WorkersIsolation {
         id: String,
         command: String,
     ) -> Result<RunningCommand, IsolationError> {
-        let worker = self.placement(&id).ok_or_else(|| {
-            IsolationError::missing_sandbox(format!("sandbox {id} is not on a worker"))
-        })?;
-        let peer = self.peer_of(&worker)?;
+        let peer = self.peer_of(&id)?;
         let request = WorkerRequest {
-            token: self.fleet.host_token(&worker),
+            token: self.fleet.host_token(&id),
             call: WorkerCall::RunCommand { id, command },
         };
         self.client
@@ -764,10 +791,7 @@ impl IsolationEngine for WorkersIsolation {
     }
 
     async fn stop_work(&self, id: String) -> Result<(), IsolationError> {
-        let Some(worker) = self.placement(&id) else {
-            return Ok(());
-        };
-        self.call_on(&worker, WorkerCall::Stop { id })
+        self.call_on(&id, WorkerCall::Stop { id: id.clone() })
             .await
             .and_then(expect_ok)
     }
@@ -784,21 +808,16 @@ impl IsolationEngine for WorkersIsolation {
         // Boxes are destroyed with their sandbox, so there is nothing left here.
     }
 
-    fn release_survives_restart(&self) -> bool {
-        // A placement is this process's memory until #151 names the worker by the
-        // sandbox id, so a release recorded from here could not be confirmed.
-        false
-    }
-
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
         self.release_host(&id).await
     }
 
     async fn has_sandbox(&self, id: String) -> bool {
-        let Some(worker) = self.placement(&id) else {
-            return false;
-        };
-        self.sandbox_is_there(&worker, &id).await
+        self.sandbox_is_there(&id).await
+    }
+
+    async fn sandbox_liveness(&self, id: String) -> SandboxLiveness {
+        self.sandbox_liveness_of(&id).await
     }
 
     async fn stage_capsule(

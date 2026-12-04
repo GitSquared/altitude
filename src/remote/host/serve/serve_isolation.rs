@@ -7,7 +7,7 @@ use crate::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus, LayerImage,
         LayerView, MicrosandboxIsolation, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
-        SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
+        SandboxLiveness, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute,
     },
     project::Project,
 };
@@ -244,18 +244,20 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
-    fn release_survives_restart(&self) -> bool {
-        match self {
-            Self::Microsandbox(engine) => engine.release_survives_restart(),
-            Self::Workers(engine) => engine.release_survives_restart(),
-        }
-    }
-
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send {
         async move {
             match self {
                 Self::Microsandbox(engine) => engine.has_sandbox(id).await,
                 Self::Workers(engine) => engine.has_sandbox(id).await,
+            }
+        }
+    }
+
+    fn sandbox_liveness(&self, id: String) -> impl Future<Output = SandboxLiveness> + Send {
+        async move {
+            match self {
+                Self::Microsandbox(engine) => engine.sandbox_liveness(id).await,
+                Self::Workers(engine) => engine.sandbox_liveness(id).await,
             }
         }
     }

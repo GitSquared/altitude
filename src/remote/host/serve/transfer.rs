@@ -69,6 +69,7 @@ fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
             | TaskHistoryEvent::TransferLanded { .. }
             | TaskHistoryEvent::TransferAbandoned { .. }
             | TaskHistoryEvent::SandboxProvisioned { .. }
+            | TaskHistoryEvent::SandboxProvisioning { .. }
             | TaskHistoryEvent::SandboxRemoved { .. }
             | TaskHistoryEvent::SandboxReleasing { .. }
             | TaskHistoryEvent::SandboxReleased { .. }
