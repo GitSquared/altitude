@@ -1,7 +1,10 @@
 -- Read facts as recorded. Absence leaves the previous value; JSON null is an explicit value.
 SELECT tasks.id, tasks.agent_kind, tasks.host,
     EXISTS (SELECT 1 FROM finished_tasks WHERE finished_tasks.task_id = tasks.id) AS accepted,
-    (SELECT MAX(sequence) FROM task_event_logs WHERE task_id = tasks.id) AS last_event_sequence,
+    -- The append position the read stood at: the newest event's sequence. It is the
+    -- revision a guarded write compares against, so it has to be a number even for a
+    -- task with no events yet.
+    COALESCE((SELECT MAX(sequence) FROM task_event_logs WHERE task_id = tasks.id), 0) AS last_event_sequence,
     (SELECT payload ->> '$.data.intent'
      FROM task_event_logs
      WHERE task_id = tasks.id
