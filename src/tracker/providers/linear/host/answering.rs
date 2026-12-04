@@ -433,10 +433,13 @@ impl RemoteTracker {
     }
 
     pub(super) fn operator_mention(&self, user_id: &str) -> String {
-        match self.name_for_user(user_id) {
-            Some(name) => format!("[@{name}](mention://user/{user_id})"),
-            None => "the person who delegated it".to_owned(),
-        }
+        self.mention_link(user_id)
+            .unwrap_or_else(|| "the person who delegated it".to_owned())
+    }
+
+    pub(super) fn mention_link(&self, user_id: &str) -> Option<String> {
+        self.name_for_user(user_id)
+            .map(|name| format!("[@{name}](mention://user/{user_id})"))
     }
 
     // The operator's own name, for the lines that say who a task is waiting on: a

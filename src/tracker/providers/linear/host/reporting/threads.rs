@@ -17,16 +17,20 @@ impl RemoteTracker {
                 // A question is not a review: the work is still in progress, and
                 // moving the issue would tell a reader the milestone is finished.
                 // The ask is what asks for attention.
-                let who = self.operator_mention(&report.tracker_user_id);
                 (
-                    format!("**? Needs you:** {}\n\n{who} {}", title.trim(), body.trim()),
+                    format!(
+                        "{}**? Needs you:** {}\n\n{}",
+                        self.mention_before_title(report),
+                        title.trim(),
+                        body.trim()
+                    ),
                     None,
                 )
             }
             ThreadKind::ReadyForReview => {
-                let who = self.operator_mention(&report.tracker_user_id);
                 let mut body = format!(
-                    "**◆ Ready to review:** {}\n\n{who} {}",
+                    "{}**◆ Ready to review:** {}\n\n{}",
+                    self.mention_before_title(report),
                     title.trim(),
                     body.trim()
                 );
@@ -40,6 +44,14 @@ impl RemoteTracker {
             .await
             .map_err(|error| error.to_string())?;
         Ok(status)
+    }
+
+    // The mention goes ahead of the title: placed before the body, it joins the body's
+    // first line, and a body that opens with a heading or a list stops rendering as one.
+    fn mention_before_title(&self, report: &Cursor) -> String {
+        self.mention_link(&report.tracker_user_id)
+            .map(|mention| format!("{mention} "))
+            .unwrap_or_default()
     }
 
     // A reply is posted into the discussion it answers, idempotently: a cursor can
