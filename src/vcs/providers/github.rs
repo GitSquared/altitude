@@ -19,10 +19,6 @@ const SETUP_COMMAND: &str = concat!(
     "  echo \"this image does not provide $tool, which the GitHub profile needs\" >&2\n",
     "  exit 1\n",
     "done\n",
-    // The credential this profile mounts is the GitHub CLI's, so git is pointed at the
-    // same one. Without it an https clone of a private repository stops at a
-    // username prompt, and the sandbox's own setup has nobody to answer it.
-    "git config --global credential.https://github.com.helper '!gh auth git-credential'\n",
     // `$HOME/.local/bin` rather than `/usr/local/bin`: it is the account's own and
     // the first directory a sandbox command searches.
     "mkdir -p \"$HOME/.local/bin\"\n",
@@ -83,6 +79,10 @@ impl VcsProvider for GitHub {
                 // prompt waiting for an operator who is not there. Failing instead
                 // is the same answer, in the place the operator can read it.
                 ("GIT_TERMINAL_PROMPT", "0"),
+                // The credential this profile mounts is the GitHub CLI's, so git asks gh.
+                // Injected rather than written into the operator's git config, which is
+                // theirs: git reads these after every config file, so this holds even
+                // behind the empty `helper =` that `gh auth setup-git` writes.
                 ("GIT_CONFIG_COUNT", "1"),
                 ("GIT_CONFIG_KEY_0", "credential.helper"),
                 ("GIT_CONFIG_VALUE_0", "!gh auth git-credential"),
