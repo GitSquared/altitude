@@ -244,6 +244,13 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
+    fn release_survives_restart(&self) -> bool {
+        match self {
+            Self::Microsandbox(engine) => engine.release_survives_restart(),
+            Self::Workers(engine) => engine.release_survives_restart(),
+        }
+    }
+
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send {
         async move {
             match self {
@@ -253,7 +260,7 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
-    fn suspend(
+    fn stage_capsule(
         &self,
         id: String,
         capsule_name: String,
@@ -261,8 +268,10 @@ impl IsolationEngine for ServeIsolation {
     ) -> impl Future<Output = Result<PathBuf, IsolationError>> + Send {
         async move {
             match self {
-                Self::Microsandbox(engine) => engine.suspend(id, capsule_name, capsules_dir).await,
-                Self::Workers(engine) => engine.suspend(id, capsule_name, capsules_dir).await,
+                Self::Microsandbox(engine) => {
+                    engine.stage_capsule(id, capsule_name, capsules_dir).await
+                }
+                Self::Workers(engine) => engine.stage_capsule(id, capsule_name, capsules_dir).await,
             }
         }
     }

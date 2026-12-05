@@ -500,13 +500,13 @@ impl IsolationEngine for MicrosandboxIsolation {
         Ok(())
     }
 
-    async fn suspend(
+    async fn stage_capsule(
         &self,
         id: String,
         name: String,
         directory: PathBuf,
     ) -> Result<PathBuf, IsolationError> {
-        tracing::debug!(sandbox_id = %id, "suspending sandbox");
+        tracing::debug!(sandbox_id = %id, "staging a capsule of the sandbox");
         private_directory(&directory)?;
         let sandbox = match Sandbox::get(&id).await {
             Ok(sandbox) => sandbox,
@@ -528,17 +528,13 @@ impl IsolationEngine for MicrosandboxIsolation {
             .create()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
-        sandbox
-            .remove()
-            .await
-            .map_err(|error| IsolationError::new(error.to_string()))?;
-        // A suspended guest is not using its memory any more, so its promise goes back.
-        self.release_ceiling(&id);
+        // The sandbox is left for the caller to remove once the capsule is recorded: a
+        // capture this process cannot name is one a crash would lose.
         let path = capsule
             .path()
             .map_err(|error| IsolationError::new(error.to_string()))?
             .to_owned();
-        tracing::debug!(sandbox_id = %id, capsule = %path.display(), "sandbox suspended");
+        tracing::debug!(sandbox_id = %id, capsule = %path.display(), "sandbox capsule staged");
         Ok(path)
     }
 

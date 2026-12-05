@@ -784,6 +784,12 @@ impl IsolationEngine for WorkersIsolation {
         // Boxes are destroyed with their sandbox, so there is nothing left here.
     }
 
+    fn release_survives_restart(&self) -> bool {
+        // A placement is this process's memory until #151 names the worker by the
+        // sandbox id, so a release recorded from here could not be confirmed.
+        false
+    }
+
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
         self.release_host(&id).await
     }
@@ -795,7 +801,7 @@ impl IsolationEngine for WorkersIsolation {
         self.sandbox_is_there(&worker, &id).await
     }
 
-    async fn suspend(
+    async fn stage_capsule(
         &self,
         id: String,
         capsule_name: String,
@@ -846,11 +852,8 @@ impl IsolationEngine for WorkersIsolation {
             let _ = fs::remove_file(&destination);
             return Err(error);
         }
-        // The capsule is whole and durable, so a host that cannot hand its cache back
-        // costs the next start some time and nothing else.
-        if let Err(error) = self.release_host(&id).await {
-            tracing::warn!(%error, sandbox = %id, "a parked task's host did not release cleanly");
-        }
+        // The host is left for the caller to release once the record names the archive:
+        // a capture this process cannot name is one a crash would lose.
         Ok(destination)
     }
 

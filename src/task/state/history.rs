@@ -206,6 +206,18 @@ pub enum TaskHistoryEvent {
     SandboxRemoved {
         has_sandbox: bool,
     },
+    // A sandbox this machine owes a release: written with the pause that recorded its
+    // capsule, before the sandbox is removed, so a crash in that window leaves an
+    // obligation a later start retries instead of a sandbox nothing names. The id is
+    // the source, not the task's current sandbox, so a resume cannot overwrite it.
+    SandboxReleasing {
+        sandbox_id: String,
+    },
+    // The release a `SandboxReleasing` asked for is done. A new source starts a new
+    // obligation.
+    SandboxReleased {
+        sandbox_id: String,
+    },
     CapsuleRemoved {
         has_capsule: bool,
     },

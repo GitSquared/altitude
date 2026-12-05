@@ -176,7 +176,7 @@ impl MicrosandboxIsolation {
             // is taken, because it can only be asked of a live machine.
             let (os_release, packages) = self.describe_image(&sandbox_id).await;
             let path = self
-                .suspend(
+                .stage_capsule(
                     sandbox_id.clone(),
                     format!("base-{created_at_ms}"),
                     recipe.images_dir.clone(),
@@ -190,6 +190,12 @@ impl MicrosandboxIsolation {
                 setup_command: recipe.setup_command(),
             };
             store.publish(&image)?;
+            // The image is durable now, so the build sandbox is released. A failure to
+            // release costs the room it holds and nothing else, and must not fail a build
+            // whose artifact is already stored.
+            if let Err(error) = self.remove(sandbox_id.clone()).await {
+                tracing::warn!(environment = %recipe.name, %error, "could not remove a built environment's sandbox");
+            }
             for stale_image in store.stale_images().await? {
                 tracing::debug!(image = %stale_image.display(), "removing a stale layer image");
                 if let Err(error) = Snapshot::remove(&stale_image.to_string_lossy(), true).await {
