@@ -480,16 +480,7 @@ where
             "{error}. {}",
             suspension.workspace_report(task)
         )));
-        match self.record_run_outcome(turn, &events).await? {
-            Some(updated) => Ok(Some(updated)),
-            // The run lost to another ending while its sandbox was being put away;
-            // nothing was written, and the caller is told so rather than handed back
-            // a task the record does not agree with.
-            None => {
-                self.remove_unrecorded_capsule(task, &events).await;
-                Ok(None)
-            }
-        }
+        self.record_run_outcome_capsule(task, turn, &events).await
     }
 
     // Where a task's agent keeps its sign-in, in its sandbox and in the operator's
