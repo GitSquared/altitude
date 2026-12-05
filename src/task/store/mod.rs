@@ -13,9 +13,16 @@ use crate::{
     vcs::{PullRequest, PullRequestObservation},
 };
 
+mod claim;
 mod commit;
 mod events;
 mod memory;
+// A claim over a Postgres task log, proven against a live server. It has no runtime
+// caller yet: the proof ran it directly, and wiring it into `TaskStore` is the
+// follow-up, so it is allowed to sit unused behind its feature until then.
+#[cfg(feature = "postgres")]
+#[allow(dead_code)]
+mod postgres;
 mod reports;
 mod starts;
 mod threads;

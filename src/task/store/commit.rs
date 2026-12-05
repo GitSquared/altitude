@@ -1,22 +1,7 @@
+use super::claim::{ClaimBackend, ClaimFacts, ClaimRead, TaskRevision};
 use super::*;
 
 use uuid::Uuid;
-
-// The position a task's append log stood at when it was read: the sequence of its
-// newest event. Adding any event to the task moves it, so it is the compare-and-swap
-// value for the whole log without a second table to keep in step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TaskRevision(i64);
-
-// One coherent read of a task for a claim: its state, the append position it stood
-// at, and whether the claim id is already in the log. The three come from one
-// statement, so an ownership fact and the revision it belongs to cannot disagree
-// because a write landed between two reads.
-pub(super) struct ClaimRead {
-    pub task: Task,
-    pub revision: TaskRevision,
-    pub was_recorded: bool,
-}
 
 #[derive(FromRow)]
 struct ClaimRow {
@@ -41,10 +26,38 @@ const CLAIM_READ: &str = concat!(
 );
 
 impl TaskStore {
-    // The read a claim is decided from: the task, its append position, and whether
-    // this claim id is recorded, all from one statement. A removed task has no
-    // position to hold and is absent.
-    pub(super) async fn read_claim(
+    // The task as the latest kept snapshot has it, only if this caller still owns the
+    // active claim. The write can land and then be spent or replaced before the caller
+    // reads it back, so ownership is taken from this read rather than assumed from the
+    // write's success.
+    pub(super) async fn read_active_claim(
+        &self,
+        task_id: &str,
+        claim_id: &str,
+        owner: &str,
+    ) -> Result<Option<Task>, TaskError> {
+        let task = sqlx::query_as::<_, TaskRow>(concat!(
+            include_str!("read_task.sql"),
+            " WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL"
+        ))
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?
+        .map(Task::from);
+        Ok(task.filter(|task| {
+            task.facts
+                .active_start_claim()
+                .is_some_and(|claim| claim.id.as_str() == claim_id && claim.owner.as_str() == owner)
+        }))
+    }
+}
+
+impl ClaimBackend for TaskStore {
+    // The read a claim is decided from: the facts the decision touches, the append
+    // position, and whether this claim id is recorded, all from one statement. A
+    // removed task has no position to hold and is absent.
+    async fn read_claim(
         &self,
         task_id: &str,
         claim_id: &str,
@@ -57,32 +70,13 @@ impl TaskStore {
             .map_err(TaskError::Database)?;
         Ok(row.map(|row| {
             let revision = TaskRevision(row.task.last_event_sequence);
+            let facts = ClaimFacts::from(&Task::from(row.task));
             ClaimRead {
-                task: Task::from(row.task),
+                facts,
                 revision,
                 was_recorded: row.claim_was_recorded,
             }
         }))
-    }
-
-    // The task as the latest kept snapshot has it, only if this caller still owns the
-    // active claim. The write can land and then be spent or replaced before the caller
-    // reads it back, so ownership is taken from this read rather than assumed from the
-    // write's success.
-    pub(super) async fn read_active_claim(
-        &self,
-        task_id: &str,
-        claim_id: &str,
-        owner: &str,
-    ) -> Result<Option<Task>, TaskError> {
-        let Some(read) = self.read_claim(task_id, claim_id).await? else {
-            return Ok(None);
-        };
-        let holds =
-            read.task.facts.active_start_claim().is_some_and(|claim| {
-                claim.id.as_str() == claim_id && claim.owner.as_str() == owner
-            });
-        Ok(holds.then_some(read.task))
     }
 
     // The one write only a backend can make: append the claim iff the task is still
@@ -94,7 +88,7 @@ impl TaskStore {
     // be atomic, because a uniqueness rule on the claim id only stops the same request
     // twice, not two ids appending against one revision. `false` means nothing was
     // written, and the caller reads again to decide which condition refused.
-    pub(super) async fn claim_if_current(
+    async fn claim_if_current(
         &self,
         task_id: &str,
         expected: TaskRevision,
