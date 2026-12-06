@@ -11,6 +11,7 @@
 use std::cmp::Ordering;
 use std::env;
 use std::error::Error;
+use std::slice;
 
 use uuid::Uuid;
 
@@ -24,12 +25,13 @@ use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
-use super::{StoreSettings, TaskError, now_ms};
+use super::{Delivery, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
 use crate::id;
 use crate::task::{
-    LeadingThread, PendingReply, Task, TaskDraft, TaskExecutionMode, TaskExecutionStatus,
-    TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadMessage, ThreadTransition,
+    LeadingThread, NewThread, PendingReply, ProjectProposal, Task, TaskDraft, TaskExecutionMode,
+    TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadKind,
+    ThreadMessage, ThreadTransition,
 };
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
@@ -769,6 +771,83 @@ impl PostgresState {
         if history.is_some() {
             return Err(TaskError::Unsupported("create with recorded history"));
         }
+        let task_id = id::task();
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        Self::insert_task(&mut transaction, &task_id, draft, arrival).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        self.read_task(&task_id)
+            .await?
+            .ok_or(TaskError::OperationRejected(
+                "this task is no longer in play",
+            ))
+    }
+
+    // An intake keyed by a delivery id: the caller's durable identity for one request.
+    // The delivery record and the task it commits are one transaction, so a retry finds
+    // the committed task id rather than founding a second task, and a failure leaves no
+    // record. The key is scoped to the operator, and the request it names must match, so
+    // a reused id cannot quietly point at different work.
+    pub(super) async fn admit(
+        &self,
+        draft: TaskDraft,
+        delivery: &Delivery,
+    ) -> Result<IntakeReceipt, TaskError> {
+        let request = super::intake::request_of(&draft)?;
+        let operator_id = draft.operator_id.clone();
+        let task_id = id::task();
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        let inserted: Option<(String,)> = sqlx::query_as(
+            "INSERT INTO task_intake (operator_id, delivery_id, task_id, request, received_at_ms) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (operator_id, delivery_id) DO NOTHING \
+             RETURNING task_id",
+        )
+        .bind(&operator_id)
+        .bind(&delivery.id)
+        .bind(&task_id)
+        .bind(&request)
+        .bind(now_ms())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        if inserted.is_none() {
+            // The id was already committed: nothing of ours is written. The conflicting
+            // transaction has committed by the time the conflict resolves, so the row
+            // read here is the one that owns the id.
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            let existing: (String, String) = sqlx::query_as(
+                "SELECT task_id, request FROM task_intake \
+                 WHERE operator_id = $1 AND delivery_id = $2",
+            )
+            .bind(&operator_id)
+            .bind(&delivery.id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(TaskError::Database)?;
+            if existing.1 != request {
+                return Err(super::intake::request_mismatch());
+            }
+            return Ok(IntakeReceipt {
+                task_id: existing.0,
+                created: false,
+            });
+        }
+        Self::insert_task(&mut transaction, &task_id, draft, &[]).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(IntakeReceipt {
+            task_id,
+            created: true,
+        })
+    }
+
+    // A task's row and its founding events in one transaction the caller owns, so an
+    // intake can write its delivery record beside them.
+    async fn insert_task(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        task_id: &str,
+        draft: TaskDraft,
+        arrival: &[TaskHistoryEvent],
+    ) -> Result<(), TaskError> {
         let TaskDraft {
             intent,
             project,
@@ -778,7 +857,6 @@ impl PostgresState {
             agent_kind,
             agent_conversation_id,
         } = draft;
-        let task_id = id::task();
         let mut events = vec![TaskHistoryEvent::IntentExpressed {
             execution_status: TaskExecutionStatus::Pending,
             execution_mode: TaskExecutionMode::Autopilot,
@@ -793,15 +871,14 @@ impl PostgresState {
         events.extend_from_slice(arrival);
         // The row and every founding event are one write: a crash between them would
         // leave a task whose log does not describe it, which no replay could repair.
-        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
         sqlx::query(
             "INSERT INTO tasks (id, agent_kind, host, created_at_ms) VALUES ($1, $2, $3, $4)",
         )
-        .bind(&task_id)
+        .bind(task_id)
         .bind(agent_kind)
         .bind(&host)
         .bind(now_ms())
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(TaskError::Database)?;
         for event in &events {
@@ -811,19 +888,14 @@ impl PostgresState {
                  VALUES ($1, $2, $3, $4::jsonb)",
             )
             .bind(uuid::Uuid::new_v4().to_string())
-            .bind(&task_id)
+            .bind(task_id)
             .bind(now_ms())
             .bind(payload)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await
             .map_err(TaskError::Database)?;
         }
-        transaction.commit().await.map_err(TaskError::Database)?;
-        self.read_task(&task_id)
-            .await?
-            .ok_or(TaskError::OperationRejected(
-                "this task is no longer in play",
-            ))
+        Ok(())
     }
 
     pub(super) async fn append_events(
@@ -985,6 +1057,176 @@ impl PostgresState {
             .await
             .map_err(TaskError::Database)?;
         Ok(())
+    }
+
+    // The agent's thread mutations, under the same open-ask rule the SQLite store
+    // applies: a task that is gone or accepted cannot be asked, and only one thread may
+    // be waiting on a person at a time. Each is decided from a read and committed by
+    // the revision CAS, so a concurrent writer makes the append lose and the caller
+    // decide again rather than landing a second ask beside the first.
+    pub(super) async fn open_thread(
+        &self,
+        task_id: &str,
+        kind: ThreadKind,
+        title: &str,
+        body: &str,
+        proposal: Option<ProjectProposal>,
+    ) -> Result<(Task, String), TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            if !read.kept {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            }
+            let Some(task) = self.read_task(task_id).await? else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            if task.facts.accepted {
+                return Err(TaskError::OperationRejected(
+                    "this task has already been accepted",
+                ));
+            }
+            if !self.unresolved_threads(task_id).await?.is_empty() {
+                return Err(TaskError::OperationRejected(
+                    "this task is already asking something: if their answer has ended that
+                     question, resolve it first and then open this one; if it has not, reply
+                     in that thread with what changed",
+                ));
+            }
+            let thread_id = self.next_thread_id(task_id).await?;
+            let event = TaskHistoryEvent::ThreadOpened {
+                thread: NewThread {
+                    id: thread_id.clone(),
+                    kind,
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    raised_at_ms: now_ms(),
+                    proposal: proposal.clone(),
+                },
+            };
+            if self
+                .append_guarded(task_id, read.revision, &[event])
+                .await?
+            {
+                let Some(task) = self.read_task(task_id).await? else {
+                    return Err(TaskError::OperationRejected(
+                        "this task is no longer in play",
+                    ));
+                };
+                return Ok((task, thread_id));
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its thread was being opened; retry",
+        ))
+    }
+
+    pub(super) async fn message_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<Task, TaskError> {
+        self.append_thread_event(
+            task_id,
+            thread_id,
+            TaskHistoryEvent::ThreadMessagePosted {
+                thread_id: thread_id.to_owned(),
+                author: ThreadAuthor::Agent,
+                body: body.to_owned(),
+                id: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn resolve_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        by: ThreadAuthor,
+        resolving_message_id: Option<String>,
+    ) -> Result<Task, TaskError> {
+        self.append_thread_event(
+            task_id,
+            thread_id,
+            TaskHistoryEvent::ThreadResolved {
+                thread_id: thread_id.to_owned(),
+                by,
+                resolving_message_id,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn reopen_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        by: ThreadAuthor,
+    ) -> Result<Task, TaskError> {
+        self.append_thread_event(
+            task_id,
+            thread_id,
+            TaskHistoryEvent::ThreadReopened {
+                thread_id: thread_id.to_owned(),
+                by,
+            },
+        )
+        .await
+    }
+
+    async fn append_thread_event(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        event: TaskHistoryEvent,
+    ) -> Result<Task, TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            if !read.kept {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            }
+            if self.thread(task_id, thread_id).await?.is_none() {
+                return Err(TaskError::OperationRejected("no such thread on this task"));
+            }
+            if self
+                .append_guarded(task_id, read.revision, slice::from_ref(&event))
+                .await?
+            {
+                return self
+                    .read_task(task_id)
+                    .await?
+                    .ok_or(TaskError::OperationRejected(
+                        "this task is no longer in play",
+                    ));
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its thread was being written; retry",
+        ))
+    }
+
+    async fn next_thread_id(&self, task_id: &str) -> Result<String, TaskError> {
+        loop {
+            let candidate = id::thread();
+            if self.thread(task_id, &candidate).await?.is_none() {
+                return Ok(candidate);
+            }
+        }
     }
 }
 

@@ -22,7 +22,7 @@ use tokio::{
 
 use crate::{
     agent::{AgentEngines, AgentKind},
-    cli::{ServeArgs, ServeCommand, StoreCommand, Tracker},
+    cli::{ServeArgs, ServeCommand, StoreCommand, TaskCommand, Tracker},
     config::{Config, DEFAULT_PORT},
     db::Database,
     instance,
@@ -156,6 +156,16 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     StoreCommand::Init => state::prepare_store(&settings).await,
                     StoreCommand::Reconcile { owner, yes } => {
                         state::reconcile(&config, &settings, *yes, owner.as_str()).await
+                    }
+                };
+            }
+            // The intake caller: a runnable task created through the same rules the
+            // resident uses, keyed by a delivery id so a retried intake lands once.
+            ServeCommand::Task(args) => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                return match &args.command {
+                    TaskCommand::Create(create) => {
+                        state::create_task(&config, &settings, create).await
                     }
                 };
             }

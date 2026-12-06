@@ -1,7 +1,11 @@
 use std::error::Error;
+use std::str::FromStr;
 
+use crate::agent::AgentKind;
+use crate::cli::CreateTaskArgs;
 use crate::config::Config;
 use crate::task::store::{ReplyContinuation, ReplyOutcome, TaskState, init_store};
+use crate::task::{Delivery, TaskDraft};
 
 use super::settings::ServeSettings;
 
@@ -70,6 +74,72 @@ pub(super) async fn read(
             println!("{}", serde_json::to_string(&reads)?);
         }
     }
+    Ok(())
+}
+
+// The intake caller: one runnable task, created through the same rules the resident
+// uses and keyed by a delivery id the caller keeps across retries. The operator's own
+// settings are what say the project exists, so a caller cannot create work in a project
+// this machine does not hold, and an existing delivery id is returned only after that
+// check has passed. The task is created pending, so the next `serve once` claims it.
+pub(super) async fn create_task(
+    config: &Config,
+    settings: &ServeSettings,
+    args: &CreateTaskArgs,
+) -> Result<(), Box<dyn Error>> {
+    let scoped = config.for_operator(&args.operator)?;
+    // Read-only: an intake never creates or rewrites the operator's settings, and
+    // several callers reading one operator's projects must not contend on the settings
+    // lock. A project the operator has not written does not exist for this caller.
+    let operator_settings = scoped
+        .settings_if_written()
+        .ok_or_else(|| format!("operator {} has no settings on this machine", args.operator))?;
+    let project = operator_settings
+        .project(&args.project)
+        .cloned()
+        .ok_or_else(|| format!("operator {} has no project {}", args.operator, args.project))?;
+    let agent = match args.agent.as_deref() {
+        Some(agent) => AgentKind::from_str(agent).map_err(|error| error.to_string())?,
+        None => project
+            .agent
+            .or_else(|| operator_settings.agent())
+            .ok_or_else(|| {
+                format!(
+                    "no agent is chosen for project {}; pass --agent claude or --agent pi",
+                    args.project
+                )
+            })?,
+    };
+    let draft = TaskDraft {
+        intent: args.intent.clone(),
+        project,
+        operator_id: args.operator.clone(),
+        operator_label: args
+            .operator_label
+            .clone()
+            .unwrap_or_else(|| args.operator.clone()),
+        host: config.identity()?.label.clone(),
+        agent_kind: Some(agent),
+        agent_conversation_id: Some(crate::agent_engines().engine(agent).new_conversation_id()),
+    };
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    let receipt = state
+        .admit(
+            draft,
+            &Delivery {
+                id: args.delivery_id.clone(),
+            },
+        )
+        .await?;
+    println!(
+        "{} {}",
+        if receipt.created {
+            "created"
+        } else {
+            "replayed"
+        },
+        receipt.task_id
+    );
     Ok(())
 }
 

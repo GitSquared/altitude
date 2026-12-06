@@ -12,7 +12,7 @@ use crate::vcs::{PullRequest, PullRequestObservation};
 
 use super::events::RunStart;
 use super::reply::ReplyReceipt;
-use super::{StoreOwner, TaskState, TransferStaging};
+use super::{Delivery, IntakeReceipt, StoreOwner, TaskState, TransferStaging};
 
 impl TaskState {
     // The store-wide invocation lease a one-shot takes before it recovers anything. A
@@ -94,6 +94,20 @@ impl TaskState {
             Self::Sqlite(store) => store.create(draft, history, arrival).await,
             #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.create(draft, history, arrival).await,
+        }
+    }
+
+    // An intake with a durable delivery identity: the same id and the same request is
+    // the same committed task, on whichever store is selected.
+    pub async fn admit(
+        &self,
+        draft: TaskDraft,
+        delivery: &Delivery,
+    ) -> Result<IntakeReceipt, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.admit(draft, delivery).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(state) => state.admit(draft, delivery).await,
         }
     }
 
@@ -358,7 +372,7 @@ impl TaskState {
         match self {
             Self::Sqlite(store) => store.message_thread(task_id, thread_id, body).await,
             #[cfg(feature = "postgres")]
-            Self::Postgres(state) => state.unsupported("message_thread"),
+            Self::Postgres(state) => state.message_thread(task_id, thread_id, body).await,
         }
     }
 
@@ -438,7 +452,11 @@ impl TaskState {
                     .await
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(state) => state.unsupported("resolve_thread"),
+            Self::Postgres(state) => {
+                state
+                    .resolve_thread(task_id, thread_id, by, resolving_message_id)
+                    .await
+            }
         }
     }
 
@@ -451,7 +469,7 @@ impl TaskState {
         match self {
             Self::Sqlite(store) => store.reopen_thread(task_id, thread_id, by).await,
             #[cfg(feature = "postgres")]
-            Self::Postgres(state) => state.unsupported("reopen_thread"),
+            Self::Postgres(state) => state.reopen_thread(task_id, thread_id, by).await,
         }
     }
 
@@ -470,7 +488,11 @@ impl TaskState {
                     .await
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(state) => state.unsupported("open_thread"),
+            Self::Postgres(state) => {
+                state
+                    .open_thread(task_id, kind, title, body, proposal)
+                    .await
+            }
         }
     }
 
