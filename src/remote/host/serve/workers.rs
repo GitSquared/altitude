@@ -299,6 +299,14 @@ impl WorkerFleet {
             if state.assigned.contains(name) {
                 continue;
             }
+            // A host that rejoined from a previous process is holding the sandbox the
+            // record names, and this process did not grow it: its silence is not
+            // evidence that the sandbox is gone, and reaping it would destroy the only
+            // copy of the work. Only a host this process grew and no sandbox claimed is
+            // this process's to reap.
+            if !state.provisioned.contains(name) {
+                continue;
+            }
             if now.duration_since(worker.last_seen) > WORKER_SILENCE {
                 gone.push(name.clone());
             }
