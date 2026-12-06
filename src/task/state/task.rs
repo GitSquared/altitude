@@ -94,6 +94,10 @@ pub struct TaskFacts {
     // was recorded before the sandbox was removed. Separate from `sandbox_id`, which
     // a resume overwrites with the new sandbox.
     pub releasing_sandbox_id: Option<String>,
+    // A sandbox whose host was about to be grown and whose outcome is not yet
+    // recorded. A start reuses this identity rather than minting another, so a
+    // retry reconciles with the same host instead of starting a second one.
+    pub launching_sandbox_id: Option<String>,
     pub capsule_path: Option<String>,
     pub has_capsule: bool,
     // When the account's limit clears, and which of its windows ran out. Read as a

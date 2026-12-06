@@ -5,7 +5,7 @@ use crate::{
     credentials,
     isolation::{
         CommandEvent, FileTransferSink, GuestPath, IsolationEngine, RunningCommand, SandboxKind,
-        SandboxOptions, TaskCapsule, VsockRoute, guest_absolute, mounts,
+        SandboxLiveness, SandboxOptions, TaskCapsule, VsockRoute, guest_absolute, mounts,
     },
     project::Project,
     vcs::{VcsProviderKind, now_ms},
@@ -248,7 +248,9 @@ where
         let isolation = scoped.isolation.clone();
         // The record is not the runtime: a task whose sandbox went away with a hard
         // stop would otherwise be provisioned for the sandbox it says it has, and
-        // every later step would be reaching for something that is not there.
+        // every later step would be reaching for something that is not there. Only a
+        // host that answers is trusted to say it: a host that cannot be asked leaves
+        // the record as it is rather than declaring the work gone.
         let mut task = task;
         // A source sandbox the record still owes a release: retry it before a new one
         // is minted, so a machine that can name the source does not wait for a restart.
@@ -265,7 +267,10 @@ where
         }
         if task.facts.has_sandbox
             && let Some(sandbox_id) = task.facts.sandbox_id.clone()
-            && !isolation.has_sandbox(sandbox_id).await
+            && matches!(
+                isolation.sandbox_liveness(sandbox_id).await,
+                SandboxLiveness::Exited
+            )
         {
             // This is the one place that knows a sandbox is gone rather than
             // unparked, so it is where the agent is told its workspace went with it.
@@ -282,7 +287,58 @@ where
             scoped.hand_agent_sign_in(&isolation, &task).await;
             return Ok(task);
         }
-        let sandbox_id = format!("altitude-{}", Uuid::new_v4());
+        // A launch recorded before a host was grown and whose outcome was never
+        // written: the identity stands, and what is done with it depends on whether
+        // the host it names still holds the sandbox. Reusing it is what makes a retry
+        // reconcile with the same host rather than start a second one for the work.
+        if let Some(sandbox_id) = task.facts.launching_sandbox_id.clone() {
+            match isolation.sandbox_liveness(sandbox_id.clone()).await {
+                SandboxLiveness::Live => {
+                    task = self
+                        .record(
+                            &task.id,
+                            &[TaskHistoryEvent::SandboxProvisioned {
+                                has_sandbox: true,
+                                sandbox_id,
+                            }],
+                        )
+                        .await?;
+                }
+                SandboxLiveness::Exited => {
+                    task = self
+                        .record(
+                            &task.id,
+                            &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
+                        )
+                        .await?;
+                }
+                // The host that would answer is not here; the identity is kept so a
+                // script that creates-or-gets by name is asked about the same one.
+                SandboxLiveness::Unknown => {}
+            }
+        }
+        if task.facts.has_sandbox {
+            scoped.hand_agent_sign_in(&isolation, &task).await;
+            return Ok(task);
+        }
+        // The identity is durable before anything outside this machine is asked to
+        // make a host, so a crash in the window leaves a launch that can be
+        // reconciled rather than a second host nobody can name.
+        let sandbox_id = match task.facts.launching_sandbox_id.clone() {
+            Some(sandbox_id) => sandbox_id,
+            None => {
+                let sandbox_id = format!("altitude-{}", Uuid::new_v4());
+                task = self
+                    .record(
+                        &task.id,
+                        &[TaskHistoryEvent::SandboxProvisioning {
+                            sandbox_id: sandbox_id.clone(),
+                        }],
+                    )
+                    .await?;
+                sandbox_id
+            }
+        };
         let capsule_path = if task.facts.has_capsule {
             task.facts.capsule_path.clone()
         } else {

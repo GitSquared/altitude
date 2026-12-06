@@ -62,18 +62,15 @@ struct FleetState {
     connected: HashMap<String, ConnectedWorker>,
     provisioned: HashSet<String>,
     provisioning: HashSet<String>,
-    // Boxes a sandbox has been placed on, so a second sandbox is not given the
-    // same host.
+    // Sandboxes a host has been given. A host's name is the sandbox id it holds,
+    // so this is also how many the fleet is carrying.
     assigned: HashSet<String>,
-    // Every name that was ever given a sandbox. A host holds one sandbox in its life, so
-    // a name that comes back after holding one is not a host this machine can trust with
-    // another: it would be handed the next task's provision.
-    spent: HashSet<String>,
     // The agent channel sockets each host was given, and the only ones it may carry.
     channels: HashMap<String, HashSet<PathBuf>>,
-    // Boxes the isolation provider is waiting for. It is raised when a sandbox
-    // needs compute and lowered when one ends; nothing raises it yet.
-    demand: usize,
+    // Sandbox identities waiting for a host of their own. A retry asks for the
+    // same name, so a script that is idempotent on it reconciles with the host
+    // already made instead of starting a second one.
+    wanted: HashSet<String>,
     retry_after: Option<Instant>,
     stopping: bool,
 }
@@ -91,7 +88,7 @@ pub(crate) struct WorkerFleet {
 
 impl WorkerFleet {
     pub(crate) fn open(settings: WorkersSettings, data_dir: &Path) -> io::Result<Self> {
-        let secret = new_secret(&data_dir.join(SECRET_FILE))?;
+        let secret = load_or_create_secret(&data_dir.join(SECRET_FILE))?;
         Ok(Self {
             settings,
             secret,
@@ -186,34 +183,32 @@ impl WorkerFleet {
         }
     }
 
-    // Provision a host for one sandbox. The fleet spawns toward the demand, and
-    // this waits for one that has not already been given a sandbox. A host is not
-    // returned to the pool: deprovisioning it destroys it.
-    pub(crate) async fn provision_worker(&self) -> Result<String, String> {
-        {
-            let mut state = self.state.lock().expect("worker fleet lock poisoned");
-            state.demand += 1;
-        }
-        self.changed.notify_waiters();
+    // A host for the sandbox this name identifies. The name is the sandbox id, so
+    // the host the script makes and the sandbox the record carries share one
+    // identity: a master that restarts asks for the same name and reattaches to
+    // the host that is still running it instead of starting a second one. The
+    // provision script is the whole of the idempotency, and must create-or-get
+    // the host by this name.
+    pub(crate) async fn provision_worker(&self, name: String) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(self.settings.provision_timeout_secs);
         loop {
             {
                 let mut state = self.state.lock().expect("worker fleet lock poisoned");
-                if let Some(name) = state
-                    .connected
-                    .keys()
-                    .find(|name| !state.assigned.contains(*name))
-                    .cloned()
-                {
+                if state.connected.contains_key(&name) {
+                    state.wanted.remove(&name);
                     state.assigned.insert(name.clone());
-                    state.spent.insert(name.clone());
                     return Ok(name);
                 }
+                state.wanted.insert(name.clone());
             }
+            self.changed.notify_waiters();
             if Instant::now() >= deadline {
-                let mut state = self.state.lock().expect("worker fleet lock poisoned");
-                state.demand = state.demand.saturating_sub(1);
-                return Err("no isolation worker joined in time".to_owned());
+                self.state
+                    .lock()
+                    .expect("worker fleet lock poisoned")
+                    .wanted
+                    .remove(&name);
+                return Err(format!("no isolation worker named {name} joined in time"));
             }
             tokio::select! {
                 _ = time::sleep(Duration::from_millis(250)) => {}
@@ -222,18 +217,23 @@ impl WorkerFleet {
         }
     }
 
-    // A sandbox is over, so its host is destroyed rather than reused.
-    pub(crate) async fn deprovision_worker(&self, name: &str) {
+    // A sandbox is over, so its host is destroyed rather than reused. The script
+    // is handed exactly this name, and only this name's host is taken down. The
+    // result is returned rather than swallowed: a host that would not go is not
+    // one the record may call gone.
+    pub(crate) async fn deprovision_worker(&self, name: &str) -> Result<(), String> {
+        let removed = self.deprovision(name).await;
         {
             let mut state = self.state.lock().expect("worker fleet lock poisoned");
-            state.assigned.remove(name);
-            state.provisioned.remove(name);
-            state.connected.remove(name);
-            state.channels.remove(name);
-            state.demand = state.demand.saturating_sub(1);
+            state.wanted.remove(name);
+            if removed.is_ok() {
+                state.assigned.remove(name);
+                state.provisioned.remove(name);
+                state.channels.remove(name);
+            }
         }
-        self.deprovision(name).await;
         self.changed.notify_waiters();
+        removed
     }
 
     fn ticket(&self) -> String {
@@ -299,6 +299,14 @@ impl WorkerFleet {
             if state.assigned.contains(name) {
                 continue;
             }
+            // A host that rejoined from a previous process is holding the sandbox the
+            // record names, and this process did not grow it: its silence is not
+            // evidence that the sandbox is gone, and reaping it would destroy the only
+            // copy of the work. Only a host this process grew and no sandbox claimed is
+            // this process's to reap.
+            if !state.provisioned.contains(name) {
+                continue;
+            }
             if now.duration_since(worker.last_seen) > WORKER_SILENCE {
                 gone.push(name.clone());
             }
@@ -325,12 +333,22 @@ impl WorkerFleet {
         {
             return;
         }
-        let desired = state.demand.min(self.settings.ceiling());
+        let ceiling = self.settings.ceiling();
+        let mut spawning = Vec::new();
         let mut current = state.connected.len() + state.provisioning.len();
-        while current < desired {
-            let name = worker_name();
+        for name in state.wanted.clone() {
+            if current >= ceiling {
+                break;
+            }
+            if state.connected.contains_key(&name) || state.provisioning.contains(&name) {
+                continue;
+            }
             state.provisioning.insert(name.clone());
             current += 1;
+            spawning.push(name);
+        }
+        drop(state);
+        for name in spawning {
             let fleet = Arc::clone(self);
             tokio::spawn(async move { fleet.provision(name).await });
         }
@@ -408,7 +426,7 @@ impl WorkerFleet {
             state.provisioning.remove(&name);
             state.retry_after = Some(Instant::now() + AFTER_FAILURE);
         }
-        self.deprovision(&name).await;
+        let _ = self.deprovision(&name).await;
     }
 
     async fn wait_until_joined(&self, name: &str) -> bool {
@@ -430,25 +448,32 @@ impl WorkerFleet {
         }
     }
 
-    async fn deprovision(&self, name: &str) {
+    async fn deprovision(&self, name: &str) -> Result<(), String> {
         let env = self.script_env(name);
-        match run_script(
+        let result = match run_script(
             &self.settings.deprovision,
             &env,
             Duration::from_secs(self.settings.deprovision_timeout_secs),
         )
         .await
         {
-            Ok(()) => tracing::info!(worker = %name, "an isolation worker was removed"),
-            Err(error) => {
-                tracing::warn!(worker = %name, %error, "could not remove an isolation worker")
+            Ok(()) => {
+                tracing::info!(worker = %name, "an isolation worker was removed");
+                Ok(())
             }
+            Err(error) => {
+                tracing::warn!(worker = %name, %error, "could not remove an isolation worker");
+                Err(error)
+            }
+        };
+        if result.is_ok() {
+            self.state
+                .lock()
+                .expect("worker fleet lock poisoned")
+                .connected
+                .remove(name);
         }
-        self.state
-            .lock()
-            .expect("worker fleet lock poisoned")
-            .connected
-            .remove(name);
+        result
     }
 }
 
@@ -474,8 +499,6 @@ impl WorkerHost for WorkerFleet {
                 // endpoint it joined with. Anyone else under a joined name holds a
                 // token copied off that host.
                 Err("this name is already joined from another endpoint".to_owned())
-            } else if state.spent.contains(&name) && !state.connected.contains_key(&name) {
-                Err("a host holds one sandbox, and this one already held it".to_owned())
             } else if state.stopping {
                 Err("this machine is stopping".to_owned())
             } else if state.connected.len() >= ceiling && !state.connected.contains_key(&name) {
@@ -538,13 +561,6 @@ impl WorkerHost for WorkerFleet {
     }
 }
 
-fn worker_name() -> String {
-    format!(
-        "worker-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
-    )
-}
-
 fn provision_backoff(attempt: usize) -> Duration {
     Duration::from_secs(5 * attempt as u64)
 }
@@ -571,18 +587,25 @@ pub(crate) fn token_for_host(data_dir: &Path, name: &str) -> io::Result<String> 
     Ok(host_token(secret.trim(), name).to_hex().to_string())
 }
 
-// A new secret every time this machine starts. Whatever a host held before is then
-// worthless, so a token copied off a host, or a name this process gave a sandbox and
-// has since forgotten, cannot be brought back after a restart.
-fn new_secret(path: &Path) -> io::Result<String> {
-    // Two UUIDs are 256 bits of randomness without a second source of it.
-    let secret = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    write_private(path, &format!("{secret}\n")).map_err(io::Error::other)?;
-    Ok(secret)
+// The secret every host's per-name token is made from. It is read from disk when it
+// is there, so a host a previous process handed a token to still answers to it after
+// a restart; only a machine that has never made one gets a new secret. Two UUIDs are
+// 256 bits of randomness without a second source of it.
+fn load_or_create_secret(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+        Ok(_) => Err(io::Error::other("the worker secret file is empty")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let secret = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            write_private(path, &format!("{secret}\n")).map_err(io::Error::other)?;
+            Ok(secret)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn run_script(
