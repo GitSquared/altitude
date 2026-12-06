@@ -16,7 +16,7 @@ use futures_util::future::BoxFuture;
 use reqwest::{Body, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::{
-    fs::{File, remove_file, rename},
+    fs::{File, create_dir_all, remove_file, rename},
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
@@ -321,6 +321,11 @@ impl CheckpointStore for S3Store {
             // checkpoint a resume would trust.
             let name = reference.file_name().unwrap_or_default();
             let partial = store.staging.join(format!(".tmp-{name}"));
+            // A machine that has never staged a capture has no local staging directory
+            // yet, and a resume on it must not depend on a prior put having made one.
+            create_dir_all(&store.staging).await.map_err(|error| {
+                CheckpointStoreError::new(format!("{}: {error}", store.staging.display()))
+            })?;
             write_body(response, &partial).await?;
             rename(&partial, &destination).await.map_err(|error| {
                 CheckpointStoreError::new(format!("{}: {error}", destination.display()))
