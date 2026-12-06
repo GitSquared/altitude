@@ -88,7 +88,7 @@ pub(crate) struct WorkerFleet {
 
 impl WorkerFleet {
     pub(crate) fn open(settings: WorkersSettings, data_dir: &Path) -> io::Result<Self> {
-        let secret = new_secret(&data_dir.join(SECRET_FILE))?;
+        let secret = load_or_create_secret(&data_dir.join(SECRET_FILE))?;
         Ok(Self {
             settings,
             secret,
@@ -579,18 +579,25 @@ pub(crate) fn token_for_host(data_dir: &Path, name: &str) -> io::Result<String> 
     Ok(host_token(secret.trim(), name).to_hex().to_string())
 }
 
-// A new secret every time this machine starts. Whatever a host held before is then
-// worthless, so a token copied off a host, or a name this process gave a sandbox and
-// has since forgotten, cannot be brought back after a restart.
-fn new_secret(path: &Path) -> io::Result<String> {
-    // Two UUIDs are 256 bits of randomness without a second source of it.
-    let secret = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    write_private(path, &format!("{secret}\n")).map_err(io::Error::other)?;
-    Ok(secret)
+// The secret every host's per-name token is made from. It is read from disk when it
+// is there, so a host a previous process handed a token to still answers to it after
+// a restart; only a machine that has never made one gets a new secret. Two UUIDs are
+// 256 bits of randomness without a second source of it.
+fn load_or_create_secret(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+        Ok(_) => Err(io::Error::other("the worker secret file is empty")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let secret = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            write_private(path, &format!("{secret}\n")).map_err(io::Error::other)?;
+            Ok(secret)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn run_script(
