@@ -42,7 +42,8 @@ pub(super) async fn run(
         return Err(match store.held_owner().await? {
             Some((holder, _)) => format!(
                 "altitude invocation {holder} owns this task store; if it is gone, run \
-                 `altitude serve store reconcile --yes` once you have established that"
+                 `altitude serve store reconcile --owner {holder} --yes` once you have \
+                 established that"
             ),
             None => "another altitude invocation owns this task store; retry later".to_owned(),
         }

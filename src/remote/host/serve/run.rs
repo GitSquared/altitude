@@ -152,10 +152,10 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             // bundled SQL rather than an operator's own copy of it.
             ServeCommand::Store(args) => {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
-                return match args.command {
+                return match &args.command {
                     StoreCommand::Init => state::prepare_store(&settings).await,
-                    StoreCommand::Reconcile { yes } => {
-                        state::reconcile(&config, &settings, yes).await
+                    StoreCommand::Reconcile { owner, yes } => {
+                        state::reconcile(&config, &settings, *yes, owner.as_str()).await
                     }
                 };
             }

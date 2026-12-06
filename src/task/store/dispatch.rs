@@ -38,13 +38,17 @@ impl TaskState {
         }
     }
 
-    // Clear the store owner after the operator has established the holder is gone. The
-    // only way a crashed holder's row goes away.
-    pub async fn reconcile_owner(&self) -> Result<Option<String>, TaskError> {
+    // Clear the named store owner after the operator has established that exact holder
+    // is gone. The owner is part of the guard, so a replayed command never clears a
+    // newer owner that has taken the store since.
+    pub async fn reconcile_owner(&self, owner: &str) -> Result<Option<String>, TaskError> {
         match self {
-            Self::Sqlite(_) => Ok(None),
+            Self::Sqlite(_) => {
+                let _ = owner;
+                Ok(None)
+            }
             #[cfg(feature = "postgres")]
-            Self::Postgres(state) => state.release_owner().await,
+            Self::Postgres(state) => state.release_owner(owner).await,
         }
     }
 

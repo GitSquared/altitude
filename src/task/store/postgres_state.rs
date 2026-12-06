@@ -669,14 +669,16 @@ impl PostgresState {
             .map_err(TaskError::Database)
     }
 
-    // Clear the owner after the operator has established the holder is gone. This is
-    // the only way a crashed holder's row is removed.
-    pub(super) async fn release_owner(&self) -> Result<Option<String>, TaskError> {
-        let held: Option<(String,)> =
-            sqlx::query_as("DELETE FROM store_invocation WHERE id = 'invocation' RETURNING owner")
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(TaskError::Database)?;
+    // Clear the named owner after the operator has established the holder is gone. The
+    // owner is part of the guard, so a replayed command cannot clear a newer owner.
+    pub(super) async fn release_owner(&self, owner: &str) -> Result<Option<String>, TaskError> {
+        let held: Option<(String,)> = sqlx::query_as(
+            "DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1 RETURNING owner",
+        )
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
         Ok(held.map(|(owner,)| owner))
     }
 
