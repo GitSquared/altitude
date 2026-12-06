@@ -17,6 +17,7 @@ mod claim;
 mod commit;
 mod dispatch;
 mod events;
+mod intake;
 mod journey;
 mod memory;
 mod owner;
@@ -35,6 +36,7 @@ mod reports;
 mod starts;
 mod threads;
 
+pub use intake::{Delivery, IntakeReceipt};
 pub(crate) use journey::init_store;
 pub use journey::{StoreKind, StoreSettings, TaskState};
 pub use owner::StoreOwner;
@@ -64,6 +66,14 @@ impl From<TaskRow> for Task {
             facts: row.facts,
         }
     }
+}
+
+// The delivery record a replay reads: the task the id committed, and the request it
+// was committed to.
+#[derive(FromRow)]
+struct IntakeRow {
+    task_id: String,
+    request: String,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +206,63 @@ impl TaskStore {
             transaction.commit().await.map_err(TaskError::Database)?;
             return Ok(existing);
         }
+        let task_id = Self::insert_task(&mut transaction, draft, history, arrival).await?;
+        let task = Self::read_task(&mut transaction, &task_id).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
+    }
+
+    // An intake keyed by a delivery id: the caller's durable identity for one request.
+    // The delivery record and the task it commits are one transaction, so a retry finds
+    // the committed task id rather than founding a second task, and a failure leaves no
+    // record. The key is scoped to the operator, and the request it names must match, so
+    // a reused id cannot quietly point at different work.
+    pub async fn admit(
+        &self,
+        draft: TaskDraft,
+        delivery: &Delivery,
+    ) -> Result<IntakeReceipt, TaskError> {
+        let request = intake::request_of(&draft)?;
+        let operator_id = draft.operator_id.clone();
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        if let Some(existing) = Self::intake(&mut transaction, &operator_id, &delivery.id).await? {
+            transaction.commit().await.map_err(TaskError::Database)?;
+            if existing.request != request {
+                return Err(intake::request_mismatch());
+            }
+            return Ok(IntakeReceipt {
+                task_id: existing.task_id,
+                created: false,
+            });
+        }
+        let task_id = Self::insert_task(&mut transaction, draft, None, &[]).await?;
+        Self::record_intake(
+            &mut transaction,
+            &operator_id,
+            &delivery.id,
+            &task_id,
+            &request,
+        )
+        .await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(IntakeReceipt {
+            task_id,
+            created: true,
+        })
+    }
+
+    // A task's row and its founding events in one transaction the caller owns, so an
+    // intake can write its delivery record beside them.
+    async fn insert_task(
+        transaction: &mut Transaction<'_, Sqlite>,
+        draft: TaskDraft,
+        history: Option<&[(i64, TaskHistoryEvent)]>,
+        arrival: &[TaskHistoryEvent],
+    ) -> Result<String, TaskError> {
         let TaskDraft {
             intent,
             project,
@@ -209,7 +276,7 @@ impl TaskStore {
             let candidate = id::task();
             let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = ?")
                 .bind(&candidate)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut **transaction)
                 .await
                 .map_err(TaskError::Database)?;
             if exists.is_none() {
@@ -226,16 +293,16 @@ impl TaskStore {
         .bind(agent_kind)
         .bind(host)
         .bind(now_ms())
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(TaskError::Database)?;
         match history {
             Some(history) => {
-                Self::write_recorded_events(&mut transaction, &task_id, history).await?;
+                Self::write_recorded_events(transaction, &task_id, history).await?;
             }
             None => {
                 Self::write_events(
-                    &mut transaction,
+                    transaction,
                     &task_id,
                     &[TaskHistoryEvent::IntentExpressed {
                         execution_status: TaskExecutionStatus::Pending,
@@ -252,10 +319,46 @@ impl TaskStore {
                 .await?;
             }
         }
-        Self::write_events(&mut transaction, &task_id, arrival).await?;
-        let task = Self::read_task(&mut transaction, &task_id).await?;
-        transaction.commit().await.map_err(TaskError::Database)?;
-        Ok(task)
+        Self::write_events(transaction, &task_id, arrival).await?;
+        Ok(task_id)
+    }
+
+    async fn intake(
+        transaction: &mut Transaction<'_, Sqlite>,
+        operator_id: &str,
+        delivery_id: &str,
+    ) -> Result<Option<IntakeRow>, TaskError> {
+        sqlx::query_as::<_, IntakeRow>(
+            "SELECT task_id, request FROM task_intake \
+             WHERE operator_id = ?1 AND delivery_id = ?2",
+        )
+        .bind(operator_id)
+        .bind(delivery_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)
+    }
+
+    async fn record_intake(
+        transaction: &mut Transaction<'_, Sqlite>,
+        operator_id: &str,
+        delivery_id: &str,
+        task_id: &str,
+        request: &str,
+    ) -> Result<(), TaskError> {
+        sqlx::query(
+            "INSERT INTO task_intake (operator_id, delivery_id, task_id, request, received_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(operator_id)
+        .bind(delivery_id)
+        .bind(task_id)
+        .bind(request)
+        .bind(now_ms())
+        .execute(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(())
     }
 
     async fn active_bound_task(

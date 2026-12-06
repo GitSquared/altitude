@@ -135,6 +135,8 @@ pub enum ServeCommand {
     State(StateArgs),
     #[command(long_about = STORE_MODE)]
     Store(StoreArgs),
+    #[command(long_about = TASK_MODE)]
+    Task(TaskArgs),
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]
@@ -174,6 +176,73 @@ const RECONCILE_ABOUT: &str = "Clear the invocation owner a crashed one-shot lef
 pub struct StoreArgs {
     #[command(subcommand)]
     pub command: StoreCommand,
+}
+
+const TASK_MODE: &str = "Create a runnable task in the task store this remote's [store] selects, without the interface. The caller names the operator the task belongs to and the project it runs in; the operator's own settings, not this machine's, decide whether that project exists. A `--delivery-id` is the durable identity of the intake: a retry under the same id and the same request returns the same committed task and writes nothing, while a reused id for a different intent, project or agent is refused.";
+
+const CREATE_TASK_ABOUT: &str = "Create one task through the same task rules the resident uses, keyed by a delivery id the caller keeps across retries. The task is created pending, so the next `serve once` claims it.";
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    #[command(subcommand)]
+    pub command: TaskCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    #[command(about = CREATE_TASK_ABOUT)]
+    Create(CreateTaskArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CreateTaskArgs {
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 1,
+        help = "The operator the task belongs to; their settings must hold the project"
+    )]
+    pub operator: String,
+
+    #[arg(
+        long,
+        value_name = "LABEL",
+        display_order = 2,
+        help = "How the operator is named to the agent; defaults to the operator id"
+    )]
+    pub operator_label: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 3,
+        help = "The project the task runs in"
+    )]
+    pub project: String,
+
+    #[arg(
+        long,
+        value_name = "AGENT",
+        display_order = 4,
+        help = "The agent harness, claude or pi; defaults to the project's or the settings'"
+    )]
+    pub agent: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "TEXT",
+        display_order = 5,
+        help = "What the task is asked to do"
+    )]
+    pub intent: String,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 6,
+        help = "The caller's durable id for this delivery; include the source if you have more than one (for example `linear:<id>`). A retry under the same id and request returns the same task"
+    )]
+    pub delivery_id: String,
 }
 
 #[derive(Debug, Subcommand)]

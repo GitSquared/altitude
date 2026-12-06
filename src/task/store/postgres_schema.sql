@@ -40,6 +40,20 @@ CREATE OR REPLACE VIEW finished_tasks AS
     SELECT task_id FROM task_event_logs
     WHERE event_type IN ('review_accepted', 'task_completed');
 
+-- One delivery is one task. A caller that can retry a lost acknowledgment keeps a
+-- durable id for the delivery; this is where the store remembers which task that id
+-- committed, written in the same transaction as the task and its founding events. The
+-- key is scoped to the operator, and `request` is the normalized intent, project and
+-- agent, so a reused id for a different request is refused. The row outlives the task.
+CREATE TABLE IF NOT EXISTS task_intake (
+    operator_id TEXT NOT NULL,
+    delivery_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    request TEXT NOT NULL,
+    received_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (operator_id, delivery_id)
+);
+
 -- The single invocation that may recover or prepare work against this store. The
 -- local `Instance` file lock fences one machine's data directory; it fences nothing
 -- on a shared store, so a one-shot takes this owner before it recovers anything. There
