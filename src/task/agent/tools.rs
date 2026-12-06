@@ -12,7 +12,7 @@ use crate::isolation::IsolationEngine;
 use crate::agent::tool::{AgentTool, AgentToolError, AgentToolFuture, AgentToolProvider};
 use crate::project::validate_cache;
 use crate::task::{
-    ProjectProposal, Task, TaskHistoryEvent, TaskPlanStatus, TaskPlanStep, TaskStore, Thread,
+    ProjectProposal, Task, TaskHistoryEvent, TaskPlanStatus, TaskPlanStep, TaskState, Thread,
     ThreadAuthor, ThreadKind, normalize_title, picture,
 };
 use crate::tracker::IssueReader;
@@ -80,7 +80,7 @@ fn image_paths(body: &str) -> Vec<(usize, usize, String)> {
 }
 
 pub struct TaskAgentTools {
-    store: TaskStore,
+    store: TaskState,
     task_id: String,
     tracker: Option<Arc<dyn IssueReader>>,
     changes: broadcast::Sender<String>,
@@ -90,7 +90,7 @@ pub struct TaskAgentTools {
 
 impl TaskAgentTools {
     pub fn new(
-        store: TaskStore,
+        store: TaskState,
         task_id: String,
         tracker: Option<Arc<dyn IssueReader>>,
         changes: broadcast::Sender<String>,

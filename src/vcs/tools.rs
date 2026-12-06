@@ -3,15 +3,15 @@ use std::fmt;
 
 use super::pull_request_from_url;
 use crate::agent::tool::{AgentTool, AgentToolError, AgentToolFuture, AgentToolProvider};
-use crate::task::TaskStore;
+use crate::task::TaskState;
 
 pub struct VcsAgentTools {
-    store: TaskStore,
+    store: TaskState,
     task_id: String,
 }
 
 impl VcsAgentTools {
-    pub fn new(store: TaskStore, task_id: String) -> Self {
+    pub fn new(store: TaskState, task_id: String) -> Self {
         Self { store, task_id }
     }
 

@@ -38,7 +38,7 @@ use crate::{
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
     task::checkpoint::{Checkpoints, S3Config, S3Store},
-    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskStore},
+    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskState, TaskStore},
     tracker::providers::linear::host as linear_host,
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
 };
@@ -280,7 +280,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let (phase, phases) = watch::channel(Phase::Runtime);
     let database = Database::open(&config).await.map_err(io::Error::other)?;
     let recorder = TaskRecorder::new(
-        TaskStore::new(&database),
+        TaskState::Sqlite(TaskStore::new(&database)),
         isolation,
         config.clone(),
         AgentEngines::new(),

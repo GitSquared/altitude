@@ -15,6 +15,7 @@ use crate::{
 
 mod claim;
 mod commit;
+mod dispatch;
 mod events;
 mod journey;
 mod memory;
@@ -33,7 +34,8 @@ mod reports;
 mod starts;
 mod threads;
 
-pub(crate) use journey::{StoreKind, StoreSettings, TaskState, init_store};
+pub(crate) use journey::init_store;
+pub use journey::{StoreKind, StoreSettings, TaskState};
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.

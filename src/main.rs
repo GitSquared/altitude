@@ -14,7 +14,7 @@ use crate::{
     db::Database,
     isolation::{IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     remote::{InstallationKey, LinkClient, RemoteKeys},
-    task::{TaskRecorder, TaskRunner, TaskStore, TrackerHost},
+    task::{TaskRecorder, TaskRunner, TaskState, TaskStore, TrackerHost},
     tracker::TrackerKind,
 };
 
@@ -195,7 +195,7 @@ where
             .for_credential(&identity.id, TrackerKind::sole().profile())
             .map(|tracker| tracker as Arc<dyn tracker::IssueReader>);
         let mut recorder = TaskRecorder::new(
-            TaskStore::new(&database),
+            TaskState::Sqlite(TaskStore::new(&database)),
             isolation,
             config.clone(),
             agent_engines(),
