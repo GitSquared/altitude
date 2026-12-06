@@ -381,6 +381,11 @@ impl TaskStore {
         match append_reply(self, operator, task_id, &draft).await? {
             ReplyOutcome::Recorded(receipt) => Ok(receipt),
             ReplyOutcome::Refused(reason) => Err(TaskError::OperationRejected(reason)),
+            // Nothing was written and the id is still the caller's, so a retry under the
+            // same id is safe.
+            ReplyOutcome::Contended => Err(TaskError::OperationRejected(
+                "the task changed while the reply was being recorded; retry with the same reply id",
+            )),
             ReplyOutcome::Missing => Err(TaskError::OperationRejected(
                 "this task is no longer active",
             )),

@@ -112,10 +112,13 @@ pub(super) fn reply_verdict(read: &ReplyRead, operator: &str, draft: &ReplyDraft
         return ReplyVerdict::Refuse("this task belongs to another operator");
     }
     match &read.recorded {
-        Some(recorded) if recorded.thread_id == draft.thread_id => {
-            return ReplyVerdict::AlreadyApplied;
+        Some(recorded) if recorded.thread_id != draft.thread_id => {
+            return ReplyVerdict::Refuse("this reply id already names another thread");
         }
-        Some(_) => return ReplyVerdict::Refuse("this reply already names another thread"),
+        Some(recorded) if recorded.body != draft.body => {
+            return ReplyVerdict::Refuse("this reply id already names another message");
+        }
+        Some(_) => return ReplyVerdict::AlreadyApplied,
         None => {}
     }
     ReplyVerdict::Append(reply_events(&read.facts, draft))
@@ -186,10 +189,13 @@ pub(super) trait ReplyBackend {
 
 // What a bounded reply ended as. `Recorded` carries the message that landed and the
 // continuation it set moving, read from the log, so the caller does not re-project a
-// whole task to learn what its reply did.
+// whole task to learn what its reply did. `Contended` means the append position moved
+// under every attempt and nothing was written; the caller may retry under the same id,
+// which is still its own.
 pub(super) enum ReplyOutcome {
     Recorded(ReplyReceipt),
     Refused(&'static str),
+    Contended,
     Missing,
 }
 
@@ -219,8 +225,8 @@ pub(super) async fn append_reply<B: ReplyBackend + Sync>(
         };
         match reply_verdict(&read, operator, draft) {
             ReplyVerdict::AlreadyApplied => {
-                // The id and the thread agree in one read, so the receipt is the reply
-                // this caller already made.
+                // The verdict checked the thread, the body, the task's life and its owner
+                // against this read, so the record it names is the reply this caller made.
                 return Ok(match read.recorded {
                     Some(recorded) => ReplyOutcome::Recorded(recorded),
                     None => ReplyOutcome::Refused("the reply was recorded but is not readable"),
@@ -235,33 +241,20 @@ pub(super) async fn append_reply<B: ReplyBackend + Sync>(
                     ReplyCommit::Applied => {
                         return Ok(ReplyOutcome::Recorded(receipt_from_events(draft, &events)));
                     }
-                    // The id landed between the read and the write, so the batch was not
-                    // written a second time. Read it back to return its durable result.
-                    ReplyCommit::AlreadyApplied => {
-                        return match backend
-                            .read_reply(task_id, &draft.thread_id, &draft.id)
-                            .await?
-                        {
-                            Some(read) => match read.recorded {
-                                Some(recorded) => Ok(ReplyOutcome::Recorded(recorded)),
-                                None => Ok(ReplyOutcome::Refused(
-                                    "the reply was recorded but is not readable",
-                                )),
-                            },
-                            None => Ok(ReplyOutcome::Missing),
-                        };
-                    }
-                    // The guard refused: the task was removed, the log moved, or this
-                    // reply id landed between the read and the write. Read again and let
-                    // the verdict say which.
-                    ReplyCommit::Conflict => continue,
+                    // The guard refused to write: the task was removed, the log moved, or
+                    // this reply id landed between the read and the write. Read again and
+                    // let the same verdict check the task's life, owner, thread and body
+                    // before the write is recognised. The commit outcome never returns a
+                    // receipt by itself.
+                    ReplyCommit::AlreadyApplied | ReplyCommit::Conflict => continue,
                 }
             }
         }
     }
-    Ok(ReplyOutcome::Refused(
-        "the task changed while the reply was being recorded",
-    ))
+    // Nothing was written after every attempt: the append position kept moving under the
+    // read, so the reply was neither dropped nor written. The id is still the caller's,
+    // so retrying under it is safe.
+    Ok(ReplyOutcome::Contended)
 }
 
 // The durable result of the batch a caller just wrote: the message it names and the
