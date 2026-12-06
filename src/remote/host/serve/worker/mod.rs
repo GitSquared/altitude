@@ -140,6 +140,9 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
                 Ok(()) => break,
                 Err(error) => {
                     tracing::warn!(%error, "could not register with the master; retrying");
+                    // The master that was tried may have restarted at the same address, so
+                    // the next attempt has to dial again rather than write into the old link.
+                    client.forget_peer(peer.id);
                     tokio::select! {
                         _ = time::sleep(Duration::from_secs(5)) => {}
                         _ = terminate.recv() => break 'serving,
@@ -152,9 +155,25 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
         loop {
             tokio::select! {
                 _ = time::sleep(HEARTBEAT_INTERVAL) => {
-                    if let Err(error) = client.worker_heartbeat(peer.clone(), &args.name).await {
-                        tracing::warn!(%error, "a heartbeat did not reach the master; registering again");
-                        break;
+                    // A heartbeat with no answer is a master that is gone, not one that is
+                    // slow: waiting longer only keeps the host off the new master's list.
+                    let answered = time::timeout(
+                        HEARTBEAT_INTERVAL,
+                        client.worker_heartbeat(peer.clone(), &args.name),
+                    )
+                    .await;
+                    match answered {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "a heartbeat did not reach the master; registering again");
+                            client.forget_peer(peer.id);
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("a heartbeat was not answered; registering again");
+                            client.forget_peer(peer.id);
+                            break;
+                        }
                     }
                 }
                 _ = terminate.recv() => break 'serving,
