@@ -703,6 +703,7 @@ pub(super) fn checkpoint_stores(
                 session_token,
                 path_style: checkpoints.path_style,
                 prefix: checkpoints.prefix.clone(),
+                reference_label: checkpoints.reference_label.clone(),
             },
             config.capsules_dir(),
         )

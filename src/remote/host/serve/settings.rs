@@ -81,6 +81,9 @@ pub struct CheckpointSettings {
     pub path_style: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    // Keep references written under existing configurations readable after a downgrade.
+    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    pub reference_label: Option<String>,
 }
 
 // How a remote grows beyond this machine. The scripts are the whole infra
