@@ -12,9 +12,22 @@ use crate::vcs::{PullRequest, PullRequestObservation};
 
 use super::events::RunStart;
 use super::reply::ReplyReceipt;
-use super::{TaskState, TransferStaging};
+use super::{StoreOwner, TaskState, TransferStaging};
 
 impl TaskState {
+    // The store-wide invocation lease a one-shot takes before it recovers anything. A
+    // local database is already this machine's alone, so it answers a no-op owner.
+    pub async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
+        match self {
+            Self::Sqlite(_) => {
+                let _ = owner;
+                Ok(Some(StoreOwner::local()))
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(state) => state.acquire_owner(owner).await,
+        }
+    }
+
     pub async fn list(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list().await,

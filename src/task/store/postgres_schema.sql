@@ -40,6 +40,17 @@ CREATE OR REPLACE VIEW finished_tasks AS
     SELECT task_id FROM task_event_logs
     WHERE event_type IN ('review_accepted', 'task_completed');
 
+-- The single invocation that may recover or prepare work against this store. The
+-- local `Instance` file lock fences one machine's data directory; it fences nothing
+-- on a shared store, so a one-shot takes this lease before it recovers anything. It
+-- is a lease and not a lock: a crashed holder stops renewing and the row is stealable
+-- once `expires_at_ms` passes.
+CREATE TABLE IF NOT EXISTS store_invocation (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
+);
+
 -- The revision is the log's own position, maintained on every append so a guarded
 -- write can compare the whole log through one column. A raw insert that disables the
 -- trigger would let the two disagree, so every append has to go through the log.

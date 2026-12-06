@@ -19,6 +19,7 @@ mod dispatch;
 mod events;
 mod journey;
 mod memory;
+mod owner;
 // The Postgres backends, proven against a live server by an opt-in fixture. The reply
 // runs the same verdict and guarded commit the SQLite path does, over a reduced
 // projection instead of the display one. `journey` wires the reduced operations a
@@ -36,6 +37,7 @@ mod threads;
 
 pub(crate) use journey::init_store;
 pub use journey::{StoreKind, StoreSettings, TaskState};
+pub use owner::StoreOwner;
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.

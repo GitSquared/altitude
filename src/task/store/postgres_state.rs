@@ -11,6 +11,9 @@
 use std::cmp::Ordering;
 use std::env;
 use std::error::Error;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -20,6 +23,7 @@ use super::journey::{
     DueTask, JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft, StartOutcome,
     StartRead, record_settle, record_start,
 };
+use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
@@ -30,6 +34,8 @@ use crate::task::{
     LeadingThread, PendingReply, Task, TaskDraft, TaskExecutionMode, TaskExecutionStatus,
     TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadMessage, ThreadTransition,
 };
+use tokio::task::JoinHandle;
+use tokio::time::{MissedTickBehavior, interval};
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -462,7 +468,7 @@ async fn append_batch(
     let mut sql = String::from(
         "WITH won AS (\n\
              UPDATE tasks SET revision = revision\n\
-             WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL AND tasks.revision = $2\n",
+             WHERE tasks.id = $1 AND tasks.revision = $2\n",
     );
     // The next placeholder to write; $1 and $2 are the task and the revision.
     let mut next = 3;
@@ -615,6 +621,39 @@ impl PostgresState {
         Err(TaskError::Unsupported(operation))
     }
 
+    // Take the store-wide invocation lease, or answer `None` when another live process
+    // holds it. The conditional upsert is the whole guard: the row is taken when it is
+    // free, already ours, or stale.
+    pub(super) async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
+        let now = now_ms();
+        let acquired: Option<(String,)> = sqlx::query_as(
+            "INSERT INTO store_invocation (id, owner, expires_at_ms) \
+             VALUES ('invocation', $1, $2) \
+             ON CONFLICT (id) DO UPDATE \
+             SET owner = EXCLUDED.owner, expires_at_ms = EXCLUDED.expires_at_ms \
+             WHERE store_invocation.owner = EXCLUDED.owner \
+                OR store_invocation.expires_at_ms <= $3 \
+             RETURNING owner",
+        )
+        .bind(owner)
+        .bind(now + OWNER_TTL_MS)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        if acquired.is_none() {
+            return Ok(None);
+        }
+        let lost = Arc::new(AtomicBool::new(false));
+        let renewer = spawn_owner_renewer(self.pool.clone(), owner.to_owned(), Arc::clone(&lost));
+        Ok(Some(StoreOwner::postgres(PostgresInvocation::new(
+            self.pool.clone(),
+            owner.to_owned(),
+            lost,
+            renewer,
+        ))))
+    }
+
     pub(super) async fn read_task(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
         Ok(self.read_task_log(task_id).await?.map(task_from_log))
     }
@@ -702,30 +741,56 @@ impl PostgresState {
         if history.is_some() {
             return Err(TaskError::Unsupported("create with recorded history"));
         }
+        let TaskDraft {
+            intent,
+            project,
+            operator_id,
+            operator_label,
+            host,
+            agent_kind,
+            agent_conversation_id,
+        } = draft;
         let task_id = id::task();
-        sqlx::query(
-            "INSERT INTO tasks (id, agent_kind, host, created_at_ms) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(&task_id)
-        .bind(draft.agent_kind)
-        .bind(&draft.host)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await
-        .map_err(TaskError::Database)?;
         let mut events = vec![TaskHistoryEvent::IntentExpressed {
             execution_status: TaskExecutionStatus::Pending,
             execution_mode: TaskExecutionMode::Autopilot,
             has_sandbox: false,
             has_capsule: false,
-            intent: draft.intent,
-            project: draft.project,
-            operator_id: draft.operator_id,
-            operator_label: draft.operator_label,
-            agent_conversation_id: draft.agent_conversation_id,
+            intent,
+            project,
+            operator_id,
+            operator_label,
+            agent_conversation_id,
         }];
         events.extend_from_slice(arrival);
-        self.append_events(&task_id, &events).await?;
+        // The row and every founding event are one write: a crash between them would
+        // leave a task whose log does not describe it, which no replay could repair.
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        sqlx::query(
+            "INSERT INTO tasks (id, agent_kind, host, created_at_ms) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&task_id)
+        .bind(agent_kind)
+        .bind(&host)
+        .bind(now_ms())
+        .execute(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        for event in &events {
+            let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
+            sqlx::query(
+                "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
+                 VALUES ($1, $2, $3, $4::jsonb)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&task_id)
+            .bind(now_ms())
+            .bind(payload)
+            .execute(&mut *transaction)
+            .await
+            .map_err(TaskError::Database)?;
+        }
+        transaction.commit().await.map_err(TaskError::Database)?;
         self.read_task(&task_id)
             .await?
             .ok_or(TaskError::OperationRejected(
@@ -738,23 +803,14 @@ impl PostgresState {
         task_id: &str,
         events: &[TaskHistoryEvent],
     ) -> Result<Task, TaskError> {
+        // One guard for every append, a removed task included: the revision CAS is the
+        // only way in, so nothing writes live events beside it.
         for _ in 0..JOURNEY_ATTEMPTS {
             let Some(read) = self.read_kept(task_id).await? else {
                 return Err(TaskError::OperationRejected(
                     "this task is no longer in play",
                 ));
             };
-            // A removed task still records the cleanup events that describe a sandbox
-            // going away, and the revision guard's kept condition would refuse them.
-            if !read.kept {
-                self.insert_events(task_id, events).await?;
-                return self
-                    .read_task(task_id)
-                    .await?
-                    .ok_or(TaskError::OperationRejected(
-                        "this task is no longer in play",
-                    ));
-            }
             if self.append_guarded(task_id, read.revision, events).await? {
                 return self
                     .read_task(task_id)
@@ -767,28 +823,6 @@ impl PostgresState {
         Err(TaskError::OperationRejected(
             "the task changed while its events were being recorded; retry",
         ))
-    }
-
-    async fn insert_events(
-        &self,
-        task_id: &str,
-        events: &[TaskHistoryEvent],
-    ) -> Result<(), TaskError> {
-        for event in events {
-            let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
-            sqlx::query(
-                "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
-                 VALUES ($1, $2, $3, $4::jsonb)",
-            )
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(task_id)
-            .bind(now_ms())
-            .bind(payload)
-            .execute(&self.pool)
-            .await
-            .map_err(TaskError::Database)?;
-        }
-        Ok(())
     }
 
     pub(super) async fn claim_start(
@@ -1138,4 +1172,41 @@ fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
             title: thread.title.clone(),
             wants_a_person: thread.waits_on_operator(),
         })
+}
+
+// The invocation lease lives a little longer than the gap between renewals, so a single
+// missed renewal over a slow await does not hand the store to a second process.
+const OWNER_TTL_MS: i64 = 30_000;
+const OWNER_RENEW_MS: u64 = 8_000;
+
+// Keep the lease alive while the invocation runs. A renewal that finds the row gone or
+// owned by someone else means this process has lost ownership: it stops renewing and
+// records the loss, so the invocation stops before its next recovery or claim.
+fn spawn_owner_renewer(pool: sqlx::PgPool, owner: String, lost: Arc<AtomicBool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = interval(Duration::from_millis(OWNER_RENEW_MS));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let renewed: Result<Option<(String,)>, sqlx::Error> = sqlx::query_as(
+                "UPDATE store_invocation SET expires_at_ms = $2 \
+                 WHERE id = 'invocation' AND owner = $1 RETURNING owner",
+            )
+            .bind(&owner)
+            .bind(now_ms() + OWNER_TTL_MS)
+            .fetch_optional(&pool)
+            .await;
+            match renewed {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    lost.store(true, AtomicOrdering::Release);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not renew the store invocation lease; retrying")
+                }
+            }
+        }
+    })
 }
