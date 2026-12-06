@@ -50,19 +50,12 @@ impl StoreKind {
     }
 }
 
-// A DSN is a secret: it carries a password, so it is read from the environment at
-// open time rather than written into serve.toml, the way the checkpoint credentials
-// are. The name is configurable so a host can hold more than one.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StoreSettings {
     #[serde(default)]
     pub kind: StoreKind,
-    #[serde(default = "default_url_env")]
-    pub url_env: String,
-}
-
-fn default_url_env() -> String {
-    "ALTITUDE_POSTGRES_URL".to_owned()
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_env: Option<String>,
 }
 
 // A task a caller may ask the claim rule about. Discovery is deliberately not the
@@ -327,7 +320,6 @@ impl UnreadWake {
 #[derive(Clone)]
 pub enum TaskState {
     Sqlite(TaskStore),
-    #[cfg(feature = "postgres")]
     Postgres(super::postgres_state::PostgresState),
 }
 
@@ -339,18 +331,9 @@ impl TaskState {
         store: Option<&StoreSettings>,
     ) -> Result<Self, Box<dyn Error>> {
         match store {
-            #[cfg(feature = "postgres")]
             Some(settings) if settings.kind == StoreKind::Postgres => Ok(Self::Postgres(
                 super::postgres_state::PostgresState::connect(settings).await?,
             )),
-            #[cfg(not(feature = "postgres"))]
-            Some(settings) if settings.kind == StoreKind::Postgres => {
-                let _ = settings;
-                Err(
-                    "this build has no postgres task store; rebuild with --features postgres"
-                        .into(),
-                )
-            }
             _ => {
                 let database = Database::open(config).await?;
                 Ok(Self::Sqlite(TaskStore::new(&database)))
@@ -362,7 +345,6 @@ impl TaskState {
     pub async fn discover_due(&self) -> Result<Vec<DueTask>, TaskError> {
         match self {
             Self::Sqlite(store) => store.discover_due().await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.discover_due().await,
         }
     }
@@ -461,7 +443,6 @@ impl TaskReadBackend for TaskState {
     async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_task_log(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_task_log(task_id).await,
         }
     }
@@ -469,7 +450,6 @@ impl TaskReadBackend for TaskState {
     async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_task_logs().await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_task_logs().await,
         }
     }
@@ -483,7 +463,6 @@ impl ClaimBackend for TaskState {
     ) -> Result<Option<super::claim::ClaimRead>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_claim(task_id, claim_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_claim(task_id, claim_id).await,
         }
     }
@@ -501,7 +480,6 @@ impl ClaimBackend for TaskState {
                     .claim_if_current(task_id, expected, claim_id, owner)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => {
                 state
                     .claim_if_current(task_id, expected, claim_id, owner)
@@ -520,7 +498,6 @@ impl ReplyBackend for TaskState {
     ) -> Result<Option<super::reply::ReplyRead>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_reply(task_id, thread_id, reply_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_reply(task_id, thread_id, reply_id).await,
         }
     }
@@ -538,7 +515,6 @@ impl ReplyBackend for TaskState {
                     .append_reply(task_id, expected, reply_id, events)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => {
                 state
                     .append_reply(task_id, expected, reply_id, events)
@@ -556,7 +532,6 @@ impl JourneyBackend for TaskState {
     ) -> Result<Option<StartRead>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_start(task_id, turn_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_start(task_id, turn_id).await,
         }
     }
@@ -569,7 +544,6 @@ impl JourneyBackend for TaskState {
     ) -> Result<bool, TaskError> {
         match self {
             Self::Sqlite(store) => store.append_start(task_id, expected, draft).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.append_start(task_id, expected, draft).await,
         }
     }
@@ -581,7 +555,6 @@ impl JourneyBackend for TaskState {
     ) -> Result<Option<SettleRead>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_settle(task_id, turn_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_settle(task_id, turn_id).await,
         }
     }
@@ -599,7 +572,6 @@ impl JourneyBackend for TaskState {
                     .append_settle(task_id, expected, turn_id, events)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => {
                 state
                     .append_settle(task_id, expected, turn_id, events)
@@ -611,7 +583,6 @@ impl JourneyBackend for TaskState {
     async fn read_kept(&self, task_id: &str) -> Result<Option<KeptRead>, TaskError> {
         match self {
             Self::Sqlite(store) => store.read_kept(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.read_kept(task_id).await,
         }
     }
@@ -624,7 +595,6 @@ impl JourneyBackend for TaskState {
     ) -> Result<bool, TaskError> {
         match self {
             Self::Sqlite(store) => store.append_guarded(task_id, expected, events).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.append_guarded(task_id, expected, events).await,
         }
     }
@@ -634,20 +604,7 @@ impl JourneyBackend for TaskState {
 // migrates itself, so only the opt-in store is prepared here.
 pub(crate) async fn init_store(settings: &StoreSettings) -> Result<(), Box<dyn Error>> {
     match settings.kind {
-        StoreKind::Postgres => {
-            #[cfg(feature = "postgres")]
-            {
-                super::postgres_state::PostgresState::init_schema(settings).await
-            }
-            #[cfg(not(feature = "postgres"))]
-            {
-                let _ = settings;
-                Err(
-                    "this build has no postgres task store; rebuild with --features postgres"
-                        .into(),
-                )
-            }
-        }
+        StoreKind::Postgres => super::postgres_state::PostgresState::init_schema(settings).await,
         StoreKind::Sqlite => Err(
             "this remote's [store] selects SQLite, which this machine's own database already \
              provides; there is nothing to prepare"

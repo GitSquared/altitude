@@ -23,7 +23,6 @@ impl TaskState {
                 let _ = owner;
                 Ok(Some(StoreOwner::local()))
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.acquire_owner(owner).await,
         }
     }
@@ -33,7 +32,6 @@ impl TaskState {
     pub async fn held_owner(&self) -> Result<Option<(String, i64)>, TaskError> {
         match self {
             Self::Sqlite(_) => Ok(None),
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.held_owner().await,
         }
     }
@@ -47,7 +45,6 @@ impl TaskState {
                 let _ = owner;
                 Ok(None)
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.release_owner(owner).await,
         }
     }
@@ -55,7 +52,6 @@ impl TaskState {
     pub async fn list(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list().await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.list().await,
         }
     }
@@ -63,7 +59,6 @@ impl TaskState {
     pub async fn in_play(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.in_play().await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.in_play().await,
         }
     }
@@ -71,7 +66,6 @@ impl TaskState {
     pub async fn get(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.get(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.get(task_id).await,
         }
     }
@@ -79,7 +73,6 @@ impl TaskState {
     pub async fn is_kept(&self, task_id: &str) -> Result<bool, TaskError> {
         match self {
             Self::Sqlite(store) => store.is_kept(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.is_kept(task_id).await,
         }
     }
@@ -92,7 +85,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.create(draft, history, arrival).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.create(draft, history, arrival).await,
         }
     }
@@ -106,7 +98,6 @@ impl TaskState {
     ) -> Result<IntakeReceipt, TaskError> {
         match self {
             Self::Sqlite(store) => store.admit(draft, delivery).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.admit(draft, delivery).await,
         }
     }
@@ -114,7 +105,6 @@ impl TaskState {
     pub async fn events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
         match self {
             Self::Sqlite(store) => store.events(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.events(task_id).await,
         }
     }
@@ -126,7 +116,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.append_events(task_id, events).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.append_events(task_id, events).await,
         }
     }
@@ -151,7 +140,6 @@ impl TaskState {
                     )
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => {
                 state
                     .record_run_start(
@@ -174,7 +162,6 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.record_run_outcome(task_id, turn_id, events).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.record_run_outcome(task_id, turn_id, events).await,
         }
     }
@@ -182,7 +169,6 @@ impl TaskState {
     pub async fn run_can_settle(&self, task_id: &str, turn_id: &str) -> Result<bool, TaskError> {
         match self {
             Self::Sqlite(store) => store.run_can_settle(task_id, turn_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.run_can_settle(task_id, turn_id).await,
         }
     }
@@ -195,7 +181,6 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.claim_start(task_id, claim_id, owner).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.claim_start(task_id, claim_id, owner).await,
         }
     }
@@ -207,7 +192,6 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.relinquish_start(task_id, claim_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.relinquish_start(task_id, claim_id).await,
         }
     }
@@ -215,7 +199,6 @@ impl TaskState {
     pub async fn remove(&self, task_id: &str) -> Result<(), TaskError> {
         match self {
             Self::Sqlite(store) => store.remove(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.remove(task_id).await,
         }
     }
@@ -223,7 +206,6 @@ impl TaskState {
     pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
         match self {
             Self::Sqlite(store) => store.threads(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.threads(task_id).await,
         }
     }
@@ -234,7 +216,6 @@ impl TaskState {
     pub async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list_pull_request_watches().await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("list_pull_request_watches"),
         }
     }
@@ -246,7 +227,6 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.task_for_thread(task_id, thread_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("task_for_thread"),
         }
     }
@@ -263,7 +243,6 @@ impl TaskState {
                     .request_control(task_id, requested_mode, turn_id)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("request_control"),
         }
     }
@@ -276,7 +255,6 @@ impl TaskState {
     ) -> Result<(), TaskError> {
         match self {
             Self::Sqlite(store) => store.relinquish(task_id, transfer_id, recipient).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("relinquish"),
         }
     }
@@ -288,7 +266,6 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.record_pull_request_look(task_id, decide).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("record_pull_request_look"),
         }
     }
@@ -296,7 +273,6 @@ impl TaskState {
     pub async fn payloads(&self) -> Result<Vec<String>, TaskError> {
         match self {
             Self::Sqlite(store) => store.payloads().await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("payloads"),
         }
     }
@@ -309,7 +285,6 @@ impl TaskState {
     ) -> Result<TransferStaging, TaskError> {
         match self {
             Self::Sqlite(store) => store.begin_transfer(task_id, transfer_id, peer).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("begin_transfer"),
         }
     }
@@ -321,7 +296,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.express_operator_input(task_id, body).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("express_operator_input"),
         }
     }
@@ -338,7 +312,6 @@ impl TaskState {
                     .express_operator_input_as(operator, task_id, body)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("express_operator_input_as"),
         }
     }
@@ -346,7 +319,6 @@ impl TaskState {
     pub async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
         match self {
             Self::Sqlite(store) => store.unresolved_threads(task_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unresolved_threads(task_id).await,
         }
     }
@@ -358,7 +330,6 @@ impl TaskState {
     ) -> Result<Option<Thread>, TaskError> {
         match self {
             Self::Sqlite(store) => store.thread(task_id, thread_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.thread(task_id, thread_id).await,
         }
     }
@@ -371,7 +342,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.message_thread(task_id, thread_id, body).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.message_thread(task_id, thread_id, body).await,
         }
     }
@@ -383,7 +353,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.record_plan(task_id, steps).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("record_plan"),
         }
     }
@@ -396,7 +365,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.reply_in_thread(task_id, thread_id, body).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("reply_in_thread"),
         }
     }
@@ -414,7 +382,6 @@ impl TaskState {
                     .reply_in_thread_as(operator, task_id, thread_id, body)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("reply_in_thread_as"),
         }
     }
@@ -433,7 +400,6 @@ impl TaskState {
                     .reply_in_thread_as_idempotently(operator, task_id, thread_id, body, reply_id)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("reply_in_thread_as_idempotently"),
         }
     }
@@ -451,7 +417,6 @@ impl TaskState {
                     .resolve_thread(task_id, thread_id, by, resolving_message_id)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => {
                 state
                     .resolve_thread(task_id, thread_id, by, resolving_message_id)
@@ -468,7 +433,6 @@ impl TaskState {
     ) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.reopen_thread(task_id, thread_id, by).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.reopen_thread(task_id, thread_id, by).await,
         }
     }
@@ -487,7 +451,6 @@ impl TaskState {
                     .open_thread(task_id, kind, title, body, proposal)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => {
                 state
                     .open_thread(task_id, kind, title, body, proposal)
@@ -499,7 +462,6 @@ impl TaskState {
     pub async fn accept_review(&self, task_id: &str, thread_id: &str) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.accept_review(task_id, thread_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("accept_review"),
         }
     }
@@ -511,7 +473,6 @@ impl TaskState {
     ) -> Result<(Task, bool), TaskError> {
         match self {
             Self::Sqlite(store) => store.link_pull_request(task_id, pull_request).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("link_pull_request"),
         }
     }
@@ -527,7 +488,6 @@ impl TaskState {
                     .record_pull_request_observations(task_id, observations)
                     .await
             }
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("record_pull_request_observations"),
         }
     }
@@ -538,7 +498,6 @@ impl TaskState {
     ) -> Result<Vec<ProjectMemoryFile>, TaskError> {
         match self {
             Self::Sqlite(store) => store.project_memory_state(project_id).await,
-            #[cfg(feature = "postgres")]
             Self::Postgres(state) => state.unsupported("project_memory_state"),
         }
     }
