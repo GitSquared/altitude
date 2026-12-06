@@ -41,6 +41,14 @@ use super::workers::WorkerFleet;
 // What a host is given beyond its cache upload's own bound to take its sandbox down.
 const REMOVE_MARGIN: Duration = Duration::from_secs(60);
 
+// How long recovery gives a host the record already names to become visible again:
+// three heartbeats, the same silence the fleet calls a host gone. A host still
+// running after the master restarted at the same address re-registers within one;
+// one that is truly gone costs this wait once per invocation and is then kept, not
+// rebuilt over.
+const RECONNECT_PATIENCE: Duration = Duration::from_secs(30);
+const RECONNECT_POLL: Duration = Duration::from_millis(250);
+
 // The isolation provider for a master that has no sandbox runtime of its own: it
 // spawns a disposable host per sandbox and speaks to it over the link. The master
 // keeps every task's state; a host only ever holds one sandbox's compute.
@@ -824,6 +832,22 @@ impl IsolationEngine for WorkersIsolation {
 
     async fn sandbox_liveness(&self, id: String) -> SandboxLiveness {
         self.sandbox_liveness_of(&id).await
+    }
+
+    // Wait, without running the provision script, until every name the record carries
+    // is connected again or the patience runs out. A host that reconnects on its own is
+    // the one a restarted master must find; provisioning here could be a second host.
+    async fn await_reconnect(&self, sandbox_ids: &[String]) {
+        let deadline = Instant::now() + RECONNECT_PATIENCE;
+        loop {
+            if sandbox_ids.iter().all(|id| self.fleet.peer(id).is_some()) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            time::sleep(RECONNECT_POLL).await;
+        }
     }
 
     async fn stage_capsule(

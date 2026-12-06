@@ -29,6 +29,7 @@ use crate::tracker::TrackerIntegration;
 mod delegated_work;
 mod keepers;
 mod once;
+mod once_workers;
 mod pushed_trackers;
 mod run;
 mod serve_isolation;

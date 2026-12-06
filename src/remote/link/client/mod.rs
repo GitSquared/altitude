@@ -102,6 +102,25 @@ impl LinkClient {
         Ok(Dial(connection))
     }
 
+    // A peer that restarted at the same address and identity is a new process behind an
+    // old connection: the cached one has not been told it is gone, so every message written
+    // on it goes nowhere. Dropping it is what makes the next dial open a real connection
+    // instead of writing into the same silence. Without this a host never notices its
+    // master was replaced and never re-registers.
+    pub(crate) fn forget_peer(&self, peer: EndpointId) {
+        let mut peers = self.peers.lock().expect("the link's peer map");
+        let stale: Vec<Held> = peers
+            .keys()
+            .filter(|(id, _)| *id == peer)
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(connection) = peers.remove(&key) {
+                connection.close(0u32.into(), b"the peer is being redialed");
+            }
+        }
+    }
+
     pub(super) async fn say(
         &self,
         peer: impl Into<EndpointAddr>,

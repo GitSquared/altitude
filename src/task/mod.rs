@@ -167,6 +167,10 @@ pub enum TaskRecorderError {
     AgentChannel(io::Error),
     RepositoryListing(String),
     Credentials(CredentialsError),
+    // A sandbox the record names is on a machine that could not be reached. That is not
+    // a verified loss: the task and its sandbox are kept, and recovery is expected to
+    // try again once the machine is visible.
+    SandboxUnreachable { task_id: String },
 }
 impl fmt::Display for TaskRecorderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -178,7 +182,17 @@ impl fmt::Display for TaskRecorderError {
             Self::AgentChannel(error) => write!(formatter, "agent channel error: {error}"),
             Self::RepositoryListing(error) => formatter.write_str(error),
             Self::Credentials(error) => error.fmt(formatter),
+            Self::SandboxUnreachable { task_id } => {
+                write!(formatter, "task {task_id}'s sandbox is not reachable")
+            }
         }
+    }
+}
+impl TaskRecorderError {
+    // Whether recovery could not decide because the machine was not visible, as opposed
+    // to a loss the record can act on.
+    pub fn is_sandbox_unreachable(&self) -> bool {
+        matches!(self, Self::SandboxUnreachable { .. })
     }
 }
 impl Error for TaskRecorderError {}

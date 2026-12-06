@@ -3,7 +3,6 @@ use std::{
     env,
     error::Error,
     io,
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -116,7 +115,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             // its rest, and exits.
             ServeCommand::Once => {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
-                return once::run(&config, &settings).await;
+                return once::run(&config, &settings, args.listen.as_deref()).await;
             }
         }
     }
@@ -154,17 +153,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         "Remote configuration"
     );
 
-    let listen: SocketAddr = args
-        .listen
-        .as_deref()
-        .unwrap_or(&settings.listen)
-        .parse()
-        .map_err(|error| {
-            io::Error::other(format!(
-                "{} is not an address and port: {error}",
-                args.listen.as_deref().unwrap_or(&settings.listen)
-            ))
-        })?;
+    let listen = settings.listen_address(args.listen.as_deref())?;
 
     let mut tracker_integration: Option<Arc<dyn TrackerIntegration>> = None;
     let mut tracker_error = None;

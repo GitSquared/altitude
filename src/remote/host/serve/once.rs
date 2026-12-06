@@ -12,25 +12,18 @@ use crate::{
     },
 };
 
-use super::settings::ServeSettings;
+use super::{once_workers, settings::ServeSettings};
 
 // One shot of this remote's own work: take the same single-owner lock the resident
 // client and remote take, recover what a process that is gone left behind, claim at
 // most one due task, and drive it and every turn it starts to a durable rest.
 // Ordinary admission is never enabled, so the command starts nothing else. The one
 // line and the status are this command's contract and live here with it.
-pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(), Box<dyn Error>> {
-    // The boundary of this first slice, checked before the store is opened or
-    // anything is recovered. A remote configured with [workers] grows beyond this
-    // machine through a fleet, and driving one box for one task is a later slice;
-    // refusing here keeps that config from silently becoming local Microsandbox.
-    if settings.workers.is_some() {
-        return Err(
-            "altitude serve once runs a standalone remote's own sandbox, but this \
-             remote is configured with [workers]. Run `altitude serve` for a workers remote."
-                .into(),
-        );
-    }
+pub(super) async fn run(
+    config: &Config,
+    settings: &ServeSettings,
+    listen: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     // Logs go to the file, so stdout carries the one line a caller reads.
     let _log = logging::init(config).ok();
     // The lock is taken before the database is opened or anything is recovered: the
@@ -38,17 +31,33 @@ pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(),
     // resident remote working the same directory refuses this one, and this one
     // refuses it.
     let _instance = instance::Instance::claim(&config.database_path())?;
-    let report = match IsolationBackend::from_env_var() {
-        IsolationBackend::Microsandbox => {
-            work(config, settings, MicrosandboxIsolation::new(config)).await?
+    // A remote configured with [workers] owns no sandbox runtime: it grows one
+    // disposable host through the operator's scripts and drives the claimed task on
+    // it. The rest of this file is the same either way, because the worker engine is
+    // an `IsolationEngine` like the local ones.
+    let report = if settings.workers.is_some() {
+        let workers = once_workers::start(config, settings, listen).await?;
+        work(config, settings, workers.isolation()).await?
+    } else {
+        match IsolationBackend::from_env_var() {
+            IsolationBackend::Microsandbox => {
+                work(config, settings, MicrosandboxIsolation::new(config)).await?
+            }
+            IsolationBackend::Testbed => {
+                work(config, settings, TestbedIsolation::new(config)).await?
+            }
         }
-        IsolationBackend::Testbed => work(config, settings, TestbedIsolation::new(config)).await?,
     };
     println!("{}", report.line());
     match report {
         Report::RecoveryFailed { failed } => {
             Err(format!("{failed} task(s) could not be recovered; nothing was claimed").into())
         }
+        Report::Reconnecting { deferred } => Err(format!(
+            "{deferred} task(s) are on a host that has not rejoined yet; they were kept and \
+             this invocation should be retried"
+        )
+        .into()),
         _ => Ok(()),
     }
 }
@@ -84,14 +93,29 @@ where
     // cannot be recovered is not something to claim around: the scan is reported as
     // failed rather than mistaken for a quiet queue.
     let mut failed = 0;
+    let mut deferred = 0;
     for result in recorder.recover_all().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "a task could not be recovered");
-            failed += 1;
+        match result {
+            Ok(_) => {}
+            // A host the record names that is not visible yet is not a failure: the task
+            // and its sandbox are kept, and a later invocation recovers it once the host
+            // rejoins. Reporting it as idle would be a lie — nothing was claimed and the
+            // work is still out there — so the caller is told to try again.
+            Err(error) if error.is_sandbox_unreachable() => {
+                tracing::warn!(%error, "a task's sandbox is not reachable yet");
+                deferred += 1;
+            }
+            Err(error) => {
+                tracing::error!(%error, "a task could not be recovered");
+                failed += 1;
+            }
         }
     }
     if failed > 0 {
         return Ok(Report::RecoveryFailed { failed });
+    }
+    if deferred > 0 {
+        return Ok(Report::Reconnecting { deferred });
     }
     // The runner's notifications have no reader here, and an unbounded channel
     // nothing drains is memory a long run would spend for nothing: close it before
@@ -139,6 +163,9 @@ enum Report {
     RecoveryFailed {
         failed: usize,
     },
+    Reconnecting {
+        deferred: usize,
+    },
 }
 
 impl Report {
@@ -156,6 +183,7 @@ impl Report {
             Report::Queued { task_id } => format!("queued {task_id}"),
             Report::Settled { task_id } => format!("settled {task_id}"),
             Report::RecoveryFailed { failed } => format!("recovery_failed {failed}"),
+            Report::Reconnecting { deferred } => format!("reconnecting {deferred}"),
         }
     }
 }

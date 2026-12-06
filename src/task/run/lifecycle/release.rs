@@ -146,6 +146,30 @@ where
             Ok(tasks) => tasks,
             Err(error) => return vec![Err(error)],
         };
+        // Sandboxes the record already names on machines that may not be visible yet: a
+        // worker's host can still be re-registering after the master restarted at the
+        // same address. One bounded wait for all of them, before any decision, so a
+        // liveness probe is not the first thing a returning host is judged by. Nothing
+        // is provisioned here, so a host that is still running is not made twice.
+        let mut named = Vec::new();
+        for task in &tasks {
+            if task.facts.has_sandbox
+                && let Some(id) = &task.facts.sandbox_id
+            {
+                named.push(id.clone());
+            }
+            if let Some(id) = &task.facts.launching_sandbox_id {
+                named.push(id.clone());
+            }
+            if let Some(id) = &task.facts.releasing_sandbox_id {
+                named.push(id.clone());
+            }
+        }
+        named.sort();
+        named.dedup();
+        if !named.is_empty() {
+            self.isolation.await_reconnect(&named).await;
+        }
         // A source sandbox a pause recorded but whose removal was never confirmed:
         // retry it before anything is admitted, so the identity the record carries is
         // the one removed and no resumed sandbox can be mistaken for the old source.
@@ -171,12 +195,19 @@ where
                     && task.facts.has_sandbox
                 {
                     // A host that answers is trusted to say the sandbox is gone; one
-                    // that cannot be asked leaves the record alone, and the work with it.
-                    let exited = matches!(
-                        recorder.isolation.sandbox_liveness(sandbox_id.clone()).await,
-                        SandboxLiveness::Exited
-                    );
-                    if exited {
+                    // that cannot be asked is not a host that lost the sandbox. Keep the
+                    // record and the work, and report the task as one a later invocation
+                    // can still recover rather than failing it or rebuilding over it.
+                    let liveness = recorder
+                        .isolation
+                        .sandbox_liveness(sandbox_id.clone())
+                        .await;
+                    if matches!(liveness, SandboxLiveness::Unknown) {
+                        return Err(TaskRecorderError::SandboxUnreachable {
+                            task_id: task.id.clone(),
+                        });
+                    }
+                    if matches!(liveness, SandboxLiveness::Exited) {
                         task = recorder.record_sandbox_lost(&task).await?;
                     } else {
                     if let Err(error) = recorder.isolation.stop_work(sandbox_id.clone()).await {
