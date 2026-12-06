@@ -209,14 +209,6 @@ where
                     }
                     if matches!(liveness, SandboxLiveness::Exited) {
                         task = recorder.record_sandbox_lost(&task).await?;
-                    } else if recorder.store.is_shared() {
-                        // A shared store cannot show that the invocation which grew this
-                        // sandbox is gone: a lease that expired is not proof. Leave the
-                        // worker and its source where they are and defer to an invocation
-                        // that can establish absence.
-                        return Err(TaskRecorderError::SandboxUnreachable {
-                            task_id: task.id.clone(),
-                        });
                     } else {
                     if let Err(error) = recorder.isolation.stop_work(sandbox_id.clone()).await {
                         tracing::warn!(%error, "could not stop the sandbox before archiving it");

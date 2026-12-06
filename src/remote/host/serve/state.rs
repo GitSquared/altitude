@@ -86,3 +86,22 @@ pub(super) async fn prepare_store(settings: &ServeSettings) -> Result<(), Box<dy
     };
     init_store(store).await
 }
+
+// Clear the invocation owner a crashed one-shot left behind, after the operator has
+// established the holder is gone. A fail-closed owner has no expiry, so this is the
+// only way the row goes away and recovery may proceed.
+pub(super) async fn reconcile(
+    config: &Config,
+    settings: &ServeSettings,
+    yes: bool,
+) -> Result<(), Box<dyn Error>> {
+    if !yes {
+        return Err("pass --yes once you have established the previous holder is gone".into());
+    }
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    match state.reconcile_owner().await? {
+        Some(owner) => println!("reconciled: released invocation {owner}"),
+        None => println!("reconciled: no invocation owner was recorded"),
+    }
+    Ok(())
+}

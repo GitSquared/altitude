@@ -154,6 +154,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
                 return match args.command {
                     StoreCommand::Init => state::prepare_store(&settings).await,
+                    StoreCommand::Reconcile { yes } => {
+                        state::reconcile(&config, &settings, yes).await
+                    }
                 };
             }
         }

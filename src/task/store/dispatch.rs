@@ -28,26 +28,23 @@ impl TaskState {
         }
     }
 
-    // The same store, writing under this invocation's lease. Guarded writes carry it,
-    // so a holder whose lease was taken stops writing rather than racing the new owner.
-    pub fn with_owner(self, owner: &str) -> Self {
+    // The owner a one-shot could not take, with the time it was taken, so the refusal
+    // can name what to reconcile.
+    pub async fn held_owner(&self) -> Result<Option<(String, i64)>, TaskError> {
         match self {
-            Self::Sqlite(store) => {
-                let _ = owner;
-                Self::Sqlite(store)
-            }
+            Self::Sqlite(_) => Ok(None),
             #[cfg(feature = "postgres")]
-            Self::Postgres(state) => Self::Postgres(state.with_owner(owner)),
+            Self::Postgres(state) => state.held_owner().await,
         }
     }
 
-    // A store more than one machine's invocations can reach. Recovery on one cannot
-    // assume another process is gone just because a lease expired.
-    pub fn is_shared(&self) -> bool {
+    // Clear the store owner after the operator has established the holder is gone. The
+    // only way a crashed holder's row goes away.
+    pub async fn reconcile_owner(&self) -> Result<Option<String>, TaskError> {
         match self {
-            Self::Sqlite(_) => false,
+            Self::Sqlite(_) => Ok(None),
             #[cfg(feature = "postgres")]
-            Self::Postgres(_) => true,
+            Self::Postgres(state) => state.release_owner().await,
         }
     }
 

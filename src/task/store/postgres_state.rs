@@ -11,9 +11,6 @@
 use std::cmp::Ordering;
 use std::env;
 use std::error::Error;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -34,8 +31,6 @@ use crate::task::{
     LeadingThread, PendingReply, Task, TaskDraft, TaskExecutionMode, TaskExecutionStatus,
     TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadMessage, ThreadTransition,
 };
-use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, interval};
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -45,9 +40,6 @@ use tokio::time::{MissedTickBehavior, interval};
 #[derive(Clone)]
 pub struct PostgresState {
     pool: sqlx::PgPool,
-    // The invocation lease this store writes under, when a one-shot holds one. Every
-    // guarded write carries it, so a holder whose lease was taken stops writing.
-    owner: Option<Arc<str>>,
 }
 
 impl PostgresState {
@@ -69,14 +61,7 @@ impl PostgresState {
     // than the name of the environment that holds it.
     pub(super) async fn open(url: &str) -> Result<Self, Box<dyn Error>> {
         let pool = sqlx::PgPool::connect(url).await?;
-        Ok(Self { pool, owner: None })
-    }
-
-    // The same store, writing under this invocation's lease. A clone without the owner
-    // writes unfenced, which is what the reply and state callers want.
-    pub(super) fn with_owner(mut self, owner: &str) -> Self {
-        self.owner = Some(Arc::from(owner));
-        self
+        Ok(Self { pool })
     }
 
     // The schema is the operator's to create, and this is the reproducible way to do
@@ -91,7 +76,7 @@ impl PostgresState {
     }
 
     fn claim(&self) -> PostgresClaim {
-        PostgresClaim::new(self.pool.clone(), self.owner.clone())
+        PostgresClaim::new(self.pool.clone())
     }
 
     fn reply(&self) -> PostgresReply {
@@ -302,28 +287,25 @@ impl JourneyBackend for PostgresState {
                 UPDATE tasks SET revision = revision
                 WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
                   AND tasks.revision = $2
-                  AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM store_invocation o
-                       WHERE o.id = 'invocation' AND o.owner = $3))
                   AND (SELECT e.payload #>> '{data,sandbox_id}'
                        FROM task_event_logs e
                        WHERE e.task_id = tasks.id
                          AND e.payload #> '{data,sandbox_id}' IS NOT NULL
-                       ORDER BY e.sequence DESC LIMIT 1) = $4
+                       ORDER BY e.sequence DESC LIMIT 1) = $3
                   AND NOT EXISTS (SELECT 1 FROM task_event_logs e
                                   WHERE e.task_id = tasks.id AND e.event_type = 'turn_started'
-                                    AND e.payload #>> '{data,turn_id}' = $5)
+                                    AND e.payload #>> '{data,turn_id}' = $4)
                 RETURNING tasks.id
             ),
             appended AS (
                 INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload)
-                SELECT $6, won.id, $7, $8::jsonb FROM won RETURNING 1
+                SELECT $5, won.id, $6, $7::jsonb FROM won RETURNING 1
             )
             SELECT EXISTS (SELECT 1 FROM appended)
             "#,
         )
         .bind(task_id)
         .bind(expected.0)
-        .bind(self.owner.as_deref())
         .bind(&draft.sandbox_id)
         .bind(&draft.turn_id)
         .bind(Uuid::new_v4().to_string())
@@ -392,10 +374,10 @@ impl JourneyBackend for PostgresState {
     ) -> Result<bool, TaskError> {
         append_batch(
             self.pool.clone(),
-            self.owner.as_deref(),
             task_id,
             expected,
             Some(turn_id),
+            false,
             events,
         )
         .await
@@ -421,10 +403,10 @@ impl JourneyBackend for PostgresState {
     ) -> Result<bool, TaskError> {
         append_batch(
             self.pool.clone(),
-            self.owner.as_deref(),
             task_id,
             expected,
             None,
+            allow_removed(events),
             events,
         )
         .await
@@ -489,24 +471,21 @@ impl PostgresState {
 // plain append between a start and a settle.
 async fn append_batch(
     pool: sqlx::PgPool,
-    owner: Option<&str>,
     task_id: &str,
     expected: TaskRevision,
     turn_id: Option<&str>,
+    allow_removed: bool,
     events: &[TaskHistoryEvent],
 ) -> Result<bool, TaskError> {
     let mut sql = String::from(
         "WITH won AS (\n\
              UPDATE tasks SET revision = revision\n\
-             WHERE tasks.id = $1 AND tasks.revision = $2\n",
+             WHERE tasks.id = $1 AND tasks.revision = $2\n\
+               AND (tasks.removed_at_ms IS NULL OR $3)\n",
     );
-    // $1 and $2 are the task and the revision; $3 is the invocation lease, or NULL
-    // for a caller with no lease to fence by.
+    // $1 and $2 are the task and the revision; $3 allows an append to a task that was
+    // logically removed, and only the cleanup events a removal still owes set it.
     let mut next = 4;
-    sql.push_str(
-        "  AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM store_invocation o\n\
-             WHERE o.id = 'invocation' AND o.owner = $3))\n",
-    );
     if turn_id.is_some() {
         sql.push_str(&format!(
             "  AND (SELECT payload #>> '{{data,turn_id}}' FROM task_event_logs\n\
@@ -557,7 +536,7 @@ async fn append_batch(
     let mut query = sqlx::query_as::<_, (bool,)>(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
         .bind(expected.0)
-        .bind(owner);
+        .bind(allow_removed);
     if let Some(guarded_turn) = turn_id {
         query = query
             .bind(guarded_turn.to_owned())
@@ -657,37 +636,48 @@ impl PostgresState {
         Err(TaskError::Unsupported(operation))
     }
 
-    // Take the store-wide invocation lease, or answer `None` when another live process
-    // holds it. The conditional upsert is the whole guard: the row is taken when it is
-    // free, already ours, or stale.
+    // Take the store-wide invocation owner, or answer `None` when another process
+    // holds it. There is no expiry and no takeover: a holder that did not release its
+    // owner is reported to the operator rather than assumed gone.
     pub(super) async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
-        let now = now_ms();
         let acquired: Option<(String,)> = sqlx::query_as(
-            "INSERT INTO store_invocation (id, owner, expires_at_ms) \
+            "INSERT INTO store_invocation (id, owner, acquired_at_ms) \
              VALUES ('invocation', $1, $2) \
-             ON CONFLICT (id) DO UPDATE \
-             SET owner = EXCLUDED.owner, expires_at_ms = EXCLUDED.expires_at_ms \
-             WHERE store_invocation.owner = EXCLUDED.owner \
-                OR store_invocation.expires_at_ms <= $3 \
+             ON CONFLICT (id) DO NOTHING \
              RETURNING owner",
         )
         .bind(owner)
-        .bind(now + OWNER_TTL_MS)
-        .bind(now)
+        .bind(now_ms())
         .fetch_optional(&self.pool)
         .await
         .map_err(TaskError::Database)?;
         if acquired.is_none() {
             return Ok(None);
         }
-        let lost = Arc::new(AtomicBool::new(false));
-        let renewer = spawn_owner_renewer(self.pool.clone(), owner.to_owned(), Arc::clone(&lost));
         Ok(Some(StoreOwner::postgres(PostgresInvocation::new(
             self.pool.clone(),
             owner.to_owned(),
-            lost,
-            renewer,
         ))))
+    }
+
+    // The owner a one-shot could not take, with the time it was taken, for the message
+    // that asks the operator to reconcile.
+    pub(super) async fn held_owner(&self) -> Result<Option<(String, i64)>, TaskError> {
+        sqlx::query_as("SELECT owner, acquired_at_ms FROM store_invocation WHERE id = 'invocation'")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(TaskError::Database)
+    }
+
+    // Clear the owner after the operator has established the holder is gone. This is
+    // the only way a crashed holder's row is removed.
+    pub(super) async fn release_owner(&self) -> Result<Option<String>, TaskError> {
+        let held: Option<(String,)> =
+            sqlx::query_as("DELETE FROM store_invocation WHERE id = 'invocation' RETURNING owner")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(TaskError::Database)?;
+        Ok(held.map(|(owner,)| owner))
     }
 
     pub(super) async fn read_task(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
@@ -1210,39 +1200,17 @@ fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
         })
 }
 
-// The invocation lease lives a little longer than the gap between renewals, so a single
-// missed renewal over a slow await does not hand the store to a second process.
-const OWNER_TTL_MS: i64 = 30_000;
-const OWNER_RENEW_MS: u64 = 8_000;
-
-// Keep the lease alive while the invocation runs. A renewal that finds the row gone or
-// owned by someone else means this process has lost ownership: it stops renewing and
-// records the loss, so the invocation stops before its next recovery or claim.
-fn spawn_owner_renewer(pool: sqlx::PgPool, owner: String, lost: Arc<AtomicBool>) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = interval(Duration::from_millis(OWNER_RENEW_MS));
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            let renewed: Result<Option<(String,)>, sqlx::Error> = sqlx::query_as(
-                "UPDATE store_invocation SET expires_at_ms = $2 \
-                 WHERE id = 'invocation' AND owner = $1 RETURNING owner",
+// The only appends a task that was logically removed still owes: the events that say a
+// sandbox or a capsule is gone. Everything else is guarded by the task being kept, or a
+// stale lifecycle write could land after the removal.
+fn allow_removed(events: &[TaskHistoryEvent]) -> bool {
+    !events.is_empty()
+        && events.iter().all(|event| {
+            matches!(
+                event,
+                TaskHistoryEvent::SandboxRemoved { .. }
+                    | TaskHistoryEvent::SandboxReleased { .. }
+                    | TaskHistoryEvent::CapsuleRemoved { .. }
             )
-            .bind(&owner)
-            .bind(now_ms() + OWNER_TTL_MS)
-            .fetch_optional(&pool)
-            .await;
-            match renewed {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    lost.store(true, AtomicOrdering::Release);
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not renew the store invocation lease; retrying")
-                }
-            }
-        }
-    })
+        })
 }

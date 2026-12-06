@@ -42,13 +42,13 @@ CREATE OR REPLACE VIEW finished_tasks AS
 
 -- The single invocation that may recover or prepare work against this store. The
 -- local `Instance` file lock fences one machine's data directory; it fences nothing
--- on a shared store, so a one-shot takes this lease before it recovers anything. It
--- is a lease and not a lock: a crashed holder stops renewing and the row is stealable
--- once `expires_at_ms` passes.
+-- on a shared store, so a one-shot takes this owner before it recovers anything. There
+-- is no expiry: a crashed holder leaves the row, and the next invocation reports it for
+-- the operator to reconcile once absence is established.
 CREATE TABLE IF NOT EXISTS store_invocation (
     id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
-    expires_at_ms BIGINT NOT NULL
+    acquired_at_ms BIGINT NOT NULL
 );
 
 -- The revision is the log's own position, maintained on every append so a guarded

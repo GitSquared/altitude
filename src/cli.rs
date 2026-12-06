@@ -168,6 +168,8 @@ pub struct StateArgs {
 
 const STORE_MODE: &str = "Prepare the external task store this remote's [store] selects. `init` creates the tables a task's log and revision live in, idempotently, so an operator can provision a Postgres store without a second schema of their own.";
 
+const RECONCILE_ABOUT: &str = "Clear the invocation owner a crashed one-shot left behind, so the next invocation may recover. There is no automatic takeover by expiry, so this is the only way that row goes away; pass --yes only once you have established the previous holder is gone.";
+
 #[derive(Debug, Args)]
 pub struct StoreArgs {
     #[command(subcommand)]
@@ -177,6 +179,14 @@ pub struct StoreArgs {
 #[derive(Debug, Subcommand)]
 pub enum StoreCommand {
     Init,
+    #[command(about = RECONCILE_ABOUT)]
+    Reconcile {
+        #[arg(
+            long,
+            help = "Confirm you have established the previous holder is gone"
+        )]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]

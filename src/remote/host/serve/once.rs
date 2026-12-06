@@ -5,7 +5,6 @@ use crate::{
     instance,
     isolation::{self, IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     logging,
-    task::store::StoreOwner,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskRecorder, TaskRunner, TaskState,
         TurnRest, is_due,
@@ -28,7 +27,7 @@ pub(super) async fn run(
     let _log = logging::init(config).ok();
     // This file lock fences one machine's data directory and nothing else. On a shared
     // store it does not make this process the only owner, so the store's own invocation
-    // lease below is what makes recovery and worker work safe.
+    // owner below is what makes recovery and worker work safe.
     let _instance = instance::Instance::claim(&config.database_path())?;
     // A `[store]` selecting an external backend is opened here through the same
     // `TaskState` the reply and state callers use; the worker transport and the
@@ -36,48 +35,38 @@ pub(super) async fn run(
     let store = TaskState::open(config, settings.store.as_ref()).await?;
     let owner_id = format!("{}-{}", config.identity()?.id, uuid::Uuid::new_v4());
     let Some(owner) = store.acquire_owner(&owner_id).await? else {
-        // Another live invocation owns this store. Refuse before a sandbox is grown or
-        // anything is recovered, rather than recovering over a claim or a worker it is
-        // still using.
+        // Another process holds the store. Refuse before a sandbox is grown or anything
+        // is recovered, and name what the operator has to reconcile: there is no
+        // takeover by expiry, because an expired row cannot show the holder is gone.
         println!("store_busy");
-        return Err(
-            "another altitude invocation owns this task store; retry once it finishes".into(),
-        );
+        return Err(match store.held_owner().await? {
+            Some((holder, _)) => format!(
+                "altitude invocation {holder} owns this task store; if it is gone, run \
+                 `altitude serve store reconcile --yes` once you have established that"
+            ),
+            None => "another altitude invocation owns this task store; retry later".to_owned(),
+        }
+        .into());
     };
     // A remote configured with [workers] owns no sandbox runtime: it grows one
     // disposable host through the operator's scripts and drives the claimed task on
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
-    let store = store.with_owner(&owner_id);
     let report = if settings.workers.is_some() {
         let workers = once_workers::start(config, settings, listen).await?;
-        work(config, settings, store, &owner, workers.isolation()).await
+        work(config, settings, store, workers.isolation()).await
     } else {
         match IsolationBackend::from_env_var() {
             IsolationBackend::Microsandbox => {
-                work(
-                    config,
-                    settings,
-                    store,
-                    &owner,
-                    MicrosandboxIsolation::new(config),
-                )
-                .await
+                work(config, settings, store, MicrosandboxIsolation::new(config)).await
             }
             IsolationBackend::Testbed => {
-                work(
-                    config,
-                    settings,
-                    store,
-                    &owner,
-                    TestbedIsolation::new(config),
-                )
-                .await
+                work(config, settings, store, TestbedIsolation::new(config)).await
             }
         }
     };
-    // Give the lease back rather than leaving the next invocation to wait for it to
-    // expire.
+    // Give the owner back on a graceful exit. A crash leaves the row for the operator to
+    // reconcile, which is the point of a fail-closed owner.
     owner.release().await;
     let report = report?;
     println!("{}", report.line());
@@ -98,25 +87,11 @@ async fn work<E>(
     config: &Config,
     settings: &ServeSettings,
     store: TaskState,
-    owner: &StoreOwner,
     isolation: E,
 ) -> Result<Report, Box<dyn Error>>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    // Losing the lease means another process has taken this store over. Stop before the
-    // next step that would recover a claim or a sandbox it may own.
-    let ensure_owner = |owner: &StoreOwner| -> Result<(), Box<dyn Error>> {
-        if owner.has_lost() {
-            Err(
-                "this invocation lost the task store to another process; nothing more was written"
-                    .into(),
-            )
-        } else {
-            Ok(())
-        }
-    };
-    ensure_owner(owner)?;
     // The runtime before the store: recovery may have to park a sandbox a previous
     // process left running, and a start cannot proceed without one. A runtime that
     // cannot come up is the caller's problem, not a task's, so it stops the
@@ -125,7 +100,6 @@ where
     super::run::wait_until_ready(&mut prepared)
         .await
         .map_err(io::Error::other)?;
-    ensure_owner(owner)?;
     let recorder = TaskRecorder::new(
         store,
         isolation,
@@ -140,7 +114,6 @@ where
     // interrupted is parked or queued by the same pass. A task that cannot be recovered
     // is not something to claim around: the scan is reported as failed rather than
     // mistaken for a quiet queue.
-    ensure_owner(owner)?;
     let mut failed = 0;
     let mut deferred = 0;
     for result in recorder.recover_all().await {
@@ -171,12 +144,10 @@ where
     // the run starts, so every notification is dropped rather than held.
     let (runner, updates) = TaskRunner::new(recorder);
     drop(updates);
-    ensure_owner(owner)?;
     let Some(claimed) = runner.claim_due().await? else {
         return Ok(Report::Idle);
     };
     let task_id = claimed.task.id.clone();
-    ensure_owner(owner)?;
     match runner.run_claimed(claimed).await {
         Ok(TurnRest::Durable(task)) => {
             // The store can queue the next turn in the same write that pauses the
