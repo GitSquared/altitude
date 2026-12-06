@@ -19,7 +19,11 @@ use super::{once_workers, settings::ServeSettings};
 // most one due task, and drive it and every turn it starts to a durable rest.
 // Ordinary admission is never enabled, so the command starts nothing else. The one
 // line and the status are this command's contract and live here with it.
-pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(), Box<dyn Error>> {
+pub(super) async fn run(
+    config: &Config,
+    settings: &ServeSettings,
+    listen: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     // Logs go to the file, so stdout carries the one line a caller reads.
     let _log = logging::init(config).ok();
     // The lock is taken before the database is opened or anything is recovered: the
@@ -32,7 +36,7 @@ pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(),
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
     let report = if settings.workers.is_some() {
-        let workers = once_workers::start(config, settings).await?;
+        let workers = once_workers::start(config, settings, listen).await?;
         work(config, settings, workers.isolation()).await?
     } else {
         match IsolationBackend::from_env_var() {

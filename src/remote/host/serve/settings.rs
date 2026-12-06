@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{self, Write},
+    net::SocketAddr,
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -116,6 +117,19 @@ impl Default for ServeSettings {
 }
 
 impl ServeSettings {
+    // The address this remote listens on. An operator's `--listen` wins over the file,
+    // and it is the address a worker is told to reach, so both startup paths choose it
+    // the same way.
+    pub(crate) fn listen_address(
+        &self,
+        override_addr: Option<&str>,
+    ) -> Result<SocketAddr, io::Error> {
+        let chosen = override_addr.unwrap_or(&self.listen);
+        chosen.parse().map_err(|error| {
+            io::Error::other(format!("{chosen} is not an address and port: {error}"))
+        })
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
             Ok(source) => toml::from_str(&source).map_err(SettingsError::Parse),

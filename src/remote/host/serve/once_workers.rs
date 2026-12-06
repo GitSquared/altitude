@@ -1,4 +1,4 @@
-use std::{error::Error, io, net::SocketAddr, sync::Arc};
+use std::{error::Error, io, sync::Arc};
 
 use iroh::EndpointId;
 use tokio::sync::watch;
@@ -44,6 +44,7 @@ impl ScriptedWorkers {
 pub(super) async fn start(
     config: &Config,
     settings: &ServeSettings,
+    listen: Option<&str>,
 ) -> Result<ScriptedWorkers, Box<dyn Error>> {
     let workers = settings
         .workers
@@ -53,12 +54,7 @@ pub(super) async fn start(
     let identity = InstallationKey::load_or_create(config.data_dir().join("identity.key"))
         .map_err(io::Error::other)?;
     let label = config.identity().map_err(io::Error::other)?.label;
-    let listen: SocketAddr = settings.listen.parse().map_err(|error| {
-        io::Error::other(format!(
-            "{} is not an address and port: {error}",
-            settings.listen
-        ))
-    })?;
+    let listen = settings.listen_address(listen)?;
     // A second endpoint under the serving identity would look like one peer at two
     // addresses to a host, so the master dials from a key of its own.
     let client = LinkClient::from_endpoint(builder().bind().await.map_err(io::Error::other)?);
