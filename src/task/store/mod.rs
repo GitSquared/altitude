@@ -16,18 +16,24 @@ use crate::{
 mod claim;
 mod commit;
 mod events;
+mod journey;
 mod memory;
 // The Postgres backends, proven against a live server by an opt-in fixture. The reply
 // runs the same verdict and guarded commit the SQLite path does, over a reduced
-// projection instead of the display one. Wiring a Postgres store into `TaskStore` is its
-// own slice, so the backends are allowed to sit unused behind the feature until then.
+// projection instead of the display one. `journey` wires the reduced operations a
+// one-shot host needs behind the opt-in `[store]` selection; the display projection and
+// the resident's other operations are the next slice.
 #[cfg(feature = "postgres")]
-#[allow(dead_code)]
 mod postgres;
+#[cfg(feature = "postgres")]
+mod postgres_state;
 mod reply;
 mod reports;
 mod starts;
 mod threads;
+
+pub(crate) use journey::{StoreKind, StoreSettings, TaskState};
+pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.
 #[derive(FromRow)]

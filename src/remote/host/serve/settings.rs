@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DEFAULT_PORT, SettingsError};
+use crate::task::store::{StoreKind, StoreSettings};
 use crate::tracker::TrackerKind;
 use crate::tracker::providers::linear::settings::LinearSettings;
 
@@ -43,6 +44,12 @@ pub struct ServeSettings {
     // machine than the one that captured it. Absent, every checkpoint stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<CheckpointSettings>,
+    // The task-state backend. Absent is SQLite, the store every existing path uses.
+    // An opt-in external store answers the authorized reply `serve reply` records, and
+    // not the display projection or the resident's other operations yet; `serve` and
+    // `serve once` refuse it until then rather than silently working a different store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreSettings>,
 }
 
 // An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
@@ -112,6 +119,7 @@ impl Default for ServeSettings {
             pause_delegated_work: false,
             workers: None,
             checkpoints: None,
+            store: None,
         }
     }
 }
@@ -130,6 +138,15 @@ impl ServeSettings {
         })
     }
 
+    // The task store an opt-in `[store]` selects, when it is not SQLite. A command that
+    // has not been ported to it refuses rather than opening the local database and
+    // silently working a different store than the operator configured.
+    pub(crate) fn external_store(&self) -> Option<&StoreSettings> {
+        self.store
+            .as_ref()
+            .filter(|store| store.kind != StoreKind::Sqlite)
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
             Ok(source) => toml::from_str(&source).map_err(SettingsError::Parse),
@@ -140,6 +157,18 @@ impl ServeSettings {
             Err(error) => Err(SettingsError::Io(error)),
         }
     }
+}
+
+// The refusal a command that has not been ported to an external store returns, before
+// it opens the local database. Naming the store and the one command that does work
+// keeps the operator from having to guess what silently happened.
+pub(crate) fn external_store_error(store: &StoreSettings) -> String {
+    format!(
+        "this remote's [store] selects the {} task store, which `serve` and `serve once` \
+         cannot use yet: only `altitude serve reply` does. Remove [store], or set \
+         kind = \"sqlite\", to serve from this machine's database.",
+        store.kind.label()
+    )
 }
 
 fn template() -> String {
@@ -176,6 +205,15 @@ fn template() -> String {
          # prefix = \"altitude\"\n\
          # path_style = false\n\
          # name = \"altitude-checkpoints\"\n\
+         # The task-state backend. Absent is SQLite, the store every existing path\n\
+         # uses. An opt-in external store answers the authorized reply that `altitude\n\
+         # serve reply` records; it does not yet answer the display projection, an\n\
+         # agent turn, or the resident's other operations, so `serve` and `serve once`\n\
+         # refuse it rather than fall back to a different store. The DSN is a secret\n\
+         # and is read from the environment named here, never written in this file.\n\
+         # [store]\n\
+         # kind = \"postgres\"\n\
+         # url_env = \"ALTITUDE_POSTGRES_URL\"\n\
          \n\
          # A shared {name} app for work delegated from a task tracker. Install it with\n\
          # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\

@@ -20,8 +20,10 @@ preview = []
 # scripted harness and the fixtures tests and the TUI driver build on. Compiled
 # into the binary for a test build, and under `cfg(test)` always.
 testkit = []
-# The Postgres claim backend, proven against a live server by an opt-in fixture.
-# Off by default, so the shipped binary and the operator's setup stay SQLite-only.
+# The Postgres task-state backend the opt-in `[store]` config selects: the claim,
+# reply, start, settle and discovery operations the pause -> reply -> resume journey
+# needs, over a reduced projection. Off by default, so the shipped binary and the
+# operator's setup stay SQLite-only.
 postgres = ["sqlx/postgres"]
 
 [dependencies]

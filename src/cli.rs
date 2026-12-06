@@ -129,6 +129,8 @@ pub enum ServeCommand {
     Uninstall,
     #[command(long_about = ONCE_MODE)]
     Once,
+    #[command(long_about = REPLY_MODE)]
+    Reply(ReplyArgs),
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]
@@ -137,6 +139,31 @@ pub enum ServeCommand {
 
 const WORKER_TOKEN_ABOUT: &str =
     "Print the token a host named NAME joins this remote with, for a host made outside it";
+
+const REPLY_MODE: &str = "Record an operator's reply in the task store this remote's [store] selects, without the interface. The operator is named explicitly, so the reply is recorded under the identity the caller claims and never silently under this machine's. The store must agree the task belongs to that operator, and a store error refuses the reply rather than being read as an absent one. The reply id is the durable identity a retried caller keeps: an Iroh request id, or a hosted webhook's verified delivery id.";
+
+#[derive(Debug, Args)]
+pub struct ReplyArgs {
+    #[arg(long, value_name = "ID", display_order = 1)]
+    pub task: String,
+
+    #[arg(long, value_name = "ID", display_order = 2)]
+    pub thread: String,
+
+    #[arg(long, value_name = "TEXT", display_order = 3)]
+    pub body: String,
+
+    #[arg(long, value_name = "ID", display_order = 4)]
+    pub reply_id: String,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 5,
+        help = "The operator identity the reply is recorded under; it must own the task"
+    )]
+    pub operator: String,
+}
 
 const WORKER_MODE: &str =
     "Run altitude serve as a disposable host that runs one task's sandbox for a remote.";

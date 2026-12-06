@@ -52,7 +52,12 @@ impl TaskStore {
                     .map_err(TaskError::HistoryData)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(inputs_from_events(task, &events))
+        Ok(inputs_from_events(
+            &task.id,
+            task.facts.operator_id.as_deref(),
+            task.facts.operator_label.as_deref(),
+            &events,
+        ))
     }
 
     // The operator's message and the turn it queues are one write. Apart, a process that
@@ -607,8 +612,16 @@ impl TaskStore {
 
 // The operator's own words, in the order the log recorded them: the founding intent,
 // then every message they expressed, then what they said in a thread.
-fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<TaskInput> {
-    let task_id = task.id.as_str();
+//
+// A caller holding only the log passes the task's id and operator rather than a whole
+// task, so the external backend can build the same wake prompt without the display
+// projection.
+pub(super) fn inputs_from_events(
+    task_id: &str,
+    operator_id: Option<&str>,
+    operator_label: Option<&str>,
+    events: &[(i64, TaskHistoryEvent)],
+) -> Vec<TaskInput> {
     let mut inputs = Vec::new();
     for (at_ms, event) in events {
         match event {
@@ -643,8 +656,8 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
                     id: format!("thread:{task_id}:{thread_id}:{at_ms}"),
                     at_ms: *at_ms,
                     author: TaskInputAuthor::Operator {
-                        id: task.facts.operator_id.clone().unwrap_or_default(),
-                        label: task.facts.operator_label.clone().unwrap_or_default(),
+                        id: operator_id.unwrap_or_default().to_owned(),
+                        label: operator_label.unwrap_or_default().to_owned(),
                     },
                     source: TaskInputSource::Interface,
                     body: body.clone(),
