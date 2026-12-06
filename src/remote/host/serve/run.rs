@@ -680,6 +680,19 @@ pub(super) fn checkpoint_stores(
                 checkpoints.secret_access_key_env
             )
         })?;
+        let session_token = if checkpoints.access_key_id_env == "AWS_ACCESS_KEY_ID"
+            && checkpoints.secret_access_key_env == "AWS_SECRET_ACCESS_KEY"
+        {
+            match env::var("AWS_SESSION_TOKEN") {
+                Ok(token) => Some(token),
+                Err(env::VarError::NotPresent) => None,
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err("AWS_SESSION_TOKEN must be valid UTF-8".into());
+                }
+            }
+        } else {
+            None
+        };
         let store = S3Store::new(
             S3Config {
                 endpoint: checkpoints.endpoint.clone(),
@@ -687,9 +700,9 @@ pub(super) fn checkpoint_stores(
                 region: checkpoints.region.clone(),
                 access_key_id,
                 secret_access_key,
+                session_token,
                 path_style: checkpoints.path_style,
                 prefix: checkpoints.prefix.clone(),
-                name: checkpoints.name.clone(),
             },
             config.capsules_dir(),
         )
