@@ -32,6 +32,7 @@ pub(crate) struct S3Config {
     pub session_token: Option<String>,
     pub path_style: bool,
     pub prefix: Option<String>,
+    pub reference_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,15 @@ pub(crate) struct S3Store {
 
 impl S3Store {
     pub(crate) fn new(config: S3Config, staging: PathBuf) -> Result<Self, CheckpointStoreError> {
+        if config
+            .reference_label
+            .as_deref()
+            .is_some_and(|label| label.contains('/'))
+        {
+            return Err(CheckpointStoreError::new(
+                "a checkpoint store name cannot contain '/'",
+            ));
+        }
         let fingerprint = store_fingerprint(&config)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60 * 60))
@@ -63,7 +73,14 @@ impl S3Store {
     // configurations with the same identity are the same store; a different endpoint
     // or bucket is a different one, even if the name reads the same.
     pub(crate) fn identity(&self) -> String {
-        format!("{}-{}", self.config.bucket, self.fingerprint)
+        let label = self
+            .config
+            .reference_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.config.bucket);
+        format!("{label}-{}", self.fingerprint)
     }
 
     // The URL a request uses. AWS Signature Version 4 signs the URL the client sends,
