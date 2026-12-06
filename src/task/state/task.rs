@@ -90,6 +90,10 @@ pub struct TaskFacts {
     pub execution_mode: TaskExecutionMode,
     pub sandbox_id: Option<String>,
     pub has_sandbox: bool,
+    // A source sandbox the machine still owes a release, from a pause whose capsule
+    // was recorded before the sandbox was removed. Separate from `sandbox_id`, which
+    // a resume overwrites with the new sandbox.
+    pub releasing_sandbox_id: Option<String>,
     pub capsule_path: Option<String>,
     pub has_capsule: bool,
     // When the account's limit clears, and which of its windows ran out. Read as a

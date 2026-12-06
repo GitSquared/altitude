@@ -583,6 +583,14 @@ pub trait IsolationEngine: Send + Sync {
 
     fn remove(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send;
 
+    // Whether this engine can find and release a sandbox this process did not place.
+    // A host engine names its sandbox by a path or id that outlives the process; a
+    // worker keeps its placement in memory, so until its identity is durable (#151) a
+    // retried release cannot be confirmed and must not be recorded as one.
+    fn release_survives_restart(&self) -> bool {
+        true
+    }
+
     // Whether the runtime still has this sandbox. A record can name one that a hard
     // stop took with it, and asking is cheaper than building a new one to find out.
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send;
@@ -608,8 +616,12 @@ pub trait IsolationEngine: Send + Sync {
     // shared, so its capsule leaves them (an operator who clears a cache clears it for a
     // resume too). Mounts that are credentials, memory or altitude's own notes belong to
     // the machine and are never carried. A workspace that cannot be captured whole fails
-    // the suspend, and the sandbox is left running.
-    fn suspend(
+    // the staging, and the sandbox is left running.
+    //
+    // The sandbox is left in place: a capture is only a task's once the record names it,
+    // and the caller removes the sandbox after that write lands. A staging that fails on
+    // its own leaves nothing a resume would trust.
+    fn stage_capsule(
         &self,
         id: String,
         name: String,

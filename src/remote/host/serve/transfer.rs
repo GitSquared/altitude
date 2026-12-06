@@ -70,6 +70,8 @@ fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
             | TaskHistoryEvent::TransferAbandoned { .. }
             | TaskHistoryEvent::SandboxProvisioned { .. }
             | TaskHistoryEvent::SandboxRemoved { .. }
+            | TaskHistoryEvent::SandboxReleasing { .. }
+            | TaskHistoryEvent::SandboxReleased { .. }
             | TaskHistoryEvent::CapsuleRemoved { .. }
             // Facts about the desk this copy was at, which the machine receiving the
             // task is not: the arrival describes itself with its own landing.

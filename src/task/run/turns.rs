@@ -344,7 +344,7 @@ where
             return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
-        let events = match suspension.pause_event(task, reason) {
+        let mut events = match suspension.pause_event(task, reason) {
             Some(pause) => vec![
                 run_ended(turn, TurnOutcome::AwaitingOperator, Some(0)),
                 pause,
@@ -355,9 +355,11 @@ where
                 events
             }
         };
+        events.extend(suspension.release_pending_event());
         // The final write asks the guard again: an ending that loses to another one
         // while the sandbox is put away writes nothing, and says so with `None`.
-        self.record_run_outcome_capsule(task, turn, &events).await
+        self.record_run_outcome_capsule(task, turn, &suspension, &events)
+            .await
     }
 
     // The account's limit is a wait, not a loss: the sandbox is given back so the
@@ -374,7 +376,8 @@ where
             return Ok(None);
         }
         let suspension = self.suspend_sandbox(task).await;
-        let events = match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingLimit) {
+        let mut events = match suspension.pause_event(task, TaskExecutionPauseReason::AwaitingLimit)
+        {
             Some(pause) => vec![
                 run_ended(turn, TurnOutcome::Limited, exit_code),
                 pause,
@@ -389,7 +392,9 @@ where
                 events
             }
         };
-        self.record_run_outcome_capsule(task, turn, &events).await
+        events.extend(suspension.release_pending_event());
+        self.record_run_outcome_capsule(task, turn, &suspension, &events)
+            .await
     }
 
     pub(crate) async fn wait_on_pull_requests(
@@ -418,9 +423,17 @@ where
                 events.extend(suspension.unpaused_events(task, "This turn could not be paused."));
             }
         }
+        events.extend(suspension.release_pending_event());
         match turn {
-            Some(turn) => self.record_run_outcome_capsule(task, turn, &events).await,
-            None => self.record_capsule(task, &events).await.map(Some),
+            Some(turn) => {
+                self.record_run_outcome_capsule(task, turn, &suspension, &events)
+                    .await
+            }
+            None => {
+                let updated = self.record_capsule(task, &events).await.map(Some)?;
+                self.release_staged_source(task, &suspension).await;
+                Ok(updated)
+            }
         }
     }
 

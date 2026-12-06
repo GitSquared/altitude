@@ -2,16 +2,20 @@ use crate::{
     isolation::IsolationEngine,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorder,
-        capsule_name, failure_events,
+        TaskRecorderError, capsule_name, failure_events,
     },
 };
+use std::path::PathBuf;
 
-// What became of a task's sandbox when a turn stopped using it. Only `Saved` lets a
+// What became of a task's sandbox when a turn stopped using it. Only `Staged` lets a
 // task claim a capsule: a resume from a path that was never written is a task nobody
 // can pick up, and a tree that could not be archived is worth more on its host than in
 // a claim that there is one.
 pub(super) enum Suspension {
-    Saved(String),
+    // The capsule is on disk but not yet the task's: it becomes one when the record
+    // names it, so the sandbox it was taken from is carried until the caller releases
+    // it, after the write lands.
+    Staged { sandbox: String, capsule: PathBuf },
     // Still on this host with nothing archived: the work in it is the only copy.
     Kept { sandbox: String, error: String },
     // Kept for the same reason, with the cause named: there was no room to save it.
@@ -31,7 +35,7 @@ impl Suspension {
         reason: TaskExecutionPauseReason,
     ) -> Option<TaskHistoryEvent> {
         let (has_sandbox, has_capsule, capsule_path) = match self {
-            Self::Saved(path) => (false, true, path.clone()),
+            Self::Staged { capsule, .. } => (false, true, capsule.to_string_lossy().into_owned()),
             // A sandbox that is gone does not take the workspace with it: the capsule
             // an earlier pause kept is still where a resume starts, and saying it is
             // not would throw away the best copy this task has.
@@ -48,6 +52,18 @@ impl Suspension {
             has_capsule,
             execution_pause_reason: reason,
             capsule_path,
+        })
+    }
+
+    // The durable obligation to remove the sandbox a staged capsule came from. It is
+    // written with the pause, before the removal, so a crash in that window leaves a
+    // record a later start retries rather than a sandbox nothing names.
+    pub(super) fn release_pending_event(&self) -> Option<TaskHistoryEvent> {
+        let Self::Staged { sandbox, .. } = self else {
+            return None;
+        };
+        Some(TaskHistoryEvent::SandboxReleasing {
+            sandbox_id: sandbox.clone(),
         })
     }
 
@@ -68,10 +84,10 @@ impl Suspension {
     // goes on saying so, and one the engine no longer has says that instead.
     pub(super) fn workspace_events(&self) -> Vec<TaskHistoryEvent> {
         match self {
-            Self::Saved(path) => vec![TaskHistoryEvent::CapsuleSaved {
+            Self::Staged { capsule, .. } => vec![TaskHistoryEvent::CapsuleSaved {
                 has_sandbox: false,
                 has_capsule: true,
-                capsule_path: path.clone(),
+                capsule_path: capsule.to_string_lossy().into_owned(),
             }],
             Self::Kept { .. } | Self::KeptForLackOfDisk { .. } => Vec::new(),
             Self::Gone { .. } => vec![TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
@@ -82,7 +98,7 @@ impl Suspension {
     // failure is theirs to act on, so it says what survived and what a reply does.
     pub(super) fn workspace_report(&self, task: &Task) -> String {
         match self {
-            Self::Saved(_) => {
+            Self::Staged { .. } => {
                 "Its workspace was saved, so replying to this task resumes it from there."
                     .to_owned()
             }
@@ -145,29 +161,32 @@ where
                 };
             }
         }
-        match self
+        let name = capsule_name(&task.id);
+        let staged = match self
             .isolation
-            .suspend(
+            .stage_capsule(
                 sandbox_id.clone(),
-                capsule_name(&task.id),
-                self.capsules_dir.clone(),
+                name.clone(),
+                self.checkpoints.staging_dir().to_path_buf(),
             )
             .await
         {
-            Ok(path) => Suspension::Saved(path.to_string_lossy().into_owned()),
-            Err(error) if error.is_missing_sandbox() => Suspension::Gone {
-                error: format!("Its sandbox is gone ({error})"),
-            },
+            Ok(path) => path,
+            Err(error) if error.is_missing_sandbox() => {
+                return Suspension::Gone {
+                    error: format!("Its sandbox is gone ({error})"),
+                };
+            }
             Err(error) if error.is_out_of_disk() => {
                 tracing::error!(
                     task_id = %task.id,
-                    capsules = %self.capsules_dir.display(),
+                    capsules = %self.checkpoints.staging_dir().display(),
                     %error,
                     "no room to save a task's sandbox; it is kept rather than released"
                 );
-                Suspension::KeptForLackOfDisk {
+                return Suspension::KeptForLackOfDisk {
                     detail: error.to_string(),
-                }
+                };
             }
             // A host that did not answer is not a tree that is gone. Reporting it as
             // one would take the only copy of the work away from a task whose sandbox
@@ -175,15 +194,69 @@ where
             Err(error) => {
                 tracing::error!(
                     task_id = %task.id,
-                    capsules = %self.capsules_dir.display(),
+                    capsules = %self.checkpoints.staging_dir().display(),
                     %error,
-                    "a task's sandbox could not be archived; it is kept rather than released"
+                    "a task's sandbox could not be staged; it is kept rather than released"
+                );
+                return Suspension::Kept {
+                    sandbox: sandbox_id,
+                    error: format!("Its sandbox could not be archived ({error})"),
+                };
+            }
+        };
+        // The capture is staged but not yet the task's. Storing it is what makes it
+        // durable; the sandbox is released only after the record below names it, so a
+        // store that fails leaves the only copy of the work where it is.
+        match self.checkpoints.put(staged, &name).await {
+            Ok(capsule) => Suspension::Staged {
+                sandbox: sandbox_id,
+                capsule,
+            },
+            Err(error) => {
+                tracing::error!(
+                    task_id = %task.id,
+                    capsules = %self.checkpoints.staging_dir().display(),
+                    %error,
+                    "a task's sandbox could not be stored; it is kept rather than released"
                 );
                 Suspension::Kept {
                     sandbox: sandbox_id,
-                    error: format!("Its sandbox could not be archived ({error})"),
+                    error: format!("Its workspace could not be stored ({error})"),
                 }
             }
         }
+    }
+
+    // Release the sandbox a staged capsule came from and record that it is gone. A
+    // failure leaves the `SandboxReleasing` written with the pause, so a later start
+    // retries it rather than the sandbox leaking with nothing to name it.
+    pub(super) async fn release_staged_source(&self, task: &Task, suspension: &Suspension) {
+        let Suspension::Staged { sandbox, .. } = suspension else {
+            return;
+        };
+        match self.confirm_source_release(&task.id, sandbox.clone()).await {
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                task = %task.id,
+                sandbox = %sandbox,
+                %error,
+                "a parked task's source sandbox did not release; the release is recorded and retried"
+            ),
+        }
+    }
+
+    // The removal a `SandboxReleasing` asked for, confirmed: the sandbox is gone and
+    // the obligation is answered. Anything but a returned `Ok` leaves it outstanding.
+    pub(super) async fn confirm_source_release(
+        &self,
+        task_id: &str,
+        sandbox_id: String,
+    ) -> Result<Task, TaskRecorderError> {
+        self.isolation
+            .remove(sandbox_id.clone())
+            .await
+            .map_err(TaskRecorderError::Isolation)?;
+        self.record(task_id, &[TaskHistoryEvent::SandboxReleased { sandbox_id }])
+            .await
     }
 }
