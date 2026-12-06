@@ -8,18 +8,29 @@
 // and the resident's other operations are deliberately not here; the opt-in store
 // cannot perform them yet.
 
+use std::cmp::Ordering;
 use std::env;
 use std::error::Error;
 
 use uuid::Uuid;
 
-use super::claim::{ClaimBackend, ClaimRead, TaskRevision};
-use super::journey::{DueTask, JourneyBackend, KeptRead, SettleRead, StartDraft, StartRead};
+use super::claim::{ClaimBackend, ClaimOutcome, ClaimRead, TaskRevision};
+use super::events::RunStart;
+use super::journey::{
+    DueTask, JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft, StartOutcome,
+    StartRead, record_settle, record_start,
+};
+use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
-use super::read::{TaskLog, TaskLogRow, TaskReadBackend};
+use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
 use super::{StoreSettings, TaskError, now_ms};
-use crate::task::{PendingReply, TaskHistoryEvent, TaskInput};
+use crate::agent::TaskUsage;
+use crate::id;
+use crate::task::{
+    LeadingThread, PendingReply, Task, TaskDraft, TaskExecutionMode, TaskExecutionStatus,
+    TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadMessage, ThreadTransition,
+};
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -361,7 +372,15 @@ impl JourneyBackend for PostgresState {
         turn_id: &str,
         events: &[TaskHistoryEvent],
     ) -> Result<bool, TaskError> {
-        append_batch(self.pool.clone(), task_id, expected, Some(turn_id), events).await
+        append_batch(
+            self.pool.clone(),
+            task_id,
+            expected,
+            Some(turn_id),
+            false,
+            events,
+        )
+        .await
     }
 
     async fn read_kept(&self, task_id: &str) -> Result<Option<KeptRead>, TaskError> {
@@ -382,7 +401,15 @@ impl JourneyBackend for PostgresState {
         expected: TaskRevision,
         events: &[TaskHistoryEvent],
     ) -> Result<bool, TaskError> {
-        append_batch(self.pool.clone(), task_id, expected, None, events).await
+        append_batch(
+            self.pool.clone(),
+            task_id,
+            expected,
+            None,
+            allow_removed(events),
+            events,
+        )
+        .await
     }
 }
 
@@ -447,15 +474,18 @@ async fn append_batch(
     task_id: &str,
     expected: TaskRevision,
     turn_id: Option<&str>,
+    allow_removed: bool,
     events: &[TaskHistoryEvent],
 ) -> Result<bool, TaskError> {
     let mut sql = String::from(
         "WITH won AS (\n\
              UPDATE tasks SET revision = revision\n\
-             WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL AND tasks.revision = $2\n",
+             WHERE tasks.id = $1 AND tasks.revision = $2\n\
+               AND (tasks.removed_at_ms IS NULL OR $3)\n",
     );
-    // The next placeholder to write; $1 and $2 are the task and the revision.
-    let mut next = 3;
+    // $1 and $2 are the task and the revision; $3 allows an append to a task that was
+    // logically removed, and only the cleanup events a removal still owes set it.
+    let mut next = 4;
     if turn_id.is_some() {
         sql.push_str(&format!(
             "  AND (SELECT payload #>> '{{data,turn_id}}' FROM task_event_logs\n\
@@ -505,7 +535,8 @@ async fn append_batch(
     );
     let mut query = sqlx::query_as::<_, (bool,)>(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
-        .bind(expected.0);
+        .bind(expected.0)
+        .bind(allow_removed);
     if let Some(guarded_turn) = turn_id {
         query = query
             .bind(guarded_turn.to_owned())
@@ -591,4 +622,597 @@ impl PostgresState {
             })
             .collect()
     }
+}
+
+// The journey's reads and writes over the external log. Every write is a guarded
+// append over `tasks.revision`; every read folds the same events the SQLite replay
+// folds, so the two stores answer the same task. Everything the one-shot journey does
+// not call is refused by name in `dispatch`, never here by a silent fallback.
+impl PostgresState {
+    // An operation this store has not implemented. Naming it is the whole point: a
+    // caller learns which operation an external store cannot yet answer rather than
+    // working a different store by accident.
+    pub(super) fn unsupported<T>(&self, operation: &'static str) -> Result<T, TaskError> {
+        Err(TaskError::Unsupported(operation))
+    }
+
+    // Take the store-wide invocation owner, or answer `None` when another process
+    // holds it. There is no expiry and no takeover: a holder that did not release its
+    // owner is reported to the operator rather than assumed gone.
+    pub(super) async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
+        let acquired: Option<(String,)> = sqlx::query_as(
+            "INSERT INTO store_invocation (id, owner, acquired_at_ms) \
+             VALUES ('invocation', $1, $2) \
+             ON CONFLICT (id) DO NOTHING \
+             RETURNING owner",
+        )
+        .bind(owner)
+        .bind(now_ms())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        if acquired.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(StoreOwner::postgres(PostgresInvocation::new(
+            self.pool.clone(),
+            owner.to_owned(),
+        ))))
+    }
+
+    // The owner a one-shot could not take, with the time it was taken, for the message
+    // that asks the operator to reconcile.
+    pub(super) async fn held_owner(&self) -> Result<Option<(String, i64)>, TaskError> {
+        sqlx::query_as("SELECT owner, acquired_at_ms FROM store_invocation WHERE id = 'invocation'")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(TaskError::Database)
+    }
+
+    // Clear the named owner after the operator has established the holder is gone. The
+    // owner is part of the guard, so a replayed command cannot clear a newer owner.
+    pub(super) async fn release_owner(&self, owner: &str) -> Result<Option<String>, TaskError> {
+        let held: Option<(String,)> = sqlx::query_as(
+            "DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1 RETURNING owner",
+        )
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(held.map(|(owner,)| owner))
+    }
+
+    pub(super) async fn read_task(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
+        Ok(self.read_task_log(task_id).await?.map(task_from_log))
+    }
+
+    pub(super) async fn list(&self) -> Result<Vec<Task>, TaskError> {
+        Ok(self
+            .read_task_logs()
+            .await?
+            .into_iter()
+            .filter(|log| log.removed_at_ms.is_none())
+            .map(task_from_log)
+            .collect())
+    }
+
+    pub(super) async fn in_play(&self) -> Result<Vec<Task>, TaskError> {
+        Ok(self
+            .read_task_logs()
+            .await?
+            .into_iter()
+            .filter(|log| log.removed_at_ms.is_none())
+            .map(task_from_log)
+            .filter(|task| !task.facts.accepted)
+            .collect())
+    }
+
+    pub(super) async fn get(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
+        self.read_task(task_id).await
+    }
+
+    pub(super) async fn is_kept(&self, task_id: &str) -> Result<bool, TaskError> {
+        let kept: Option<bool> =
+            sqlx::query_scalar("SELECT removed_at_ms IS NULL FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(TaskError::Database)?;
+        Ok(kept.unwrap_or(false))
+    }
+
+    pub(super) async fn events(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+        self.task_events(task_id).await
+    }
+
+    pub(super) async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
+        Ok(threads_from_events(
+            task_id,
+            &self.task_events(task_id).await?,
+        ))
+    }
+
+    pub(super) async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
+        Ok(self
+            .threads(task_id)
+            .await?
+            .into_iter()
+            .filter(Thread::is_unresolved)
+            .collect())
+    }
+
+    pub(super) async fn thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<Thread>, TaskError> {
+        Ok(self
+            .threads(task_id)
+            .await?
+            .into_iter()
+            .find(|thread| thread.id == thread_id))
+    }
+
+    // The reduced create the one-shot's fixture bootstrap uses: a task's row and its
+    // `intent_expressed`, through the same production path a recorder's create takes.
+    // A handover's recorded history is deliberately not here; that is the transfer
+    // slice, not the journey.
+    pub(super) async fn create(
+        &self,
+        draft: TaskDraft,
+        history: Option<&[(i64, TaskHistoryEvent)]>,
+        arrival: &[TaskHistoryEvent],
+    ) -> Result<Task, TaskError> {
+        if history.is_some() {
+            return Err(TaskError::Unsupported("create with recorded history"));
+        }
+        let TaskDraft {
+            intent,
+            project,
+            operator_id,
+            operator_label,
+            host,
+            agent_kind,
+            agent_conversation_id,
+        } = draft;
+        let task_id = id::task();
+        let mut events = vec![TaskHistoryEvent::IntentExpressed {
+            execution_status: TaskExecutionStatus::Pending,
+            execution_mode: TaskExecutionMode::Autopilot,
+            has_sandbox: false,
+            has_capsule: false,
+            intent,
+            project,
+            operator_id,
+            operator_label,
+            agent_conversation_id,
+        }];
+        events.extend_from_slice(arrival);
+        // The row and every founding event are one write: a crash between them would
+        // leave a task whose log does not describe it, which no replay could repair.
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        sqlx::query(
+            "INSERT INTO tasks (id, agent_kind, host, created_at_ms) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&task_id)
+        .bind(agent_kind)
+        .bind(&host)
+        .bind(now_ms())
+        .execute(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        for event in &events {
+            let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
+            sqlx::query(
+                "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
+                 VALUES ($1, $2, $3, $4::jsonb)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&task_id)
+            .bind(now_ms())
+            .bind(payload)
+            .execute(&mut *transaction)
+            .await
+            .map_err(TaskError::Database)?;
+        }
+        transaction.commit().await.map_err(TaskError::Database)?;
+        self.read_task(&task_id)
+            .await?
+            .ok_or(TaskError::OperationRejected(
+                "this task is no longer in play",
+            ))
+    }
+
+    pub(super) async fn append_events(
+        &self,
+        task_id: &str,
+        events: &[TaskHistoryEvent],
+    ) -> Result<Task, TaskError> {
+        // One guard for every append, a removed task included: the revision CAS is the
+        // only way in, so nothing writes live events beside it.
+        for _ in 0..JOURNEY_ATTEMPTS {
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            if self.append_guarded(task_id, read.revision, events).await? {
+                return self
+                    .read_task(task_id)
+                    .await?
+                    .ok_or(TaskError::OperationRejected(
+                        "this task is no longer in play",
+                    ));
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its events were being recorded; retry",
+        ))
+    }
+
+    pub(super) async fn claim_start(
+        &self,
+        task_id: &str,
+        claim_id: &str,
+        owner: &str,
+    ) -> Result<Option<Task>, TaskError> {
+        match super::claim::claim(self, task_id, claim_id, owner).await? {
+            ClaimOutcome::Applied | ClaimOutcome::Held => {
+                let Some(task) = self.read_task(task_id).await? else {
+                    return Ok(None);
+                };
+                match task.facts.active_start_claim() {
+                    Some(claim) if claim.id == claim_id && claim.owner == owner => Ok(Some(task)),
+                    _ => Ok(None),
+                }
+            }
+            ClaimOutcome::Refused => Ok(None),
+        }
+    }
+
+    pub(super) async fn relinquish_start(
+        &self,
+        task_id: &str,
+        claim_id: &str,
+    ) -> Result<Option<Task>, TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            let Some(read) = self.read_claim(task_id, claim_id).await? else {
+                return Ok(None);
+            };
+            if read
+                .facts
+                .last_claim
+                .as_ref()
+                .map(|claim| claim.id.as_str())
+                != Some(claim_id)
+            {
+                return Ok(None);
+            }
+            let event = TaskHistoryEvent::StartRelinquished {
+                claim_id: claim_id.to_owned(),
+            };
+            if self
+                .append_guarded(task_id, read.revision, &[event])
+                .await?
+            {
+                return self.read_task(task_id).await;
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its claim was being released; retry",
+        ))
+    }
+
+    pub(super) async fn record_run_start(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+        sandbox_id: &str,
+        execution_mode: TaskExecutionMode,
+        answering_thread_id: Option<String>,
+    ) -> Result<RunStart, TaskError> {
+        let Some(before) = self.read_task(task_id).await? else {
+            return Err(TaskError::OperationRejected(
+                "this task is no longer in play",
+            ));
+        };
+        if before.facts.sandbox_id.as_deref() != Some(sandbox_id) {
+            return Err(TaskError::OperationRejected(
+                "the task's sandbox changed while its run was being prepared",
+            ));
+        }
+        let draft = StartDraft {
+            turn_id: turn_id.to_owned(),
+            sandbox_id: sandbox_id.to_owned(),
+            execution_mode,
+            answering_thread_id,
+        };
+        match record_start(self, task_id, &draft).await? {
+            StartOutcome::Started | StartOutcome::AlreadyStarted => {}
+            StartOutcome::Refused(reason) => return Err(TaskError::OperationRejected(reason)),
+            StartOutcome::Contended => {
+                return Err(TaskError::OperationRejected(
+                    "the task changed while its run was starting; retry",
+                ));
+            }
+        }
+        let Some(after) = self.read_task(task_id).await? else {
+            return Err(TaskError::OperationRejected(
+                "this task is no longer in play",
+            ));
+        };
+        Ok(RunStart { before, after })
+    }
+
+    pub(super) async fn record_run_outcome(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+        events: &[TaskHistoryEvent],
+    ) -> Result<Option<Task>, TaskError> {
+        match record_settle(self, task_id, turn_id, events).await? {
+            SettleOutcome::Settled => self.read_task(task_id).await,
+            // A newer run owns the task, this run already ended, or the tracker ended
+            // it: nothing was written and the caller is told so.
+            SettleOutcome::AlreadySettled
+            | SettleOutcome::Refused(_)
+            | SettleOutcome::Contended => Ok(None),
+        }
+    }
+
+    pub(super) async fn run_can_settle(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, TaskError> {
+        let Some(read) = self.read_settle(task_id, turn_id).await? else {
+            return Ok(false);
+        };
+        Ok(read.kept
+            && read.newest_turn_id.as_deref() == Some(turn_id)
+            && !read.already_ended
+            && !read.ended_in_tracker)
+    }
+
+    pub(super) async fn remove(&self, task_id: &str) -> Result<(), TaskError> {
+        sqlx::query("UPDATE tasks SET removed_at_ms = $2 WHERE id = $1")
+            .bind(task_id)
+            .bind(now_ms())
+            .execute(&self.pool)
+            .await
+            .map_err(TaskError::Database)?;
+        Ok(())
+    }
+}
+
+const JOURNEY_ATTEMPTS: usize = 4;
+
+// A task as the recorder reads it: the reduced replay for the runnable facts, plus
+// the two things a run cannot be prepared without — the project and the operator its
+// intent was expressed for — and the leading ask that decides whether a finished turn
+// waits for a person. All of it comes from the same log, so an external store answers
+// the same task the display projection would.
+pub(super) fn task_from_log(log: TaskLog) -> Task {
+    let TaskLog {
+        id,
+        agent_kind,
+        host,
+        removed_at_ms,
+        created_at_ms,
+        events,
+    } = log;
+    let mut project = None;
+    let mut operator_id = None;
+    let mut operator_label = None;
+    let mut agent_conversation_id = None;
+    for (_, event) in &events {
+        if let TaskHistoryEvent::IntentExpressed {
+            project: expressed,
+            operator_id: oid,
+            operator_label: label,
+            agent_conversation_id: conversation,
+            ..
+        } = event
+        {
+            project = Some(expressed.clone());
+            operator_id = Some(oid.clone());
+            operator_label = Some(label.clone());
+            agent_conversation_id = conversation.clone();
+        }
+    }
+    let leading_thread = leading_thread(&threads_from_events(&id, &events));
+    let read = TaskRead::replay(TaskLog {
+        id,
+        agent_kind,
+        host,
+        removed_at_ms,
+        created_at_ms,
+        events,
+    });
+    Task {
+        id: read.id,
+        agent_kind: read.agent_kind,
+        host: read.host,
+        pull_requests: Vec::new(),
+        pull_request_observations: Vec::new(),
+        facts: TaskFacts {
+            accepted: read.accepted,
+            created_at_ms: read.created_at_ms,
+            shown_updated_at_ms: read.created_at_ms,
+            intent: read.intent,
+            title: None,
+            operator_id,
+            operator_label,
+            project,
+            agent_conversation_id,
+            model: None,
+            plan: None,
+            execution_status: read.execution_status,
+            execution_pause_reason: read.execution_pause_reason,
+            execution_mode: read.execution_mode,
+            sandbox_id: read.sandbox_id,
+            has_sandbox: read.has_sandbox,
+            releasing_sandbox_id: read.releasing_sandbox_id,
+            launching_sandbox_id: read.launching_sandbox_id,
+            capsule_path: read.capsule_path,
+            has_capsule: read.has_capsule,
+            resumes_at_ms: read.resumes_at_ms,
+            limit_window: read.limit_window,
+            usage: TaskUsage::default(),
+            usage_limits: None,
+            last_error: None,
+            latest_operator_message: None,
+            tracker_issue: None,
+            tracker_delegation: None,
+            arrived_from: read.arrived_from,
+            tracker_status: None,
+            leading_thread,
+            start_claim: read.start_claim,
+            opening: read.opening,
+            pending_inputs: read.pending_inputs,
+            pending_replies: read.pending_replies,
+        },
+    }
+}
+
+// The threads a task's log describes, folded in Rust so an external store needs no
+// `task_threads` view. Resolution is the newest transition, which is what the view
+// derives too.
+pub(super) fn threads_from_events(
+    task_id: &str,
+    events: &[(i64, TaskHistoryEvent)],
+) -> Vec<Thread> {
+    let mut threads: Vec<Thread> = Vec::new();
+    for (at_ms, event) in events {
+        match event {
+            TaskHistoryEvent::ThreadOpened { thread: opened } => {
+                match threads.iter_mut().find(|thread| thread.id == opened.id) {
+                    Some(thread) => {
+                        thread.kind = opened.kind;
+                        thread.title = opened.title.clone();
+                        thread.last_raised_at_ms = *at_ms;
+                        thread.proposal = opened.proposal.clone();
+                        thread.resolving_message_id = None;
+                        thread.resolved = false;
+                        thread.resolved_by = None;
+                        thread.resolved_at_ms = None;
+                        thread.messages.push(ThreadMessage {
+                            id: format!("m{}", thread.messages.len() + 1),
+                            author: ThreadAuthor::Agent,
+                            body: opened.body.clone(),
+                            at_ms: *at_ms,
+                        });
+                    }
+                    None => threads.push(Thread {
+                        id: opened.id.clone(),
+                        task_id: task_id.to_owned(),
+                        kind: opened.kind,
+                        title: opened.title.clone(),
+                        opened_at_ms: opened.raised_at_ms,
+                        last_raised_at_ms: *at_ms,
+                        messages: vec![ThreadMessage {
+                            id: "m1".to_owned(),
+                            author: ThreadAuthor::Agent,
+                            body: opened.body.clone(),
+                            at_ms: *at_ms,
+                        }],
+                        resolved: false,
+                        resolved_by: None,
+                        resolving_message_id: None,
+                        resolved_at_ms: None,
+                        transitions: Vec::new(),
+                        proposal: opened.proposal.clone(),
+                    }),
+                }
+            }
+            TaskHistoryEvent::ThreadMessagePosted {
+                thread_id,
+                author,
+                body,
+                ..
+            } => {
+                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
+                    thread.messages.push(ThreadMessage {
+                        id: format!("m{}", thread.messages.len() + 1),
+                        author: *author,
+                        body: body.clone(),
+                        at_ms: *at_ms,
+                    });
+                }
+            }
+            TaskHistoryEvent::ThreadResolved {
+                thread_id,
+                by,
+                resolving_message_id,
+            } => {
+                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
+                    thread.resolving_message_id = resolving_message_id.clone();
+                    thread.resolved = true;
+                    thread.resolved_by = Some(*by);
+                    thread.resolved_at_ms = Some(*at_ms);
+                    thread.transitions.push(ThreadTransition {
+                        at_ms: *at_ms,
+                        resolved: true,
+                        by: *by,
+                    });
+                }
+            }
+            TaskHistoryEvent::ThreadReopened { thread_id, by } => {
+                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
+                    thread.resolving_message_id = None;
+                    thread.resolved = false;
+                    thread.resolved_by = None;
+                    thread.resolved_at_ms = None;
+                    thread.transitions.push(ThreadTransition {
+                        at_ms: *at_ms,
+                        resolved: false,
+                        by: *by,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    threads.sort_by(|left, right| match (left.resolved, right.resolved) {
+        (false, false) => left.opened_at_ms.cmp(&right.opened_at_ms),
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (true, true) => right
+            .resolved_at_ms
+            .cmp(&left.resolved_at_ms)
+            .then(right.opened_at_ms.cmp(&left.opened_at_ms)),
+    });
+    threads
+}
+
+// The ask a task is in the middle of: the newest unresolved thread, which is what the
+// display projection names `leading_thread`.
+fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
+    threads
+        .iter()
+        .filter(|thread| thread.is_unresolved())
+        .max_by_key(|thread| thread.last_raised_at_ms)
+        .map(|thread| LeadingThread {
+            kind: thread.kind,
+            title: thread.title.clone(),
+            wants_a_person: thread.waits_on_operator(),
+        })
+}
+
+// The only appends a task that was logically removed still owes: the events that say a
+// sandbox or a capsule is gone. Everything else is guarded by the task being kept, or a
+// stale lifecycle write could land after the removal.
+fn allow_removed(events: &[TaskHistoryEvent]) -> bool {
+    !events.is_empty()
+        && events.iter().all(|event| {
+            matches!(
+                event,
+                TaskHistoryEvent::SandboxRemoved { .. }
+                    | TaskHistoryEvent::SandboxReleased { .. }
+                    | TaskHistoryEvent::CapsuleRemoved { .. }
+            )
+        })
 }

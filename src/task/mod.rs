@@ -51,7 +51,7 @@ mod progress;
 mod queue;
 pub(crate) mod store;
 pub use state::*;
-pub use store::{TaskDraft, TaskStore, TransferStaging};
+pub use store::{TaskDraft, TaskState, TaskStore, TransferStaging};
 
 pub(crate) use mirror::tracker;
 pub(crate) use tracker::{OwnTrackers, TrackerHost};
@@ -71,7 +71,7 @@ pub struct TaskArrival {
 
 #[derive(Clone)]
 pub struct TaskRecorder<E> {
-    store: TaskStore,
+    store: TaskState,
     isolation: E,
     checkpoints: Arc<checkpoint::Checkpoints>,
     attachments_dir: PathBuf,
@@ -140,6 +140,11 @@ pub enum TaskError {
     Database(sqlx::Error),
     HistoryData(serde_json::Error),
     OperationRejected(&'static str),
+    // An operation the configured external store has not implemented. It names the
+    // operation rather than falling back to another store, and it is raised before
+    // the operation can change task state or release a workspace.
+    #[allow(dead_code)]
+    Unsupported(&'static str),
     MissingSandbox,
     MissingAgent,
     MissingProject,
@@ -150,6 +155,10 @@ impl fmt::Display for TaskError {
             Self::Database(error) => write!(formatter, "task database error: {error}"),
             Self::HistoryData(error) => write!(formatter, "invalid task history data: {error}"),
             Self::OperationRejected(reason) => formatter.write_str(reason),
+            Self::Unsupported(operation) => write!(
+                formatter,
+                "the configured external task store does not support {operation} yet"
+            ),
             Self::MissingSandbox => formatter.write_str("task has no running sandbox"),
             Self::MissingAgent => formatter.write_str("task has no agent harness"),
             Self::MissingProject => formatter.write_str("task has no recorded project"),
@@ -225,8 +234,8 @@ impl<E> TaskRecorder<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    pub fn new(
-        store: TaskStore,
+    pub(crate) fn new(
+        store: TaskState,
         isolation: E,
         config: Config,
         agents: AgentEngines,

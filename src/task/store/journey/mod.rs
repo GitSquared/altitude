@@ -324,6 +324,7 @@ impl UnreadWake {
 // The whole journey over a selected backend. The two answers the opt-in store cannot
 // give — the display projection and the resident's other operations — are documented on
 // the `serve` settings and the `state` subcommand, not modelled here.
+#[derive(Clone)]
 pub enum TaskState {
     Sqlite(TaskStore),
     #[cfg(feature = "postgres")]

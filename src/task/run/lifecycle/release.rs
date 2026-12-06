@@ -328,6 +328,40 @@ where
                     events.extend(restart_events(&task, &woke_up_saying(&task, interrupted)));
                     task = recorder.record(&task.id, &events).await?;
                 }
+                // A launch recorded before its host was grown and never confirmed: say
+                // what became of it before the claim is given back, so a live sandbox is
+                // attached to the record and an unreachable one defers rather than being
+                // claimed over.
+                if !task.facts.has_sandbox
+                    && let Some(launching) = task.facts.launching_sandbox_id.clone()
+                {
+                    match recorder.isolation.sandbox_liveness(launching.clone()).await {
+                        SandboxLiveness::Live => {
+                            task = recorder
+                                .record(
+                                    &task.id,
+                                    &[TaskHistoryEvent::SandboxProvisioned {
+                                        has_sandbox: true,
+                                        sandbox_id: launching,
+                                    }],
+                                )
+                                .await?;
+                        }
+                        SandboxLiveness::Exited => {
+                            task = recorder
+                                .record(
+                                    &task.id,
+                                    &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
+                                )
+                                .await?;
+                        }
+                        SandboxLiveness::Unknown => {
+                            return Err(TaskRecorderError::SandboxUnreachable {
+                                task_id: task.id.clone(),
+                            });
+                        }
+                    }
+                }
                 if let Some((claim_id, owner)) = previous_claim {
                     // A start was claimed and the process that claimed it is gone.
                     // Recovery runs once at startup, before this process claims

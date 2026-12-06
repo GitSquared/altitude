@@ -2,20 +2,16 @@ use std::{error::Error, io};
 
 use crate::{
     config::Config,
-    db::Database,
     instance,
     isolation::{self, IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     logging,
     task::{
-        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskRecorder, TaskRunner, TaskStore,
+        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskRecorder, TaskRunner, TaskState,
         TurnRest, is_due,
     },
 };
 
-use super::{
-    once_workers,
-    settings::{ServeSettings, external_store_error},
-};
+use super::{once_workers, settings::ServeSettings};
 
 // One shot of this remote's own work: take the same single-owner lock the resident
 // client and remote take, recover what a process that is gone left behind, claim at
@@ -27,38 +23,53 @@ pub(super) async fn run(
     settings: &ServeSettings,
     listen: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    // The one-shot drives a real turn through the local append log, and nothing has
-    // ported it to an opt-in external store yet. Refuse before the log is opened or
-    // anything is recovered, so a `[store]` that selects one is an explicit error
-    // rather than a silent fallback to a different store.
-    if let Some(store) = settings.external_store() {
-        return Err(external_store_error(store).into());
-    }
-
     // Logs go to the file, so stdout carries the one line a caller reads.
     let _log = logging::init(config).ok();
-    // The lock is taken before the database is opened or anything is recovered: the
-    // recovery below is safe only while this is the one process holding the store. A
-    // resident remote working the same directory refuses this one, and this one
-    // refuses it.
+    // This file lock fences one machine's data directory and nothing else. On a shared
+    // store it does not make this process the only owner, so the store's own invocation
+    // owner below is what makes recovery and worker work safe.
     let _instance = instance::Instance::claim(&config.database_path())?;
+    // A `[store]` selecting an external backend is opened here through the same
+    // `TaskState` the reply and state callers use; the worker transport and the
+    // checkpoint pipeline below are unchanged.
+    let store = TaskState::open(config, settings.store.as_ref()).await?;
+    let owner_id = format!("{}-{}", config.identity()?.id, uuid::Uuid::new_v4());
+    let Some(owner) = store.acquire_owner(&owner_id).await? else {
+        // Another process holds the store. Refuse before a sandbox is grown or anything
+        // is recovered, and name what the operator has to reconcile: there is no
+        // takeover by expiry, because an expired row cannot show the holder is gone.
+        println!("store_busy");
+        return Err(match store.held_owner().await? {
+            Some((holder, _)) => format!(
+                "altitude invocation {holder} owns this task store; if it is gone, run \
+                 `altitude serve store reconcile --owner {holder} --yes` once you have \
+                 established that"
+            ),
+            None => "another altitude invocation owns this task store; retry later".to_owned(),
+        }
+        .into());
+    };
     // A remote configured with [workers] owns no sandbox runtime: it grows one
     // disposable host through the operator's scripts and drives the claimed task on
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
     let report = if settings.workers.is_some() {
         let workers = once_workers::start(config, settings, listen).await?;
-        work(config, settings, workers.isolation()).await?
+        work(config, settings, store, workers.isolation()).await
     } else {
         match IsolationBackend::from_env_var() {
             IsolationBackend::Microsandbox => {
-                work(config, settings, MicrosandboxIsolation::new(config)).await?
+                work(config, settings, store, MicrosandboxIsolation::new(config)).await
             }
             IsolationBackend::Testbed => {
-                work(config, settings, TestbedIsolation::new(config)).await?
+                work(config, settings, store, TestbedIsolation::new(config)).await
             }
         }
     };
+    // Give the owner back on a graceful exit. A crash leaves the row for the operator to
+    // reconcile, which is the point of a fail-closed owner.
+    owner.release().await;
+    let report = report?;
     println!("{}", report.line());
     match report {
         Report::RecoveryFailed { failed } => {
@@ -76,6 +87,7 @@ pub(super) async fn run(
 async fn work<E>(
     config: &Config,
     settings: &ServeSettings,
+    store: TaskState,
     isolation: E,
 ) -> Result<Report, Box<dyn Error>>
 where
@@ -89,20 +101,20 @@ where
     super::run::wait_until_ready(&mut prepared)
         .await
         .map_err(io::Error::other)?;
-    let database = Database::open(config).await.map_err(io::Error::other)?;
     let recorder = TaskRecorder::new(
-        TaskStore::new(&database),
+        store,
         isolation,
         config.clone(),
         crate::agent_engines(),
         config.identity()?,
     )
     .with_checkpoints(super::run::checkpoint_stores(config, settings).map_err(io::Error::other)?);
-    // The one recovery that may run: a start claim belongs to the process that wrote
-    // it, and every other process is gone, so a claim present here is released, and a
-    // run that was interrupted is parked or queued by the same pass. A task that
-    // cannot be recovered is not something to claim around: the scan is reported as
-    // failed rather than mistaken for a quiet queue.
+    // The one recovery that may run, and only under the store's invocation lease: a
+    // start claim belongs to the process that wrote it, and the lease says no other
+    // process is live, so a claim present here is released and a run that was
+    // interrupted is parked or queued by the same pass. A task that cannot be recovered
+    // is not something to claim around: the scan is reported as failed rather than
+    // mistaken for a quiet queue.
     let mut failed = 0;
     let mut deferred = 0;
     for result in recorder.recover_all().await {

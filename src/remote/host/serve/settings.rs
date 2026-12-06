@@ -44,11 +44,11 @@ pub struct ServeSettings {
     // machine than the one that captured it. Absent, every checkpoint stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<CheckpointSettings>,
-    // The task-state backend. Absent is SQLite, the store every existing path uses.
-    // An opt-in external store answers the authorized reply `serve reply` records and
-    // the read `serve state` prints, and not the display projection or the resident's
-    // other operations yet; `serve` and `serve once` refuse it until then rather than
-    // silently working a different store.
+    // The task-state backend. Absent is SQLite, the store every path uses by default.
+    // An opt-in external store answers the one-shot journey `altitude serve once`
+    // drives, the authorized reply `serve reply` records and the read `serve state`
+    // prints. The resident `serve` still refuses it rather than silently working a
+    // different store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreSettings>,
 }
@@ -161,14 +161,14 @@ impl ServeSettings {
 }
 
 // The refusal a command that has not been ported to an external store returns, before
-// it opens the local database. Naming the store and the one command that does work
-// keeps the operator from having to guess what silently happened.
+// it opens the local database. Naming the store and the commands that do work keeps the
+// operator from having to guess what silently happened.
 pub(crate) fn external_store_error(store: &StoreSettings) -> String {
     format!(
-        "this remote's [store] selects the {} task store, which `serve` and `serve once` \
-         cannot use yet: only `altitude serve reply`, `serve state` and `serve store init` \
-         do. Remove [store], or set kind = \"sqlite\", to serve from this machine's \
-         database.",
+        "this remote's [store] selects the {} task store, which the resident `serve` \
+         cannot use yet: `altitude serve once`, `serve reply`, `serve state` and `serve \
+         store init` do. Remove [store], or set kind = \"sqlite\", to serve from this \
+         machine's database.",
         store.kind.label()
     )
 }
@@ -207,13 +207,12 @@ fn template() -> String {
          # prefix = \"altitude\"\n\
          # path_style = false\n\
          # name = \"altitude-checkpoints\"\n\
-         # The task-state backend. Absent is SQLite, the store every existing path\n\
-         # uses. An opt-in external store answers the authorized reply that `altitude\n\
-         # serve reply` records and the read that `altitude serve state` prints; it\n\
-         # does not yet answer the display projection, an agent turn, or the resident's\n\
-         # other operations, so `serve` and `serve once` refuse it rather than fall back\n\
-         # to a different store. Run `altitude serve store init` once to create the\n\
-         # tables it needs. The DSN is a secret and is read from the environment named\n\
+         # The task-state backend. Absent is SQLite, the store every path uses by
+         # default. An opt-in external store answers the one-shot journey that
+         # `altitude serve once` drives, the reply `serve reply` records and the read
+         # `serve state` prints; the resident `serve` refuses it rather than fall back
+         # to a different store. Run `altitude serve store init` once to create the
+         # tables it needs. The DSN is a secret and is read from the environment named
          # here, never written in this file.\n\
          # [store]\n\
          # kind = \"postgres\"\n\
