@@ -38,6 +38,45 @@ pub struct ServeSettings {
     // machines, so the two scripts are one decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<WorkersSettings>,
+    // Where a portable checkpoint is parked so a resume can read it back on another
+    // machine than the one that captured it. Absent, every checkpoint stays local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<CheckpointSettings>,
+}
+
+// An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
+// service root; `path_style` addresses the bucket as a path, which MinIO and other
+// local endpoints need; `prefix` namespaces objects in a shared bucket.
+fn default_access_key_env() -> String {
+    "AWS_ACCESS_KEY_ID".to_owned()
+}
+
+fn default_secret_access_key_env() -> String {
+    "AWS_SECRET_ACCESS_KEY".to_owned()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CheckpointSettings {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    // The credentials stay in this machine's environment; the file names the
+    // variables that hold them, so no secret is written down and nothing new has to
+    // read one. The standard AWS names are the defaults.
+    #[serde(default = "default_access_key_env")]
+    pub access_key_id_env: String,
+    #[serde(default = "default_secret_access_key_env")]
+    pub secret_access_key_env: String,
+    #[serde(default)]
+    pub path_style: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    // A friendly label for this store, used in every checkpoint reference. The
+    // reference also binds a fingerprint of the endpoint and bucket, so a
+    // configuration repointed at a different store is refused rather than read
+    // from; the label only makes the reference readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 // How a remote grows beyond this machine. The scripts are the whole infra
@@ -71,6 +110,7 @@ impl Default for ServeSettings {
             tracker: None,
             pause_delegated_work: false,
             workers: None,
+            checkpoints: None,
         }
     }
 }
@@ -107,6 +147,21 @@ fn template() -> String {
          # max = 8\n\
          # provision_timeout_secs = 600\n\
          # deprovision_timeout_secs = 300\n\
+         \n\
+         # Park a task's workspace in an object store instead of only on this machine's\n\
+         # disk, so a resume reads it back wherever it lands. Without this, checkpoints\n\
+         # stay under the data directory. Any S3-compatible endpoint is accepted. Set\n\
+         # `path_style = true` for MinIO and other local endpoints. The credentials are\n\
+         # read from this machine's environment; the file names the variables.\n\
+         # [checkpoints]\n\
+         # endpoint = \"https://s3.us-east-1.amazonaws.com\"\n\
+         # bucket = \"altitude-checkpoints\"\n\
+         # region = \"us-east-1\"\n\
+         # access_key_id_env = \"AWS_ACCESS_KEY_ID\"\n\
+         # secret_access_key_env = \"AWS_SECRET_ACCESS_KEY\"\n\
+         # prefix = \"altitude\"\n\
+         # path_style = false\n\
+         # name = \"altitude-checkpoints\"\n\
          \n\
          # A shared {name} app for work delegated from a task tracker. Install it with\n\
          # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\

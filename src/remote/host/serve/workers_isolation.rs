@@ -611,6 +611,12 @@ impl IsolationEngine for WorkersIsolation {
         false
     }
 
+    // The archive is received on the master as one zstd file, so a blob store can hold
+    // it and any host can be handed it back.
+    fn capsule_is_portable(&self) -> bool {
+        true
+    }
+
     async fn credential_shell(
         &self,
         sandbox: CredentialSandbox,

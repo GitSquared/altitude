@@ -39,8 +39,10 @@ pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(),
     // refuses it.
     let _instance = instance::Instance::claim(&config.database_path())?;
     let report = match IsolationBackend::from_env_var() {
-        IsolationBackend::Microsandbox => work(config, MicrosandboxIsolation::new(config)).await?,
-        IsolationBackend::Testbed => work(config, TestbedIsolation::new(config)).await?,
+        IsolationBackend::Microsandbox => {
+            work(config, settings, MicrosandboxIsolation::new(config)).await?
+        }
+        IsolationBackend::Testbed => work(config, settings, TestbedIsolation::new(config)).await?,
     };
     println!("{}", report.line());
     match report {
@@ -51,7 +53,11 @@ pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(),
     }
 }
 
-async fn work<E>(config: &Config, isolation: E) -> Result<Report, Box<dyn Error>>
+async fn work<E>(
+    config: &Config,
+    settings: &ServeSettings,
+    isolation: E,
+) -> Result<Report, Box<dyn Error>>
 where
     E: IsolationEngine + Clone + 'static,
 {
@@ -70,7 +76,8 @@ where
         config.clone(),
         crate::agent_engines(),
         config.identity()?,
-    );
+    )
+    .with_checkpoints(super::run::checkpoint_stores(config, settings).map_err(io::Error::other)?);
     // The one recovery that may run: a start claim belongs to the process that wrote
     // it, and every other process is gone, so a claim present here is released, and a
     // run that was interrupted is parked or queued by the same pass. A task that

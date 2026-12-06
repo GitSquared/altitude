@@ -1,6 +1,7 @@
 use super::events::{restart_events, resumed, was_running, woke_up_saying};
 use super::*;
 use crate::isolation::IsolationError;
+use crate::task::checkpoint::CheckpointRef;
 use crate::task::run::suspension::Suspension;
 
 impl<E> TaskRecorder<E>
@@ -36,11 +37,11 @@ where
                 .capsule_path
                 .as_ref()
                 .expect("a kept capsule has a recorded path");
-            if let Err(error) = self.isolation.remove_capsule(PathBuf::from(path)).await {
+            if let Err(error) = self.remove_checkpoint(path).await {
                 if !task.facts.accepted {
                     self.fail(&task, error.to_string()).await?;
                 }
-                return Err(TaskRecorderError::Isolation(error));
+                return Err(error);
             }
             task = self
                 .record(
@@ -196,7 +197,11 @@ where
                             // The restart holds the run open, so there is no stale-attempt
                             // guard to lose: the record names the capsule and only then is
                             // the sandbox released.
-                            let capsule = match recorder.checkpoints.put(staged, &name).await {
+                            let capsule = match recorder
+                                .checkpoints
+                                .put(staged, &name, recorder.isolation.capsule_is_portable())
+                                .await
+                            {
                                 Ok(capsule) => capsule,
                                 Err(error) => {
                                     recorder
@@ -212,7 +217,7 @@ where
                                 capsule: capsule.clone(),
                             };
                             let mut events =
-                                vec![resumed(&task, capsule.to_string_lossy().into_owned())];
+                                vec![resumed(&task, capsule.to_string())];
                             events.extend(suspension.release_pending_event());
                             task = recorder.record_capsule(&task, &events).await?;
                             recorder.release_staged_source(&task, &suspension).await;
@@ -421,7 +426,7 @@ where
         }
         let mut has_capsule = task.facts.has_capsule;
         if has_capsule && let Some(path) = &task.facts.capsule_path {
-            match self.isolation.remove_capsule(PathBuf::from(path)).await {
+            match self.remove_checkpoint(path).await {
                 Ok(()) => has_capsule = false,
                 Err(error) => {
                     tracing::warn!(task_id = %task.id, %error, "the capsule of work the tracker ended would not go");
@@ -488,6 +493,25 @@ where
         Ok(Some(updated))
     }
 
+    // Forgetting a checkpoint a task no longer names. A local capture belongs to the
+    // engine that made it — a microVM snapshot needs the runtime's own removal — so
+    // only a blob goes to the store.
+    pub(crate) async fn remove_checkpoint(&self, reference: &str) -> Result<(), TaskRecorderError> {
+        let reference = CheckpointRef::parse(reference);
+        match &reference {
+            CheckpointRef::Blob { .. } => self
+                .checkpoints
+                .remove(&reference)
+                .await
+                .map_err(TaskRecorderError::Checkpoint),
+            CheckpointRef::Local(path) => self
+                .isolation
+                .remove_capsule(path.clone())
+                .await
+                .map_err(TaskRecorderError::Isolation),
+        }
+    }
+
     // The capsule a refused ending archived. A pause that kept the task's earlier
     // capsule names that one, which is still the task's, so only a new path is removed.
     pub(super) async fn remove_unrecorded_capsule(&self, task: &Task, events: &[TaskHistoryEvent]) {
@@ -506,7 +530,7 @@ where
         });
         if let Some(path) = written
             && task.facts.capsule_path.as_ref() != Some(path)
-            && let Err(error) = self.isolation.remove_capsule(PathBuf::from(path)).await
+            && let Err(error) = self.remove_checkpoint(path).await
         {
             tracing::warn!(task_id = %task.id, %error, "could not remove the capsule of an ending that lost");
         }
@@ -516,7 +540,7 @@ where
         if let Some(previous) = &task.facts.capsule_path
             && task.facts.has_capsule
             && updated.facts.capsule_path.as_ref() != Some(previous)
-            && let Err(error) = self.isolation.remove_capsule(PathBuf::from(previous)).await
+            && let Err(error) = self.remove_checkpoint(previous).await
         {
             tracing::warn!(task_id = %task.id, %error, "could not remove a superseded capsule");
         }

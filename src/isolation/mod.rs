@@ -535,6 +535,14 @@ pub trait IsolationEngine: Send + Sync {
         true
     }
 
+    // Whether a capture this engine stages is one blob a store can hold and another
+    // machine can restore. A microVM snapshot is a directory its runtime indexes where
+    // it lies, so it stays on the machine that made it; a host engine writes one
+    // archive, which is what an external store carries.
+    fn capsule_is_portable(&self) -> bool {
+        false
+    }
+
     fn credential_shell(
         &self,
         sandbox: CredentialSandbox,

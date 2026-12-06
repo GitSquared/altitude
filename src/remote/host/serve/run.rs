@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    env,
     error::Error,
     io,
     net::SocketAddr,
@@ -37,6 +38,7 @@ use crate::{
         protocol::builder,
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
+    task::checkpoint::{Checkpoints, S3Config, S3Store},
     task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskStore},
     tracker::providers::linear::host as linear_host,
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
@@ -247,7 +249,8 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         config.clone(),
         AgentEngines::new(),
         config.identity().map_err(io::Error::other)?,
-    );
+    )
+    .with_checkpoints(checkpoint_stores(&config, &settings).map_err(io::Error::other)?);
     // A remote with no tracker app of its own still reports task status, through
     // the credential the task's own peer synced here. When the app is configured,
     // agent sessions own reporting and this would be a second voice.
@@ -605,4 +608,49 @@ pub(super) async fn prepare_projects(
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+// The checkpoint stores this remote writes through: the local data directory, plus
+// the external blob store an operator configured for portable captures. A microVM
+// snapshot is not portable, so it is answered by the local store whatever this holds.
+pub(super) fn checkpoint_stores(
+    config: &Config,
+    settings: &ServeSettings,
+) -> Result<Checkpoints, String> {
+    let mut stores = Checkpoints::local(config.capsules_dir());
+    if let Some(checkpoints) = &settings.checkpoints {
+        let access_key_id = env::var(&checkpoints.access_key_id_env).map_err(|_| {
+            format!(
+                "the checkpoint access key {} is not set in this machine's environment",
+                checkpoints.access_key_id_env
+            )
+        })?;
+        let secret_access_key = env::var(&checkpoints.secret_access_key_env).map_err(|_| {
+            format!(
+                "the checkpoint secret key {} is not set in this machine's environment",
+                checkpoints.secret_access_key_env
+            )
+        })?;
+        let store = S3Store::new(
+            S3Config {
+                endpoint: checkpoints.endpoint.clone(),
+                bucket: checkpoints.bucket.clone(),
+                region: checkpoints.region.clone(),
+                access_key_id,
+                secret_access_key,
+                path_style: checkpoints.path_style,
+                prefix: checkpoints.prefix.clone(),
+                name: checkpoints.name.clone(),
+            },
+            config.capsules_dir(),
+        )
+        .map_err(|error| error.to_string())?;
+        tracing::info!(
+            store = %store.identity(),
+            bucket = %checkpoints.bucket,
+            "parking portable checkpoints in an object store"
+        );
+        stores = stores.with_blob(Arc::new(store));
+    }
+    Ok(stores)
 }

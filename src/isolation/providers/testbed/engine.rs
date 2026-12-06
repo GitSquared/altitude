@@ -54,6 +54,12 @@ impl IsolationEngine for TestbedIsolation {
         self.config.project_memory_dir(project_id)
     }
 
+    // The capture is one tar this host writes, so a blob store can hold it and another
+    // host can restore it.
+    fn capsule_is_portable(&self) -> bool {
+        true
+    }
+
     async fn prepare(
         &self,
         _status: &watch::Sender<IsolationStatus>,
