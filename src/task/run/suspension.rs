@@ -2,10 +2,9 @@ use crate::{
     isolation::IsolationEngine,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorder,
-        TaskRecorderError, capsule_name, failure_events,
+        TaskRecorderError, capsule_name, checkpoint::CheckpointRef, failure_events,
     },
 };
-use std::path::PathBuf;
 
 // What became of a task's sandbox when a turn stopped using it. Only `Staged` lets a
 // task claim a capsule: a resume from a path that was never written is a task nobody
@@ -15,14 +14,24 @@ pub(super) enum Suspension {
     // The capsule is on disk but not yet the task's: it becomes one when the record
     // names it, so the sandbox it was taken from is carried until the caller releases
     // it, after the write lands.
-    Staged { sandbox: String, capsule: PathBuf },
+    Staged {
+        sandbox: String,
+        capsule: CheckpointRef,
+    },
     // Still on this host with nothing archived: the work in it is the only copy.
-    Kept { sandbox: String, error: String },
+    Kept {
+        sandbox: String,
+        error: String,
+    },
     // Kept for the same reason, with the cause named: there was no room to save it.
     // Nothing is wrong with the work, and what unblocks it is space, not a retry.
-    KeptForLackOfDisk { detail: String },
+    KeptForLackOfDisk {
+        detail: String,
+    },
     // The engine says it is not there, so there is nothing left to keep.
-    Gone { error: String },
+    Gone {
+        error: String,
+    },
 }
 
 impl Suspension {
@@ -35,7 +44,7 @@ impl Suspension {
         reason: TaskExecutionPauseReason,
     ) -> Option<TaskHistoryEvent> {
         let (has_sandbox, has_capsule, capsule_path) = match self {
-            Self::Staged { capsule, .. } => (false, true, capsule.to_string_lossy().into_owned()),
+            Self::Staged { capsule, .. } => (false, true, capsule.to_string()),
             // A sandbox that is gone does not take the workspace with it: the capsule
             // an earlier pause kept is still where a resume starts, and saying it is
             // not would throw away the best copy this task has.
@@ -87,7 +96,7 @@ impl Suspension {
             Self::Staged { capsule, .. } => vec![TaskHistoryEvent::CapsuleSaved {
                 has_sandbox: false,
                 has_capsule: true,
-                capsule_path: capsule.to_string_lossy().into_owned(),
+                capsule_path: capsule.to_string(),
             }],
             Self::Kept { .. } | Self::KeptForLackOfDisk { .. } => Vec::new(),
             Self::Gone { .. } => vec![TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
@@ -207,7 +216,11 @@ where
         // The capture is staged but not yet the task's. Storing it is what makes it
         // durable; the sandbox is released only after the record below names it, so a
         // store that fails leaves the only copy of the work where it is.
-        match self.checkpoints.put(staged, &name).await {
+        match self
+            .checkpoints
+            .put(staged, &name, self.isolation.capsule_is_portable())
+            .await
+        {
             Ok(capsule) => Suspension::Staged {
                 sandbox: sandbox_id,
                 capsule,

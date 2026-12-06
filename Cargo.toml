@@ -50,7 +50,7 @@ microsandbox = { version = "=0.7.13", default-features = false, features = ["loc
 # Embed Microsandbox's guest helper without running its host-runtime installer at build time.
 microsandbox-filesystem = { version = "=0.7.13", default-features = false, features = ["download-binaries"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form", "stream"] }
 rmcp = { version = "3.5.1", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

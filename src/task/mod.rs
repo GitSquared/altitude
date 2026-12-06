@@ -73,7 +73,7 @@ pub struct TaskArrival {
 pub struct TaskRecorder<E> {
     store: TaskStore,
     isolation: E,
-    checkpoints: Arc<dyn checkpoint::CheckpointStore>,
+    checkpoints: Arc<checkpoint::Checkpoints>,
     attachments_dir: PathBuf,
     agents: AgentEngines,
     identity: InstallationIdentity,
@@ -163,6 +163,7 @@ pub enum TaskRecorderError {
     Agent(AgentError),
     Task(TaskError),
     Isolation(IsolationError),
+    Checkpoint(checkpoint::CheckpointStoreError),
     AgentChannel(io::Error),
     RepositoryListing(String),
     Credentials(CredentialsError),
@@ -173,6 +174,7 @@ impl fmt::Display for TaskRecorderError {
             Self::Agent(error) => error.fmt(formatter),
             Self::Task(error) => error.fmt(formatter),
             Self::Isolation(error) => error.fmt(formatter),
+            Self::Checkpoint(error) => write!(formatter, "checkpoint store error: {error}"),
             Self::AgentChannel(error) => write!(formatter, "agent channel error: {error}"),
             Self::RepositoryListing(error) => formatter.write_str(error),
             Self::Credentials(error) => error.fmt(formatter),
@@ -219,7 +221,7 @@ where
         let port_relays = PortRelays::new(config.agent_channel_dir());
         Self {
             store,
-            checkpoints: Arc::new(checkpoint::LocalStore::new(config.capsules_dir())),
+            checkpoints: Arc::new(checkpoint::Checkpoints::local(config.capsules_dir())),
             attachments_dir: config.attachments_dir(),
             agent_channels: AgentChannels::new(config.agent_channel_dir()),
             port_relays: port_relays.clone(),
@@ -271,12 +273,10 @@ where
         self.credentials.override_recipe(profile, recipe);
     }
 
-    // Stand in a checkpoint store that stage-and-store failures can be exercised
-    // against, the way a project's recipe can be replaced above.
-    #[cfg(any(test, debug_assertions, feature = "testkit"))]
-    #[allow(dead_code)]
-    pub fn with_checkpoint_store(mut self, store: Arc<dyn checkpoint::CheckpointStore>) -> Self {
-        self.checkpoints = store;
+    // Write a portable capture through an external store. The local store keeps the
+    // staging directory and answers for any reference written before this one existed.
+    pub fn with_checkpoints(mut self, checkpoints: checkpoint::Checkpoints) -> Self {
+        self.checkpoints = Arc::new(checkpoints);
         self
     }
 
@@ -368,7 +368,7 @@ where
                 .as_ref()
                 .is_some_and(TaskExecutionPauseReason::is_out_of_play)
             {
-                match self.isolation.remove_capsule(PathBuf::from(&path)).await {
+                match self.remove_checkpoint(&path).await {
                     Ok(()) => {
                         self.record(
                             &task.id,
@@ -382,8 +382,8 @@ where
                     }
                 }
             }
-            if let Some(name) = Path::new(&path).file_name() {
-                named.insert(name.to_owned());
+            if let Some(name) = checkpoint::CheckpointRef::parse(&path).file_name() {
+                named.insert(name);
             }
         }
         let entries = match fs::read_dir(self.checkpoints.staging_dir()) {
@@ -419,7 +419,7 @@ where
                 None => name_text.starts_with(".tmp"),
             };
             let left_over = metadata.is_file()
-                && !named.contains(&name)
+                && !named.contains(name_text)
                 && modified < written_before
                 && superseded;
             if !left_over {

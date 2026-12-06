@@ -101,6 +101,13 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
+    fn capsule_is_portable(&self) -> bool {
+        match self {
+            Self::Microsandbox(engine) => engine.capsule_is_portable(),
+            Self::Workers(engine) => engine.capsule_is_portable(),
+        }
+    }
+
     fn credential_shell(
         &self,
         sandbox: CredentialSandbox,

@@ -38,6 +38,26 @@ pub struct ServeSettings {
     // machines, so the two scripts are one decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<WorkersSettings>,
+    // Where a portable checkpoint is parked so a resume can read it back on another
+    // machine than the one that captured it. Absent, every checkpoint stays local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<CheckpointSettings>,
+}
+
+// An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
+// service root; `path_style` addresses the bucket as a path, which MinIO and other
+// local endpoints need; `prefix` namespaces objects in a shared bucket.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CheckpointSettings {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default)]
+    pub path_style: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 // How a remote grows beyond this machine. The scripts are the whole infra
@@ -71,6 +91,7 @@ impl Default for ServeSettings {
             tracker: None,
             pause_delegated_work: false,
             workers: None,
+            checkpoints: None,
         }
     }
 }
@@ -107,6 +128,19 @@ fn template() -> String {
          # max = 8\n\
          # provision_timeout_secs = 600\n\
          # deprovision_timeout_secs = 300\n\
+         \n\
+         # Park a task's workspace in an object store instead of only on this machine's\n\
+         # disk, so a resume reads it back wherever it lands. Without this, checkpoints\n\
+         # stay under the data directory. Any S3-compatible endpoint is accepted. Set\n\
+         # `path_style = true` for MinIO and other local endpoints.\n\
+         # [checkpoints]\n\
+         # endpoint = \"https://s3.us-east-1.amazonaws.com\"\n\
+         # bucket = \"altitude-checkpoints\"\n\
+         # region = \"us-east-1\"\n\
+         # access_key_id = \"\"\n\
+         # secret_access_key = \"\"\n\
+         # prefix = \"altitude\"\n\
+         # path_style = false\n\
          \n\
          # A shared {name} app for work delegated from a task tracker. Install it with\n\
          # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\

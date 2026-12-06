@@ -20,7 +20,8 @@ use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
 use crate::task::{
     Task, TaskDraft, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
     TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskRecorder, TaskRecorderError,
-    Turn, TurnOutcome, capsule_name, failure_events, run_ended, should_resume, should_suspend,
+    Turn, TurnOutcome, capsule_name, checkpoint::CheckpointRef, failure_events, run_ended,
+    should_resume, should_suspend,
 };
 
 mod events;
@@ -284,7 +285,22 @@ where
         }
         let sandbox_id = format!("altitude-{}", Uuid::new_v4());
         let capsule_path = if task.facts.has_capsule {
-            task.facts.capsule_path.clone()
+            match task.facts.capsule_path.as_deref() {
+                Some(reference) => {
+                    match self.checkpoints.get(&CheckpointRef::parse(reference)).await {
+                        Ok(path) => Some(path.to_string_lossy().into_owned()),
+                        Err(error) => {
+                            self.fail(
+                                &task,
+                                format!("could not read the task's checkpoint: {error}"),
+                            )
+                            .await?;
+                            return Err(TaskRecorderError::Checkpoint(error));
+                        }
+                    }
+                }
+                None => None,
+            }
         } else {
             None
         };
