@@ -48,6 +48,7 @@ pub(super) async fn run(
     // disposable host through the operator's scripts and drives the claimed task on
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
+    let store = store.with_owner(&owner_id);
     let report = if settings.workers.is_some() {
         let workers = once_workers::start(config, settings, listen).await?;
         work(config, settings, store, &owner, workers.isolation()).await

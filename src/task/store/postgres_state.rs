@@ -45,6 +45,9 @@ use tokio::time::{MissedTickBehavior, interval};
 #[derive(Clone)]
 pub struct PostgresState {
     pool: sqlx::PgPool,
+    // The invocation lease this store writes under, when a one-shot holds one. Every
+    // guarded write carries it, so a holder whose lease was taken stops writing.
+    owner: Option<Arc<str>>,
 }
 
 impl PostgresState {
@@ -66,7 +69,14 @@ impl PostgresState {
     // than the name of the environment that holds it.
     pub(super) async fn open(url: &str) -> Result<Self, Box<dyn Error>> {
         let pool = sqlx::PgPool::connect(url).await?;
-        Ok(Self { pool })
+        Ok(Self { pool, owner: None })
+    }
+
+    // The same store, writing under this invocation's lease. A clone without the owner
+    // writes unfenced, which is what the reply and state callers want.
+    pub(super) fn with_owner(mut self, owner: &str) -> Self {
+        self.owner = Some(Arc::from(owner));
+        self
     }
 
     // The schema is the operator's to create, and this is the reproducible way to do
@@ -81,7 +91,7 @@ impl PostgresState {
     }
 
     fn claim(&self) -> PostgresClaim {
-        PostgresClaim::new(self.pool.clone())
+        PostgresClaim::new(self.pool.clone(), self.owner.clone())
     }
 
     fn reply(&self) -> PostgresReply {
@@ -292,25 +302,28 @@ impl JourneyBackend for PostgresState {
                 UPDATE tasks SET revision = revision
                 WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
                   AND tasks.revision = $2
+                  AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM store_invocation o
+                       WHERE o.id = 'invocation' AND o.owner = $3))
                   AND (SELECT e.payload #>> '{data,sandbox_id}'
                        FROM task_event_logs e
                        WHERE e.task_id = tasks.id
                          AND e.payload #> '{data,sandbox_id}' IS NOT NULL
-                       ORDER BY e.sequence DESC LIMIT 1) = $3
+                       ORDER BY e.sequence DESC LIMIT 1) = $4
                   AND NOT EXISTS (SELECT 1 FROM task_event_logs e
                                   WHERE e.task_id = tasks.id AND e.event_type = 'turn_started'
-                                    AND e.payload #>> '{data,turn_id}' = $4)
+                                    AND e.payload #>> '{data,turn_id}' = $5)
                 RETURNING tasks.id
             ),
             appended AS (
                 INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload)
-                SELECT $5, won.id, $6, $7::jsonb FROM won RETURNING 1
+                SELECT $6, won.id, $7, $8::jsonb FROM won RETURNING 1
             )
             SELECT EXISTS (SELECT 1 FROM appended)
             "#,
         )
         .bind(task_id)
         .bind(expected.0)
+        .bind(self.owner.as_deref())
         .bind(&draft.sandbox_id)
         .bind(&draft.turn_id)
         .bind(Uuid::new_v4().to_string())
@@ -377,7 +390,15 @@ impl JourneyBackend for PostgresState {
         turn_id: &str,
         events: &[TaskHistoryEvent],
     ) -> Result<bool, TaskError> {
-        append_batch(self.pool.clone(), task_id, expected, Some(turn_id), events).await
+        append_batch(
+            self.pool.clone(),
+            self.owner.as_deref(),
+            task_id,
+            expected,
+            Some(turn_id),
+            events,
+        )
+        .await
     }
 
     async fn read_kept(&self, task_id: &str) -> Result<Option<KeptRead>, TaskError> {
@@ -398,7 +419,15 @@ impl JourneyBackend for PostgresState {
         expected: TaskRevision,
         events: &[TaskHistoryEvent],
     ) -> Result<bool, TaskError> {
-        append_batch(self.pool.clone(), task_id, expected, None, events).await
+        append_batch(
+            self.pool.clone(),
+            self.owner.as_deref(),
+            task_id,
+            expected,
+            None,
+            events,
+        )
+        .await
     }
 }
 
@@ -460,6 +489,7 @@ impl PostgresState {
 // plain append between a start and a settle.
 async fn append_batch(
     pool: sqlx::PgPool,
+    owner: Option<&str>,
     task_id: &str,
     expected: TaskRevision,
     turn_id: Option<&str>,
@@ -470,8 +500,13 @@ async fn append_batch(
              UPDATE tasks SET revision = revision\n\
              WHERE tasks.id = $1 AND tasks.revision = $2\n",
     );
-    // The next placeholder to write; $1 and $2 are the task and the revision.
-    let mut next = 3;
+    // $1 and $2 are the task and the revision; $3 is the invocation lease, or NULL
+    // for a caller with no lease to fence by.
+    let mut next = 4;
+    sql.push_str(
+        "  AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM store_invocation o\n\
+             WHERE o.id = 'invocation' AND o.owner = $3))\n",
+    );
     if turn_id.is_some() {
         sql.push_str(&format!(
             "  AND (SELECT payload #>> '{{data,turn_id}}' FROM task_event_logs\n\
@@ -521,7 +556,8 @@ async fn append_batch(
     );
     let mut query = sqlx::query_as::<_, (bool,)>(sqlx::AssertSqlSafe(sql))
         .bind(task_id)
-        .bind(expected.0);
+        .bind(expected.0)
+        .bind(owner);
     if let Some(guarded_turn) = turn_id {
         query = query
             .bind(guarded_turn.to_owned())

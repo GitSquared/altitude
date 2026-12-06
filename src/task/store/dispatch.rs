@@ -28,6 +28,29 @@ impl TaskState {
         }
     }
 
+    // The same store, writing under this invocation's lease. Guarded writes carry it,
+    // so a holder whose lease was taken stops writing rather than racing the new owner.
+    pub fn with_owner(self, owner: &str) -> Self {
+        match self {
+            Self::Sqlite(store) => {
+                let _ = owner;
+                Self::Sqlite(store)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(state) => Self::Postgres(state.with_owner(owner)),
+        }
+    }
+
+    // A store more than one machine's invocations can reach. Recovery on one cannot
+    // assume another process is gone just because a lease expired.
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Self::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => true,
+        }
+    }
+
     pub async fn list(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list().await,

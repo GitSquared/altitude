@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::claim::{ClaimBackend, ClaimFacts, ClaimRead, TaskRevision};
 use super::reply::{
     ReplyBackend, ReplyCommit, ReplyContinuation, ReplyFacts, ReplyRead, ReplyReceipt,
@@ -12,11 +14,14 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(super) struct PostgresClaim {
     pool: sqlx::PgPool,
+    // The invocation lease a one-shot claims under, or None for a caller that holds no
+    // lease. A claim whose lease was taken is not written.
+    owner: Option<Arc<str>>,
 }
 
 impl PostgresClaim {
-    pub(super) fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(pool: sqlx::PgPool, owner: Option<Arc<str>>) -> Self {
+        Self { pool, owner }
     }
 }
 
@@ -145,6 +150,8 @@ impl ClaimBackend for PostgresClaim {
                 WHERE tasks.id = $1
                   AND tasks.removed_at_ms IS NULL
                   AND tasks.revision = $2
+                  AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM store_invocation o
+                       WHERE o.id = 'invocation' AND o.owner = $7))
                 RETURNING tasks.id
             ),
             appended AS (
@@ -168,6 +175,7 @@ impl ClaimBackend for PostgresClaim {
         .bind(now_ms())
         .bind(payload)
         .bind(claim_id)
+        .bind(self.owner.as_deref())
         .fetch_one(&self.pool)
         .await
         .map_err(TaskError::Database)?;
