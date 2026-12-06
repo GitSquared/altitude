@@ -1,3 +1,10 @@
+// The reduced journey's start, settle and discovery have no production caller yet: the
+// public state-only command was removed because it fabricated turns, and the fixture
+// that proves an external store is disposable. This is the seam the next slice wires
+// into `serve once`'s real scripted turn, so the compiler is told not to call it dead
+// until then.
+#![allow(dead_code)]
+
 use std::error::Error;
 use std::future::Future;
 
@@ -31,6 +38,15 @@ pub enum StoreKind {
     #[default]
     Sqlite,
     Postgres,
+}
+
+impl StoreKind {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
 }
 
 // A DSN is a secret: it carries a password, so it is read from the environment at

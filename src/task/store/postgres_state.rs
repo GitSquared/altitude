@@ -1,3 +1,7 @@
+// The Postgres journey backend shares the reduced seam's fixture-only status for now;
+// `serve once`'s scripted turn is the next consumer. See `journey`.
+#![allow(dead_code)]
+
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
 // over the same `tasks.revision` row the claim and reply use. The display projection

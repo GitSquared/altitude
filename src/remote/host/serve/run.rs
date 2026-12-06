@@ -45,7 +45,7 @@ use crate::{
 
 use super::once;
 use super::pushed_trackers::PushedTrackers;
-use super::settings::ServeSettings;
+use super::settings::{ServeSettings, external_store_error};
 use super::state;
 use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
@@ -72,12 +72,20 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     if let Some(command) = &args.command {
         match command {
             ServeCommand::Clients => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                if let Some(store) = settings.external_store() {
+                    return Err(external_store_error(store).into());
+                }
                 admin::list(&config)
                     .await
                     .map_err(|error| error.to_string())?;
                 return Ok(());
             }
             ServeCommand::Evict { key } => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                if let Some(store) = settings.external_store() {
+                    return Err(external_store_error(store).into());
+                }
                 admin::evict(&config, key)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -118,14 +126,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
                 return once::run(&config, &settings, args.listen.as_deref()).await;
             }
-            // A state-only turn against the store `[store]` selects: the slice of the
-            // one-shot host an external store answers, with no sandbox and no agent.
-            ServeCommand::State(args) => {
-                let settings = ServeSettings::load_or_create(&settings_path)?;
-                return state::run(&config, &settings, args.task.clone(), args.rest).await;
-            }
             // The state-only external caller: an operator's reply, recorded without the
-            // interface, keyed by the caller's durable id.
+            // interface, keyed by the caller's durable id and named by the operator's
+            // own identity.
             ServeCommand::Reply(args) => {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
                 return state::reply(
@@ -135,11 +138,20 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     &args.thread,
                     &args.body,
                     &args.reply_id,
-                    args.operator.clone(),
+                    &args.operator,
                 )
                 .await;
             }
         }
+    }
+
+    // The resident works the local append log, and nothing has ported it to an opt-in
+    // external store yet. Refuse before the lock or the database is opened, so a
+    // `[store]` that selects one is an explicit error rather than a silent fallback to
+    // a different store.
+    let settings = ServeSettings::load_or_create(&settings_path)?;
+    if let Some(store) = settings.external_store() {
+        return Err(external_store_error(store).into());
     }
 
     // One owner of this data directory. Recovery reads a start claim left behind as
@@ -149,7 +161,6 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // than one live owner needs a distributed decision this does not make.
     let _instance = instance::Instance::claim(&config.database_path())?;
 
-    let settings = ServeSettings::load_or_create(&settings_path)?;
     // An empty host is a script plus a token, and the fleet is what keeps the hosts
     // the operator asked for alive and replaced. Which sandboxes land on them is
     // the isolation provider's business, not the fleet's.

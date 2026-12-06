@@ -12,7 +12,10 @@ use crate::{
     },
 };
 
-use super::{once_workers, settings::ServeSettings};
+use super::{
+    once_workers,
+    settings::{ServeSettings, external_store_error},
+};
 
 // One shot of this remote's own work: take the same single-owner lock the resident
 // client and remote take, recover what a process that is gone left behind, claim at
@@ -24,6 +27,14 @@ pub(super) async fn run(
     settings: &ServeSettings,
     listen: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
+    // The one-shot drives a real turn through the local append log, and nothing has
+    // ported it to an opt-in external store yet. Refuse before the log is opened or
+    // anything is recovered, so a `[store]` that selects one is an explicit error
+    // rather than a silent fallback to a different store.
+    if let Some(store) = settings.external_store() {
+        return Err(external_store_error(store).into());
+    }
+
     // Logs go to the file, so stdout carries the one line a caller reads.
     let _log = logging::init(config).ok();
     // The lock is taken before the database is opened or anything is recovered: the

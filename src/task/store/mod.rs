@@ -32,8 +32,7 @@ mod reports;
 mod starts;
 mod threads;
 
-pub(crate) use claim::ClaimOutcome;
-pub(crate) use journey::{SettleOutcome, StartDraft, StartOutcome, StoreSettings, TaskState};
+pub(crate) use journey::{StoreKind, StoreSettings, TaskState};
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.
