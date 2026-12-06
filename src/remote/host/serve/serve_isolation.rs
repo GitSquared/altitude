@@ -269,6 +269,15 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
+    fn await_reconnect(&self, sandbox_ids: &[String]) -> impl Future<Output = ()> + Send {
+        async move {
+            match self {
+                Self::Microsandbox(engine) => engine.await_reconnect(sandbox_ids).await,
+                Self::Workers(engine) => engine.await_reconnect(sandbox_ids).await,
+            }
+        }
+    }
+
     fn stage_capsule(
         &self,
         id: String,

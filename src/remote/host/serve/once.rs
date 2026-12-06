@@ -49,6 +49,11 @@ pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(),
         Report::RecoveryFailed { failed } => {
             Err(format!("{failed} task(s) could not be recovered; nothing was claimed").into())
         }
+        Report::Reconnecting { deferred } => Err(format!(
+            "{deferred} task(s) are on a host that has not rejoined yet; they were kept and \
+             this invocation should be retried"
+        )
+        .into()),
         _ => Ok(()),
     }
 }
@@ -84,14 +89,29 @@ where
     // cannot be recovered is not something to claim around: the scan is reported as
     // failed rather than mistaken for a quiet queue.
     let mut failed = 0;
+    let mut deferred = 0;
     for result in recorder.recover_all().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "a task could not be recovered");
-            failed += 1;
+        match result {
+            Ok(_) => {}
+            // A host the record names that is not visible yet is not a failure: the task
+            // and its sandbox are kept, and a later invocation recovers it once the host
+            // rejoins. Reporting it as idle would be a lie — nothing was claimed and the
+            // work is still out there — so the caller is told to try again.
+            Err(error) if error.is_sandbox_unreachable() => {
+                tracing::warn!(%error, "a task's sandbox is not reachable yet");
+                deferred += 1;
+            }
+            Err(error) => {
+                tracing::error!(%error, "a task could not be recovered");
+                failed += 1;
+            }
         }
     }
     if failed > 0 {
         return Ok(Report::RecoveryFailed { failed });
+    }
+    if deferred > 0 {
+        return Ok(Report::Reconnecting { deferred });
     }
     // The runner's notifications have no reader here, and an unbounded channel
     // nothing drains is memory a long run would spend for nothing: close it before
@@ -139,6 +159,9 @@ enum Report {
     RecoveryFailed {
         failed: usize,
     },
+    Reconnecting {
+        deferred: usize,
+    },
 }
 
 impl Report {
@@ -156,6 +179,7 @@ impl Report {
             Report::Queued { task_id } => format!("queued {task_id}"),
             Report::Settled { task_id } => format!("settled {task_id}"),
             Report::RecoveryFailed { failed } => format!("recovery_failed {failed}"),
+            Report::Reconnecting { deferred } => format!("reconnecting {deferred}"),
         }
     }
 }

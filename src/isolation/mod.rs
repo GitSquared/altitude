@@ -619,6 +619,15 @@ pub trait IsolationEngine: Send + Sync {
         }
     }
 
+    // A record can name sandboxes on machines that are not visible yet: a worker's host
+    // may still be re-registering after the master restarted at the same address. Give
+    // those names one bounded chance to appear before recovery reads their silence as an
+    // answer. Engines that hold their sandboxes themselves have nothing to wait for.
+    fn await_reconnect(&self, sandbox_ids: &[String]) -> impl Future<Output = ()> + Send {
+        let _ = sandbox_ids;
+        async {}
+    }
+
     // Stop everything the sandbox is running. Archiving a tree that is still being written
     // is how a capsule fails, and a turn's processes are not the whole of what writes: a
     // package manager or a dev server keeps going after the turn that started it.
