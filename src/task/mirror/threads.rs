@@ -176,19 +176,33 @@ where
     }
 
     // The same reply from a transport that already says who is asking: the store
-    // proves the task is still kept and theirs in the transaction that records it.
+    // proves the task is still kept and theirs in the transaction that records it. A
+    // caller-owned id makes a retry of the same reply land once; absent, a fresh id is
+    // minted and the behaviour is what it was.
     pub async fn reply_in_thread_as(
         &self,
         operator: &str,
         task_id: &str,
         thread_id: &str,
         reply: String,
+        reply_id: Option<String>,
     ) -> Result<(), TaskRecorderError> {
-        self.store
-            .reply_in_thread_as(operator, task_id, thread_id, &reply)
-            .await
-            .map_err(TaskRecorderError::Task)?;
-        Ok(())
+        match reply_id {
+            Some(reply_id) => {
+                self.store
+                    .reply_in_thread_as_idempotently(
+                        operator, task_id, thread_id, &reply, &reply_id,
+                    )
+                    .await
+            }
+            None => {
+                self.store
+                    .reply_in_thread_as(operator, task_id, thread_id, &reply)
+                    .await
+            }
+        }
+        .map(|_| ())
+        .map_err(TaskRecorderError::Task)
     }
 
     // Every way a person or a pull request puts a task back to work ends here: the

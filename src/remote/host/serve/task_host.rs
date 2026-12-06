@@ -68,8 +68,9 @@ impl TaskHost for OwnTasks {
                     task_id,
                     thread_id,
                     body,
+                    reply_id,
                 } => runner
-                    .reply_for_operator(&operator, &task_id, &thread_id, body)
+                    .reply_for_operator(&operator, &task_id, &thread_id, reply_id, body)
                     .await
                     .map_err(|error| error.to_string()),
                 ThreadCommand::Resolve { task_id, thread_id } => {

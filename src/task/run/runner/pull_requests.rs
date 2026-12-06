@@ -247,7 +247,7 @@ fn pull_requests_seen(
         is_nudge,
     }];
     events.extend(TaskHistoryEvent::steer_or_wake(
-        task,
+        task.facts.is_awake(),
         Cue::Input { input },
         |cue| {
             cue.input()

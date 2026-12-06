@@ -269,16 +269,19 @@ where
     // The operator's reply, proven against the task's owner. A transport says who is
     // asking; the task says whether they may, so the rule lives below any one link.
     // The store proves it in the same transaction that records the reply; the resident
-    // host adds the admission wake that only a driver has.
+    // host adds the admission wake that only a driver has. `reply_id` is the caller's
+    // identity for one reply, so its own retry lands once; absent, the store mints one
+    // and no idempotency is promised across that caller.
     pub async fn reply_for_operator(
         &self,
         operator: &str,
         task_id: &str,
         thread_id: &str,
+        reply_id: Option<String>,
         answer: String,
     ) -> Result<(), TaskRecorderError> {
         self.recorder
-            .reply_in_thread_as(operator, task_id, thread_id, answer)
+            .reply_in_thread_as(operator, task_id, thread_id, answer, reply_id)
             .await?;
         self.admit();
         Ok(())

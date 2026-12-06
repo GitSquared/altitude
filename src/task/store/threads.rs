@@ -1,3 +1,6 @@
+use super::reply::{
+    ReplyDraft, ReplyFacts, ReplyOutcome, ReplyReceipt, append_reply, reply_events,
+};
 use super::*;
 use crate::task::Cue;
 
@@ -144,11 +147,12 @@ impl TaskStore {
         } else {
             Self::inputs_in(transaction, &task).await?
         };
-        let events = TaskHistoryEvent::steer_or_wake(&task, Cue::Input { input }, |cue| {
-            let mut intends = intends;
-            intends.extend(cue.input().cloned());
-            instruction_wake(&intends)
-        });
+        let events =
+            TaskHistoryEvent::steer_or_wake(task.facts.is_awake(), Cue::Input { input }, |cue| {
+                let mut intends = intends;
+                intends.extend(cue.input().cloned());
+                instruction_wake(&intends)
+            });
         Self::write_events(transaction, &task.id, &events).await?;
         Self::read_task(transaction, &task.id).await
     }
@@ -210,6 +214,7 @@ impl TaskStore {
                     thread_id,
                     author,
                     body,
+                    ..
                 } => {
                     if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
                         thread.messages.push(ThreadMessage {
@@ -338,38 +343,53 @@ impl TaskStore {
         Ok(task)
     }
 
-    // The same reply, proven against the task under the lock that records it. The task
-    // must still be kept and the operator's, checked in the transaction rather than
-    // from a read a removal could overtake: a caller that holds only the store cannot
-    // queue a continuation for a task that is gone or belongs to somebody else. The
-    // trusted tracker path above skips the proof because the binding it arrived
-    // through established it.
+    // The same reply, proven against the task under the guard that records it. The task
+    // must still be kept and the operator's, checked against the same read the append
+    // position comes from, and the whole batch — the message and the one continuation —
+    // moves or does not. The trusted tracker path above skips the proof because the
+    // binding it arrived through established it.
     pub async fn reply_in_thread_as(
         &self,
         operator: &str,
         task_id: &str,
         thread_id: &str,
         body: &str,
-    ) -> Result<Task, TaskError> {
-        let mut transaction = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+    ) -> Result<ReplyReceipt, TaskError> {
+        // A caller that can retry a lost acknowledgment supplies its own id through
+        // `reply_in_thread_as_idempotently`; this convenience path has no id to reuse
+        // and mints one, which cannot duplicate a reply it never saw fail.
+        let reply_id = uuid::Uuid::new_v4().to_string();
+        self.reply_in_thread_as_idempotently(operator, task_id, thread_id, body, &reply_id)
             .await
-            .map_err(TaskError::Database)?;
-        Self::thread_belongs_to_task(&mut transaction, task_id, thread_id).await?;
-        let Some(task) = Self::read_task_if_kept(&mut transaction, task_id).await? else {
-            return Err(TaskError::OperationRejected(
-                "this task is no longer active",
-            ));
+    }
+
+    // The authorized reply with a durable identity the caller owns, so a commit whose
+    // acknowledgment was lost can be retried under the same id and land once.
+    pub async fn reply_in_thread_as_idempotently(
+        &self,
+        operator: &str,
+        task_id: &str,
+        thread_id: &str,
+        body: &str,
+        reply_id: &str,
+    ) -> Result<ReplyReceipt, TaskError> {
+        let draft = ReplyDraft {
+            id: reply_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            body: body.to_owned(),
         };
-        if task.operator_id() != Some(operator) {
-            return Err(TaskError::OperationRejected(
-                "this task belongs to another operator",
-            ));
+        match append_reply(self, operator, task_id, &draft).await? {
+            ReplyOutcome::Recorded(receipt) => Ok(receipt),
+            ReplyOutcome::Refused(reason) => Err(TaskError::OperationRejected(reason)),
+            // Nothing was written and the id is still the caller's, so a retry under the
+            // same id is safe.
+            ReplyOutcome::Contended => Err(TaskError::OperationRejected(
+                "the task changed while the reply was being recorded; retry with the same reply id",
+            )),
+            ReplyOutcome::Missing => Err(TaskError::OperationRejected(
+                "this task is no longer active",
+            )),
         }
-        let task = Self::write_operator_reply(&mut transaction, task, thread_id, body).await?;
-        transaction.commit().await.map_err(TaskError::Database)?;
-        Ok(task)
     }
 
     // The thread a reply names must be on the same task, checked under the write lock
@@ -401,24 +421,12 @@ impl TaskStore {
         thread_id: &str,
         body: &str,
     ) -> Result<Task, TaskError> {
-        let mut events = vec![TaskHistoryEvent::ThreadMessagePosted {
+        let draft = ReplyDraft {
+            id: uuid::Uuid::new_v4().to_string(),
             thread_id: thread_id.to_owned(),
-            author: ThreadAuthor::Operator,
             body: body.to_owned(),
-        }];
-        // An accepted task and one being handed to another machine still show the
-        // reply in their thread, but neither is this machine's to wake.
-        let may_wake = !task.facts.accepted
-            && task.facts.execution_pause_reason != Some(TaskExecutionPauseReason::Transfer);
-        if may_wake {
-            events.extend(TaskHistoryEvent::steer_or_wake(
-                &task,
-                Cue::Reply {
-                    thread_id: thread_id.to_owned(),
-                },
-                |_| reply_opening(thread_id),
-            ));
-        }
+        };
+        let events = reply_events(&ReplyFacts::from(&task), &draft);
         Self::write_events(transaction, &task.id, &events).await?;
         Self::read_task(transaction, &task.id).await
     }
@@ -437,6 +445,7 @@ impl TaskStore {
                 thread_id: thread_id.to_owned(),
                 author,
                 body: body.to_owned(),
+                id: None,
             }],
         )
         .await
@@ -628,6 +637,7 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
                 thread_id,
                 author: ThreadAuthor::Operator,
                 body,
+                ..
             } => {
                 inputs.push(TaskInput {
                     id: format!("thread:{task_id}:{thread_id}:{at_ms}"),
@@ -645,14 +655,6 @@ fn inputs_from_events(task: &Task, events: &[(i64, TaskHistoryEvent)]) -> Vec<Ta
         }
     }
     inputs
-}
-
-// What a reply opens the turn it queues with. It is built beside the write so a caller
-// holding only the store wakes the next run with the same words the resident host does.
-fn reply_opening(thread_id: &str) -> String {
-    format!(
-        "The operator replied on thread {thread_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."
-    )
 }
 
 // What a plain operator message opens the turn it queues with, in one place: a

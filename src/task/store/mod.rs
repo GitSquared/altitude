@@ -17,12 +17,14 @@ mod claim;
 mod commit;
 mod events;
 mod memory;
-// A claim over a Postgres task log, proven against a live server. It has no runtime
-// caller yet: the proof ran it directly, and wiring it into `TaskStore` is the
-// follow-up, so it is allowed to sit unused behind its feature until then.
+// The Postgres backends, proven against a live server by an opt-in fixture. The reply
+// runs the same verdict and guarded commit the SQLite path does, over a reduced
+// projection instead of the display one. Wiring a Postgres store into `TaskStore` is its
+// own slice, so the backends are allowed to sit unused behind the feature until then.
 #[cfg(feature = "postgres")]
 #[allow(dead_code)]
 mod postgres;
+mod reply;
 mod reports;
 mod starts;
 mod threads;
