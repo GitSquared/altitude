@@ -25,10 +25,10 @@ use super::{CheckpointRef, CheckpointStore, CheckpointStoreError};
 // Everything an operator has to say to park checkpoints in an S3-compatible bucket.
 // The endpoint is the service root; `path_style` addresses a bucket as a path rather
 // than a subdomain, which is what MinIO and most local fixtures need. `prefix`
-// namespaces objects when the bucket is shared with other writers. `name` is this
-// store's identity, written into every reference so a configuration pointed at a
-// different store refuses the old reference instead of reading or deleting there;
-// it defaults to the bucket name.
+// namespaces objects when the bucket is shared with other writers. `name` is a
+// friendly label in the identity written into every reference; the identity always
+// also binds the canonical endpoint and the bucket, so a configuration pointed at a
+// different store refuses the old reference instead of reading or deleting there.
 #[derive(Clone, Debug)]
 pub(crate) struct S3Config {
     pub endpoint: String,
@@ -53,18 +53,7 @@ pub(crate) struct S3Store {
 
 impl S3Store {
     pub(crate) fn new(config: S3Config, staging: PathBuf) -> Result<Self, CheckpointStoreError> {
-        let identity = match config.name.as_deref().map(str::trim) {
-            Some("") => config.bucket.clone(),
-            Some(name) => {
-                if name.contains('/') {
-                    return Err(CheckpointStoreError::new(format!(
-                        "a checkpoint store name cannot contain '/': {name:?}"
-                    )));
-                }
-                name.to_owned()
-            }
-            None => config.bucket.clone(),
-        };
+        let identity = store_identity(&config)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60 * 60))
             .build()
@@ -75,6 +64,13 @@ impl S3Store {
             staging,
             identity,
         })
+    }
+
+    // The store this one is, as it appears in every reference it writes. Two
+    // configurations with the same identity are the same store; a different endpoint
+    // or bucket is a different one, even if the name reads the same.
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
     }
 
     // The URL a request uses. AWS Signature Version 4 signs the URL the client sends,
@@ -410,6 +406,38 @@ async fn write_body(
         .await
         .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?;
     Ok(())
+}
+
+// The identity a reference carries: a friendly label, then a fingerprint of the
+// canonical endpoint and the bucket. The fingerprint is what actually binds the
+// reference to a store, so changing the endpoint while the bucket name stays is a
+// different store. `name` only chooses the label.
+fn store_identity(config: &S3Config) -> Result<String, CheckpointStoreError> {
+    let label = match config.name.as_deref().map(str::trim) {
+        Some("") | None => config.bucket.clone(),
+        Some(name) => {
+            if name.contains('/') {
+                return Err(CheckpointStoreError::new(format!(
+                    "a checkpoint store name cannot contain '/': {name:?}"
+                )));
+            }
+            name.to_owned()
+        }
+    };
+    let canonical = canonical_endpoint(&config.endpoint)?;
+    let digest = blake3::hash(format!("{canonical}\n{}", config.bucket).as_bytes()).to_hex();
+    Ok(format!("{label}-{}", &digest[..12]))
+}
+
+// The endpoint as it means, not as it is spelled: scheme and host in lower case, a
+// default port left out, and a trailing slash ignored. Two spellings of one endpoint
+// fingerprint the same, and a genuinely different one does not.
+fn canonical_endpoint(endpoint: &str) -> Result<String, CheckpointStoreError> {
+    let url = url::Url::parse(endpoint)
+        .map_err(|error| CheckpointStoreError::new(format!("{endpoint}: {error}")))?;
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    Ok(format!("{origin}{path}"))
 }
 
 // Percent-encode every byte SigV4 does not leave alone, keeping the separators that

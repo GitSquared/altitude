@@ -71,9 +71,10 @@ pub struct CheckpointSettings {
     pub path_style: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    // The identity written into every checkpoint reference. It defaults to the
-    // bucket, so repointing at a different bucket is refused rather than read from;
-    // set it when two endpoints serve a bucket of the same name.
+    // A friendly label for this store, used in every checkpoint reference. The
+    // reference also binds a fingerprint of the endpoint and bucket, so a
+    // configuration repointed at a different store is refused rather than read
+    // from; the label only makes the reference readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }

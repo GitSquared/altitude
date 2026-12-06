@@ -645,6 +645,11 @@ pub(super) fn checkpoint_stores(
             config.capsules_dir(),
         )
         .map_err(|error| error.to_string())?;
+        tracing::info!(
+            store = %store.identity(),
+            bucket = %checkpoints.bucket,
+            "parking portable checkpoints in an object store"
+        );
         stores = stores.with_blob(Arc::new(store));
     }
     Ok(stores)
