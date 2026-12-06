@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    env,
     error::Error,
     io,
     net::SocketAddr,
@@ -618,15 +619,28 @@ pub(super) fn checkpoint_stores(
 ) -> Result<Checkpoints, String> {
     let mut stores = Checkpoints::local(config.capsules_dir());
     if let Some(checkpoints) = &settings.checkpoints {
+        let access_key_id = env::var(&checkpoints.access_key_id_env).map_err(|_| {
+            format!(
+                "the checkpoint access key {} is not set in this machine's environment",
+                checkpoints.access_key_id_env
+            )
+        })?;
+        let secret_access_key = env::var(&checkpoints.secret_access_key_env).map_err(|_| {
+            format!(
+                "the checkpoint secret key {} is not set in this machine's environment",
+                checkpoints.secret_access_key_env
+            )
+        })?;
         let store = S3Store::new(
             S3Config {
                 endpoint: checkpoints.endpoint.clone(),
                 bucket: checkpoints.bucket.clone(),
                 region: checkpoints.region.clone(),
-                access_key_id: checkpoints.access_key_id.clone(),
-                secret_access_key: checkpoints.secret_access_key.clone(),
+                access_key_id,
+                secret_access_key,
                 path_style: checkpoints.path_style,
                 prefix: checkpoints.prefix.clone(),
+                name: checkpoints.name.clone(),
             },
             config.capsules_dir(),
         )

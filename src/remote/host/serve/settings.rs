@@ -47,17 +47,35 @@ pub struct ServeSettings {
 // An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
 // service root; `path_style` addresses the bucket as a path, which MinIO and other
 // local endpoints need; `prefix` namespaces objects in a shared bucket.
+fn default_access_key_env() -> String {
+    "AWS_ACCESS_KEY_ID".to_owned()
+}
+
+fn default_secret_access_key_env() -> String {
+    "AWS_SECRET_ACCESS_KEY".to_owned()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CheckpointSettings {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
+    // The credentials stay in this machine's environment; the file names the
+    // variables that hold them, so no secret is written down and nothing new has to
+    // read one. The standard AWS names are the defaults.
+    #[serde(default = "default_access_key_env")]
+    pub access_key_id_env: String,
+    #[serde(default = "default_secret_access_key_env")]
+    pub secret_access_key_env: String,
     #[serde(default)]
     pub path_style: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    // The identity written into every checkpoint reference. It defaults to the
+    // bucket, so repointing at a different bucket is refused rather than read from;
+    // set it when two endpoints serve a bucket of the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 // How a remote grows beyond this machine. The scripts are the whole infra
@@ -132,15 +150,17 @@ fn template() -> String {
          # Park a task's workspace in an object store instead of only on this machine's\n\
          # disk, so a resume reads it back wherever it lands. Without this, checkpoints\n\
          # stay under the data directory. Any S3-compatible endpoint is accepted. Set\n\
-         # `path_style = true` for MinIO and other local endpoints.\n\
+         # `path_style = true` for MinIO and other local endpoints. The credentials are\n\
+         # read from this machine's environment; the file names the variables.\n\
          # [checkpoints]\n\
          # endpoint = \"https://s3.us-east-1.amazonaws.com\"\n\
          # bucket = \"altitude-checkpoints\"\n\
          # region = \"us-east-1\"\n\
-         # access_key_id = \"\"\n\
-         # secret_access_key = \"\"\n\
+         # access_key_id_env = \"AWS_ACCESS_KEY_ID\"\n\
+         # secret_access_key_env = \"AWS_SECRET_ACCESS_KEY\"\n\
          # prefix = \"altitude\"\n\
          # path_style = false\n\
+         # name = \"altitude-checkpoints\"\n\
          \n\
          # A shared {name} app for work delegated from a task tracker. Install it with\n\
          # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\

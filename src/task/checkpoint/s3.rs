@@ -1,12 +1,18 @@
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use chrono::Utc;
+use aws_credential_types::Credentials;
+use aws_sigv4::{
+    http_request::{
+        PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+        UriPathNormalizationMode, sign,
+    },
+    sign::v4,
+};
 use futures_util::future::BoxFuture;
-use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Body, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -19,7 +25,10 @@ use super::{CheckpointRef, CheckpointStore, CheckpointStoreError};
 // Everything an operator has to say to park checkpoints in an S3-compatible bucket.
 // The endpoint is the service root; `path_style` addresses a bucket as a path rather
 // than a subdomain, which is what MinIO and most local fixtures need. `prefix`
-// namespaces objects when the bucket is shared with other writers.
+// namespaces objects when the bucket is shared with other writers. `name` is this
+// store's identity, written into every reference so a configuration pointed at a
+// different store refuses the old reference instead of reading or deleting there;
+// it defaults to the bucket name.
 #[derive(Clone, Debug)]
 pub(crate) struct S3Config {
     pub endpoint: String,
@@ -29,6 +38,7 @@ pub(crate) struct S3Config {
     pub secret_access_key: String,
     pub path_style: bool,
     pub prefix: Option<String>,
+    pub name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -38,10 +48,23 @@ pub(crate) struct S3Store {
     // Where a capture is staged before it is uploaded and where a fetched blob lands.
     // It is the local store's directory, so the provider that captures is unchanged.
     staging: PathBuf,
+    identity: String,
 }
 
 impl S3Store {
     pub(crate) fn new(config: S3Config, staging: PathBuf) -> Result<Self, CheckpointStoreError> {
+        let identity = match config.name.as_deref().map(str::trim) {
+            Some("") => config.bucket.clone(),
+            Some(name) => {
+                if name.contains('/') {
+                    return Err(CheckpointStoreError::new(format!(
+                        "a checkpoint store name cannot contain '/': {name:?}"
+                    )));
+                }
+                name.to_owned()
+            }
+            None => config.bucket.clone(),
+        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60 * 60))
             .build()
@@ -50,11 +73,12 @@ impl S3Store {
             config,
             client,
             staging,
+            identity,
         })
     }
 
-    // The URL and canonical path a request uses, signed and sent from the same
-    // values so a store that re-encodes cannot disagree with the signature.
+    // The URL a request uses. AWS Signature Version 4 signs the URL the client sends,
+    // and the signer derives the canonical path from it, so there is one encoded value.
     fn address(&self, key: &str) -> Result<S3Address, CheckpointStoreError> {
         let endpoint = url::Url::parse(&self.config.endpoint).map_err(|error| {
             CheckpointStoreError::new(format!("{}: {error}", self.config.endpoint))
@@ -81,8 +105,6 @@ impl S3Store {
         };
         Ok(S3Address {
             url: format!("{scheme}://{authority}{canonical_path}"),
-            authority,
-            canonical_path,
         })
     }
 
@@ -95,6 +117,40 @@ impl S3Store {
         }
     }
 
+    // The key a reference carries: this store's identity, then the object's key inside
+    // the bucket. Reading or forgetting it checks the identity first, so an operator
+    // who repoints the configuration at another bucket is told rather than served the
+    // wrong store's object.
+    fn reference_key(&self, object_key: &str) -> String {
+        format!("{}/{}", self.identity, object_key)
+    }
+
+    fn object_key_of<'a>(
+        &self,
+        reference: &'a CheckpointRef,
+    ) -> Result<&'a str, CheckpointStoreError> {
+        let CheckpointRef::Blob { key, .. } = reference else {
+            return Err(CheckpointStoreError::new(
+                "the s3 store does not hold a local reference",
+            ));
+        };
+        let (identity, object_key) = key.split_once('/').ok_or_else(|| {
+            CheckpointStoreError::new(format!("a checkpoint reference names no object: {key}"))
+        })?;
+        if identity != self.identity {
+            return Err(CheckpointStoreError::new(format!(
+                "this checkpoint belongs to the store {identity:?}, not {:?}",
+                self.identity
+            )));
+        }
+        if object_key.is_empty() {
+            return Err(CheckpointStoreError::new(format!(
+                "a checkpoint reference names no object: {key}"
+            )));
+        }
+        Ok(object_key)
+    }
+
     fn local_path(&self, reference: &CheckpointRef) -> Result<PathBuf, CheckpointStoreError> {
         let name = reference
             .file_name()
@@ -102,38 +158,66 @@ impl S3Store {
         Ok(self.staging.join(name))
     }
 
-    fn signed_request(
+    // The headers that carry a signature, computed by the AWS SDK's SigV4 signer. The
+    // S3 settings are the ones the AWS SDK uses: encode the path once, send the payload
+    // checksum header, and leave the path as written.
+    fn signed_headers(
         &self,
         method: &str,
-        address: &S3Address,
-        payload_hash: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: SignableBody<'_>,
+    ) -> Result<Vec<(String, String)>, CheckpointStoreError> {
+        let identity = Credentials::new(
+            self.config.access_key_id.clone(),
+            self.config.secret_access_key.clone(),
+            None,
+            None,
+            "altitude",
+        )
+        .into();
+        let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+        let signable = SignableRequest::new(method, url, headers.iter().copied(), body)
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+        let (instructions, _signature) = sign(signable, &params.into())
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?
+            .into_parts();
+        Ok(instructions
+            .headers()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect())
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
     ) -> reqwest::RequestBuilder {
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date = now.format("%Y%m%d").to_string();
-        let authorization = sign(
-            &self.config,
-            method,
-            address,
-            payload_hash,
-            &date,
-            &amz_date,
+        let mut builder = self.client.request(
+            reqwest::Method::from_bytes(method.as_bytes()).expect("a method"),
+            url,
         );
-        self.client
-            .request(
-                reqwest::Method::from_bytes(method.as_bytes()).expect("a method"),
-                &address.url,
-            )
-            .header("x-amz-date", amz_date)
-            .header("x-amz-content-sha256", payload_hash)
-            .header("authorization", authorization)
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        builder
     }
 }
 
 struct S3Address {
     url: String,
-    authority: String,
-    canonical_path: String,
 }
 
 impl CheckpointStore for S3Store {
@@ -170,11 +254,18 @@ impl CheckpointStore for S3Store {
                 .map_err(|error| {
                     CheckpointStoreError::new(format!("{}: {error}", staged.display()))
                 })?;
+            let length = length.to_string();
+            let signed = store.signed_headers(
+                "PUT",
+                &address.url,
+                &[
+                    ("content-length", length.as_str()),
+                    ("content-type", "application/octet-stream"),
+                ],
+                SignableBody::Precomputed(payload_hash),
+            )?;
             let response = store
-                .signed_request("PUT", &address, &payload_hash)
-                // A streamed body has no length of its own, and S3 hashes a plain
-                // request's payload by its length; without this the client chunks the
-                // request and the signature no longer describes what the store reads.
+                .request("PUT", &address.url, signed)
                 .header("content-length", length)
                 .header("content-type", "application/octet-stream")
                 .body(Body::from(file))
@@ -197,7 +288,7 @@ impl CheckpointStore for S3Store {
             }
             Ok(CheckpointRef::Blob {
                 store: "s3".to_owned(),
-                key: object_key,
+                key: store.reference_key(&object_key),
             })
         })
     }
@@ -209,19 +300,15 @@ impl CheckpointStore for S3Store {
         let store = self.clone();
         let reference = reference.clone();
         Box::pin(async move {
+            let object_key = store.object_key_of(&reference)?.to_owned();
             let destination = store.local_path(&reference)?;
             if destination.exists() {
                 return Ok(destination);
             }
-            let CheckpointRef::Blob { key, .. } = &reference else {
-                return Err(CheckpointStoreError::new(
-                    "the s3 store does not hold a local reference",
-                ));
-            };
-            let address = store.address(key)?;
-            let empty_hash = hex::encode(Sha256::digest([]));
+            let address = store.address(&object_key)?;
+            let signed = store.signed_headers("GET", &address.url, &[], SignableBody::empty())?;
             let response = store
-                .signed_request("GET", &address, &empty_hash)
+                .request("GET", &address.url, signed)
                 .send()
                 .await
                 .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", address.url)))?;
@@ -253,15 +340,12 @@ impl CheckpointStore for S3Store {
         let store = self.clone();
         let reference = reference.clone();
         Box::pin(async move {
-            let CheckpointRef::Blob { key, .. } = &reference else {
-                return Err(CheckpointStoreError::new(
-                    "the s3 store does not hold a local reference",
-                ));
-            };
-            let address = store.address(key)?;
-            let empty_hash = hex::encode(Sha256::digest([]));
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let address = store.address(&object_key)?;
+            let signed =
+                store.signed_headers("DELETE", &address.url, &[], SignableBody::empty())?;
             let response = store
-                .signed_request("DELETE", &address, &empty_hash)
+                .request("DELETE", &address.url, signed)
                 .send()
                 .await
                 .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", address.url)))?;
@@ -326,51 +410,6 @@ async fn write_body(
         .await
         .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?;
     Ok(())
-}
-
-// AWS Signature Version 4 for a header-signed S3 request. The service is always s3
-// and the query string is always empty, so only the parts altitude sends are built.
-fn sign(
-    config: &S3Config,
-    method: &str,
-    address: &S3Address,
-    payload_hash: &str,
-    date: &str,
-    amz_date: &str,
-) -> String {
-    let canonical_headers = format!(
-        "host:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
-        address.authority
-    );
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical_request = format!(
-        "{method}\n{}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-        address.canonical_path
-    );
-    let scope = format!("{date}/{}/s3/aws4_request", config.region);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical_request.as_bytes()))
-    );
-    let signing_key = signing_key(&config.secret_access_key, date, &config.region);
-    let signature = hex::encode(hmac(&signing_key, string_to_sign.as_bytes()));
-    format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        config.access_key_id
-    )
-}
-
-fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
-    let date_key = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let region_key = hmac(&date_key, region.as_bytes());
-    let service_key = hmac(&region_key, b"s3");
-    hmac(&service_key, b"aws4_request")
-}
-
-fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("an HMAC key of any length");
-    mac.update(message);
-    mac.finalize().into_bytes().into()
 }
 
 // Percent-encode every byte SigV4 does not leave alone, keeping the separators that
