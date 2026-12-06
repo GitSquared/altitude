@@ -129,6 +129,10 @@ pub enum ServeCommand {
     Uninstall,
     #[command(long_about = ONCE_MODE)]
     Once,
+    #[command(long_about = STATE_MODE)]
+    State(StateArgs),
+    #[command(long_about = REPLY_MODE)]
+    Reply(ReplyArgs),
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]
@@ -137,6 +141,43 @@ pub enum ServeCommand {
 
 const WORKER_TOKEN_ABOUT: &str =
     "Print the token a host named NAME joins this remote with, for a host made outside it";
+
+const STATE_MODE: &str = "Walk the pause -> reply -> resume journey once against the task store this remote's [store] selects, with no sandbox and no agent: claim a due task, record its start, and bring it to a rest. SQLite is the default; a Postgres store is opt-in. The opt-in store answers only the journey's operations: it cannot yet run an agent turn, serve the resident remote, show the task list, plan, threads or pull requests, sync a tracker, transfer a task between machines, or manage the worker fleet, so `serve` and `serve once` still read SQLite. Prints one line: idle, paused <task> <thread>, or completed <task>.";
+
+const REPLY_MODE: &str = "Record an operator's reply in the task store this remote's [store] selects, without the interface. The reply id is the durable identity a retried caller keeps: an Iroh request id, or a hosted webhook's verified delivery id.";
+
+#[derive(Debug, Args)]
+pub struct StateArgs {
+    #[arg(long, value_name = "ID", display_order = 1)]
+    pub task: Option<String>,
+
+    #[arg(long, value_enum, default_value_t = StateRest::Paused, display_order = 2)]
+    pub rest: StateRest,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum StateRest {
+    Paused,
+    Completed,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplyArgs {
+    #[arg(long, value_name = "ID", display_order = 1)]
+    pub task: String,
+
+    #[arg(long, value_name = "ID", display_order = 2)]
+    pub thread: String,
+
+    #[arg(long, value_name = "TEXT", display_order = 3)]
+    pub body: String,
+
+    #[arg(long, value_name = "ID", display_order = 4)]
+    pub reply_id: String,
+
+    #[arg(long, value_name = "ID", display_order = 5)]
+    pub operator: Option<String>,
+}
 
 const WORKER_MODE: &str =
     "Run altitude serve as a disposable host that runs one task's sandbox for a remote.";

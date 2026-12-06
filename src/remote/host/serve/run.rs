@@ -46,6 +46,7 @@ use crate::{
 use super::once;
 use super::pushed_trackers::PushedTrackers;
 use super::settings::ServeSettings;
+use super::state;
 use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
 use super::{worker, workers, workers::WorkerFleet};
@@ -116,6 +117,27 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             ServeCommand::Once => {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
                 return once::run(&config, &settings, args.listen.as_deref()).await;
+            }
+            // A state-only turn against the store `[store]` selects: the slice of the
+            // one-shot host an external store answers, with no sandbox and no agent.
+            ServeCommand::State(args) => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                return state::run(&config, &settings, args.task.clone(), args.rest).await;
+            }
+            // The state-only external caller: an operator's reply, recorded without the
+            // interface, keyed by the caller's durable id.
+            ServeCommand::Reply(args) => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                return state::reply(
+                    &config,
+                    &settings,
+                    &args.task,
+                    &args.thread,
+                    &args.body,
+                    &args.reply_id,
+                    args.operator.clone(),
+                )
+                .await;
             }
         }
     }

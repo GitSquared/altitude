@@ -192,7 +192,7 @@ pub(super) trait ReplyBackend {
 // whole task to learn what its reply did. `Contended` means the append position moved
 // under every attempt and nothing was written; the caller may retry under the same id,
 // which is still its own.
-pub(super) enum ReplyOutcome {
+pub(crate) enum ReplyOutcome {
     Recorded(ReplyReceipt),
     Refused(&'static str),
     Contended,

@@ -125,7 +125,7 @@ pub(super) trait ClaimBackend {
 
 // What a bounded claim ended as. `Held` and `Applied` both mean this caller's claim
 // is the task's active one; only the path to it differs.
-pub(super) enum ClaimOutcome {
+pub(crate) enum ClaimOutcome {
     Applied,
     Held,
     Refused,

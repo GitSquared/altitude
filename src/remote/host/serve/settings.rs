@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DEFAULT_PORT, SettingsError};
+use crate::task::store::StoreSettings;
 use crate::tracker::TrackerKind;
 use crate::tracker::providers::linear::settings::LinearSettings;
 
@@ -43,6 +44,12 @@ pub struct ServeSettings {
     // machine than the one that captured it. Absent, every checkpoint stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<CheckpointSettings>,
+    // The task-state backend. Absent is SQLite, the store every existing path uses.
+    // An opt-in external store answers the journey the `serve state` and `serve reply`
+    // commands walk, and not the display projection or the resident's other operations
+    // yet; `serve` and `serve once` read SQLite regardless until it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreSettings>,
 }
 
 // An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
@@ -112,6 +119,7 @@ impl Default for ServeSettings {
             pause_delegated_work: false,
             workers: None,
             checkpoints: None,
+            store: None,
         }
     }
 }
@@ -176,6 +184,16 @@ fn template() -> String {
          # prefix = \"altitude\"\n\
          # path_style = false\n\
          # name = \"altitude-checkpoints\"\n\
+         # The task-state backend. Absent is SQLite, the store every existing path\n\
+         # uses. An opt-in external store answers the pause -> reply -> resume journey\n\
+         # that `altitude serve state` and `altitude serve reply` walk; it does not yet\n\
+         # answer the display projection, an agent turn, or the resident's other\n\
+         # operations, so `serve` and `serve once` still read SQLite. The DSN is a\n\
+         # secret and is read from the environment named here, never written in this\n\
+         # file.\n\
+         # [store]\n\
+         # kind = \"postgres\"\n\
+         # url_env = \"ALTITUDE_POSTGRES_URL\"\n\
          \n\
          # A shared {name} app for work delegated from a task tracker. Install it with\n\
          # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\

@@ -276,7 +276,7 @@ async fn read_history<'e>(
 // started run is this one, it carries no TurnEnded yet, and the tracker has not ended
 // the work since it started. The newest run is read from the same events that record
 // it, and the ended marker is the outcome itself, so nothing new has to be kept in step.
-async fn run_can_settle(
+pub(super) async fn run_can_settle(
     transaction: &mut Transaction<'_, Sqlite>,
     task_id: &str,
     turn_id: &str,

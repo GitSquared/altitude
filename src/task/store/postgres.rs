@@ -10,12 +10,12 @@ use uuid::Uuid;
 // decision touches, and the commit advances the task's own revision row, so the whole
 // guard is conditions on one statement and needs no interactive transaction.
 #[derive(Clone)]
-pub struct PostgresClaim {
+pub(super) struct PostgresClaim {
     pool: sqlx::PgPool,
 }
 
 impl PostgresClaim {
-    pub fn new(pool: sqlx::PgPool) -> Self {
+    pub(super) fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
     }
 }
@@ -180,12 +180,12 @@ impl ClaimBackend for PostgresClaim {
 // message and its continuation in one statement, so the guard is on the row it locks and
 // needs no interactive transaction.
 #[derive(Clone)]
-pub struct PostgresReply {
+pub(super) struct PostgresReply {
     pool: sqlx::PgPool,
 }
 
 impl PostgresReply {
-    pub fn new(pool: sqlx::PgPool) -> Self {
+    pub(super) fn new(pool: sqlx::PgPool) -> Self {
         Self { pool }
     }
 }
