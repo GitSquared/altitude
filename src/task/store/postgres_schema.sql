@@ -1,0 +1,54 @@
+-- The Postgres task log, the portion a read and an authorized reply use. The SQLite
+-- migrations under `migrations/` are the source of truth for the schema's shape; this
+-- is the same facts in Postgres's dialect, so an operator can provision an external
+-- store without a second implementation of the log. It is idempotent: running it again
+-- against an existing store changes nothing.
+--
+-- The display tables and views (`0006`-`0027`) are deliberately absent. The reduced
+-- reads project a task and its reply from `tasks` and `task_event_logs` alone, so an
+-- external store does not need the dashboard to answer a runnable task.
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    agent_kind TEXT CHECK (agent_kind IS NULL OR agent_kind IN ('claude', 'pi')),
+    host TEXT NOT NULL,
+    removed_at_ms BIGINT,
+    created_at_ms BIGINT NOT NULL,
+    -- The append position of the task's newest event, kept by the trigger below. It is
+    -- the compare-and-swap value every guarded write compares against, so the whole
+    -- guard is a condition on one row rather than an interactive transaction.
+    revision BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS task_event_logs (
+    sequence BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    recorded_at_ms BIGINT NOT NULL,
+    payload JSONB NOT NULL,
+    event_type TEXT GENERATED ALWAYS AS (payload ->> 'type') STORED NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS task_event_logs_task_sequence
+    ON task_event_logs(task_id, sequence);
+CREATE INDEX IF NOT EXISTS task_event_logs_task_type
+    ON task_event_logs(task_id, event_type, sequence);
+
+-- A task that was taken or completed is never run again. The same view the SQLite
+-- migration creates, over the same two events.
+CREATE OR REPLACE VIEW finished_tasks AS
+    SELECT task_id FROM task_event_logs
+    WHERE event_type IN ('review_accepted', 'task_completed');
+
+-- The revision is the log's own position, maintained on every append so a guarded
+-- write can compare the whole log through one column. A raw insert that disables the
+-- trigger would let the two disagree, so every append has to go through the log.
+CREATE OR REPLACE FUNCTION bump_task_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE tasks SET revision = NEW.sequence WHERE id = NEW.task_id;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS task_event_logs_revision ON task_event_logs;
+CREATE TRIGGER task_event_logs_revision AFTER INSERT ON task_event_logs
+    FOR EACH ROW EXECUTE FUNCTION bump_task_revision();

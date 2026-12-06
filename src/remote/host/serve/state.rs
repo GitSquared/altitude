@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use crate::config::Config;
-use crate::task::store::{ReplyContinuation, ReplyOutcome, TaskState};
+use crate::task::store::{ReplyContinuation, ReplyOutcome, TaskState, init_store};
 
 use super::settings::ServeSettings;
 
@@ -40,4 +40,49 @@ pub(super) async fn reply(
         }
         ReplyOutcome::Missing => Err("no such task in this task store".into()),
     }
+}
+
+// The read-only external caller: one task, or the whole store, read from the selected
+// store and printed as JSON. It writes nothing, so an operator can inspect an external
+// store without the interface and without the store changing under them. A store that
+// cannot be reached is an error, not an empty answer.
+pub(super) async fn read(
+    config: &Config,
+    settings: &ServeSettings,
+    task: Option<&str>,
+    due_only: bool,
+) -> Result<(), Box<dyn Error>> {
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    match task {
+        Some(task_id) => {
+            let read = state
+                .read_task(task_id)
+                .await?
+                .ok_or_else(|| format!("no such task in this task store: {task_id}"))?;
+            println!("{}", serde_json::to_string(&read)?);
+        }
+        None => {
+            let mut reads = state.read_tasks().await?;
+            reads.retain(|read| read.kept);
+            if due_only {
+                reads.retain(|read| read.is_due());
+            }
+            println!("{}", serde_json::to_string(&reads)?);
+        }
+    }
+    Ok(())
+}
+
+// The schema an external store needs before it can answer a read or a reply. It is
+// idempotent, and only Postgres needs it: SQLite is this machine's own database and
+// migrates itself.
+pub(super) async fn prepare_store(settings: &ServeSettings) -> Result<(), Box<dyn Error>> {
+    let Some(store) = settings.store.as_ref() else {
+        return Err(
+            "this remote has no [store]; `serve store init` prepares only the external store \
+             [store] selects"
+                .into(),
+        );
+    };
+    init_store(store).await
 }

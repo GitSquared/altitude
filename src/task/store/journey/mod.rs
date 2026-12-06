@@ -1,8 +1,8 @@
-// The reduced journey's start, settle and discovery have no production caller yet: the
-// public state-only command was removed because it fabricated turns, and the fixture
-// that proves an external store is disposable. This is the seam the next slice wires
-// into `serve once`'s real scripted turn, so the compiler is told not to call it dead
-// until then.
+// The journey's writes still have no production caller: the one-shot host's scripted
+// turn is the next slice, and until it is wired the start, settle and guarded append
+// here are exercised only by the disposable fixture. The read side does have one:
+// `altitude serve state` reads a task through `TaskState::read_task` and the shared
+// replay in `read`.
 #![allow(dead_code)]
 
 use std::error::Error;
@@ -21,6 +21,7 @@ mod sqlite;
 
 use super::TaskStore;
 use super::claim::{ClaimBackend, ClaimOutcome, TaskRevision, claim};
+use super::read::{TaskLog, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyOutcome, append_reply};
 use super::threads::instruction_wake;
 
@@ -442,6 +443,35 @@ impl TaskState {
         };
         append_reply(self, operator, task_id, &draft).await
     }
+
+    // The task as a run reads it, folded from the log by the shared replay. This is
+    // the read a one-shot host's kickoff and recovery make, without the display
+    // projection those paths must not need.
+    pub async fn read_task(&self, task_id: &str) -> Result<Option<TaskRead>, TaskError> {
+        super::read::read_task(self, task_id).await
+    }
+
+    pub async fn read_tasks(&self) -> Result<Vec<TaskRead>, TaskError> {
+        super::read::read_tasks(self).await
+    }
+}
+
+impl TaskReadBackend for TaskState {
+    async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.read_task_log(task_id).await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(state) => state.read_task_log(task_id).await,
+        }
+    }
+
+    async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.read_task_logs().await,
+            #[cfg(feature = "postgres")]
+            Self::Postgres(state) => state.read_task_logs().await,
+        }
+    }
 }
 
 impl ClaimBackend for TaskState {
@@ -599,5 +629,28 @@ impl JourneyBackend for TaskState {
     }
 }
 
-// A reply's durable receipt is re-exported from the reply seam so a caller holding
-// only the store can name what its reply landed.
+// The schema an external store needs before it can answer a read or a reply. SQLite
+// migrates itself, so only the opt-in store is prepared here.
+pub(crate) async fn init_store(settings: &StoreSettings) -> Result<(), Box<dyn Error>> {
+    match settings.kind {
+        StoreKind::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                super::postgres_state::PostgresState::init_schema(settings).await
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = settings;
+                Err(
+                    "this build has no postgres task store; rebuild with --features postgres"
+                        .into(),
+                )
+            }
+        }
+        StoreKind::Sqlite => Err(
+            "this remote's [store] selects SQLite, which this machine's own database already \
+             provides; there is nothing to prepare"
+                .into(),
+        ),
+    }
+}
