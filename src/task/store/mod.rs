@@ -27,12 +27,13 @@ mod memory;
 mod postgres;
 #[cfg(feature = "postgres")]
 mod postgres_state;
+mod read;
 mod reply;
 mod reports;
 mod starts;
 mod threads;
 
-pub(crate) use journey::{StoreKind, StoreSettings, TaskState};
+pub(crate) use journey::{StoreKind, StoreSettings, TaskState, init_store};
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.

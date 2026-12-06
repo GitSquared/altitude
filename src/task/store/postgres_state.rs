@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::claim::{ClaimBackend, ClaimRead, TaskRevision};
 use super::journey::{DueTask, JourneyBackend, KeptRead, SettleRead, StartDraft, StartRead};
 use super::postgres::{PostgresClaim, PostgresReply};
+use super::read::{TaskLog, TaskLogRow, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
 use super::{StoreSettings, TaskError, now_ms};
 use crate::task::{PendingReply, TaskHistoryEvent, TaskInput};
@@ -42,8 +43,25 @@ impl PostgresState {
                 settings.url_env
             )
         })?;
-        let pool = sqlx::PgPool::connect(&url).await?;
+        Self::open(&url).await
+    }
+
+    // The store at a known address, for a caller that already holds the DSN rather
+    // than the name of the environment that holds it.
+    pub(super) async fn open(url: &str) -> Result<Self, Box<dyn Error>> {
+        let pool = sqlx::PgPool::connect(url).await?;
         Ok(Self { pool })
+    }
+
+    // The schema is the operator's to create, and this is the reproducible way to do
+    // it: the bundled SQL is the same shape the SQLite migrations define, applied
+    // idempotently so running it against a live store changes nothing.
+    pub async fn init_schema(settings: &StoreSettings) -> Result<(), Box<dyn Error>> {
+        let state = Self::connect(settings).await?;
+        sqlx::raw_sql(include_str!("postgres_schema.sql"))
+            .execute(&state.pool)
+            .await?;
+        Ok(())
     }
 
     fn claim(&self) -> PostgresClaim {
@@ -502,4 +520,75 @@ async fn append_batch(
     }
     let (written,) = query.fetch_one(&pool).await.map_err(TaskError::Database)?;
     Ok(written)
+}
+
+impl TaskReadBackend for PostgresState {
+    async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
+        let row: Option<TaskLogRow> = sqlx::query_as(
+            "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks WHERE id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let events = self.task_events(&row.id).await?;
+        Ok(Some(TaskLog {
+            id: row.id,
+            agent_kind: row.agent_kind,
+            host: row.host,
+            removed_at_ms: row.removed_at_ms,
+            created_at_ms: row.created_at_ms,
+            events,
+        }))
+    }
+
+    async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
+        let rows: Vec<TaskLogRow> = sqlx::query_as(
+            "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks \
+             ORDER BY COALESCE((SELECT MAX(sequence) FROM task_event_logs \
+             WHERE task_id = tasks.id), 0) DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        let mut logs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let events = self.task_events(&row.id).await?;
+            logs.push(TaskLog {
+                id: row.id,
+                agent_kind: row.agent_kind,
+                host: row.host,
+                removed_at_ms: row.removed_at_ms,
+                created_at_ms: row.created_at_ms,
+                events,
+            });
+        }
+        Ok(logs)
+    }
+}
+
+impl PostgresState {
+    // The append log as the shared replay reads it: one row per event, in sequence
+    // order, with the payload decoded into the same typed event the SQLite store
+    // writes.
+    async fn task_events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT recorded_at_ms, payload::text FROM task_event_logs \
+             WHERE task_id = $1 ORDER BY sequence",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        rows.into_iter()
+            .map(|(recorded_at_ms, payload)| {
+                serde_json::from_str(&payload)
+                    .map(|event| (recorded_at_ms, event))
+                    .map_err(TaskError::HistoryData)
+            })
+            .collect()
+    }
 }

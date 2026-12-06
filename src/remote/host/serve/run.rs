@@ -22,7 +22,7 @@ use tokio::{
 
 use crate::{
     agent::{AgentEngines, AgentKind},
-    cli::{ServeArgs, ServeCommand, Tracker},
+    cli::{ServeArgs, ServeCommand, StoreCommand, Tracker},
     config::{Config, DEFAULT_PORT},
     db::Database,
     instance,
@@ -141,6 +141,20 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     &args.operator,
                 )
                 .await;
+            }
+            // The read-only external caller: one task or the whole store, printed
+            // without the interface and without writing anything.
+            ServeCommand::State(args) => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                return state::read(&config, &settings, args.task.as_deref(), args.due).await;
+            }
+            // The schema an external store needs, created idempotently from the
+            // bundled SQL rather than an operator's own copy of it.
+            ServeCommand::Store(args) => {
+                let settings = ServeSettings::load_or_create(&settings_path)?;
+                return match args.command {
+                    StoreCommand::Init => state::prepare_store(&settings).await,
+                };
             }
         }
     }

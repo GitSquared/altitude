@@ -131,6 +131,10 @@ pub enum ServeCommand {
     Once,
     #[command(long_about = REPLY_MODE)]
     Reply(ReplyArgs),
+    #[command(long_about = STATE_MODE)]
+    State(StateArgs),
+    #[command(long_about = STORE_MODE)]
+    Store(StoreArgs),
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
     #[command(long_about = WORKER_MODE, after_help = WORKER_GUIDE)]
@@ -141,6 +145,39 @@ const WORKER_TOKEN_ABOUT: &str =
     "Print the token a host named NAME joins this remote with, for a host made outside it";
 
 const REPLY_MODE: &str = "Record an operator's reply in the task store this remote's [store] selects, without the interface. The operator is named explicitly, so the reply is recorded under the identity the caller claims and never silently under this machine's. The store must agree the task belongs to that operator, and a store error refuses the reply rather than being read as an absent one. The reply id is the durable identity a retried caller keeps: an Iroh request id, or a hosted webhook's verified delivery id.";
+
+const STATE_MODE: &str = "Read one task, or every task, from the task store this remote's [store] selects, without the interface. What is printed is the task's runnable facts and nothing of the display projection: whether it is kept and accepted, where it stands in execution, which sandbox and capsule it holds and which releases it still owes, and the operator words its next run has not read. Reading a task never writes to the store.";
+
+#[derive(Debug, Args)]
+pub struct StateArgs {
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 1,
+        help = "Read this one task; without it, every task in the store is printed"
+    )]
+    pub task: Option<String>,
+
+    #[arg(
+        long,
+        display_order = 2,
+        help = "Print only the tasks that are due to start, as a kickoff pass would see them"
+    )]
+    pub due: bool,
+}
+
+const STORE_MODE: &str = "Prepare the external task store this remote's [store] selects. `init` creates the tables a task's log and revision live in, idempotently, so an operator can provision a Postgres store without a second schema of their own.";
+
+#[derive(Debug, Args)]
+pub struct StoreArgs {
+    #[command(subcommand)]
+    pub command: StoreCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StoreCommand {
+    Init,
+}
 
 #[derive(Debug, Args)]
 pub struct ReplyArgs {

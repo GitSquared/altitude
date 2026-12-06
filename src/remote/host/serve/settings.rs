@@ -45,9 +45,10 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<CheckpointSettings>,
     // The task-state backend. Absent is SQLite, the store every existing path uses.
-    // An opt-in external store answers the authorized reply `serve reply` records, and
-    // not the display projection or the resident's other operations yet; `serve` and
-    // `serve once` refuse it until then rather than silently working a different store.
+    // An opt-in external store answers the authorized reply `serve reply` records and
+    // the read `serve state` prints, and not the display projection or the resident's
+    // other operations yet; `serve` and `serve once` refuse it until then rather than
+    // silently working a different store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreSettings>,
 }
@@ -165,8 +166,9 @@ impl ServeSettings {
 pub(crate) fn external_store_error(store: &StoreSettings) -> String {
     format!(
         "this remote's [store] selects the {} task store, which `serve` and `serve once` \
-         cannot use yet: only `altitude serve reply` does. Remove [store], or set \
-         kind = \"sqlite\", to serve from this machine's database.",
+         cannot use yet: only `altitude serve reply`, `serve state` and `serve store init` \
+         do. Remove [store], or set kind = \"sqlite\", to serve from this machine's \
+         database.",
         store.kind.label()
     )
 }
@@ -207,10 +209,12 @@ fn template() -> String {
          # name = \"altitude-checkpoints\"\n\
          # The task-state backend. Absent is SQLite, the store every existing path\n\
          # uses. An opt-in external store answers the authorized reply that `altitude\n\
-         # serve reply` records; it does not yet answer the display projection, an\n\
-         # agent turn, or the resident's other operations, so `serve` and `serve once`\n\
-         # refuse it rather than fall back to a different store. The DSN is a secret\n\
-         # and is read from the environment named here, never written in this file.\n\
+         # serve reply` records and the read that `altitude serve state` prints; it\n\
+         # does not yet answer the display projection, an agent turn, or the resident's\n\
+         # other operations, so `serve` and `serve once` refuse it rather than fall back\n\
+         # to a different store. Run `altitude serve store init` once to create the\n\
+         # tables it needs. The DSN is a secret and is read from the environment named\n\
+         # here, never written in this file.\n\
          # [store]\n\
          # kind = \"postgres\"\n\
          # url_env = \"ALTITUDE_POSTGRES_URL\"\n\
