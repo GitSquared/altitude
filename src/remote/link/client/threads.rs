@@ -1,5 +1,10 @@
 use super::*;
 
+// A reply's transport can fail after the host wrote it and before the answer got back.
+// The same command, and so the same reply id, is sent again a bounded number of times;
+// the host recognises what already landed rather than writing it twice.
+const REPLY_SEND_ATTEMPTS: usize = 3;
+
 impl LinkClient {
     async fn thread(
         &self,
@@ -35,6 +40,10 @@ impl LinkClient {
         }
     }
 
+    // One reply is one action: the id is minted here and reused across the bounded
+    // retries below, while a fresh call is a new reply. A lost response retried under
+    // the same id lands once. A peer too old to carry the field gets the same command
+    // it always did, and no idempotency is promised across it.
     pub async fn reply_in_thread(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -42,15 +51,27 @@ impl LinkClient {
         thread_id: &str,
         body: &str,
     ) -> LinkResult<()> {
-        self.thread(
-            peer,
-            ThreadCommand::Reply {
+        let peer = peer.into();
+        let request = LinkRequest::Thread {
+            command: ThreadCommand::Reply {
                 task_id: task_id.into(),
                 thread_id: thread_id.into(),
                 body: body.into(),
+                reply_id: Some(uuid::Uuid::new_v4().to_string()),
             },
-        )
-        .await
+        };
+        let mut last_error = None;
+        for _ in 0..REPLY_SEND_ATTEMPTS {
+            match self.say(peer.clone(), &request).await {
+                Ok(LinkResponse::Accepted) => return Ok(()),
+                // A refusal is the host's answer, not a lost connection: the same words
+                // will get the same answer, so it is not retried.
+                Ok(LinkResponse::Rejected { reason }) => return Err(reason.into()),
+                Ok(other) => return Err(format!("unexpected answer: {other:?}").into()),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("the loop runs at least once"))
     }
 
     pub async fn resolve_thread(

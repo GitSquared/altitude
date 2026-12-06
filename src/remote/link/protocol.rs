@@ -292,6 +292,12 @@ pub enum ThreadCommand {
         task_id: String,
         thread_id: String,
         body: String,
+        // The caller's identity for this one reply, so its own automatic retry lands
+        // once. Absent from an older peer, which gets the behaviour it had before:
+        // the host mints an id, and no idempotency is promised across a peer that
+        // ignores the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_id: Option<String>,
     },
     Resolve {
         task_id: String,
