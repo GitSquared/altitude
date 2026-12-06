@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-use super::settings::ServeSettings;
+use super::{once_workers, settings::ServeSettings};
 
 // One shot of this remote's own work: take the same single-owner lock the resident
 // client and remote take, recover what a process that is gone left behind, claim at
@@ -20,17 +20,6 @@ use super::settings::ServeSettings;
 // Ordinary admission is never enabled, so the command starts nothing else. The one
 // line and the status are this command's contract and live here with it.
 pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(), Box<dyn Error>> {
-    // The boundary of this first slice, checked before the store is opened or
-    // anything is recovered. A remote configured with [workers] grows beyond this
-    // machine through a fleet, and driving one box for one task is a later slice;
-    // refusing here keeps that config from silently becoming local Microsandbox.
-    if settings.workers.is_some() {
-        return Err(
-            "altitude serve once runs a standalone remote's own sandbox, but this \
-             remote is configured with [workers]. Run `altitude serve` for a workers remote."
-                .into(),
-        );
-    }
     // Logs go to the file, so stdout carries the one line a caller reads.
     let _log = logging::init(config).ok();
     // The lock is taken before the database is opened or anything is recovered: the
@@ -38,11 +27,22 @@ pub(super) async fn run(config: &Config, settings: &ServeSettings) -> Result<(),
     // resident remote working the same directory refuses this one, and this one
     // refuses it.
     let _instance = instance::Instance::claim(&config.database_path())?;
-    let report = match IsolationBackend::from_env_var() {
-        IsolationBackend::Microsandbox => {
-            work(config, settings, MicrosandboxIsolation::new(config)).await?
+    // A remote configured with [workers] owns no sandbox runtime: it grows one
+    // disposable host through the operator's scripts and drives the claimed task on
+    // it. The rest of this file is the same either way, because the worker engine is
+    // an `IsolationEngine` like the local ones.
+    let report = if settings.workers.is_some() {
+        let workers = once_workers::start(config, settings).await?;
+        work(config, settings, workers.isolation()).await?
+    } else {
+        match IsolationBackend::from_env_var() {
+            IsolationBackend::Microsandbox => {
+                work(config, settings, MicrosandboxIsolation::new(config)).await?
+            }
+            IsolationBackend::Testbed => {
+                work(config, settings, TestbedIsolation::new(config)).await?
+            }
         }
-        IsolationBackend::Testbed => work(config, settings, TestbedIsolation::new(config)).await?,
     };
     println!("{}", report.line());
     match report {
