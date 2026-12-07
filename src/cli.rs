@@ -129,7 +129,7 @@ pub enum ServeCommand {
     Uninstall,
     #[command(long_about = ONCE_MODE)]
     Once,
-    #[command(long_about = REPLY_MODE)]
+    #[command(hide = true, long_about = REPLY_MODE)]
     Reply(ReplyArgs),
     #[command(long_about = STATE_MODE)]
     State(StateArgs),
@@ -178,7 +178,7 @@ pub struct StoreArgs {
     pub command: StoreCommand,
 }
 
-const TASK_MODE: &str = "Create a runnable task in the task store this remote's [store] selects, without the interface. The caller names the operator the task belongs to and the project it runs in; the operator's own settings, not this machine's, decide whether that project exists. A `--delivery-id` is the durable identity of the intake: a retry under the same id and the same request returns the same committed task and writes nothing, while a reused id for a different intent, project or agent is refused.";
+const TASK_MODE: &str = "Create a task, read its outstanding question, or reply. These commands use the configured store without running a turn. An authorized host caller verifies the operator before passing their identity.";
 
 const CREATE_TASK_ABOUT: &str = "Create one task through the same task rules the resident uses, keyed by a delivery id the caller keeps across retries. The task is created pending, so the next `serve once` claims it.";
 
@@ -192,6 +192,10 @@ pub struct TaskArgs {
 pub enum TaskCommand {
     #[command(about = CREATE_TASK_ABOUT)]
     Create(CreateTaskArgs),
+    #[command(about = "Show the question waiting for this operator, as JSON")]
+    Question(QuestionArgs),
+    #[command(long_about = REPLY_MODE)]
+    Reply(ReplyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -259,6 +263,15 @@ pub enum StoreCommand {
         #[arg(long, help = "Confirm you have established the named holder is gone")]
         yes: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct QuestionArgs {
+    #[arg(long, value_name = "ID")]
+    pub task: String,
+
+    #[arg(long, value_name = "ID")]
+    pub operator: String,
 }
 
 #[derive(Debug, Args)]
