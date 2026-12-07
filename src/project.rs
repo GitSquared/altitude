@@ -164,23 +164,41 @@ impl Project {
         if !self.setup_command.trim().is_empty() {
             brief.push_str(&format!(
                 "\n## Setup\n\nThis machine was built with:\n\n```sh\n{}\n```\n\n\
-                 Packages installed while a task runs are lost with this sandbox. A tool \
-                 that should be here permanently is a project setup change for the \
-                 operator; say so instead of installing it.\n",
+                 Something you install outside the shared caches (a system package, a \
+                 global npm install, a binary in your home) lasts at most until this task \
+                 ends, and the next task starts without it. It can go sooner: on some \
+                 machines a paused task resumes with only its checkout, its caches and \
+                 what is outside your home directory. A tool every task needs belongs in \
+                 the setup above, which is the operator's to change: say so rather than \
+                 rely on an install.\n",
                 self.setup_command.trim_end()
             ));
         }
         if !self.caches.is_empty() {
             brief.push_str(
                 "\n## Shared caches\n\nThese are the complete set of directories kept \
-                 between the tasks of this project. A task may start with what an earlier \
-                 one left in them, and may not: a missing or stale cache is normal, so never \
-                 depend on what is in one, and never clear one. Anything not listed here \
-                 is local to this task and disappears with it.\n\n",
+                 between the tasks of this project:\n\n",
             );
             for cache in &self.caches {
                 brief.push_str(&format!("- {cache}\n"));
             }
+            brief.push_str(
+                "\nAnything not under one of them is local to this task. What a tool \
+                 downloads for itself into one of them (a test runner's browser, a \
+                 toolchain, a package store) you may fetch when you need it, and a later \
+                 task will usually find it. Usually, not always: never depend on what is \
+                 in one, and never clear one.\n\n\
+                 On a remote host a cache is saved only when the task ends, so a host that \
+                 dies first saves nothing. What a task saved is also lost when:\n\n\
+                 - another task of this project ends after it and saves its own copy \
+                 over it;\n\
+                 - the cache grew past the size the master keeps (about 3 GB), or took \
+                 longer than two minutes to save, so it was not saved at all;\n\
+                 - the master evicted it, oldest first, to stay within its disk budget;\n\
+                 - the operator rebuilt the host image, which starts every cache empty.\n\n\
+                 On a single machine a cache stays until the operator clears it or removes \
+                 the project.\n",
+            );
         }
         brief.push_str(
             "\n## Project memory\n\n\
