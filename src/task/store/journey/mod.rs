@@ -437,6 +437,13 @@ impl TaskState {
     pub async fn read_tasks(&self) -> Result<Vec<TaskRead>, TaskError> {
         super::read::read_tasks(self).await
     }
+    pub(crate) async fn has_unsettled_work(&self) -> Result<bool, TaskError> {
+        Ok(self
+            .read_tasks()
+            .await?
+            .iter()
+            .any(TaskRead::has_unsettled_work))
+    }
 }
 
 impl TaskReadBackend for TaskState {

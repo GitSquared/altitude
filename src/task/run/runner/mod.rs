@@ -128,10 +128,13 @@ where
         Self::with_admission(recorder, false)
     }
 
-    // The start every interface shares once the runtime is ready. Pictures nothing names
-    // are swept while no turn can be naming one, the tasks this machine held are
-    // recovered, and admission opens.
     pub async fn resume(&self) -> Vec<Result<Task, TaskRecorderError>> {
+        let recovered = self.recover().await;
+        self.enable_admission();
+        recovered
+    }
+
+    pub(crate) async fn recover(&self) -> Vec<Result<Task, TaskRecorderError>> {
         match self.recorder.sweep_pictures().await {
             Ok(0) => {}
             Ok(swept) => tracing::info!(swept, "swept pictures nothing names"),
@@ -142,9 +145,7 @@ where
             Ok(swept) => tracing::info!(swept, "swept capsules nothing names"),
             Err(error) => tracing::warn!(%error, "capsules could not be swept"),
         }
-        let recovered = self.recorder.recover_all().await;
-        self.enable_admission();
-        recovered
+        self.recorder.recover_all().await
     }
 
     fn with_admission(
