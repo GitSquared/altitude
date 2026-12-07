@@ -250,7 +250,7 @@ impl App {
                 self.copy_thread_message();
             }
             KeyCode::Char('p') => self.thread_plan_open.toggle(),
-            KeyCode::Char('n') if self.remote_threads.is_none() => {
+            KeyCode::Char('n') => {
                 if let Some(task_id) = self.thread_task_id.clone() {
                     let agent = self.thread_agent_label();
                     self.foreground =
