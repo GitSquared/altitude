@@ -79,7 +79,7 @@ impl TaskStore {
             .ok_or(TaskError::OperationRejected(
                 "this task is no longer in play",
             ))?;
-        let task = Self::write_operator_input(&mut transaction, task, body).await?;
+        let task = Self::write_operator_input(&mut transaction, task, body, None).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
     }
@@ -95,6 +95,7 @@ impl TaskStore {
         operator: &str,
         task_id: &str,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<Task, TaskError> {
         let mut transaction = self
             .pool
@@ -111,7 +112,7 @@ impl TaskStore {
                 "this task is not active under your identity",
             ));
         }
-        let task = Self::write_operator_input(&mut transaction, task, body).await?;
+        let task = Self::write_operator_input(&mut transaction, task, body, delivery_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
     }
@@ -123,14 +124,18 @@ impl TaskStore {
         transaction: &mut Transaction<'_, Sqlite>,
         task: Task,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<Task, TaskError> {
-        validate_operator_input(&task)?;
-        let inputs = if task.facts.is_awake() {
+        let inputs = if task.facts.is_awake() && delivery_id.is_none() {
             Vec::new()
         } else {
             Self::inputs_in(transaction, &task).await?
         };
-        let events = operator_input_events(&task, body, inputs);
+        if has_operator_delivery(&inputs, delivery_id) {
+            return Ok(task);
+        }
+        validate_operator_input(&task)?;
+        let events = operator_input_events(&task, body, inputs, delivery_id);
         Self::write_events(transaction, &task.id, &events).await?;
         Self::read_task(transaction, &task.id).await
     }
@@ -554,10 +559,19 @@ pub(super) fn validate_operator_input(task: &Task) -> Result<(), TaskError> {
     Ok(())
 }
 
+pub(super) fn has_operator_delivery(inputs: &[TaskInput], delivery_id: Option<&str>) -> bool {
+    delivery_id.is_some_and(|id| {
+        inputs
+            .iter()
+            .any(|input| input.external_id.as_deref() == Some(id))
+    })
+}
+
 pub(super) fn operator_input_events(
     task: &Task,
     body: String,
     mut inputs: Vec<TaskInput>,
+    delivery_id: Option<&str>,
 ) -> Vec<TaskHistoryEvent> {
     let input = TaskInput {
         id: uuid::Uuid::new_v4().to_string(),
@@ -568,7 +582,7 @@ pub(super) fn operator_input_events(
         },
         source: TaskInputSource::Interface,
         body,
-        external_id: None,
+        external_id: delivery_id.map(str::to_owned),
     };
     TaskHistoryEvent::steer_or_wake(task.facts.is_awake(), Cue::Input { input }, |cue| {
         inputs.extend(cue.input().cloned());

@@ -69,8 +69,13 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn resolve_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn reopen_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn events(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<(i64, TaskHistoryEvent)>>;
-    fn steer(&self, owner: String, task_id: String, message: String)
-    -> DelegatedWorkFuture<'_, ()>;
+    fn steer(
+        &self,
+        owner: String,
+        task_id: String,
+        message: String,
+        delivery_id: String,
+    ) -> DelegatedWorkFuture<'_, ()>;
     fn reply(
         &self,
         task_id: String,

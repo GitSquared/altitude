@@ -154,7 +154,7 @@ impl RemoteTracker {
             return Ok(());
         }
         let reply_id = stable_id("linear-reply", &event.dedupe_key());
-        if reply_recorded(host, &report.task_id, &reply_id).await? {
+        if delivery_recorded(host, &report.task_id, &reply_id).await? {
             return Ok(());
         }
         let threads = host.threads(report.task_id.clone()).await?;
@@ -170,7 +170,7 @@ impl RemoteTracker {
         // so there is nothing to choose between; a task with none is steered directly.
         let Some(thread) = waiting.first().copied() else {
             return host
-                .steer(report.owner, report.task_id, answer.to_owned())
+                .steer(report.owner, report.task_id, answer.to_owned(), reply_id)
                 .await;
         };
         host.reply(
@@ -209,7 +209,7 @@ impl RemoteTracker {
             return Ok(());
         };
         let reply_id = stable_id("linear-reply", &format!("comment:{}", event.comment_id));
-        if reply_recorded(host, &task.task_id, &reply_id).await? {
+        if delivery_recorded(host, &task.task_id, &reply_id).await? {
             return Ok(());
         }
         let operator = self.user_for_owner(&task.owner);
@@ -292,7 +292,8 @@ impl RemoteTracker {
                     "A comment from {author} on the task's {source}:\n\n{body}\n\n\
                      This comment was addressed to you. Continue the task with it."
                 );
-                host.steer(task.owner, task.task_id, instruction).await
+                host.steer(task.owner, task.task_id, instruction, reply_id)
+                    .await
             }
             Admission::Redirect => {
                 self.react_eyes(&event.comment_id).await;
@@ -512,12 +513,20 @@ impl RemoteTracker {
     }
 }
 
-async fn reply_recorded(
+async fn delivery_recorded(
     host: &dyn DelegatedWork,
     task_id: &str,
     reply_id: &str,
 ) -> Result<bool, String> {
-    Ok(host.events(task_id.to_owned()).await?.iter().any(|(_, event)| {
-        matches!(event, TaskHistoryEvent::ThreadMessagePosted { id: Some(id), .. } if id == reply_id)
-    }))
+    Ok(host
+        .events(task_id.to_owned())
+        .await?
+        .iter()
+        .any(|(_, event)| match event {
+            TaskHistoryEvent::ThreadMessagePosted { id: Some(id), .. } => id == reply_id,
+            TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => cue
+                .input()
+                .is_some_and(|input| input.external_id.as_deref() == Some(reply_id)),
+            _ => false,
+        }))
 }

@@ -119,7 +119,7 @@ impl TaskHost for OwnTasks {
         Box::pin(async move {
             let operator = peer.to_string();
             runner
-                .express_input_for_operator(&operator, &task_id, body)
+                .express_input_for_operator(&operator, &task_id, body, None)
                 .await
                 .map_err(|error| error.to_string())
         })

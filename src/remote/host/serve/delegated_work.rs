@@ -191,10 +191,11 @@ impl DelegatedWork for OwnTasks {
         owner: String,
         task_id: String,
         message: String,
+        delivery_id: String,
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.runner
-                .express_input_for_operator(&owner, &task_id, message)
+                .express_input_for_operator(&owner, &task_id, message, Some(&delivery_id))
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
