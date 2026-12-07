@@ -215,7 +215,7 @@ impl TaskState {
     pub async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list_pull_request_watches().await,
-            Self::Postgres(state) => state.unsupported("list_pull_request_watches"),
+            Self::Postgres(state) => state.list_pull_request_watches().await,
         }
     }
 
@@ -261,11 +261,11 @@ impl TaskState {
     pub async fn record_pull_request_look(
         &self,
         task_id: &str,
-        decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.record_pull_request_look(task_id, decide).await,
-            Self::Postgres(state) => state.unsupported("record_pull_request_look"),
+            Self::Postgres(state) => state.record_pull_request_look(task_id, decide).await,
         }
     }
 
@@ -440,7 +440,7 @@ impl TaskState {
     ) -> Result<(Task, bool), TaskError> {
         match self {
             Self::Sqlite(store) => store.link_pull_request(task_id, pull_request).await,
-            Self::Postgres(state) => state.unsupported("link_pull_request"),
+            Self::Postgres(state) => state.link_pull_request(task_id, pull_request).await,
         }
     }
 
@@ -455,7 +455,11 @@ impl TaskState {
                     .record_pull_request_observations(task_id, observations)
                     .await
             }
-            Self::Postgres(state) => state.unsupported("record_pull_request_observations"),
+            Self::Postgres(state) => {
+                state
+                    .record_pull_request_observations(task_id, observations)
+                    .await
+            }
         }
     }
 

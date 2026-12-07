@@ -26,6 +26,7 @@ use super::owner::{PostgresInvocation, StoreOwner, invocation_exited, task_write
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend, threads_from_events};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
+use super::reports::same_observation;
 use super::threads::{has_operator_delivery, operator_input_events, validate_operator_input};
 use super::{Delivery, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
@@ -36,6 +37,7 @@ use crate::task::{
     ThreadAuthor, ThreadKind,
 };
 use crate::tracker::IssueReference;
+use crate::vcs::{PullRequest, PullRequestObservation};
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -622,6 +624,13 @@ impl PostgresState {
         .fetch_all(&mut *connection)
         .await
         .map_err(TaskError::Database)?;
+        Self::read_logs_for_rows(connection, rows).await
+    }
+
+    async fn read_logs_for_rows(
+        connection: &mut PgConnection,
+        rows: Vec<TaskLogRow>,
+    ) -> Result<Vec<TaskLog>, TaskError> {
         let mut logs = Vec::with_capacity(rows.len());
         for row in rows {
             let events = Self::events_on(connection, &row.id).await?;
@@ -785,6 +794,133 @@ impl PostgresState {
             .map(task_from_log)
             .filter(|task| !task.facts.accepted)
             .collect())
+    }
+
+    pub(super) async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        let rows: Vec<TaskLogRow> = sqlx::query_as(
+            "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks
+             WHERE removed_at_ms IS NULL
+               AND EXISTS (SELECT 1 FROM task_event_logs
+                   WHERE task_id = tasks.id AND event_type = 'pull_request_linked')
+               AND NOT EXISTS (SELECT 1 FROM task_event_logs
+                   WHERE task_id = tasks.id AND event_type IN ('task_completed', 'review_accepted'))
+             ORDER BY (SELECT MAX(sequence) FROM task_event_logs WHERE task_id = tasks.id) DESC",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(Self::read_logs_for_rows(&mut connection, rows)
+            .await?
+            .into_iter()
+            .map(task_from_log)
+            .filter(Task::watches_pull_requests)
+            .collect())
+    }
+
+    pub(super) async fn link_pull_request(
+        &self,
+        task_id: &str,
+        pull_request: &PullRequest,
+    ) -> Result<(Task, bool), TaskError> {
+        self.record_pull_request_events(task_id, |task, _| {
+            if task
+                .pull_requests
+                .iter()
+                .any(|linked| linked.id == pull_request.id)
+            {
+                return Vec::new();
+            }
+            vec![TaskHistoryEvent::PullRequestLinked {
+                pull_request: pull_request.clone(),
+            }]
+        })
+        .await?
+        .ok_or(TaskError::OperationRejected(
+            "this task is no longer in play",
+        ))
+    }
+
+    pub(super) async fn record_pull_request_observations(
+        &self,
+        task_id: &str,
+        observations: &[PullRequestObservation],
+    ) -> Result<(Task, bool), TaskError> {
+        self.record_pull_request_events(task_id, |task, _| {
+            let mut latest = task.pull_request_observations.clone();
+            let mut events = Vec::new();
+            for observation in observations {
+                if latest
+                    .iter()
+                    .find(|previous| previous.pull_request_id == observation.pull_request_id)
+                    .is_some_and(|previous| same_observation(previous, observation))
+                {
+                    continue;
+                }
+                remember_observation(&mut latest, observation);
+                events.push(TaskHistoryEvent::PullRequestObserved {
+                    observation: observation.clone(),
+                });
+            }
+            events
+        })
+        .await?
+        .ok_or(TaskError::OperationRejected(
+            "this task is no longer in play",
+        ))
+    }
+
+    pub(super) async fn record_pull_request_look(
+        &self,
+        task_id: &str,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+    ) -> Result<Option<Task>, TaskError> {
+        Ok(self
+            .record_pull_request_events(task_id, |task, history| {
+                if task.watches_pull_requests() {
+                    decide(task, history)
+                } else {
+                    Vec::new()
+                }
+            })
+            .await?
+            .and_then(|(task, written)| written.then_some(task)))
+    }
+
+    async fn record_pull_request_events(
+        &self,
+        task_id: &str,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+    ) -> Result<Option<(Task, bool)>, TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            // Sample the revision before reading the log so a concurrent write can
+            // only invalidate this decision, never make an older decision current.
+            let Some(revision) = self.read_kept(task_id).await?.filter(|read| read.kept) else {
+                return Ok(None);
+            };
+            let Some(log) = self
+                .read_task_log(task_id)
+                .await?
+                .filter(|log| log.removed_at_ms.is_none())
+            else {
+                return Ok(None);
+            };
+            let history = log.events.clone();
+            let task = task_from_log(log);
+            let events = decide(&task, &history);
+            if events.is_empty() {
+                return Ok(Some((task, false)));
+            }
+            if self
+                .append_guarded(task_id, revision.revision, &events)
+                .await?
+            {
+                return Ok(self.read_task(task_id).await?.map(|task| (task, true)));
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its pull requests were being recorded; retry",
+        ))
     }
 
     pub(super) async fn get(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
@@ -1507,6 +1643,8 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut agent_conversation_id = None;
     let mut title = None;
     let mut plan = None;
+    let mut pull_requests: Vec<PullRequest> = Vec::new();
+    let mut pull_request_observations = Vec::new();
     let mut model = None;
     let mut usage = None;
     let mut usage_limits = None;
@@ -1534,6 +1672,17 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             }
             TaskHistoryEvent::TaskTitleSet { title: recorded } => title = Some(recorded.clone()),
             TaskHistoryEvent::PlanUpdated { steps } => plan = Some(steps.clone()),
+            TaskHistoryEvent::PullRequestLinked { pull_request } => {
+                if !pull_requests
+                    .iter()
+                    .any(|linked| linked.id == pull_request.id)
+                {
+                    pull_requests.push(pull_request.clone());
+                }
+            }
+            TaskHistoryEvent::PullRequestObserved { observation } => {
+                remember_observation(&mut pull_request_observations, observation);
+            }
             TaskHistoryEvent::AgentModelObserved { model: observed } => {
                 model = Some(observed.clone())
             }
@@ -1579,8 +1728,8 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
         id: read.id,
         agent_kind: read.agent_kind,
         host: read.host,
-        pull_requests: Vec::new(),
-        pull_request_observations: Vec::new(),
+        pull_requests,
+        pull_request_observations,
         facts: TaskFacts {
             accepted: read.accepted,
             created_at_ms: read.created_at_ms,
@@ -1619,6 +1768,15 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             pending_replies: read.pending_replies,
         },
     }
+}
+
+fn remember_observation(
+    observations: &mut Vec<PullRequestObservation>,
+    observation: &PullRequestObservation,
+) {
+    // The SQLite view returns the latest row per PR in append order.
+    observations.retain(|previous| previous.pull_request_id != observation.pull_request_id);
+    observations.push(observation.clone());
 }
 
 // Match the activity clock in read_task.sql; bookkeeping and model readings leave it alone.

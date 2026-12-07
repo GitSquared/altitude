@@ -144,7 +144,7 @@ where
     pub(super) async fn record_pull_request_look(
         &self,
         task: &Task,
-        decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
     ) {
         match self
             .recorder

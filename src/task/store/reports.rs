@@ -68,9 +68,10 @@ impl TaskStore {
             .fetch_optional(&mut *transaction)
             .await
             .map_err(TaskError::Database)?;
-            if previous.as_ref().is_some_and(|previous| {
-                previous.0 == *observation || still_computing(&previous.0, observation)
-            }) {
+            if previous
+                .as_ref()
+                .is_some_and(|previous| same_observation(&previous.0, observation))
+            {
                 continue;
             }
             moved = true;
@@ -95,13 +96,14 @@ impl TaskStore {
 // on its fastest look every other minute for as long as one check stayed pending. So
 // an unknown merge state over what was already known says nothing, and the last
 // known observation stands.
-fn still_computing(
+pub(super) fn same_observation(
     previous: &PullRequestObservation,
     observation: &PullRequestObservation,
 ) -> bool {
-    observation.state.merge_state == MergeState::Unknown
-        && PullRequestState {
-            merge_state: previous.state.merge_state,
-            ..observation.state.clone()
-        } == previous.state
+    observation == previous
+        || observation.state.merge_state == MergeState::Unknown
+            && PullRequestState {
+                merge_state: previous.state.merge_state,
+                ..observation.state.clone()
+            } == previous.state
 }
