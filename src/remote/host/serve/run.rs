@@ -544,11 +544,21 @@ async fn serve_owned(
             runtime.changed().await.map_err(io::Error::other)?;
         }
         tracing::info!("Sandbox ready · recovering saved tasks");
-        for result in resumed.resume().await {
+        let mut recovery_failed = false;
+        for result in resumed.recover().await {
             if let Err(error) = result {
                 tracing::warn!(%error, "a task needs attention after restart");
+                recovery_failed = true;
             }
         }
+        if let Some(store) = &shared_store
+            && (recovery_failed || store.has_unsettled_work().await.map_err(io::Error::other)?)
+        {
+            return Err(io::Error::other(
+                "task recovery is incomplete; admission closed and store ownership retained",
+            ));
+        }
+        resumed.enable_admission();
         // Recovery is the one place a task's history moves without a run to say so,
         // and the tracker wakes on a run's updates: without this, what a restart
         // concluded sits in the history until something else happens to arrive, and
@@ -606,6 +616,14 @@ async fn serve_owned(
         }
     };
 
+    // Recovery may still be waiting for a worker we cannot see. The shutdown
+    // path must not reinterpret that workspace as one it can park or remove.
+    if shared_store.is_some() && !is_ready {
+        server.shutdown().await.map_err(io::Error::other)?;
+        result?;
+        return Err("the remote stopped during recovery; store ownership retained".into());
+    }
+
     tracing::info!("Stopping remote · suspending active tasks");
     // Whoever is watching a delegated task sees the session stop, so it is told why
     // before the process goes: a session that just ends reads as a hang. It goes
@@ -628,18 +646,13 @@ async fn serve_owned(
         );
     }
     let stopped = server.shutdown().await.map_err(io::Error::other);
-    if let Some(store) = shared_store {
+    if let Some(store) = &shared_store {
         // Fleet teardown can remove the only copy of a workspace. A pending
         // claim can still start a worker even after admission has closed.
         if !matches!(&suspended, Ok(Ok(()))) {
             return Err("the remote could not park its tasks; store ownership retained".into());
         }
-        if store.read_tasks().await?.iter().any(|task| {
-            task.start_claim.is_some()
-                || task.has_sandbox
-                || task.launching_sandbox_id.is_some()
-                || task.releasing_sandbox_id.is_some()
-        }) {
+        if store.has_unsettled_work().await? {
             return Err("the remote still owns task work; store ownership retained".into());
         }
     }

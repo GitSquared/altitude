@@ -80,6 +80,13 @@ impl TaskRead {
         self.execution_status == TaskExecutionStatus::Pending && self.arrived_from.is_none()
     }
 
+    pub(crate) fn has_unsettled_work(&self) -> bool {
+        self.start_claim.is_some()
+            || self.has_sandbox
+            || self.launching_sandbox_id.is_some()
+            || self.releasing_sandbox_id.is_some()
+    }
+
     pub(super) fn replay(log: TaskLog) -> Self {
         let mut read = Self {
             id: log.id,
