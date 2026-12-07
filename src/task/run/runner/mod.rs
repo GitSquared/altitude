@@ -256,19 +256,6 @@ where
         self.recorder.threads(task_id).await
     }
 
-    pub async fn reply(
-        &self,
-        task_id: &str,
-        thread_id: &str,
-        answer: String,
-    ) -> Result<(), TaskRecorderError> {
-        self.recorder
-            .reply_in_thread(task_id, thread_id, answer)
-            .await?;
-        self.admit();
-        Ok(())
-    }
-
     // The operator's reply, proven against the task's owner. A transport says who is
     // asking; the task says whether they may, so the rule lives below any one link.
     // The store proves it in the same transaction that records the reply; the resident

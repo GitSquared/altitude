@@ -186,10 +186,15 @@ impl DelegatedWork for OwnTasks {
     // recorded as an operator input and the agent reads it on its next turn. What it
     // must not do is stop the run to rewrite the intent, which throws away the
     // sandbox it was working in.
-    fn steer(&self, task_id: String, message: String) -> DelegatedWorkFuture<'_, ()> {
+    fn steer(
+        &self,
+        owner: String,
+        task_id: String,
+        message: String,
+    ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.runner
-                .express_input(&task_id, message)
+                .express_input_for_operator(&owner, &task_id, message)
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
@@ -201,10 +206,12 @@ impl DelegatedWork for OwnTasks {
         task_id: String,
         thread_id: String,
         answer: String,
+        owner: String,
+        reply_id: String,
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
             self.runner
-                .reply(&task_id, &thread_id, answer)
+                .reply_for_operator(&owner, &task_id, &thread_id, Some(reply_id), answer)
                 .await
                 .map_err(|error| error.to_string())
         })

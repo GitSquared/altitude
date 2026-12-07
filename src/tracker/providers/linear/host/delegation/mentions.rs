@@ -76,6 +76,7 @@ impl RemoteTracker {
             return Ok(());
         }
         host.steer(
+            task.owner.clone(),
             task.task_id.clone(),
             format!(
                 "A mention from the task's operator:\n\n{body}\n\n\
