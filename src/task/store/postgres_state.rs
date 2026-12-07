@@ -1506,6 +1506,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut operator_label = None;
     let mut agent_conversation_id = None;
     let mut title = None;
+    let mut plan = None;
     let mut tracker_issue = None;
     let mut tracker_delegation = None;
     let mut tracker_status = None;
@@ -1524,6 +1525,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
                 agent_conversation_id = conversation.clone();
             }
             TaskHistoryEvent::TaskTitleSet { title: recorded } => title = Some(recorded.clone()),
+            TaskHistoryEvent::PlanUpdated { steps } => plan = Some(steps.clone()),
             TaskHistoryEvent::TrackerIssueBound { issue, delegation } => {
                 tracker_issue = Some(issue.issue.reference.clone());
                 tracker_delegation.clone_from(delegation);
@@ -1558,7 +1560,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             project,
             agent_conversation_id,
             model: None,
-            plan: None,
+            plan,
             execution_status: read.execution_status,
             execution_pause_reason: read.execution_pause_reason,
             execution_mode: read.execution_mode,
