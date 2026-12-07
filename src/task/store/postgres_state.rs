@@ -1507,10 +1507,18 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut agent_conversation_id = None;
     let mut title = None;
     let mut plan = None;
+    let mut model = None;
+    let mut usage = None;
+    let mut usage_limits = None;
+    let mut last_error = None;
+    let mut shown_updated_at_ms: Option<i64> = None;
     let mut tracker_issue = None;
     let mut tracker_delegation = None;
     let mut tracker_status = None;
-    for (_, event) in &events {
+    for (recorded_at_ms, event) in &events {
+        if updates_task_row_age(event) {
+            shown_updated_at_ms = shown_updated_at_ms.max(Some(*recorded_at_ms));
+        }
         match event {
             TaskHistoryEvent::IntentExpressed {
                 project: expressed,
@@ -1526,6 +1534,30 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             }
             TaskHistoryEvent::TaskTitleSet { title: recorded } => title = Some(recorded.clone()),
             TaskHistoryEvent::PlanUpdated { steps } => plan = Some(steps.clone()),
+            TaskHistoryEvent::AgentModelObserved { model: observed } => {
+                model = Some(observed.clone())
+            }
+            TaskHistoryEvent::AgentUsageReported {
+                cost_usd_micros,
+                has_provider_cost,
+                is_charged,
+            } => {
+                let total = usage.get_or_insert(TaskUsage {
+                    cost_usd_micros: 0,
+                    has_provider_cost: true,
+                    is_charged: true,
+                });
+                total.cost_usd_micros += cost_usd_micros;
+                total.has_provider_cost &= has_provider_cost;
+                total.is_charged &= is_charged;
+            }
+            TaskHistoryEvent::UsageLimitsReported {
+                usage_limits: observed,
+            } => {
+                usage_limits = Some(observed.clone());
+            }
+            TaskHistoryEvent::ExecutionFailed { error, .. } => last_error = Some(error.clone()),
+            TaskHistoryEvent::TurnStarted { .. } => last_error = None,
             TaskHistoryEvent::TrackerIssueBound { issue, delegation } => {
                 tracker_issue = Some(issue.issue.reference.clone());
                 tracker_delegation.clone_from(delegation);
@@ -1552,14 +1584,14 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
         facts: TaskFacts {
             accepted: read.accepted,
             created_at_ms: read.created_at_ms,
-            shown_updated_at_ms: read.created_at_ms,
+            shown_updated_at_ms: shown_updated_at_ms.unwrap_or(read.created_at_ms),
             intent: read.intent,
             title,
             operator_id,
             operator_label,
             project,
             agent_conversation_id,
-            model: None,
+            model,
             plan,
             execution_status: read.execution_status,
             execution_pause_reason: read.execution_pause_reason,
@@ -1572,9 +1604,9 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             has_capsule: read.has_capsule,
             resumes_at_ms: read.resumes_at_ms,
             limit_window: read.limit_window,
-            usage: TaskUsage::default(),
-            usage_limits: None,
-            last_error: None,
+            usage: usage.unwrap_or_default(),
+            usage_limits,
+            last_error,
             latest_operator_message: None,
             tracker_issue,
             tracker_delegation,
@@ -1587,6 +1619,39 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             pending_replies: read.pending_replies,
         },
     }
+}
+
+// Match the activity clock in read_task.sql; bookkeeping and model readings leave it alone.
+fn updates_task_row_age(event: &TaskHistoryEvent) -> bool {
+    matches!(
+        event,
+        TaskHistoryEvent::IntentExpressed { .. }
+            | TaskHistoryEvent::TaskTitleSet { .. }
+            | TaskHistoryEvent::TaskArrivedFrom { .. }
+            | TaskHistoryEvent::TurnStarted { .. }
+            | TaskHistoryEvent::TurnEnded { .. }
+            | TaskHistoryEvent::ControlRequested { .. }
+            | TaskHistoryEvent::ExecutionQueued { .. }
+            | TaskHistoryEvent::ExecutionPaused { .. }
+            | TaskHistoryEvent::ExecutionRecovered { .. }
+            | TaskHistoryEvent::ExecutionFailed { .. }
+            | TaskHistoryEvent::TaskCompleted { .. }
+            | TaskHistoryEvent::TaskHandedBack
+            | TaskHistoryEvent::ThreadOpened { .. }
+            | TaskHistoryEvent::ThreadResolved { .. }
+            | TaskHistoryEvent::ThreadReopened { .. }
+            | TaskHistoryEvent::ReviewAccepted { .. }
+            | TaskHistoryEvent::PullRequestLinked { .. }
+            | TaskHistoryEvent::PullRequestObserved { .. }
+            | TaskHistoryEvent::TrackerIssueBound { .. }
+            | TaskHistoryEvent::TransferStaged { .. }
+            | TaskHistoryEvent::TransferArriving { .. }
+            | TaskHistoryEvent::TransferLanded { .. }
+            | TaskHistoryEvent::TransferCommitted { .. }
+            | TaskHistoryEvent::TransferAbandoned { .. }
+            | TaskHistoryEvent::LimitHeld { .. }
+            | TaskHistoryEvent::AgentUsageReported { .. }
+    )
 }
 
 // The threads a task's log describes, folded in Rust so an external store needs no
