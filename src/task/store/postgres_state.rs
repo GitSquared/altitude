@@ -32,8 +32,10 @@ use crate::agent::TaskUsage;
 use crate::id;
 use crate::task::{
     LeadingThread, NewThread, PendingReply, ProjectProposal, Task, TaskDraft, TaskExecutionMode,
-    TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadKind,
+    TaskExecutionPauseReason, TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread,
+    ThreadAuthor, ThreadKind,
 };
+use crate::tracker::IssueReference;
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -865,6 +867,12 @@ impl PostgresState {
         }
         let task_id = id::task();
         let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
+        if let Some(reference) = super::tracker_binding(arrival)
+            && let Some(task) = Self::active_bound_task(&mut transaction, reference).await?
+        {
+            transaction.commit().await.map_err(TaskError::Database)?;
+            return Ok(task);
+        }
         Self::insert_task(&mut transaction, &task_id, draft, arrival).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         self.read_task(&task_id)
@@ -872,6 +880,57 @@ impl PostgresState {
             .ok_or(TaskError::OperationRejected(
                 "this task is no longer in play",
             ))
+    }
+
+    async fn active_bound_task(
+        connection: &mut PgConnection,
+        reference: &IssueReference,
+    ) -> Result<Option<Task>, TaskError> {
+        let provider = serde_json::to_value(reference.provider).map_err(TaskError::HistoryData)?;
+        // The first delivery has no task row to lock yet. Serialize creation per issue
+        // before reading candidate rows, without a second copy of the binding.
+        let binding = serde_json::to_string(&(&provider, &reference.workspace_id, &reference.id))
+            .map_err(TaskError::HistoryData)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(binding)
+            .execute(&mut *connection)
+            .await
+            .map_err(TaskError::Database)?;
+        let candidates: Vec<String> = sqlx::query_scalar(
+            r#"SELECT tasks.id FROM tasks
+               WHERE tasks.removed_at_ms IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM finished_tasks WHERE task_id = tasks.id)
+                 AND EXISTS (
+                     SELECT 1 FROM task_event_logs AS bound
+                     WHERE bound.task_id = tasks.id
+                       AND bound.event_type = 'tracker_issue_bound'
+                       AND bound.payload #> '{data,issue,issue,reference,provider}' = $1::jsonb
+                       AND bound.payload #>> '{data,issue,issue,reference,workspace_id}' = $2
+                       AND bound.payload #>> '{data,issue,issue,reference,id}' = $3
+                 )
+               ORDER BY tasks.created_at_ms DESC"#,
+        )
+        .bind(provider)
+        .bind(&reference.workspace_id)
+        .bind(&reference.id)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(TaskError::Database)?;
+        for candidate in candidates {
+            if let Some(log) = Self::lock_kept_task(connection, &candidate).await? {
+                let task = task_from_log(log);
+                if !task.facts.accepted
+                    && !task
+                        .facts
+                        .execution_pause_reason
+                        .as_ref()
+                        .is_some_and(TaskExecutionPauseReason::is_out_of_play)
+                {
+                    return Ok(Some(task));
+                }
+            }
+        }
+        Ok(None)
     }
 
     // An intake keyed by a delivery id: the caller's durable identity for one request.
@@ -1443,6 +1502,9 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut operator_label = None;
     let mut agent_conversation_id = None;
     let mut title = None;
+    let mut tracker_issue = None;
+    let mut tracker_delegation = None;
+    let mut tracker_status = None;
     for (_, event) in &events {
         match event {
             TaskHistoryEvent::IntentExpressed {
@@ -1458,6 +1520,11 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
                 agent_conversation_id = conversation.clone();
             }
             TaskHistoryEvent::TaskTitleSet { title: recorded } => title = Some(recorded.clone()),
+            TaskHistoryEvent::TrackerIssueBound { issue, delegation } => {
+                tracker_issue = Some(issue.issue.reference.clone());
+                tracker_delegation.clone_from(delegation);
+            }
+            TaskHistoryEvent::TrackerSynced { status, .. } => tracker_status.clone_from(status),
             _ => {}
         }
     }
@@ -1503,10 +1570,10 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             usage_limits: None,
             last_error: None,
             latest_operator_message: None,
-            tracker_issue: None,
-            tracker_delegation: None,
+            tracker_issue,
+            tracker_delegation,
             arrived_from: read.arrived_from,
-            tracker_status: None,
+            tracker_status,
             leading_thread,
             start_claim: read.start_claim,
             opening: read.opening,

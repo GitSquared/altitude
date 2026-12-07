@@ -153,6 +153,10 @@ impl RemoteTracker {
             .map_err(|error| error.to_string())?;
             return Ok(());
         }
+        let reply_id = stable_id("linear-reply", &event.dedupe_key());
+        if reply_recorded(host, &report.task_id, &reply_id).await? {
+            return Ok(());
+        }
         let threads = host.threads(report.task_id.clone()).await?;
         // A prompt answers only what was already waiting when it was written. A
         // prompt that predates a thread is stale, and letting it resolve the
@@ -165,10 +169,18 @@ impl RemoteTracker {
         // An answer in the issue belongs in the ask it answers. One is open at a time,
         // so there is nothing to choose between; a task with none is steered directly.
         let Some(thread) = waiting.first().copied() else {
-            return host.steer(report.task_id.clone(), answer.to_owned()).await;
+            return host
+                .steer(report.owner, report.task_id, answer.to_owned())
+                .await;
         };
-        host.reply(report.task_id.clone(), thread.id.clone(), answer.to_owned())
-            .await
+        host.reply(
+            report.task_id,
+            thread.id.clone(),
+            answer.to_owned(),
+            report.owner,
+            reply_id,
+        )
+        .await
     }
 
     pub(super) async fn answer_comment(
@@ -196,6 +208,10 @@ impl RemoteTracker {
         else {
             return Ok(());
         };
+        let reply_id = stable_id("linear-reply", &format!("comment:{}", event.comment_id));
+        if reply_recorded(host, &task.task_id, &reply_id).await? {
+            return Ok(());
+        }
         let operator = self.user_for_owner(&task.owner);
         let actor = if operator.as_deref() == Some(event.actor_id.as_str()) {
             Actor::Operator
@@ -263,7 +279,7 @@ impl RemoteTracker {
                     // moving the issue to Done, which is theirs to do and cannot be
                     // misread as a comment.
                     return host
-                        .reply(task.task_id.clone(), thread.id.clone(), body)
+                        .reply(task.task_id, thread.id.clone(), body, task.owner, reply_id)
                         .await;
                 }
                 let source = if site.document_id.is_some() {
@@ -276,7 +292,7 @@ impl RemoteTracker {
                     "A comment from {author} on the task's {source}:\n\n{body}\n\n\
                      This comment was addressed to you. Continue the task with it."
                 );
-                host.steer(task.task_id, instruction).await
+                host.steer(task.owner, task.task_id, instruction).await
             }
             Admission::Redirect => {
                 self.react_eyes(&event.comment_id).await;
@@ -494,4 +510,14 @@ impl RemoteTracker {
         .await
         .map_err(|error| error.to_string())
     }
+}
+
+async fn reply_recorded(
+    host: &dyn DelegatedWork,
+    task_id: &str,
+    reply_id: &str,
+) -> Result<bool, String> {
+    Ok(host.events(task_id.to_owned()).await?.iter().any(|(_, event)| {
+        matches!(event, TaskHistoryEvent::ThreadMessagePosted { id: Some(id), .. } if id == reply_id)
+    }))
 }
