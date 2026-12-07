@@ -254,6 +254,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         // the loop sees the tasks it already handed out and counts them against room
         // exactly as one long pass did.
         loop {
+            let _admitting = self.admitting.read().await;
             if !self.admission_enabled.load(Ordering::Acquire) {
                 break;
             }

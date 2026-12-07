@@ -3,6 +3,7 @@ use std::{
     env,
     error::Error,
     io,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -24,7 +25,6 @@ use crate::{
     agent::{AgentEngines, AgentKind},
     cli::{ServeArgs, ServeCommand, StoreCommand, TaskCommand, Tracker},
     config::{Config, DEFAULT_PORT},
-    db::Database,
     instance,
     isolation::{self, IsolationStatus, MicrosandboxIsolation, Unwatched},
     logging,
@@ -38,7 +38,8 @@ use crate::{
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
     task::checkpoint::{Checkpoints, S3Config, S3Store},
-    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskState, TaskStore},
+    task::store::invocation_id,
+    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskState},
     tracker::providers::linear::host as linear_host,
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
 };
@@ -168,21 +169,41 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // The resident works the local append log, and nothing has ported it to an opt-in
-    // external store yet. Refuse before the lock or the database is opened, so a
-    // `[store]` that selects one is an explicit error rather than a silent fallback to
-    // a different store.
     let settings = ServeSettings::load_or_create(&settings_path)?;
     if let Some(store) = settings.external_store() {
         return Err(external_store_error(store).into());
     }
+    run_resident(&config, &settings_path, &settings, args.listen.as_deref()).await
+}
 
-    // One owner of this data directory. Recovery reads a start claim left behind as
-    // proof that the process that made it is gone, so a second live remote may not run
-    // it against the same database: take the same lock the standalone client takes,
-    // before the database is opened or anything is recovered. One database with more
-    // than one live owner needs a distributed decision this does not make.
+async fn run_resident(
+    config: &Config,
+    settings_path: &Path,
+    settings: &ServeSettings,
+    listen: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let _instance = instance::Instance::claim(&config.database_path())?;
+    let mut store = TaskState::open(config, settings.store.as_ref()).await?;
+    let Some(owner) = store.acquire_owner(&invocation_id()).await? else {
+        return Err("another altitude coordinator owns this task store".into());
+    };
+
+    // An incomplete shutdown leaves the owner in place so the next process must
+    // prove it can recover before touching the saved work.
+    serve_owned(config, settings_path, settings, listen, store).await?;
+    owner.release().await?;
+    tracing::info!("Remote stopped");
+    Ok(())
+}
+
+async fn serve_owned(
+    config: &Config,
+    settings_path: &Path,
+    settings: &ServeSettings,
+    listen: Option<&str>,
+    store: TaskState,
+) -> Result<(), Box<dyn Error>> {
+    let shared_store = matches!(&store, TaskState::Postgres(_)).then(|| store.clone());
 
     // An empty host is a script plus a token, and the fleet is what keeps the hosts
     // the operator asked for alive and replaced. Which sandboxes land on them is
@@ -193,7 +214,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         )),
         None => None,
     };
-    let credentials_path = linear_host::credentials_path(&config);
+    let credentials_path = linear_host::credentials_path(config);
     logging::init_service();
     tracing::info!("{}  altitude {VERSION} · remote", brand::MOUNTAIN);
     if fleet.is_none() {
@@ -209,12 +230,12 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         "Remote configuration"
     );
 
-    let listen = settings.listen_address(args.listen.as_deref())?;
+    let listen = settings.listen_address(listen)?;
 
     let mut tracker_integration: Option<Arc<dyn TrackerIntegration>> = None;
     let mut tracker_error = None;
     if let Some(tracker_settings) = settings.tracker.clone() {
-        match linear_host::connect(&config, &tracker_settings, &credentials_path).await {
+        match linear_host::connect(config, &tracker_settings, &credentials_path).await {
             Ok(runtime) => tracker_integration = Some(runtime),
             // Reported once, below, with what to run about it.
             Err(error) => tracker_error = Some(error),
@@ -276,9 +297,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             // token, not its key.
             let client =
                 LinkClient::from_endpoint(builder().bind().await.map_err(io::Error::other)?);
-            ServeIsolation::Workers(WorkersIsolation::new(Arc::clone(fleet), client, &config))
+            ServeIsolation::Workers(WorkersIsolation::new(Arc::clone(fleet), client, config))
         }
-        None => ServeIsolation::Microsandbox(MicrosandboxIsolation::new(&config)),
+        None => ServeIsolation::Microsandbox(MicrosandboxIsolation::new(config)),
     };
     let isolation = serve_isolation.clone();
     let prepared = isolation::prepare(isolation.clone());
@@ -287,15 +308,14 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // sandboxes. Environments are built per operator, after a push or before a
     // run, rather than from a shared configuration at startup.
     let (phase, phases) = watch::channel(Phase::Runtime);
-    let database = Database::open(&config).await.map_err(io::Error::other)?;
     let recorder = TaskRecorder::new(
-        TaskState::Sqlite(TaskStore::new(&database)),
+        store,
         isolation,
         config.clone(),
         AgentEngines::new(),
         config.identity().map_err(io::Error::other)?,
     )
-    .with_checkpoints(checkpoint_stores(&config, &settings).map_err(io::Error::other)?);
+    .with_checkpoints(checkpoint_stores(config, settings).map_err(io::Error::other)?);
     // A remote with no tracker app of its own still reports task status, through
     // the credential the task's own peer synced here. When the app is configured,
     // agent sessions own reporting and this would be a second voice.
@@ -449,7 +469,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         caches: match &fleet {
             // A cache store is only worth keeping where hosts exist to share it with.
             Some(_) => Some(Arc::new(
-                CacheStore::open(&config).map_err(io::Error::other)?,
+                CacheStore::open(config).map_err(io::Error::other)?,
             )),
             None => None,
         },
@@ -600,24 +620,37 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // loss than work that never reached a capsule. The budget is what keeps the
     // wind-down ours: a host that is going away gives a guest a minute, and being
     // cut off inside a suspend is worse than a task that starts again afterwards.
-    let suspended = match timeout(PARKING_BUDGET, host.runner.suspend_all()).await {
-        Ok(suspended) => suspended,
-        Err(_) => {
-            tracing::warn!(
-                budget_s = PARKING_BUDGET.as_secs(),
-                "stopping took longer than the wind-down has; tasks that were not parked are picked up after the restart"
-            );
-            Ok(())
-        }
-    };
+    let suspended = timeout(PARKING_BUDGET, host.runner.suspend_all()).await;
+    if suspended.is_err() {
+        tracing::warn!(
+            budget_s = PARKING_BUDGET.as_secs(),
+            "stopping took longer than the wind-down has; tasks that were not parked are picked up after the restart"
+        );
+    }
     let stopped = server.shutdown().await.map_err(io::Error::other);
+    if let Some(store) = shared_store {
+        // Fleet teardown can remove the only copy of a workspace. A pending
+        // claim can still start a worker even after admission has closed.
+        if !matches!(&suspended, Ok(Ok(()))) {
+            return Err("the remote could not park its tasks; store ownership retained".into());
+        }
+        if store.read_tasks().await?.iter().any(|task| {
+            task.start_claim.is_some()
+                || task.has_sandbox
+                || task.launching_sandbox_id.is_some()
+                || task.releasing_sandbox_id.is_some()
+        }) {
+            return Err("the remote still owns task work; store ownership retained".into());
+        }
+    }
     if let Some(fleet) = &fleet {
         fleet.shutdown().await;
     }
     result?;
-    suspended?;
+    if let Ok(suspended) = suspended {
+        suspended?;
+    }
     stopped?;
-    tracing::info!("Remote stopped");
     Ok(())
 }
 
