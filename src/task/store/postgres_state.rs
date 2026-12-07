@@ -13,6 +13,7 @@ use std::error::Error;
 use std::slice;
 use std::sync::Arc;
 
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::claim::{ClaimBackend, ClaimOutcome, ClaimRead, TaskRevision};
@@ -565,17 +566,18 @@ async fn append_batch(
 
 impl TaskReadBackend for PostgresState {
     async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
         let row: Option<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks WHERE id = $1",
         )
         .bind(task_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(TaskError::Database)?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let events = self.task_events(&row.id).await?;
+        let events = Self::events_on(&mut connection, &row.id).await?;
         Ok(Some(TaskLog {
             id: row.id,
             agent_kind: row.agent_kind,
@@ -587,17 +589,24 @@ impl TaskReadBackend for PostgresState {
     }
 
     async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::task_logs_on(&mut connection).await
+    }
+}
+
+impl PostgresState {
+    async fn task_logs_on(connection: &mut PgConnection) -> Result<Vec<TaskLog>, TaskError> {
         let rows: Vec<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks \
              ORDER BY COALESCE((SELECT MAX(sequence) FROM task_event_logs \
              WHERE task_id = tasks.id), 0) DESC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(TaskError::Database)?;
         let mut logs = Vec::with_capacity(rows.len());
         for row in rows {
-            let events = self.task_events(&row.id).await?;
+            let events = Self::events_on(connection, &row.id).await?;
             logs.push(TaskLog {
                 id: row.id,
                 agent_kind: row.agent_kind,
@@ -609,19 +618,20 @@ impl TaskReadBackend for PostgresState {
         }
         Ok(logs)
     }
-}
 
-impl PostgresState {
     // The append log as the shared replay reads it: one row per event, in sequence
     // order, with the payload decoded into the same typed event the SQLite store
     // writes.
-    async fn task_events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+    async fn events_on(
+        connection: &mut PgConnection,
+        task_id: &str,
+    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT recorded_at_ms, payload::text FROM task_event_logs \
              WHERE task_id = $1 ORDER BY sequence",
         )
         .bind(task_id)
-        .fetch_all(&self.pool)
+        .fetch_all(connection)
         .await
         .map_err(TaskError::Database)?;
         rows.into_iter()
@@ -631,6 +641,11 @@ impl PostgresState {
                     .map_err(TaskError::HistoryData)
             })
             .collect()
+    }
+
+    async fn task_events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::events_on(&mut connection, task_id).await
     }
 }
 
@@ -676,11 +691,16 @@ impl PostgresState {
             // The exclusive row lock drains any previous coordinator writes. The
             // worker transport has no equivalent barrier, so only recover work
             // whose launch, workspace and source release have already settled.
-            let has_worker_work = self.list().await?.into_iter().any(|task| {
-                task.facts.has_sandbox
-                    || task.facts.launching_sandbox_id.is_some()
-                    || task.facts.releasing_sandbox_id.is_some()
-            });
+            let has_worker_work = Self::task_logs_on(&mut transaction)
+                .await?
+                .into_iter()
+                .filter(|log| log.removed_at_ms.is_none())
+                .map(TaskRead::replay)
+                .any(|task| {
+                    task.has_sandbox
+                        || task.launching_sandbox_id.is_some()
+                        || task.releasing_sandbox_id.is_some()
+                });
             if has_worker_work {
                 return Ok(None);
             }

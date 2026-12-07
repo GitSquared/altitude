@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use std::process;
+
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -69,7 +72,7 @@ pub(crate) fn invocation_id() -> String {
     let nonce = Uuid::new_v4();
     #[cfg(target_os = "linux")]
     if let Some(scope) = linux_pid_scope() {
-        return format!("{scope}:{}:{nonce}", std::process::id());
+        return format!("{scope}:{}:{nonce}", process::id());
     }
     nonce.to_string()
 }
