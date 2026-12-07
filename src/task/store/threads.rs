@@ -1,6 +1,4 @@
-use super::reply::{
-    ReplyDraft, ReplyFacts, ReplyOutcome, ReplyReceipt, append_reply, reply_events,
-};
+use super::reply::{ReplyDraft, ReplyFacts, reply_events};
 use super::*;
 use crate::task::Cue;
 
@@ -321,55 +319,6 @@ impl TaskStore {
         let task = Self::write_operator_reply(&mut transaction, task, thread_id, body).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
-    }
-
-    // The same reply, proven against the task under the guard that records it. The task
-    // must still be kept and the operator's, checked against the same read the append
-    // position comes from, and the whole batch — the message and the one continuation —
-    // moves or does not. The trusted tracker path above skips the proof because the
-    // binding it arrived through established it.
-    pub async fn reply_in_thread_as(
-        &self,
-        operator: &str,
-        task_id: &str,
-        thread_id: &str,
-        body: &str,
-    ) -> Result<ReplyReceipt, TaskError> {
-        // A caller that can retry a lost acknowledgment supplies its own id through
-        // `reply_in_thread_as_idempotently`; this convenience path has no id to reuse
-        // and mints one, which cannot duplicate a reply it never saw fail.
-        let reply_id = uuid::Uuid::new_v4().to_string();
-        self.reply_in_thread_as_idempotently(operator, task_id, thread_id, body, &reply_id)
-            .await
-    }
-
-    // The authorized reply with a durable identity the caller owns, so a commit whose
-    // acknowledgment was lost can be retried under the same id and land once.
-    pub async fn reply_in_thread_as_idempotently(
-        &self,
-        operator: &str,
-        task_id: &str,
-        thread_id: &str,
-        body: &str,
-        reply_id: &str,
-    ) -> Result<ReplyReceipt, TaskError> {
-        let draft = ReplyDraft {
-            id: reply_id.to_owned(),
-            thread_id: thread_id.to_owned(),
-            body: body.to_owned(),
-        };
-        match append_reply(self, operator, task_id, &draft).await? {
-            ReplyOutcome::Recorded(receipt) => Ok(receipt),
-            ReplyOutcome::Refused(reason) => Err(TaskError::OperationRejected(reason)),
-            // Nothing was written and the id is still the caller's, so a retry under the
-            // same id is safe.
-            ReplyOutcome::Contended => Err(TaskError::OperationRejected(
-                "the task changed while the reply was being recorded; retry with the same reply id",
-            )),
-            ReplyOutcome::Missing => Err(TaskError::OperationRejected(
-                "this task is no longer active",
-            )),
-        }
     }
 
     // The thread a reply names must be on the same task, checked under the write lock
