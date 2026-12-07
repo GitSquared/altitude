@@ -13,6 +13,7 @@ use tar::{Archive, Builder};
 // `tokio`'s, not `std`'s, because it is held across running a step.
 use tokio::sync::Mutex as LayerBuild;
 
+use crate::task::picture;
 use crate::{
     config::Config,
     isolation::{
@@ -274,9 +275,10 @@ impl TestbedIsolation {
     // A host that is about to be destroyed has no machine to come back to, so a
     // capsule is the workspace, and a resume neither clones nor runs setup. It has three
     // kinds of section: `root/`, the sandbox's own tree (task-local state, the
-    // transcript); `checkout/`, the project's checkout directory and nothing else of the
-    // account's home, since the rest is what the installs layer builds first; and
-    // `caches/<guest path>/`, the contents of each project cache mount. Credentials, memory
+    // transcript); `checkout/`, the project's checkout directory; `pictures/`, the
+    // pictures anywhere else in the account's home, since a turn may show one a turn
+    // before it took and the rest of the home is what the installs layer builds first;
+    // and `caches/<guest path>/`, the contents of each project cache mount. Credentials, memory
     // and altitude's own state are the machine's, not the workspace's, and are left out.
     // Everything is carried or the archive is not made: the caller keeps the sandbox when
     // this fails, and a checkout that is absent is a failure.
@@ -320,6 +322,11 @@ impl TestbedIsolation {
             archive_whole_tree(&mut builder, "checkout", &directory, &skipped)
                 .map_err(IsolationError::new)?;
         }
+        let mut outside_checkout = skipped.clone();
+        if let Some(checkout) = &record.checkout {
+            outside_checkout.push(home.join(checkout));
+        }
+        archive_pictures(&mut builder, home, &outside_checkout).map_err(IsolationError::new)?;
         for guest in &record.caches {
             let host = self.host_path(id, &record, guest);
             archive_whole_tree(&mut builder, &format!("caches{guest}"), &host, &[])
@@ -355,6 +362,7 @@ impl TestbedIsolation {
                 )));
             };
             let rest = components.as_path();
+            let is_pictures = section.to_str() == Some("pictures");
             let (base, rest, overwrite) = match section.to_str() {
                 Some("root") => (root.clone(), rest, true),
                 Some("checkout") => {
@@ -375,6 +383,7 @@ impl TestbedIsolation {
                     }
                     (base, rest, true)
                 }
+                Some("pictures") => (home.to_path_buf(), rest, true),
                 Some("caches") => match self.cache_destination(id, &record, rest) {
                     Some((base, rest)) => (base, rest, false),
                     None => {
@@ -419,6 +428,24 @@ impl TestbedIsolation {
             }
             // The section's own directory is already there; no entry names it.
             if rest.as_os_str().is_empty() {
+                continue;
+            }
+            // A picture is worth a resume only as much as a turn could use it: one that
+            // has no place on this host, because a link or a file now stands where its
+            // directory was, is dropped rather than refusing the whole workspace. The
+            // section carries files only.
+            if is_pictures {
+                let target = base.join(rest);
+                let placed = if entry.header().entry_type().is_file() {
+                    ensure_parent_within(&base, &target)
+                        .and_then(|()| clear_other_kind(&target, false))
+                        .and_then(|()| entry.unpack(&target).map(|_| ()).map_err(io_error))
+                } else {
+                    Err(IsolationError::new("a picture entry is not a file"))
+                };
+                if let Err(error) = placed {
+                    tracing::warn!(entry = %path.display(), %error, "a kept picture could not be restored; leaving it out");
+                }
                 continue;
             }
             let target = base.join(rest);
@@ -624,6 +651,81 @@ fn archive_whole_tree(
                 tracing::debug!(path = %child_path.display(), "not archiving a socket, pipe or device");
             }
         }
+    }
+    Ok(())
+}
+
+// The pictures in the account's home, under their paths there: the formats a thread
+// can carry, each no larger than a thread takes one, and no more of them in all than
+// a checkpoint should grow by. Hidden directories and node_modules are not walked:
+// they hold what tools installed, not what a turn made. A picture that does not fit,
+// or cannot be opened, is left out and said aloud. A directory that is a link is not
+// followed.
+fn archive_pictures(
+    builder: &mut Builder<fs::File>,
+    home: &Path,
+    skipped: &[PathBuf],
+) -> Result<(), String> {
+    const EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+    const ALL_PICTURES: u64 = 64 * 1024 * 1024;
+    let mut total = 0;
+    let mut left_out = 0;
+    let mut pending = vec![(home.to_path_buf(), String::from("pictures"))];
+    while let Some((path, name)) = pending.pop() {
+        let Ok(read) = fs::read_dir(&path) else {
+            continue;
+        };
+        for child in read.flatten() {
+            let child_path = child.path();
+            if skipped.iter().any(|skip| child_path.starts_with(skip)) {
+                continue;
+            }
+            let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
+            let Ok(metadata) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                // What a tool installed lives in a hidden directory or a node_modules,
+                // and a picture of its own carried to a fresh host would leave a
+                // directory there that says the tool is installed when it is not.
+                let file_name = child.file_name();
+                let file_name = file_name.to_string_lossy();
+                if !file_name.starts_with('.') && file_name != "node_modules" {
+                    pending.push((child_path, child_name));
+                }
+                continue;
+            }
+            let is_picture = metadata.is_file()
+                && child_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+                    });
+            if !is_picture {
+                continue;
+            }
+            if metadata.len() > picture::LARGEST || total + metadata.len() > ALL_PICTURES {
+                left_out += 1;
+                continue;
+            }
+            // A file that cannot be opened fails before anything is written for it, so
+            // leaving it out keeps the archive whole.
+            match builder.append_path_with_name(&child_path, &child_name) {
+                Ok(()) => total += metadata.len(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    tracing::warn!(path = %child_path.display(), %error, "a picture could not be read to keep between turns");
+                }
+                Err(error) => return Err(unreadable(&child_path, &error)),
+            }
+        }
+    }
+    if left_out > 0 {
+        tracing::warn!(
+            left_out,
+            "pictures too large to keep between turns were left out"
+        );
     }
     Ok(())
 }

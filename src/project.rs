@@ -167,8 +167,10 @@ impl Project {
                  Something you install outside the shared caches (a system package, a \
                  global npm install, a binary in your home) lasts at most until this task \
                  ends, and the next task starts without it. It can go sooner: on some \
-                 machines a paused task resumes with only its checkout, its caches and \
-                 what is outside your home directory. A tool every task needs belongs in \
+                 machines a paused task resumes with only its checkout, its caches, what \
+                 is outside your home directory, and the png, jpeg, gif, webp and bmp \
+                 files in your home outside hidden directories and node_modules (up to 8 \
+                 MB each, 64 MB in all). A tool every task needs belongs in \
                  the setup above, which is the operator's to change: say so rather than \
                  rely on an install.\n",
                 self.setup_command.trim_end()
