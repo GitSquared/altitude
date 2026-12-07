@@ -479,10 +479,35 @@ where
                     .await;
                 return self.settled(&task, result);
             }
+            // A token a renewal revoked mid-run is not the operator's to fix: the next
+            // turn starts with the newer sign-in. Only a renewal since this run began
+            // counts, so a sign-in that is refused again ends the task as before.
+            if let Some(AgentRefusal::SignIn {
+                run_began_at_ms, ..
+            }) = &refusal
+                && self.recorder.sign_in_renewed_since(&task, *run_began_at_ms)
+            {
+                tracing::info!(
+                    task = %task.id,
+                    "the account refused a sign-in renewed during the run; resuming with the newer one"
+                );
+                if !self.recorder.continue_turn(run).await? {
+                    return Ok(TurnObservation::SettledElsewhere);
+                }
+                return match self.recorder.continue_autopilot(task.clone()).await {
+                    Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
+                    Err(error) => {
+                        self.announce_start_failure(&error);
+                        Ok(TurnObservation::StartFailed(Box::new(error)))
+                    }
+                };
+            }
             // What the account said is a better account of the ending than the exit
             // code is, and it is the only sentence a stopped task has to offer.
             let said = match &refusal {
-                Some(AgentRefusal::Stopped { said }) => Some(said.as_str()),
+                Some(AgentRefusal::Stopped { said } | AgentRefusal::SignIn { said, .. }) => {
+                    Some(said.as_str())
+                }
                 _ => None,
             };
             let diagnostic = said.or_else(|| {

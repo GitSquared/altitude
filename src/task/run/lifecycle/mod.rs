@@ -13,7 +13,12 @@ use crate::{
 use futures_util::future::join_all;
 
 use crate::isolation::{EnvironmentProgressSink, ProfileRecipe};
-use std::{fs, path::Path, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::Path,
+    path::PathBuf,
+    time::{Instant, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
@@ -704,6 +709,34 @@ where
         }
     }
 
+    // Whether the profile's sign-in was rewritten after `since_ms`, which is what makes a
+    // run the account refused worth one more turn: the next turn is handed the newer
+    // sign-in as it starts, and a sign-in refused again by a run that began after it is
+    // one more turn would fail with too. Read once, never waited on: the run has already
+    // ended, and a pause or a transfer arriving while this waited would be undone by the
+    // turn it then started. A refusal that lands before the renewal is written here ends
+    // the task as before. A provider that mounts the profile itself has no stale copy to
+    // be refused for.
+    pub(crate) fn sign_in_renewed_since(&self, task: &Task, since_ms: i64) -> bool {
+        if self.isolation.shares_host_paths() {
+            return false;
+        }
+        let Some(SignInPlace {
+            recipe, directory, ..
+        }) = self.sign_in_place(task)
+        else {
+            return false;
+        };
+        let Some(name) = recipe.sign_in_file else {
+            return false;
+        };
+        fs::metadata(directory.join(name))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|written| written.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|since_epoch| since_epoch.as_millis() as i64 > since_ms)
+    }
+
     // None of an operator's sandboxes can renew the sign-in they hold, so a renewal here is
     // handed to every one of them, mid-turn included: the agent rereads the file when it
     // changes.
@@ -714,12 +747,27 @@ where
         let Ok(tasks) = self.store.list().await else {
             return;
         };
-        let holding_a_sandbox = tasks.iter().filter(|task| {
-            task.facts.has_sandbox && task.facts.operator_id.as_deref() == Some(owner)
-        });
-        for task in holding_a_sandbox {
-            scoped.hand_agent_sign_in(&scoped.isolation, task).await;
-        }
+        let holding_a_sandbox: Vec<&Task> = tasks
+            .iter()
+            .filter(|task| {
+                task.facts.has_sandbox && task.facts.operator_id.as_deref() == Some(owner)
+            })
+            .collect();
+        // All at once: the old token is already refused, so every second a slow sandbox
+        // holds up the others is a second their agents can fail in.
+        let began = Instant::now();
+        join_all(
+            holding_a_sandbox
+                .iter()
+                .map(|task| scoped.hand_agent_sign_in(&scoped.isolation, task)),
+        )
+        .await;
+        tracing::info!(
+            %owner,
+            sandboxes = holding_a_sandbox.len(),
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "handed the operator's sandboxes the current sign-in"
+        );
     }
 
     pub async fn remove(&self, task: Task) -> Result<(), TaskRecorderError> {

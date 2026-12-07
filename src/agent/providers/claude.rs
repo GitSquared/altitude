@@ -62,6 +62,10 @@ pub struct ClaudeStream {
     // Claude Code counts the conversation, not the run, so what this run spent is
     // what the conversation has reached less what it had reached before.
     recorded: TaskUsage,
+    // When this run began, and whether the account refused the token it holds: a
+    // sign-in renewed after the run began is one the run never had.
+    began_at_ms: i64,
+    sign_in_refused: bool,
 }
 
 const DEFAULT_SETTINGS: &str = r#"{
@@ -137,6 +141,8 @@ impl ClaudeStream {
             limit: None,
             cost_usd_micros: 0,
             recorded: recorded.clone(),
+            began_at_ms: now_ms(),
+            sign_in_refused: false,
         }
     }
 
@@ -176,6 +182,9 @@ impl ClaudeStream {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or_default();
+                self.sign_in_refused = said.contains("Failed to authenticate")
+                    || said.contains("OAuth token revoked")
+                    || said.contains("OAuth token has expired");
                 self.error = Some(if said.contains("Not logged in") {
                     "Claude is not logged in in its sandbox profile; open an attached \
                      Claude shell and run /login"
@@ -243,6 +252,12 @@ impl TaskStreamDecoder for ClaudeStream {
         if !self.pending.is_empty() {
             let line = mem::take(&mut self.pending);
             self.process_line(&line);
+        }
+        if self.sign_in_refused {
+            return Some(AgentRefusal::SignIn {
+                said: self.error.clone().unwrap_or_default(),
+                run_began_at_ms: self.began_at_ms,
+            });
         }
         let limit = self.limit.as_ref()?;
         // A window inside `unifiedWindows` carries its own status, and a rejected
