@@ -52,9 +52,17 @@ where
     }
 }
 
-// The paths of the pictures a message names, as byte ranges of the path itself so the
-// message can be rewritten where it stands.
-fn image_paths(body: &str) -> Vec<(usize, usize, String)> {
+// The pictures a message names in its own sandbox: the byte range of the whole
+// `![alt](path)` and of the path inside it, so the message can be rewritten where it
+// stands, and the alt text, which is the only name a picture that fails to arrive has.
+struct ImageReference {
+    whole: (usize, usize),
+    path: (usize, usize),
+    alt: String,
+    guest_path: String,
+}
+
+fn image_paths(body: &str) -> Vec<ImageReference> {
     let mut found = Vec::new();
     let mut rest = body;
     let mut offset = 0;
@@ -67,11 +75,15 @@ fn image_paths(body: &str) -> Vec<(usize, usize, String)> {
             break;
         };
         let path = after[close + 2..end].trim();
-        let from = offset + start + close + 2;
         // A picture from somewhere else on the network is already a picture: only a
         // path in this sandbox has to be read out of it.
         if !path.is_empty() && !path.starts_with("http") && !path.starts_with("data:") {
-            found.push((from, offset + start + end, path.to_owned()));
+            found.push(ImageReference {
+                whole: (offset + start, offset + start + end + 1),
+                path: (offset + start + close + 2, offset + start + end),
+                alt: after[2..close].trim().to_owned(),
+                guest_path: path.to_owned(),
+            });
         }
         offset += start + end + 1;
         rest = &rest[start + end + 1..];
@@ -349,20 +361,31 @@ impl TaskAgentTools {
         };
         let mut settled = body.to_owned();
         let mut report = Vec::new();
-        // Back to front, so an earlier rewrite does not move a later reference.
-        for (start, end, path) in references.into_iter().rev() {
-            let Some(sandbox) = sandbox.clone() else {
-                report.push(
-                    json!({ "path": path, "error": "this task has no sandbox to read it from" }),
-                );
-                continue;
+        // Back to front, so an earlier rewrite does not move a later reference. A picture
+        // that cannot be read leaves a line saying so rather than its path, which no
+        // reader of the message can open and a tracker shows as a broken picture.
+        for reference in references.into_iter().rev() {
+            let path = reference.guest_path;
+            let read = match sandbox.clone() {
+                Some(sandbox) => self.settle_picture(&attachments, &sandbox, &path).await,
+                None => Err(AgentToolError::new(
+                    "this task has no sandbox to read it from",
+                )),
             };
-            match self.settle_picture(&attachments, &sandbox, &path).await {
+            match read {
                 Ok(digest) => {
+                    let (start, end) = reference.path;
                     settled.replace_range(start..end, &format!("{}{digest}", picture::PREFIX));
                     report.push(json!({ "path": path, "id": digest }));
                 }
-                Err(error) => report.push(json!({ "path": path, "error": error.to_string() })),
+                Err(error) => {
+                    let (start, end) = reference.whole;
+                    settled.replace_range(
+                        start..end,
+                        &format!("_(the picture {} could not be attached)_", reference.alt),
+                    );
+                    report.push(json!({ "path": path, "error": error.to_string() }));
+                }
             }
         }
         (settled, Value::Array(report))
