@@ -56,9 +56,8 @@ CREATE TABLE IF NOT EXISTS task_intake (
 
 -- The single invocation that may recover or prepare work against this store. The
 -- local `Instance` file lock fences one machine's data directory; it fences nothing
--- on a shared store, so a one-shot takes this owner before it recovers anything. There
--- is no expiry: a crashed holder leaves the row, and the next invocation reports it for
--- the operator to reconcile once absence is established.
+-- on a shared store, so a one-shot takes this owner before it recovers anything.
+-- Coordinator writes lock the row through commit. Never infer absence from its age.
 CREATE TABLE IF NOT EXISTS store_invocation (
     id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
