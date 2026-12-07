@@ -96,20 +96,12 @@ pub(super) enum ReplyVerdict {
     Refuse(&'static str),
 }
 
-// The common rule, asked by every backend from the read it just made and touching no I/O
-// of its own. The thread is checked first, then the task's life and who it belongs to,
-// so a caller that holds only the store learns nothing it is not entitled to. The id is
-// the retry identity: a replay that names the same thread is recognised, and one that
-// names a different thread is a key reused rather than this reply.
 pub(super) fn reply_verdict(read: &ReplyRead, operator: &str, draft: &ReplyDraft) -> ReplyVerdict {
+    if !read.kept || read.facts.operator_id.as_deref() != Some(operator) {
+        return ReplyVerdict::Refuse("this task is not active under your identity");
+    }
     if !read.thread_exists {
         return ReplyVerdict::Refuse("no such thread on this task");
-    }
-    if !read.kept {
-        return ReplyVerdict::Refuse("this task is no longer active");
-    }
-    if read.facts.operator_id.as_deref() != Some(operator) {
-        return ReplyVerdict::Refuse("this task belongs to another operator");
     }
     match &read.recorded {
         Some(recorded) if recorded.thread_id != draft.thread_id => {

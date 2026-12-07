@@ -1,5 +1,7 @@
 use crate::isolation::IsolationEngine;
 use crate::task::Cue;
+use crate::task::store::ReplyOutcome;
+use uuid::Uuid;
 
 use crate::task::{
     Task, TaskError, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
@@ -187,22 +189,23 @@ where
         reply: String,
         reply_id: Option<String>,
     ) -> Result<(), TaskRecorderError> {
-        match reply_id {
-            Some(reply_id) => {
-                self.store
-                    .reply_in_thread_as_idempotently(
-                        operator, task_id, thread_id, &reply, &reply_id,
-                    )
-                    .await
+        let reply_id = reply_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let reason = match self
+            .store
+            .reply(operator, task_id, thread_id, &reply_id, &reply)
+            .await
+            .map_err(TaskRecorderError::Task)?
+        {
+            ReplyOutcome::Recorded(_) => return Ok(()),
+            ReplyOutcome::Refused(reason) => reason,
+            ReplyOutcome::Contended => {
+                "the task changed while the reply was being recorded; retry with the same reply id"
             }
-            None => {
-                self.store
-                    .reply_in_thread_as(operator, task_id, thread_id, &reply)
-                    .await
-            }
-        }
-        .map(|_| ())
-        .map_err(TaskRecorderError::Task)
+            ReplyOutcome::Missing => "this task is not active under your identity",
+        };
+        Err(TaskRecorderError::Task(TaskError::OperationRejected(
+            reason,
+        )))
     }
 
     // Every way a person or a pull request puts a task back to work ends here: the
