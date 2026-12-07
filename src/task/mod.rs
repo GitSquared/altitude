@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::remote::{TRANSCRIPT_FILE, WORK_PLAIN_FILE};
 use uuid::Uuid;
@@ -84,6 +84,7 @@ pub struct TaskRecorder<E> {
     trackers: Option<Arc<dyn TrackerHost>>,
     issue_reader: Option<Arc<dyn IssueReader>>,
     thread_changes: broadcast::Sender<String>,
+    review_cleanup: Arc<AsyncMutex<()>>,
     refused_status_syncs: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -258,6 +259,7 @@ where
             // Small on purpose: a receiver that falls behind more than this has
             // missed changes it can read from the store anyway.
             thread_changes: broadcast::channel(32).0,
+            review_cleanup: Arc::new(AsyncMutex::new(())),
             refused_status_syncs: Arc::new(Mutex::new(HashMap::new())),
         }
     }

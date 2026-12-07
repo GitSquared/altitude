@@ -228,6 +228,7 @@ where
         task_id: &str,
         thread_id: &str,
     ) -> Result<Task, TaskRecorderError> {
+        let _cleanup = self.review_cleanup.lock().await;
         let task = match self.store.accept_review(task_id, thread_id).await {
             Ok(task) => task,
             Err(error) => {
@@ -239,31 +240,55 @@ where
                 let Some(task) = existing else {
                     return Err(TaskRecorderError::Task(error));
                 };
-                let events = self
-                    .store
-                    .events(&task.id)
-                    .await
-                    .map_err(TaskRecorderError::Task)?;
-                let already_confirmed = events.iter().any(|(_, event)| {
-                    matches!(
-                        event,
-                        TaskHistoryEvent::ReviewAccepted { thread_id: confirmed }
-                            if confirmed == thread_id
-                    )
-                });
-                if !already_confirmed {
+                let events = self.events(&task.id).await?;
+                if !events.iter().any(|(_, event)| {
+                    matches!(event, TaskHistoryEvent::ReviewAccepted { thread_id: confirmed } if confirmed == thread_id)
+                }) {
                     return Err(TaskRecorderError::Task(error));
                 }
-                if events
-                    .iter()
-                    .any(|(_, event)| matches!(event, TaskHistoryEvent::TaskCompleted { .. }))
-                {
+                if review_is_completed(&events) {
                     return Ok(task);
                 }
                 task
             }
         };
-        let task = self.release_resources(&task).await?;
+        self.finish_review_cleanup(&task).await
+    }
+
+    pub(crate) async fn recover_accepted_review(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<Task>, TaskRecorderError> {
+        let _cleanup = self.review_cleanup.lock().await;
+        if !self
+            .store
+            .is_kept(task_id)
+            .await
+            .map_err(TaskRecorderError::Task)?
+        {
+            return Ok(None);
+        }
+        let events = self.events(task_id).await?;
+        if review_is_completed(&events)
+            || !events
+                .iter()
+                .any(|(_, event)| matches!(event, TaskHistoryEvent::ReviewAccepted { .. }))
+        {
+            return Ok(None);
+        }
+        let task = self.task(task_id).await?.ok_or(TaskRecorderError::Task(
+            TaskError::OperationRejected("the accepted task is missing"),
+        ))?;
+        self.finish_review_cleanup(&task).await.map(Some)
+    }
+
+    async fn finish_review_cleanup(&self, task: &Task) -> Result<Task, TaskRecorderError> {
+        if task.facts.launching_sandbox_id.is_some() || task.facts.releasing_sandbox_id.is_some() {
+            return Err(TaskRecorderError::SandboxUnreachable {
+                task_id: task.id.clone(),
+            });
+        }
+        let task = self.release_resources(task).await?;
         self.record(
             &task.id,
             &[TaskHistoryEvent::TaskCompleted {
@@ -272,4 +297,10 @@ where
         )
         .await
     }
+}
+
+fn review_is_completed(events: &[(i64, TaskHistoryEvent)]) -> bool {
+    events
+        .iter()
+        .any(|(_, event)| matches!(event, TaskHistoryEvent::TaskCompleted { .. }))
 }
