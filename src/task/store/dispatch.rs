@@ -355,10 +355,8 @@ impl TaskState {
         task_id: &str,
         steps: Vec<TaskPlanStep>,
     ) -> Result<Task, TaskError> {
-        match self {
-            Self::Sqlite(store) => store.record_plan(task_id, steps).await,
-            Self::Postgres(state) => state.unsupported("record_plan"),
-        }
+        self.append_events(task_id, &[TaskHistoryEvent::PlanUpdated { steps }])
+            .await
     }
 
     pub async fn reply_in_thread(
