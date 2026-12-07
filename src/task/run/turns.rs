@@ -140,7 +140,8 @@ where
             return Vec::new();
         };
         let mut observations = Vec::new();
-        for batch in ProviderBatch::of(&task.pull_requests) {
+        let open: Vec<_> = task.open_pull_requests().cloned().collect();
+        for batch in ProviderBatch::of(&open) {
             let output = match self.run_captured(&sandbox_id, batch.command()).await {
                 Ok(output) => output,
                 Err(error) => {

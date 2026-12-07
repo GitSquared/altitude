@@ -64,13 +64,14 @@ impl Task {
     // never looked at counts: a pull request pushed in the turn that just ended is
     // exactly the one whose checks have not been read yet.
     pub fn has_open_pull_requests(&self) -> bool {
-        self.pull_requests.iter().any(|pull_request| {
+        self.open_pull_requests().next().is_some()
+    }
+
+    pub(crate) fn open_pull_requests(&self) -> impl Iterator<Item = &PullRequest> {
+        self.pull_requests.iter().filter(|pull_request| {
             !self.pull_request_observations.iter().any(|observation| {
                 observation.pull_request_id == pull_request.id
-                    && matches!(
-                        observation.state.merge_state,
-                        MergeState::Merged | MergeState::Closed
-                    )
+                    && observation.state.merge_state.is_terminal()
             })
         })
     }

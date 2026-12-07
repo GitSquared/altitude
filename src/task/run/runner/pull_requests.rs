@@ -50,12 +50,14 @@ where
                 return;
             }
         };
-        // A pull request that merged or closed was reported when it did, and has nothing
-        // more to say: a task whose pull requests have all ended is not looked at again.
-        let watching: Vec<&Task> = tasks
-            .iter()
-            .filter(|task| task.watches_pull_requests() && task.has_open_pull_requests())
-            .collect();
+        let mut watching = Vec::new();
+        for task in tasks.iter().filter(|task| task.watches_pull_requests()) {
+            if task.has_open_pull_requests() {
+                watching.push(task);
+            } else {
+                self.deliver_final_pull_requests(task).await;
+            }
+        }
         self.last_looks
             .lock()
             .expect("pull request look lock poisoned")
@@ -106,8 +108,10 @@ where
             .pull_request_observations
             .iter()
             .filter(|observation| {
-                mine.iter()
-                    .any(|seen| seen.pull_request_id == observation.pull_request_id)
+                observation.state.merge_state.is_terminal()
+                    || mine
+                        .iter()
+                        .any(|seen| seen.pull_request_id == observation.pull_request_id)
             })
             .cloned()
             .collect();
@@ -126,6 +130,26 @@ where
         };
         self.record_pull_request_look(&task, |task, history| {
             pull_requests_seen(task, history, now, &current, checks_running, is_settled)
+        })
+        .await;
+    }
+
+    async fn deliver_final_pull_requests(&self, task: &Task) {
+        let now = now_ms();
+        self.record_pull_request_look(task, |task, history| {
+            if task.has_open_pull_requests() {
+                return Vec::new();
+            }
+            // The provider no longer needs to be asked. A check grace period
+            // expiring cannot make a delivered terminal snapshot new again.
+            let current =
+                shown_pull_requests(&task.pull_requests, &task.pull_request_observations, now);
+            if last_pull_requests_shown(history).is_some_and(|(_, shown, _)| {
+                final_pull_request_snapshot(shown) == final_pull_request_snapshot(&current)
+            }) {
+                return Vec::new();
+            }
+            pull_requests_seen(task, history, now, &current, false, true)
         })
         .await;
     }
@@ -258,6 +282,16 @@ fn pull_requests_seen(
     events
 }
 
+fn last_pull_requests_shown(history: &[(i64, TaskHistoryEvent)]) -> Option<(i64, &str, bool)> {
+    history.iter().rev().find_map(|(at_ms, event)| match event {
+        TaskHistoryEvent::PullRequestsShown {
+            pull_requests,
+            is_nudge,
+        } => Some((*at_ms, pull_requests.as_str(), *is_nudge)),
+        _ => None,
+    })
+}
+
 // Whether the agent is shown its pull requests now, whether as a nudge, and which of
 // them the news is about: shown when they differ from what it was last shown and have
 // settled, nudged once when they have sat still.
@@ -268,13 +302,7 @@ fn what_to_show(
     is_settled: bool,
     may_nudge: bool,
 ) -> Option<(bool, Vec<String>, String)> {
-    let last_shown = history.iter().rev().find_map(|(at_ms, event)| match event {
-        TaskHistoryEvent::PullRequestsShown {
-            pull_requests,
-            is_nudge,
-        } => Some((*at_ms, pull_requests.as_str(), *is_nudge)),
-        _ => None,
-    });
+    let last_shown = last_pull_requests_shown(history);
     // A change still settling is not shown yet, and it is not a quiet spell either.
     if !is_settled && last_shown.is_none_or(|(_, previous, _)| previous != current) {
         return None;
@@ -372,6 +400,19 @@ fn references(previous: Option<&str>, current: &str) -> Vec<String> {
         .filter(|now| !before.contains(now))
         .filter_map(|now| now.get("pull_request")?.as_str().map(str::to_owned))
         .collect()
+}
+
+fn final_pull_request_snapshot(shown: &str) -> Vec<Value> {
+    let mut snapshot = pull_requests(shown);
+    for pull_request in &mut snapshot {
+        if let Some(checks) = pull_request
+            .get_mut("checks")
+            .and_then(Value::as_object_mut)
+        {
+            checks.remove("running");
+        }
+    }
+    snapshot
 }
 
 fn pull_requests(shown: &str) -> Vec<Value> {
