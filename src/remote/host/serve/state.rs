@@ -2,7 +2,7 @@ use std::error::Error;
 use std::str::FromStr;
 
 use crate::agent::AgentKind;
-use crate::cli::CreateTaskArgs;
+use crate::cli::{CreateTaskArgs, ReplyArgs};
 use crate::config::Config;
 use crate::task::store::{ReplyContinuation, ReplyOutcome, TaskState, init_store};
 use crate::task::{Delivery, TaskDraft};
@@ -21,14 +21,19 @@ use super::settings::ServeSettings;
 pub(super) async fn reply(
     config: &Config,
     settings: &ServeSettings,
-    task: &str,
-    thread: &str,
-    body: &str,
-    reply_id: &str,
-    operator: &str,
+    args: &ReplyArgs,
 ) -> Result<(), Box<dyn Error>> {
     let state = TaskState::open(config, settings.store.as_ref()).await?;
-    match state.reply(operator, task, thread, reply_id, body).await? {
+    match state
+        .reply(
+            &args.operator,
+            &args.task,
+            &args.thread,
+            &args.reply_id,
+            &args.body,
+        )
+        .await?
+    {
         ReplyOutcome::Recorded(receipt) => {
             let continuation = match receipt.continuation {
                 Some(ReplyContinuation::Queued { .. }) => "queued",
@@ -44,6 +49,24 @@ pub(super) async fn reply(
         }
         ReplyOutcome::Missing => Err("no such task in this task store".into()),
     }
+}
+
+pub(super) async fn question(
+    config: &Config,
+    settings: &ServeSettings,
+    task: &str,
+    operator: &str,
+) -> Result<(), Box<dyn Error>> {
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    let question = state.question(task, operator).await?;
+    let receipt = question.map(|thread| {
+        let body = thread
+            .latest_agent_message()
+            .map_or("", |message| message.body.as_str());
+        serde_json::json!({ "id": thread.id, "title": thread.title, "body": body })
+    });
+    println!("{}", serde_json::to_string(&receipt)?);
+    Ok(())
 }
 
 // The read-only external caller: one task, or the whole store, read from the selected

@@ -7,14 +7,15 @@
 // projection (threads, pull requests, tracker, usage) is deliberately not, because the
 // one-shot kickoff, recovery and pause do not read it.
 
-use std::future::Future;
+use std::{cmp::Ordering, future::Future};
 
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{AgentKind, AgentWindow};
 use crate::task::{
     Cue, PendingReply, StartClaim, TaskError, TaskExecutionMode, TaskExecutionPauseReason,
-    TaskExecutionStatus, TaskHistoryEvent, TaskInput, ThreadAuthor,
+    TaskExecutionStatus, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadKind,
+    ThreadMessage, ThreadTransition,
 };
 
 // The row that names a task, read apart from its events. One shape serves both
@@ -374,6 +375,42 @@ fn has_capsule_of(event: &TaskHistoryEvent) -> Option<bool> {
     }
 }
 
+impl super::TaskState {
+    pub(crate) async fn question(
+        &self,
+        task_id: &str,
+        operator: &str,
+    ) -> Result<Option<Thread>, TaskError> {
+        let log = self
+            .read_task_log(task_id)
+            .await?
+            .filter(|log| log.removed_at_ms.is_none());
+        let Some(log) = log else {
+            return Err(TaskError::OperationRejected(
+                "no such active task for this operator",
+            ));
+        };
+        let owner = log.events.iter().rev().find_map(|(_, event)| match event {
+            TaskHistoryEvent::IntentExpressed { operator_id, .. } => Some(operator_id.as_str()),
+            _ => None,
+        });
+        if owner != Some(operator) {
+            return Err(TaskError::OperationRejected(
+                "no such active task for this operator",
+            ));
+        }
+        let question = threads_from_events(&log.id, &log.events)
+            .into_iter()
+            .find(|thread| {
+                thread.kind == ThreadKind::BlockingQuestion && thread.waits_on_operator()
+            });
+        if TaskRead::replay(log).accepted {
+            return Ok(None);
+        }
+        Ok(question)
+    }
+}
+
 impl TaskReadBackend for super::TaskStore {
     async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
         let row: Option<TaskLogRow> = sqlx::query_as(
@@ -420,4 +457,111 @@ impl TaskReadBackend for super::TaskStore {
         }
         Ok(logs)
     }
+}
+
+pub(super) fn threads_from_events(
+    task_id: &str,
+    events: &[(i64, TaskHistoryEvent)],
+) -> Vec<Thread> {
+    let mut threads: Vec<Thread> = Vec::new();
+    for (at_ms, event) in events {
+        match event {
+            TaskHistoryEvent::ThreadOpened { thread: opened } => {
+                match threads.iter_mut().find(|thread| thread.id == opened.id) {
+                    Some(thread) => {
+                        thread.kind = opened.kind;
+                        thread.title = opened.title.clone();
+                        thread.last_raised_at_ms = *at_ms;
+                        thread.proposal = opened.proposal.clone();
+                        thread.resolving_message_id = None;
+                        thread.resolved = false;
+                        thread.resolved_by = None;
+                        thread.resolved_at_ms = None;
+                        thread.messages.push(ThreadMessage {
+                            id: format!("m{}", thread.messages.len() + 1),
+                            author: ThreadAuthor::Agent,
+                            body: opened.body.clone(),
+                            at_ms: *at_ms,
+                        });
+                    }
+                    None => threads.push(Thread {
+                        id: opened.id.clone(),
+                        task_id: task_id.to_owned(),
+                        kind: opened.kind,
+                        title: opened.title.clone(),
+                        opened_at_ms: opened.raised_at_ms,
+                        last_raised_at_ms: *at_ms,
+                        messages: vec![ThreadMessage {
+                            id: "m1".to_owned(),
+                            author: ThreadAuthor::Agent,
+                            body: opened.body.clone(),
+                            at_ms: *at_ms,
+                        }],
+                        resolved: false,
+                        resolved_by: None,
+                        resolving_message_id: None,
+                        resolved_at_ms: None,
+                        transitions: Vec::new(),
+                        proposal: opened.proposal.clone(),
+                    }),
+                }
+            }
+            TaskHistoryEvent::ThreadMessagePosted {
+                thread_id,
+                author,
+                body,
+                ..
+            } => {
+                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
+                    thread.messages.push(ThreadMessage {
+                        id: format!("m{}", thread.messages.len() + 1),
+                        author: *author,
+                        body: body.clone(),
+                        at_ms: *at_ms,
+                    });
+                }
+            }
+            TaskHistoryEvent::ThreadResolved {
+                thread_id,
+                by,
+                resolving_message_id,
+            } => {
+                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
+                    thread.resolving_message_id = resolving_message_id.clone();
+                    thread.resolved = true;
+                    thread.resolved_by = Some(*by);
+                    thread.resolved_at_ms = Some(*at_ms);
+                    thread.transitions.push(ThreadTransition {
+                        at_ms: *at_ms,
+                        resolved: true,
+                        by: *by,
+                    });
+                }
+            }
+            TaskHistoryEvent::ThreadReopened { thread_id, by } => {
+                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
+                    thread.resolving_message_id = None;
+                    thread.resolved = false;
+                    thread.resolved_by = None;
+                    thread.resolved_at_ms = None;
+                    thread.transitions.push(ThreadTransition {
+                        at_ms: *at_ms,
+                        resolved: false,
+                        by: *by,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    threads.sort_by(|left, right| match (left.resolved, right.resolved) {
+        (false, false) => left.opened_at_ms.cmp(&right.opened_at_ms),
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (true, true) => right
+            .resolved_at_ms
+            .cmp(&left.resolved_at_ms)
+            .then(right.opened_at_ms.cmp(&left.opened_at_ms)),
+    });
+    threads
 }
