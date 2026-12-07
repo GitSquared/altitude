@@ -17,7 +17,7 @@ use super::{Delivery, IntakeReceipt, StoreOwner, TaskState, TransferStaging};
 impl TaskState {
     // The store-wide invocation lease a one-shot takes before it recovers anything. A
     // local database is already this machine's alone, so it answers a no-op owner.
-    pub async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
+    pub async fn acquire_owner(&mut self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
         match self {
             Self::Sqlite(_) => {
                 let _ = owner;

@@ -181,8 +181,8 @@ pub(super) async fn prepare_store(settings: &ServeSettings) -> Result<(), Box<dy
 }
 
 // Clear the invocation owner a crashed one-shot left behind, after the operator has
-// established the holder named by `store_busy` is gone. A fail-closed owner has no
-// expiry, so this is the only way the row goes away. The owner is part of the command:
+// established the holder named by `store_busy` is gone. Use this when the next
+// invocation cannot prove a safe handoff itself. The owner is part of the command:
 // a stale retry or a second operator clears only the exact owner they verified, never a
 // newer one that has taken the store since.
 pub(super) async fn reconcile(

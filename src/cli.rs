@@ -170,7 +170,7 @@ pub struct StateArgs {
 
 const STORE_MODE: &str = "Prepare the external task store this remote's [store] selects. `init` creates the tables a task's log and revision live in, idempotently, so an operator can provision a Postgres store without a second schema of their own.";
 
-const RECONCILE_ABOUT: &str = "Clear the invocation owner a crashed one-shot left behind, so the next invocation may recover. There is no automatic takeover by expiry, so this is the only way that row goes away. Name the exact owner `store_busy` reported and pass --yes once you have established it is gone; a stale or replayed command clears nothing but the owner it names.";
+const RECONCILE_ABOUT: &str = "Clear the exact owner reported by `store_busy` after establishing the holder is gone. On Linux, a one-shot can recover an exited coordinator in the same PID namespace when no worker effects remain. Use this command when the next invocation cannot establish that safe handoff. A stale or replayed command leaves a replacement owner intact.";
 
 #[derive(Debug, Args)]
 pub struct StoreArgs {

@@ -5,6 +5,7 @@ use crate::{
     instance,
     isolation::{self, IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     logging,
+    task::store::invocation_id,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskRecorder, TaskRunner, TaskState,
         TurnRest, is_due,
@@ -32,8 +33,8 @@ pub(super) async fn run(
     // A `[store]` selecting an external backend is opened here through the same
     // `TaskState` the reply and state callers use; the worker transport and the
     // checkpoint pipeline below are unchanged.
-    let store = TaskState::open(config, settings.store.as_ref()).await?;
-    let owner_id = format!("{}-{}", config.identity()?.id, uuid::Uuid::new_v4());
+    let mut store = TaskState::open(config, settings.store.as_ref()).await?;
+    let owner_id = invocation_id();
     let Some(owner) = store.acquire_owner(&owner_id).await? else {
         // Another process holds the store. Refuse before a sandbox is grown or anything
         // is recovered, and name what the operator has to reconcile: there is no
@@ -54,8 +55,10 @@ pub(super) async fn run(
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
     let report = if settings.workers.is_some() {
-        let workers = once_workers::start(config, settings, listen).await?;
-        work(config, settings, store, workers.isolation()).await
+        match once_workers::start(config, settings, listen).await {
+            Ok(workers) => work(config, settings, store, workers.isolation()).await,
+            Err(error) => Err(error),
+        }
     } else {
         match IsolationBackend::from_env_var() {
             IsolationBackend::Microsandbox => {
@@ -68,8 +71,9 @@ pub(super) async fn run(
     };
     // Give the owner back on a graceful exit. A crash leaves the row for the operator to
     // reconcile, which is the point of a fail-closed owner.
-    owner.release().await;
+    let released = owner.release().await;
     let report = report?;
+    released?;
     println!("{}", report.line());
     match report {
         Report::RecoveryFailed { failed } => {
