@@ -73,9 +73,30 @@ pub struct ProbeArgs {
     pub patience: u64,
 }
 
-const ONCE_MODE: &str = "Claim at most one task this machine may start, drive it and every turn it starts to a durable rest, print one line saying what happened, and exit. Ordinary admission stays off, so it starts nothing else. It runs this remote's own sandbox; a remote configured with [workers] is refused. 0 means the invocation completed — nothing was due, a task rested (including a failure it recorded), its next turn is already queued, or another owner settled it; 1 means it could not.";
+const ONCE_ABOUT: &str = "Run at most one queued task, then exit";
+
+const ONCE_MODE: &str = "\
+Claim at most one due task from the configured store. Run it until it stops or waits, \
+print one result line, and exit.
+
+Compute uses the remote's local isolation or the two scripts in [workers]. SQLite \
+is the default task store. To try Postgres with this command, set [store] kind = \
+\"postgres\", provide DATABASE_URL, and run altitude serve store init once.
+
+The task must already be in the store. The resident remote is the entry point for \
+clients and Linear webhooks.
+
+Exit 0 means the invocation finished. Read the result line to distinguish idle, \
+paused, failed, and other outcomes. Exit 1 means the invocation could not finish.";
 
 const SERVE_AFTER_HELP: &str = "\
+Run `altitude serve` to keep the remote available to clients. Use
+`altitude serve once` to run a task already queued in the store and exit.
+
+Both read serve.toml. SQLite, local checkpoints, and local isolation are the
+defaults. [store], [checkpoints], and [workers] select providers independently.
+Resident serve supports SQLite. Postgres is available for one-shot use.
+
 A remote can run work delegated from a task tracker. That needs, on this machine:
 \x20 1. an OAuth application in the tracker, owned by whoever administers it here
 \x20 2. an HTTPS address that reaches this machine, with a reverse proxy to the
@@ -127,15 +148,15 @@ pub enum ServeCommand {
     },
     Install,
     Uninstall,
-    #[command(long_about = ONCE_MODE)]
+    #[command(about = ONCE_ABOUT, long_about = ONCE_MODE)]
     Once,
     #[command(hide = true, long_about = REPLY_MODE)]
     Reply(ReplyArgs),
-    #[command(long_about = STATE_MODE)]
+    #[command(hide = true, long_about = STATE_MODE)]
     State(StateArgs),
-    #[command(long_about = STORE_MODE)]
+    #[command(about = STORE_ABOUT, long_about = STORE_MODE)]
     Store(StoreArgs),
-    #[command(long_about = TASK_MODE)]
+    #[command(hide = true, long_about = TASK_MODE)]
     Task(TaskArgs),
     #[command(after_help = CONNECT_AFTER_HELP)]
     Connect(ConnectArgs),
@@ -168,7 +189,9 @@ pub struct StateArgs {
     pub due: bool,
 }
 
-const STORE_MODE: &str = "Prepare the external task store this remote's [store] selects. `init` creates the tables a task's log and revision live in, idempotently, so an operator can provision a Postgres store without a second schema of their own.";
+const STORE_ABOUT: &str = "Prepare Postgres for one-shot use";
+
+const STORE_MODE: &str = "Initialize the Postgres database selected by [store] for one-shot use. Supply the connection URL through DATABASE_URL. Repeating init is safe; it prepares the schema and does not import the local SQLite database.";
 
 const RECONCILE_ABOUT: &str = "Clear the exact owner reported by `store_busy` after establishing the holder is gone. On Linux, a one-shot can recover an exited coordinator in the same PID namespace when no worker effects remain. Use this command when the next invocation cannot establish that safe handoff. A stale or replayed command leaves a replacement owner intact.";
 
@@ -251,8 +274,9 @@ pub struct CreateTaskArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum StoreCommand {
+    #[command(about = "Create the task tables in the configured Postgres database")]
     Init,
-    #[command(about = RECONCILE_ABOUT)]
+    #[command(hide = true, about = RECONCILE_ABOUT)]
     Reconcile {
         #[arg(
             long,
