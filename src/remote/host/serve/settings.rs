@@ -45,11 +45,7 @@ pub struct ServeSettings {
     // machine than the one that captured it. Absent, every checkpoint stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<CheckpointSettings>,
-    // The task-state backend. Absent is SQLite, the store every path uses by default.
-    // An opt-in external store answers the one-shot journey `altitude serve once`
-    // drives, the authorized reply `serve reply` records and the read `serve state`
-    // prints. The resident `serve` still refuses it rather than silently working a
-    // different store.
+    // The state store is selected separately from how the remote is run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreSettings>,
 }
@@ -158,15 +154,11 @@ impl ServeSettings {
     }
 }
 
-// The refusal a command that has not been ported to an external store returns, before
-// it opens the local database. Naming the store and the commands that do work keeps the
-// operator from having to guess what silently happened.
 pub(crate) fn external_store_error(store: &StoreSettings) -> String {
     format!(
-        "this remote's [store] selects the {} task store, which the resident `serve` \
-         cannot use yet: `altitude serve once`, `serve reply`, `serve state` and `serve \
-         store init` do. Remove [store], or set kind = \"sqlite\", to serve from this \
-         machine's database.",
+        "resident altitude serve requires SQLite, but [store] selects {}. Use \
+         altitude serve once to run queued work from Postgres, or select SQLite to \
+         run the resident remote.",
         store.kind.label()
     )
 }
@@ -174,52 +166,45 @@ pub(crate) fn external_store_error(store: &StoreSettings) -> String {
 fn template() -> String {
     let kind = TrackerKind::sole();
     format!(
-        "# Where clients reach this remote: discovery over TCP, tasks over UDP.\n\
-         listen = \"{listen}\"\n\
-         \n\
-         # Stop starting work delegated from a task tracker, without taking the\n\
-         # tracker away. An operator consents to that per project; this is the brake.\n\
-         # pause_delegated_work = true\n\
-         \n\
-         # Grow this remote beyond this host. Each script is handed\n\
-         # ALTITUDE_MASTER_TICKET, ALTITUDE_WORKER_TOKEN and ALTITUDE_WORKER_NAME and\n\
-         # must bring one worker up or take it down.\n\
-         # [workers]\n\
-         # provision = \"/etc/altitude/provision-worker.sh\"\n\
-         # deprovision = \"/etc/altitude/deprovision-worker.sh\"\n\
-         # max = 8\n\
-         # provision_timeout_secs = 600\n\
-         # deprovision_timeout_secs = 300\n\
-         \n\
-         # Park a task's workspace in an object store instead of only on this machine's\n\
-         # disk, so a resume reads it back wherever it lands. Without this, checkpoints\n\
-         # stay under the data directory. Any S3-compatible endpoint is accepted. Set\n\
-         # `path_style = true` for MinIO and other local endpoints. The credentials are\n\
-         # read from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment.\n\
-         # [checkpoints]\n\
-         # endpoint = \"https://s3.us-east-1.amazonaws.com\"\n\
-         # bucket = \"altitude-checkpoints\"\n\
-         # region = \"us-east-1\"\n\
-         # prefix = \"altitude\"\n\
-         # path_style = false\n\
-         # The task-state backend. Absent is SQLite, the store every path uses by
-         # default. An opt-in external store answers the one-shot journey that
-         # `altitude serve once` drives, the reply `serve reply` records and the read
-         # `serve state` prints; the resident `serve` refuses it rather than fall back
-         # to a different store. Run `altitude serve store init` once to create the
-         # tables it needs. Set DATABASE_URL in the environment for Postgres.
-         # [store]\n\
-         # kind = \"postgres\"\n\
-         \n\
-         # A shared {name} app for work delegated from a task tracker. Install it with\n\
-         # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\
-         # public_url is the HTTPS address that reaches this machine, and the secrets belong\n\
-         # here, in a file only this machine's user can read.\n\
-         # [{slug}]\n\
-         # client_id = \"\"\n\
-         # public_url = \"\"\n\
-         # client_secret = \"\"\n\
-         # webhook_secret = \"\"\n",
+        r#"# Where clients reach this remote: discovery over TCP, tasks over UDP.
+listen = "{listen}"
+
+# Stop starting delegated work while keeping the tracker connected.
+# pause_delegated_work = true
+
+# The default remote uses SQLite, local checkpoints, and local isolation.
+# Uncomment each provider section independently.
+
+# Compute: provision and release a named worker with your own scripts.
+# See altitude serve worker --help for the script contract.
+# [workers]
+# provision = "/etc/altitude/provision-worker.sh"
+# deprovision = "/etc/altitude/deprovision-worker.sh"
+
+# Portable checkpoints: use a bucket on an S3-compatible endpoint.
+# Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment.
+# Set AWS_SESSION_TOKEN for temporary AWS credentials.
+# Use path_style = true for an endpoint that needs path-style addressing.
+# [checkpoints]
+# endpoint = "https://s3.us-east-1.amazonaws.com"
+# bucket = "altitude-checkpoints"
+# region = "us-east-1"
+
+# Task state: try Postgres with altitude serve once.
+# Set DATABASE_URL and run altitude serve store init to prepare the database.
+# For the resident remote, keep the default SQLite store.
+# [store]
+# kind = "postgres"
+
+# A shared {name} app for work delegated from a task tracker. Install it with
+# altitude serve connect {slug}, which prints the exact addresses to register.
+# public_url is the HTTPS address that reaches this machine.
+# [{slug}]
+# client_id = ""
+# public_url = ""
+# client_secret = ""
+# webhook_secret = ""
+"#,
         listen = default_listen(),
         name = kind.label(),
         slug = kind.slug()
