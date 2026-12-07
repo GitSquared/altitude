@@ -822,6 +822,22 @@ impl PostgresState {
             .collect())
     }
 
+    pub(super) async fn task_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<Task>, TaskError> {
+        Ok(self
+            .read_task_log(task_id)
+            .await?
+            .filter(|log| {
+                threads_from_events(task_id, &log.events)
+                    .iter()
+                    .any(|thread| thread.id == thread_id)
+            })
+            .map(task_from_log))
+    }
+
     pub(super) async fn thread(
         &self,
         task_id: &str,
@@ -982,6 +998,73 @@ impl PostgresState {
         Ok(())
     }
 
+    async fn lock_kept_task(
+        connection: &mut PgConnection,
+        task_id: &str,
+    ) -> Result<Option<TaskLog>, TaskError> {
+        let kept = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM tasks WHERE id = $1 AND removed_at_ms IS NULL FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(TaskError::Database)?;
+        if kept.is_none() {
+            return Ok(None);
+        }
+        // Read after acquiring the lock to see anything the previous writer committed.
+        Self::task_log_on(connection, task_id).await
+    }
+
+    pub(super) async fn accept_review(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<Task, TaskError> {
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
+        let log = Self::lock_kept_task(&mut transaction, task_id)
+            .await?
+            .ok_or(TaskError::OperationRejected(
+                "this task is no longer active",
+            ))?;
+        let thread = threads_from_events(task_id, &log.events)
+            .into_iter()
+            .find(|thread| thread.id == thread_id && thread.is_unresolved())
+            .ok_or(TaskError::OperationRejected("no open review on this task"))?;
+        let task = task_from_log(log);
+        if task.facts.accepted {
+            return Err(TaskError::OperationRejected(
+                "this task has already been accepted",
+            ));
+        }
+        if thread.kind != ThreadKind::ReadyForReview {
+            return Err(TaskError::OperationRejected(
+                "only a review request can be accepted",
+            ));
+        }
+        if task.facts.execution_status != TaskExecutionStatus::Paused {
+            return Err(TaskError::OperationRejected(
+                "wait until the task is stopped before accepting it",
+            ));
+        }
+        Self::insert_events(
+            &mut transaction,
+            task_id,
+            &[TaskHistoryEvent::ReviewAccepted {
+                thread_id: thread_id.to_owned(),
+            }],
+        )
+        .await?;
+        let task = Self::task_log_on(&mut transaction, task_id)
+            .await?
+            .map(task_from_log)
+            .ok_or(TaskError::OperationRejected(
+                "this task is no longer active",
+            ))?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
+    }
+
     pub(super) async fn express_operator_input_as(
         &self,
         operator: &str,
@@ -990,19 +1073,7 @@ impl PostgresState {
     ) -> Result<Task, TaskError> {
         let denied = || TaskError::OperationRejected("this task is not active under your identity");
         let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
-        let kept = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM tasks WHERE id = $1 AND removed_at_ms IS NULL FOR UPDATE",
-        )
-        .bind(task_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(TaskError::Database)?;
-        if kept.is_none() {
-            return Err(denied());
-        }
-        // Read after obtaining the row lock so the wake includes inputs committed
-        // by any writer we had to wait for.
-        let task = Self::task_log_on(&mut transaction, task_id)
+        let task = Self::lock_kept_task(&mut transaction, task_id)
             .await?
             .map(task_from_log)
             .filter(|task| task.operator_id() == Some(operator))

@@ -254,6 +254,12 @@ where
                 if !already_confirmed {
                     return Err(TaskRecorderError::Task(error));
                 }
+                if events
+                    .iter()
+                    .any(|(_, event)| matches!(event, TaskHistoryEvent::TaskCompleted { .. }))
+                {
+                    return Ok(task);
+                }
                 task
             }
         };

@@ -226,7 +226,7 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.task_for_thread(task_id, thread_id).await,
-            Self::Postgres(state) => state.unsupported("task_for_thread"),
+            Self::Postgres(state) => state.task_for_thread(task_id, thread_id).await,
         }
     }
 
@@ -430,7 +430,7 @@ impl TaskState {
     pub async fn accept_review(&self, task_id: &str, thread_id: &str) -> Result<Task, TaskError> {
         match self {
             Self::Sqlite(store) => store.accept_review(task_id, thread_id).await,
-            Self::Postgres(state) => state.unsupported("accept_review"),
+            Self::Postgres(state) => state.accept_review(task_id, thread_id).await,
         }
     }
 
