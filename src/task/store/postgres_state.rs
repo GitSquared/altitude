@@ -26,7 +26,7 @@ use super::owner::{PostgresInvocation, StoreOwner, invocation_exited, task_write
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend, threads_from_events};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
-use super::threads::{operator_input_events, validate_operator_input};
+use super::threads::{has_operator_delivery, operator_input_events, validate_operator_input};
 use super::{Delivery, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
 use crate::id;
@@ -1129,6 +1129,7 @@ impl PostgresState {
         operator: &str,
         task_id: &str,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<Task, TaskError> {
         let denied = || TaskError::OperationRejected("this task is not active under your identity");
         let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
@@ -1137,13 +1138,16 @@ impl PostgresState {
             .map(task_from_log)
             .filter(|task| task.operator_id() == Some(operator))
             .ok_or_else(denied)?;
-        validate_operator_input(&task)?;
-        let inputs = if task.facts.is_awake() {
+        let inputs = if task.facts.is_awake() && delivery_id.is_none() {
             Vec::new()
         } else {
             Self::all_inputs_on(&mut transaction, task_id).await?
         };
-        let events = operator_input_events(&task, body, inputs);
+        if has_operator_delivery(&inputs, delivery_id) {
+            return Ok(task);
+        }
+        validate_operator_input(&task)?;
+        let events = operator_input_events(&task, body, inputs, delivery_id);
         Self::insert_events(&mut transaction, task_id, &events).await?;
         let task = Self::task_log_on(&mut transaction, task_id)
             .await?

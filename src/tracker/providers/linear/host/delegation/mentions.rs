@@ -34,25 +34,20 @@ impl RemoteTracker {
         {
             self.react_eyes(source_comment_id).await;
         }
-        self.mention_into_task(
-            &event.session_id,
-            &task,
-            author.unwrap_or_default(),
-            body,
-            host,
-        )
-        .await?;
+        self.mention_into_task(event, &task, author.unwrap_or_default(), body, host)
+            .await?;
         Ok(true)
     }
 
     async fn mention_into_task(
         &self,
-        session_id: &str,
+        event: &SessionEvent,
         task: &BoundTask,
         author: &str,
         body: Option<&str>,
         host: &dyn DelegatedWork,
     ) -> Result<(), String> {
+        let session_id = &event.session_id;
         // A teammate's mention is a boundary case: acknowledge it and name the
         // operator, but do not run work for them.
         let operator = self.user_for_owner(&task.owner);
@@ -82,6 +77,7 @@ impl RemoteTracker {
                 "A mention from the task's operator:\n\n{body}\n\n\
                  This comment was addressed to you. Continue the task with it."
             ),
+            stable_id("linear-reply", &event.dedupe_key()),
         )
         .await?;
         self.create_system_activity(

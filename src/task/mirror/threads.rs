@@ -42,9 +42,10 @@ where
         operator: &str,
         task_id: &str,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<(), TaskRecorderError> {
         self.store
-            .express_operator_input_as(operator, task_id, body)
+            .express_operator_input_as(operator, task_id, body, delivery_id)
             .await
             .map_err(TaskRecorderError::Task)?;
         Ok(())
