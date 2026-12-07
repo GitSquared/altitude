@@ -180,7 +180,14 @@ where
         {
             results.push(self.release_recorded_source(task).await);
         }
-        let resume_results = join_all(tasks.into_iter().filter(should_resume).map(|task| {
+        for task in tasks.iter().filter(|task| task.facts.accepted) {
+            match self.recover_accepted_review(&task.id).await {
+                Ok(Some(recovered)) => results.push(Ok(recovered)),
+                Ok(None) => {}
+                Err(error) => results.push(Err(error)),
+            }
+        }
+        let resume_results = join_all(tasks.into_iter().filter(|task| !task.facts.accepted && should_resume(task)).map(|task| {
             let recorder = self.clone();
             async move {
                 let mut task = task;
