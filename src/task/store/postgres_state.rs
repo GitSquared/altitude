@@ -26,6 +26,7 @@ use super::owner::{PostgresInvocation, StoreOwner, invocation_exited, task_write
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend, threads_from_events};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
+use super::threads::{operator_input_events, validate_operator_input};
 use super::{Delivery, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
 use crate::id;
@@ -443,9 +444,17 @@ impl PostgresState {
     }
 
     async fn all_inputs(&self, task_id: &str) -> Result<Vec<TaskInput>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::all_inputs_on(&mut connection, task_id).await
+    }
+
+    async fn all_inputs_on(
+        connection: &mut PgConnection,
+        task_id: &str,
+    ) -> Result<Vec<TaskInput>, TaskError> {
         let rows: Vec<(i64, String)> = sqlx::query_as(ALL_INPUTS)
             .bind(task_id)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *connection)
             .await
             .map_err(TaskError::Database)?;
         let events = rows
@@ -458,7 +467,7 @@ impl PostgresState {
             .collect::<Result<Vec<_>, _>>()?;
         let identity: Option<(Option<String>, Option<String>)> = sqlx::query_as(OPERATOR_IDENTITY)
             .bind(task_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(TaskError::Database)?;
         let (operator_id, operator_label) = identity.unwrap_or_default();
@@ -567,6 +576,20 @@ async fn append_batch(
 impl TaskReadBackend for PostgresState {
     async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
         let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::task_log_on(&mut connection, task_id).await
+    }
+
+    async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::task_logs_on(&mut connection).await
+    }
+}
+
+impl PostgresState {
+    async fn task_log_on(
+        connection: &mut PgConnection,
+        task_id: &str,
+    ) -> Result<Option<TaskLog>, TaskError> {
         let row: Option<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks WHERE id = $1",
         )
@@ -577,7 +600,7 @@ impl TaskReadBackend for PostgresState {
         let Some(row) = row else {
             return Ok(None);
         };
-        let events = Self::events_on(&mut connection, &row.id).await?;
+        let events = Self::events_on(connection, &row.id).await?;
         Ok(Some(TaskLog {
             id: row.id,
             agent_kind: row.agent_kind,
@@ -588,13 +611,6 @@ impl TaskReadBackend for PostgresState {
         }))
     }
 
-    async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
-        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
-        Self::task_logs_on(&mut connection).await
-    }
-}
-
-impl PostgresState {
     async fn task_logs_on(connection: &mut PgConnection) -> Result<Vec<TaskLog>, TaskError> {
         let rows: Vec<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks \
@@ -941,7 +957,15 @@ impl PostgresState {
         .execute(&mut **transaction)
         .await
         .map_err(TaskError::Database)?;
-        for event in &events {
+        Self::insert_events(transaction, task_id, &events).await
+    }
+
+    async fn insert_events(
+        connection: &mut PgConnection,
+        task_id: &str,
+        events: &[TaskHistoryEvent],
+    ) -> Result<(), TaskError> {
+        for event in events {
             let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
             sqlx::query(
                 "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
@@ -951,11 +975,52 @@ impl PostgresState {
             .bind(task_id)
             .bind(now_ms())
             .bind(payload)
-            .execute(&mut **transaction)
+            .execute(&mut *connection)
             .await
             .map_err(TaskError::Database)?;
         }
         Ok(())
+    }
+
+    pub(super) async fn express_operator_input_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        body: String,
+    ) -> Result<Task, TaskError> {
+        let denied = || TaskError::OperationRejected("this task is not active under your identity");
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
+        let kept = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM tasks WHERE id = $1 AND removed_at_ms IS NULL FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        if kept.is_none() {
+            return Err(denied());
+        }
+        // Read after obtaining the row lock so the wake includes inputs committed
+        // by any writer we had to wait for.
+        let task = Self::task_log_on(&mut transaction, task_id)
+            .await?
+            .map(task_from_log)
+            .filter(|task| task.operator_id() == Some(operator))
+            .ok_or_else(denied)?;
+        validate_operator_input(&task)?;
+        let inputs = if task.facts.is_awake() {
+            Vec::new()
+        } else {
+            Self::all_inputs_on(&mut transaction, task_id).await?
+        };
+        let events = operator_input_events(&task, body, inputs);
+        Self::insert_events(&mut transaction, task_id, &events).await?;
+        let task = Self::task_log_on(&mut transaction, task_id)
+            .await?
+            .map(task_from_log)
+            .ok_or_else(denied)?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(task)
     }
 
     pub(super) async fn append_events(

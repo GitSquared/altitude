@@ -126,38 +126,13 @@ impl TaskStore {
         task: Task,
         body: String,
     ) -> Result<Task, TaskError> {
-        if task.facts.accepted {
-            return Err(TaskError::OperationRejected(
-                "this task has already been accepted",
-            ));
-        }
-        if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
-            return Err(TaskError::OperationRejected(
-                "the task is awaiting transfer confirmation",
-            ));
-        }
-        let input = TaskInput {
-            id: uuid::Uuid::new_v4().to_string(),
-            at_ms: now_ms(),
-            author: TaskInputAuthor::Operator {
-                id: task.facts.operator_id.clone().unwrap_or_default(),
-                label: task.facts.operator_label.clone().unwrap_or_default(),
-            },
-            source: TaskInputSource::Interface,
-            body,
-            external_id: None,
-        };
-        let intends = if task.facts.is_awake() {
+        validate_operator_input(&task)?;
+        let inputs = if task.facts.is_awake() {
             Vec::new()
         } else {
             Self::inputs_in(transaction, &task).await?
         };
-        let events =
-            TaskHistoryEvent::steer_or_wake(task.facts.is_awake(), Cue::Input { input }, |cue| {
-                let mut intends = intends;
-                intends.extend(cue.input().cloned());
-                instruction_wake(&intends)
-            });
+        let events = operator_input_events(&task, body, inputs);
         Self::write_events(transaction, &task.id, &events).await?;
         Self::read_task(transaction, &task.id).await
     }
@@ -616,6 +591,42 @@ impl TaskStore {
 // A caller holding only the log passes the task's id and operator rather than a whole
 // task, so the external backend can build the same wake prompt without the display
 // projection.
+pub(super) fn validate_operator_input(task: &Task) -> Result<(), TaskError> {
+    if task.facts.accepted {
+        return Err(TaskError::OperationRejected(
+            "this task has already been accepted",
+        ));
+    }
+    if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
+        return Err(TaskError::OperationRejected(
+            "the task is awaiting transfer confirmation",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn operator_input_events(
+    task: &Task,
+    body: String,
+    mut inputs: Vec<TaskInput>,
+) -> Vec<TaskHistoryEvent> {
+    let input = TaskInput {
+        id: uuid::Uuid::new_v4().to_string(),
+        at_ms: now_ms(),
+        author: TaskInputAuthor::Operator {
+            id: task.facts.operator_id.clone().unwrap_or_default(),
+            label: task.facts.operator_label.clone().unwrap_or_default(),
+        },
+        source: TaskInputSource::Interface,
+        body,
+        external_id: None,
+    };
+    TaskHistoryEvent::steer_or_wake(task.facts.is_awake(), Cue::Input { input }, |cue| {
+        inputs.extend(cue.input().cloned());
+        instruction_wake(&inputs)
+    })
+}
+
 pub(super) fn inputs_from_events(
     task_id: &str,
     operator_id: Option<&str>,
