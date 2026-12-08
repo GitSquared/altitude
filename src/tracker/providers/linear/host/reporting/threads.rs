@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 impl RemoteTracker {
     pub(in crate::tracker::providers::linear::host) async fn publish_thread(
@@ -167,38 +168,49 @@ impl RemoteTracker {
         &self,
         body: &str,
     ) -> String {
-        let (text, pictures) = picture::take(body);
+        let (_, pictures) = picture::take(body);
         if pictures.is_empty() {
             return body.to_owned();
         }
-        let mut hosted = text;
+        // Each picture is uploaded once, then put back where the body named it: a
+        // message that says "before:" and "after:" keeps each picture under its words.
+        let mut hosted = HashMap::new();
         for stored in pictures {
-            let alt = stored.alt;
-            let bytes = picture::read(&self.config.attachments_dir, &stored.id);
-            let Ok(bytes) = bytes else {
-                hosted.push_str(&format!("\n\n_(the picture {alt} is not on this machine)_"));
+            if hosted.contains_key(&stored.id) {
                 continue;
-            };
-            let mime = picture::mime(&bytes).unwrap_or("image/png");
-            let name = format!("{}.{}", stored.id, mime.rsplit('/').next().unwrap_or("png"));
-            match self
-                .config
-                .automation
-                .upload_picture(&bytes, mime, &name)
-                .await
-            {
-                // Linear keeps an upload to itself: the URL is readable by whoever can
-                // read the issue, and by nobody else. It matters less than it sounds,
-                // because a synced issue mirror carries no comments at all — the
-                // picture lives where the comment lives, and nowhere else.
-                Ok(url) => hosted.push_str(&format!("\n\n![{alt}]({url})")),
-                Err(error) => {
-                    tracing::warn!(%error, "could not give the tracker a picture");
-                    hosted.push_str(&format!("\n\n_(the picture {alt} could not be sent)_"));
-                }
             }
+            let alt = &stored.alt;
+            let hosted_as = match picture::read(&self.config.attachments_dir, &stored.id) {
+                Err(_) => Err(format!("_(the picture {alt} is not on this machine)_")),
+                Ok(bytes) => {
+                    let mime = picture::mime(&bytes).unwrap_or("image/png");
+                    let name =
+                        format!("{}.{}", stored.id, mime.rsplit('/').next().unwrap_or("png"));
+                    // Linear keeps an upload to itself: the URL is readable by whoever
+                    // can read the issue, and by nobody else. It matters less than it
+                    // sounds, because a synced issue mirror carries no comments at all —
+                    // the picture lives where the comment lives, and nowhere else.
+                    match self
+                        .config
+                        .automation
+                        .upload_picture(&bytes, mime, &name)
+                        .await
+                    {
+                        Ok(url) => Ok(url),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not give the tracker a picture");
+                            Err(format!("_(the picture {alt} could not be sent)_"))
+                        }
+                    }
+                }
+            };
+            hosted.insert(stored.id, hosted_as);
         }
-        hosted
+        picture::substitute(body, |named| match hosted.get(&named.id) {
+            Some(Ok(url)) => format!("![{}]({url})", named.alt),
+            Some(Err(note)) => note.clone(),
+            None => String::new(),
+        })
     }
 
     // What the tracker says a task is waiting on is the only record of whether the

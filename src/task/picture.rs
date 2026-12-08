@@ -7,7 +7,7 @@ use std::{
 // A picture in a thread body is named by the digest of its bytes, so the body means
 // the same picture on every machine that holds them. This module is the only place
 // that knows that: the interface draws them, the tool layer stores them, a remote
-// fetches them, and a tracker uploads them — all through these five calls.
+// fetches them, and a tracker uploads them — all through these calls.
 pub const PREFIX: &str = "altitude-image:";
 
 // A picture is read whole into memory, so there is a ceiling: a thread is not a way to
@@ -28,8 +28,19 @@ pub struct Picture {
 // The pictures a body names, and the body with them taken out. The alt text stays
 // with the picture: it is the only name a digest has.
 pub fn take(body: &str) -> (String, Vec<Picture>) {
-    let mut text = String::with_capacity(body.len());
     let mut pictures = Vec::new();
+    let text = substitute(body, |picture| {
+        pictures.push(picture);
+        String::new()
+    });
+    (text, pictures)
+}
+
+// The body with each picture it names replaced, where it stands, by what `by` makes of
+// it. Where a picture sits is part of what the message says: "before" and "after" are
+// next to the words that introduce them, not in a pile at the end.
+pub fn substitute(body: &str, mut by: impl FnMut(Picture) -> String) -> String {
+    let mut text = String::with_capacity(body.len());
     let mut rest = body;
     while let Some(start) = rest.find("![") {
         let after = &rest[start..];
@@ -42,16 +53,16 @@ pub fn take(body: &str) -> (String, Vec<Picture>) {
         let target = &after[close + 2..end];
         text.push_str(&rest[..start]);
         match target.strip_prefix(PREFIX) {
-            Some(id) => pictures.push(Picture {
+            Some(id) => text.push_str(&by(Picture {
                 id: id.to_owned(),
                 alt: after[2..close].trim().to_owned(),
-            }),
+            })),
             None => text.push_str(&after[..=end]),
         }
         rest = &after[end + 1..];
     }
     text.push_str(rest);
-    (text, pictures)
+    text
 }
 
 // Content addressed: storing the same bytes twice is one file, and the digest is the
