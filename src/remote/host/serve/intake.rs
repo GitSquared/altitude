@@ -14,7 +14,7 @@
 // Nothing here takes the store's execution owner or grows a worker; a later
 // `serve once` tick claims the task and advances it.
 
-use std::{error::Error, sync::Arc};
+use std::{error::Error, fs::File, io::Read, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
@@ -45,7 +45,25 @@ use super::{delegated_work::project_for_scope, settings::ServeSettings};
 
 const SIGNATURE_HEADER: &str = "linear-signature";
 const DELIVERY_HEADER: &str = "linear-delivery";
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+// The one request size the handler and the CLI both hold to.
+pub(super) const MAX_BODY_BYTES: usize = 1024 * 1024;
+const TOO_LARGE: &str = "the delivery is larger than a Linear webhook";
+
+// Read one webhook body without ever holding more than the limit: a file larger than
+// the handler accepts is refused after one byte past the limit, rather than read into
+// memory and then rejected.
+pub(super) fn read_body(path: &Path) -> Result<Vec<u8>, String> {
+    let file =
+        File::open(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let mut body = Vec::new();
+    file.take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if body.len() > MAX_BODY_BYTES {
+        return Err(TOO_LARGE.to_owned());
+    }
+    Ok(body)
+}
 
 // What a fresh admission asks the tracker. `LinearAutomation` answers it; a test
 // answers it without a network, which is what keeps the eligibility rules testable.
@@ -175,9 +193,7 @@ impl LinearIntake {
         body: &[u8],
     ) -> Result<IntakeOutcome, IntakeRefusal> {
         if body.len() > MAX_BODY_BYTES {
-            return Err(IntakeRefusal::Rejected(
-                "the delivery is larger than a Linear webhook".to_owned(),
-            ));
+            return Err(IntakeRefusal::Rejected(TOO_LARGE.to_owned()));
         }
         let tracker = self.settings.tracker.as_ref().ok_or_else(|| {
             IntakeRefusal::Unavailable("this machine has no Linear app configured".to_owned())

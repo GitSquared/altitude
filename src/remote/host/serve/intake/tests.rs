@@ -31,7 +31,6 @@ const USER_A: &str = "user-a";
 const USER_B: &str = "user-b";
 const TEAM_ID: &str = "team-1";
 const OTHER_TEAM_ID: &str = "team-2";
-const SECRET: &str = "webhook-secret";
 const PROJECT_ID: &str = "7f8a1b80-0000-4000-8000-000000000082";
 
 struct Fake {
@@ -146,8 +145,8 @@ fn delegation(creator: &str, session: &str, issue_id: &str) -> Vec<u8> {
     .expect("a webhook body")
 }
 
-fn sign(body: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).expect("an hmac key");
+fn sign(secret: &str, body: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("an hmac key");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }
@@ -169,14 +168,14 @@ fn second_owner(root: &Path) -> String {
     .id
 }
 
-fn settings(store: Option<StoreSettings>) -> ServeSettings {
+fn settings(store: Option<StoreSettings>, secret: &str) -> ServeSettings {
     ServeSettings {
         tracker: Some(LinearSettings {
             client_id: CLIENT_ID.to_owned(),
             public_url: format!("https://{WORKSPACE}.example.com"),
             listen: "127.0.0.1:0".to_owned(),
             client_secret: Some("fixture-secret".to_owned()),
-            webhook_secret: Some(SECRET.to_owned()),
+            webhook_secret: Some(secret.to_owned()),
             client_secret_env: "ALT82_CLIENT_SECRET".to_owned(),
             webhook_secret_env: "ALT82_WEBHOOK_SECRET".to_owned(),
         }),
@@ -250,7 +249,11 @@ async fn prepare(store: Option<&StoreSettings>) -> Result<(), String> {
     Ok(())
 }
 
-async fn setup(root: &Path, store: StoreSettings) -> Result<(LinearIntake, String), String> {
+async fn setup(
+    root: &Path,
+    store: StoreSettings,
+    secret: &str,
+) -> Result<(LinearIntake, String), String> {
     prepare(Some(&store)).await?;
     let config = config(root);
     let owner = config.identity().map_err(|error| error.to_string())?.id;
@@ -267,7 +270,7 @@ async fn setup(root: &Path, store: StoreSettings) -> Result<(LinearIntake, Strin
         })
         .to_string(),
     );
-    let intake = LinearIntake::open(&config, &settings(Some(store)))
+    let intake = LinearIntake::open(&config, &settings(Some(store), secret))
         .await
         .map_err(|error| error.to_string())?;
     Ok((intake, owner))
@@ -298,20 +301,30 @@ async fn commit(
     fake: &Fake,
     delivery: &str,
     body: &[u8],
+    secret: &str,
 ) -> Result<IntakeOutcome, IntakeRefusal> {
     intake
-        .commit_with(WORKSPACE, APP_USER, fake, delivery, &sign(body), body)
+        .commit_with(
+            WORKSPACE,
+            APP_USER,
+            fake,
+            delivery,
+            &sign(secret, body),
+            body,
+        )
         .await
 }
 
 // One journey, run against whichever store the caller selected.
 async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
-    let (intake, _owner) = setup(root, store).await?;
+    // A per-run secret, not a constant: it is a key, and a fixed one belongs nowhere.
+    let secret = uuid::Uuid::new_v4().to_string();
+    let (intake, _owner) = setup(root, store, &secret).await?;
     let fake = Fake::eligible();
     let body = delegation(USER_A, "session-1", "issue-1");
 
     // A fresh, eligible delegation commits one task and reads the issue once.
-    let task_id = match commit(&intake, &fake, "delivery-1", &body)
+    let task_id = match commit(&intake, &fake, "delivery-1", &body, &secret)
         .await
         .map_err(reason)?
     {
@@ -333,7 +346,7 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
     // from this machine, and the scoped record is found before any Linear call.
     fake.set_title("edited after the delegation");
     match intake
-        .commit("delivery-1", &sign(&body), &body)
+        .commit("delivery-1", &sign(&secret, &body), &body)
         .await
         .map_err(reason)?
     {
@@ -364,7 +377,7 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
             APP_USER,
             &fake,
             "delivery-3",
-            &sign(&body),
+            &sign(&secret, &body),
             &body,
         )
         .await
@@ -378,14 +391,14 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
 
     // A creator no operator holds is refused.
     let foreign = delegation(USER_B, "session-2", "issue-1");
-    match commit(&intake, &fake, "delivery-4", &foreign).await {
+    match commit(&intake, &fake, "delivery-4", &foreign, &secret).await {
         Err(IntakeRefusal::Forbidden(_)) => {}
         _ => return Err("a non-operator was not refused".to_owned()),
     }
 
     // The same delivery id with a different delegation is a conflict.
     let other = delegation(USER_A, "session-9", "issue-9");
-    match commit(&intake, &fake, "delivery-1", &other).await {
+    match commit(&intake, &fake, "delivery-1", &other, &secret).await {
         Err(IntakeRefusal::Rejected(_)) => {}
         _ => return Err("a conflicting delivery was not refused".to_owned()),
     }
@@ -398,7 +411,7 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
     let owner_b = second_owner(root);
     seed_operator(&intake.config, &owner_b, USER_B);
     let b = delegation(USER_B, "session-b", "issue-b");
-    match commit(&intake, &fake, "delivery-1", &b)
+    match commit(&intake, &fake, "delivery-1", &b, &secret)
         .await
         .map_err(reason)?
     {
@@ -413,25 +426,57 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
     // A fresh admission applies the resident eligibility rules.
     fake.set_delegate(Some("another-app"));
     let elsewhere = delegation(USER_A, "session-3", "issue-3");
-    match commit(&intake, &fake, "delivery-5", &elsewhere).await {
+    match commit(&intake, &fake, "delivery-5", &elsewhere, &secret).await {
         Err(IntakeRefusal::Forbidden(_)) => {}
         _ => return Err("an issue delegated elsewhere was not refused".to_owned()),
     }
     fake.set_delegate(Some(APP_USER));
     fake.set_session_ok(false);
     let ineligible = delegation(USER_A, "session-4", "issue-4");
-    match commit(&intake, &fake, "delivery-6", &ineligible).await {
+    match commit(&intake, &fake, "delivery-6", &ineligible, &secret).await {
         Err(IntakeRefusal::Forbidden(_)) => {}
         _ => return Err("a session that takes no work was not refused".to_owned()),
     }
     fake.set_session_ok(true);
     fake.set_scope(OTHER_TEAM_ID);
     let unrouteable = delegation(USER_A, "session-5", "issue-5");
-    match commit(&intake, &fake, "delivery-7", &unrouteable).await {
+    match commit(&intake, &fake, "delivery-7", &unrouteable, &secret).await {
         Err(IntakeRefusal::Forbidden(_)) => {}
         _ => return Err("an issue no project routes was not refused".to_owned()),
     }
     Ok(())
+}
+
+// The CLI reads a body with the same limit the handler enforces, and refuses one
+// larger than that without reading it whole. A sparse oversized file is used so the
+// test itself does not write a large body.
+#[test]
+fn the_cli_body_reader_refuses_an_oversized_delivery() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let at_limit = dir.path().join("at-limit");
+    let over = dir.path().join("over");
+    fs::write(&at_limit, vec![b'x'; MAX_BODY_BYTES]).expect("a body at the limit");
+    fs::write(&over, vec![b'x'; MAX_BODY_BYTES + 1]).expect("a body past the limit");
+    assert_eq!(
+        read_body(&at_limit)
+            .expect("a body at the limit is read")
+            .len(),
+        MAX_BODY_BYTES
+    );
+    match read_body(&over) {
+        Err(reason) => assert!(reason.contains("larger than a Linear webhook"), "{reason}"),
+        Ok(bytes) => panic!("an oversized body was accepted ({} bytes)", bytes.len()),
+    }
+
+    // A far larger file is still refused after one byte past the limit, so nothing
+    // reads it whole into memory.
+    let huge = dir.path().join("huge");
+    let file = fs::File::create(&huge).expect("a sparse file");
+    file.set_len(512 * 1024 * 1024).expect("a sparse length");
+    match read_body(&huge) {
+        Err(reason) => assert!(reason.contains("larger than a Linear webhook"), "{reason}"),
+        Ok(bytes) => panic!("an oversized body was accepted ({} bytes)", bytes.len()),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

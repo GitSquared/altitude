@@ -1,4 +1,4 @@
-use std::{error::Error, fs, io, path::Path, sync::Arc};
+use std::{error::Error, io, path::Path, sync::Arc};
 
 use axum::{
     body::{Bytes, to_bytes},
@@ -119,8 +119,9 @@ async fn admit_request(
         .linear_delivery
         .as_deref()
         .ok_or("--linear-request needs --linear-delivery")?;
-    let body =
-        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    // The size is enforced while reading: a delivery larger than the handler accepts
+    // is refused after one byte past the limit, never read whole into memory.
+    let body = intake::read_body(path)?;
     let intake = intake::LinearIntake::open(config, settings).await?;
     let mut headers = HeaderMap::new();
     headers.insert(
