@@ -11,7 +11,6 @@ use crate::task::{
 use crate::vcs::{PullRequest, PullRequestObservation};
 
 use super::events::RunStart;
-use super::reply::ReplyReceipt;
 use super::{Delivery, IntakeReceipt, StoreOwner, TaskState, TransferStaging};
 
 impl TaskState {
@@ -370,41 +369,6 @@ impl TaskState {
         match self {
             Self::Sqlite(store) => store.reply_in_thread(task_id, thread_id, body).await,
             Self::Postgres(state) => state.unsupported("reply_in_thread"),
-        }
-    }
-
-    pub async fn reply_in_thread_as(
-        &self,
-        operator: &str,
-        task_id: &str,
-        thread_id: &str,
-        body: &str,
-    ) -> Result<ReplyReceipt, TaskError> {
-        match self {
-            Self::Sqlite(store) => {
-                store
-                    .reply_in_thread_as(operator, task_id, thread_id, body)
-                    .await
-            }
-            Self::Postgres(state) => state.unsupported("reply_in_thread_as"),
-        }
-    }
-
-    pub async fn reply_in_thread_as_idempotently(
-        &self,
-        operator: &str,
-        task_id: &str,
-        thread_id: &str,
-        body: &str,
-        reply_id: &str,
-    ) -> Result<ReplyReceipt, TaskError> {
-        match self {
-            Self::Sqlite(store) => {
-                store
-                    .reply_in_thread_as_idempotently(operator, task_id, thread_id, body, reply_id)
-                    .await
-            }
-            Self::Postgres(state) => state.unsupported("reply_in_thread_as_idempotently"),
         }
     }
 
