@@ -185,9 +185,8 @@ jobs:
           compression-level: 0
 
   # A remote that tracks main (the carbonfact one, while it is being tried out) installs
-  # these with install.sh from the container registry: an Actions artifact needs a token
-  # to download, and with immutable releases a GitHub release per push would be one more
-  # release for every commit. `releases/latest` and the Homebrew tap never see them.
+  # these from the container registry: an Actions artifact needs a token to download,
+  # and a GitHub release per push would leave an immutable release for every commit.
   publish-main:
     name: publish main build
     needs: dist
@@ -233,9 +232,8 @@ jobs:
           cd dist
           ../scripts/publish-dist "${version}-main.${GITHUB_SHA:0:7}" main
 
-      # A remote pins the build it booted and hands that same build to every worker host
-      # it starts, so a build has to outlive a few more pushes; twenty does. Only builds
-      # of main go: a version tagged with a release, `latest` or `main` stays.
+      # A remote hands the build it booted to every worker host it starts, so a build
+      # outlives a few pushes. A version also tagged a release, `latest` or `main` stays.
       - name: Prune older main builds from the container registry
         env:
           GH_TOKEN: ${{ github.token }}

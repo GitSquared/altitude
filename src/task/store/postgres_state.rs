@@ -45,24 +45,19 @@ pub struct PostgresState {
 }
 
 impl PostgresState {
-    // The DSN is a secret and lives in the environment, never serve.toml. The schema
-    // is the operator's to provision for now: creating or migrating it from here is a
-    // later slice, so a database with no tables fails on the first read rather than
-    // being built under the operator's feet.
     pub async fn connect(settings: &StoreSettings) -> Result<Self, Box<dyn Error>> {
-        let url = env::var(&settings.url_env).map_err(|_| {
-            format!(
-                "the postgres task store needs {} in the environment",
-                settings.url_env
-            )
-        })?;
-        Self::open(&url).await
-    }
-
-    // The store at a known address, for a caller that already holds the DSN rather
-    // than the name of the environment that holds it.
-    pub(super) async fn open(url: &str) -> Result<Self, Box<dyn Error>> {
-        let pool = sqlx::PgPool::connect(url).await?;
+        // Keep an existing remote pointed at its original database when its host
+        // also has DATABASE_URL for another application.
+        let variable = settings.url_env.as_deref().unwrap_or_else(|| {
+            if env::var_os("ALTITUDE_POSTGRES_URL").is_some() {
+                "ALTITUDE_POSTGRES_URL"
+            } else {
+                "DATABASE_URL"
+            }
+        });
+        let url = env::var(variable)
+            .map_err(|_| format!("the postgres task store needs {variable} in the environment"))?;
+        let pool = sqlx::PgPool::connect(&url).await?;
         Ok(Self { pool })
     }
 

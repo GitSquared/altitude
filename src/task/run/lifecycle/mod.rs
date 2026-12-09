@@ -709,14 +709,9 @@ where
         }
     }
 
-    // Whether the profile's sign-in was rewritten after `since_ms`, which is what makes a
-    // run the account refused worth one more turn: the next turn is handed the newer
-    // sign-in as it starts, and a sign-in refused again by a run that began after it is
-    // one more turn would fail with too. Read once, never waited on: the run has already
-    // ended, and a pause or a transfer arriving while this waited would be undone by the
-    // turn it then started. A refusal that lands before the renewal is written here ends
-    // the task as before. A provider that mounts the profile itself has no stale copy to
-    // be refused for.
+    // Read once, never waited on: a pause or a transfer arriving while this waited would be
+    // undone by the turn it then started. A provider that mounts the profile itself has no
+    // stale copy to be refused for.
     pub(crate) fn sign_in_renewed_since(&self, task: &Task, since_ms: i64) -> bool {
         if self.isolation.shares_host_paths() {
             return false;
@@ -753,8 +748,7 @@ where
                 task.facts.has_sandbox && task.facts.operator_id.as_deref() == Some(owner)
             })
             .collect();
-        // All at once: the old token is already refused, so every second a slow sandbox
-        // holds up the others is a second their agents can fail in.
+        // All at once: the old token is already refused, and agents fail while they wait.
         let began = Instant::now();
         join_all(
             holding_a_sandbox

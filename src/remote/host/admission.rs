@@ -33,8 +33,6 @@ pub struct InputFacts {
     pub is_tracked_thread: bool,
     pub is_task_issue: bool,
     pub has_other_humans: bool,
-    // The words name somebody else and not the agent: "@marie, should be better now"
-    // on the task's issue is the operator talking to Marie, wherever it is written.
     pub addresses_someone_else: bool,
 }
 

@@ -4,17 +4,13 @@
 // process that finds the owner held refuses. A crash leaves the row behind and the next
 // invocation reports it for the operator to reconcile once absence is established.
 
-#[cfg(feature = "postgres")]
 use sqlx::PgPool;
-#[cfg(feature = "postgres")]
 use tokio::runtime::Handle;
 
 pub struct StoreOwner {
-    #[cfg(feature = "postgres")]
     postgres: Option<PostgresInvocation>,
 }
 
-#[cfg(feature = "postgres")]
 pub(super) struct PostgresInvocation {
     pool: PgPool,
     owner: String,
@@ -24,13 +20,9 @@ impl StoreOwner {
     // SQLite is this machine's own database and the `Instance` file lock already makes
     // this process the only one, so there is no second store to take.
     pub(super) fn local() -> Self {
-        Self {
-            #[cfg(feature = "postgres")]
-            postgres: None,
-        }
+        Self { postgres: None }
     }
 
-    #[cfg(feature = "postgres")]
     pub(super) fn postgres(inner: PostgresInvocation) -> Self {
         Self {
             postgres: Some(inner),
@@ -40,7 +32,6 @@ impl StoreOwner {
     // Give the owner back on a graceful exit. A crash never runs this, which is the
     // point: the row stays for the operator to reconcile.
     pub async fn release(self) {
-        #[cfg(feature = "postgres")]
         if let Some(inner) = self.postgres {
             let _ =
                 sqlx::query("DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1")
@@ -48,21 +39,15 @@ impl StoreOwner {
                     .execute(&inner.pool)
                     .await;
         }
-        #[cfg(not(feature = "postgres"))]
-        {
-            let _ = self;
-        }
     }
 }
 
-#[cfg(feature = "postgres")]
 impl PostgresInvocation {
     pub(super) fn new(pool: PgPool, owner: String) -> Self {
         Self { pool, owner }
     }
 }
 
-#[cfg(feature = "postgres")]
 impl Drop for PostgresInvocation {
     fn drop(&mut self) {
         // A drop cannot await, so a release on an early return is spawned. A runtime

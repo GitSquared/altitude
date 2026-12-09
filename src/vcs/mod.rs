@@ -121,6 +121,10 @@ pub enum MergeState {
 }
 
 impl MergeState {
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, Self::Merged | Self::Closed)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Merged => "merged",

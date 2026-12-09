@@ -172,9 +172,8 @@ impl LinearAutomation {
             .get("assetUrl")
             .and_then(Value::as_str)
             .ok_or_else(|| TrackerError::new("Linear gave no address for the picture"))?;
-        // The upload URL is signed over the content type it was reserved for, and Linear
-        // does not list that header among the ones it hands back: a PUT without it is
-        // refused with a 400. The headers Linear does list are set over these, by name.
+        // The upload URL is signed over the content type, which Linear leaves out of the
+        // headers it hands back: a PUT without it is refused with a 400.
         let mut headers = HeaderMap::new();
         let mut set = |key: &str, value: &str| {
             if let (Ok(key), Ok(value)) = (

@@ -628,11 +628,8 @@ pub trait IsolationEngine: Send + Sync {
         async {}
     }
 
-    // Take down a launch nobody can ask about, without asking it. Only for a launch
-    // whose outcome was never recorded: the work it was for is still in the task's
-    // capsule, so the machine is all there is to lose, and a host that came back
-    // later holding a sandbox nothing was restored into would be the worse outcome.
-    // Engines that hold their sandboxes themselves always know, so never get here.
+    // Only for a launch whose outcome was never recorded, so it is not asked: its work is
+    // still in the task's capsule, and the machine is all there is to lose.
     fn abandon_launch(
         &self,
         id: String,

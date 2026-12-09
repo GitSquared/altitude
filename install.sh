@@ -3,9 +3,7 @@
 set -eu
 
 repo="gitsquared/altitude"
-# Every build is also an OCI artifact here: releases under their version (and `latest`),
-# builds of main under <version>-main.<sha> (and `main`). Main builds live only here, so
-# they do not each publish a GitHub release.
+# Builds of main are published only here, not as GitHub releases.
 registry_image="gitsquared/altitude-dist"
 version="${ALTITUDE_VERSION:-}"
 install_dir="${ALTITUDE_INSTALL_DIR:-${HOME}/.local/bin}"
@@ -69,8 +67,7 @@ case "$(uname -s)" in
         ;;
 esac
 
-# A registry request carries an anonymous pull token; the registry asks for one even
-# for a public package.
+# The registry asks for an anonymous pull token even for a public package.
 registry_token=""
 registry_get() {
     curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
@@ -80,7 +77,6 @@ registry_manifest() {
     registry_get -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
         "https://ghcr.io/v2/${registry_image}/manifests/$1"
 }
-# The layer of a manifest named by its file name, saved under that name.
 registry_file() {
     digest="$(printf '%s' "$1" | jq -r --arg name "$2" \
         '.layers[] | select(.annotations["org.opencontainers.image.title"] == $name) | .digest' \
@@ -100,8 +96,7 @@ if [ -n "$from_registry" ]; then
         || die "could not reach the container registry"
     [ -n "$registry_token" ] || die "the container registry gave no pull token"
     if ! manifest="$(registry_manifest "${version#v}")"; then
-        # Builds of main published before the registry exist only as GitHub
-        # pre-releases, under the same name: fetch those from there.
+        # Builds of main published before the registry exist only as GitHub pre-releases.
         [ "$version" != "main" ] || die "could not find the newest build of main"
         from_registry=""
     elif [ "$version" = "main" ]; then

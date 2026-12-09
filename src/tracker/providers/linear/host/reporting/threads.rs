@@ -172,8 +172,6 @@ impl RemoteTracker {
         if pictures.is_empty() {
             return body.to_owned();
         }
-        // Each picture is uploaded once, then put back where the body named it: a
-        // message that says "before:" and "after:" keeps each picture under its words.
         let mut hosted = HashMap::new();
         for stored in pictures {
             if hosted.contains_key(&stored.id) {
@@ -186,10 +184,8 @@ impl RemoteTracker {
                     let mime = picture::mime(&bytes).unwrap_or("image/png");
                     let name =
                         format!("{}.{}", stored.id, mime.rsplit('/').next().unwrap_or("png"));
-                    // Linear keeps an upload to itself: the URL is readable by whoever
-                    // can read the issue, and by nobody else. It matters less than it
-                    // sounds, because a synced issue mirror carries no comments at all —
-                    // the picture lives where the comment lives, and nowhere else.
+                    // Readable only by whoever can read the issue, so the picture goes
+                    // no further than the comment it sits in.
                     match self
                         .config
                         .automation

@@ -26,9 +26,7 @@ mod owner;
 // projection instead of the display one. `journey` wires the reduced operations a
 // one-shot host needs behind the opt-in `[store]` selection; the display projection and
 // the resident's other operations are the next slice.
-#[cfg(feature = "postgres")]
 mod postgres;
-#[cfg(feature = "postgres")]
 mod postgres_state;
 mod read;
 mod reply;

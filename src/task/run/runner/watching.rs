@@ -262,6 +262,7 @@ where
         // once.
         let mut pull_requests: Vec<PullRequest> = Vec::new();
         for task in &watching {
+            // While another PR keeps the task watched, a closed PR can reopen.
             for pull_request in &task.pull_requests {
                 if !pull_requests.iter().any(|seen| seen.id == pull_request.id) {
                     pull_requests.push(pull_request.clone());
@@ -480,8 +481,7 @@ where
                 return self.settled(&task, result);
             }
             // A token a renewal revoked mid-run is not the operator's to fix: the next
-            // turn starts with the newer sign-in. Only a renewal since this run began
-            // counts, so a sign-in that is refused again ends the task as before.
+            // turn starts with the newer sign-in.
             if let Some(AgentRefusal::SignIn {
                 run_began_at_ms, ..
             }) = &refusal
