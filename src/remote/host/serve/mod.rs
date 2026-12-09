@@ -27,6 +27,7 @@ use crate::{
 use crate::tracker::TrackerIntegration;
 
 mod delegated_work;
+mod intake;
 mod keepers;
 mod once;
 mod once_workers;

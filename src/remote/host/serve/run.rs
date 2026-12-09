@@ -167,6 +167,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     TaskCommand::Create(create) => {
                         state::create_task(&config, &settings, create).await
                     }
+                    TaskCommand::Intake(intake) => {
+                        state::linear_intake(&config, &settings, intake).await
+                    }
                 };
             }
         }

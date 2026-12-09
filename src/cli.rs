@@ -205,6 +205,10 @@ const TASK_MODE: &str = "Create a runnable task in the task store this remote's 
 
 const CREATE_TASK_ABOUT: &str = "Create one task through the same task rules the resident uses, keyed by a delivery id the caller keeps across retries. The task is created pending, so the next `serve once` claims it.";
 
+const INTAKE_ABOUT: &str = "Commit one signed Linear delegation-create into the task store this remote's [store] selects, without the interface, a worker or the execution owner. The Linear signature, app, workspace and operator are verified; the task, its issue and session binding and the delivery record commit in one write, or nothing does. A retry under the same delivery id answers the receipt it already has, without reading the issue again, and a later `serve once` claims the task.";
+
+const INTAKE_MODE: &str = "A trusted host forwards one Linear webhook delivery. The signature and delivery id travel in --signature and --delivery-id; the raw signed body comes from --body, or stdin when it is absent. The command prints `committed <task-id>`, `replayed <task-id>`, or `ignored <reason>`, and a retry that reuses the delivery id with a different delegation is refused.";
+
 #[derive(Debug, Args)]
 pub struct TaskArgs {
     #[command(subcommand)]
@@ -215,6 +219,35 @@ pub struct TaskArgs {
 pub enum TaskCommand {
     #[command(about = CREATE_TASK_ABOUT)]
     Create(CreateTaskArgs),
+    #[command(hide = true, about = INTAKE_ABOUT, long_about = INTAKE_MODE)]
+    Intake(IntakeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct IntakeArgs {
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 1,
+        help = "The delivery id the tracker gave this webhook; include the source if you have more than one. A retry under the same id answers the same task"
+    )]
+    pub delivery_id: String,
+
+    #[arg(
+        long,
+        value_name = "HEX",
+        display_order = 2,
+        help = "The `linear-signature` header value Linear signed the body with"
+    )]
+    pub signature: String,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        display_order = 3,
+        help = "The raw signed webhook body; reads stdin when absent"
+    )]
+    pub body: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

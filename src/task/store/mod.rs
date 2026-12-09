@@ -34,7 +34,7 @@ mod reports;
 mod starts;
 mod threads;
 
-pub use intake::{Delivery, IntakeReceipt};
+pub use intake::{Delivery, IntakeCommit, IntakeReceipt};
 pub(crate) use journey::init_store;
 pub use journey::{StoreKind, StoreSettings, TaskState};
 pub use owner::StoreOwner;
@@ -221,6 +221,22 @@ impl TaskStore {
         delivery: &Delivery,
     ) -> Result<IntakeReceipt, TaskError> {
         let request = intake::request_of(&draft)?;
+        self.admit_bound(draft, delivery, &request, &[]).await
+    }
+
+    // The same intake, with a caller-supplied request fingerprint and the founding
+    // events a tracker binding needs. The record it commits names the request the
+    // caller replays with, so a caller that never reads mutable tracker state can still
+    // tell a replay from a conflicting delivery. An issue already worked by an active
+    // task keeps that task: the resident rule and the intake rule are the same one, and
+    // the delivery record points at the task the issue already has.
+    pub async fn admit_bound(
+        &self,
+        draft: TaskDraft,
+        delivery: &Delivery,
+        request: &str,
+        arrival: &[TaskHistoryEvent],
+    ) -> Result<IntakeReceipt, TaskError> {
         let operator_id = draft.operator_id.clone();
         let mut transaction = self
             .pool
@@ -237,13 +253,30 @@ impl TaskStore {
                 created: false,
             });
         }
-        let task_id = Self::insert_task(&mut transaction, draft, None, &[]).await?;
+        if let Some(reference) = tracker_binding(arrival)
+            && let Some(existing) = Self::active_bound_task(&mut transaction, reference).await?
+        {
+            Self::record_intake(
+                &mut transaction,
+                &operator_id,
+                &delivery.id,
+                &existing.id,
+                request,
+            )
+            .await?;
+            transaction.commit().await.map_err(TaskError::Database)?;
+            return Ok(IntakeReceipt {
+                task_id: existing.id,
+                created: false,
+            });
+        }
+        let task_id = Self::insert_task(&mut transaction, draft, None, arrival).await?;
         Self::record_intake(
             &mut transaction,
             &operator_id,
             &delivery.id,
             &task_id,
-            &request,
+            request,
         )
         .await?;
         transaction.commit().await.map_err(TaskError::Database)?;
@@ -251,6 +284,33 @@ impl TaskStore {
             task_id,
             created: true,
         })
+    }
+
+    // The delivery record a replay answers from, without an operator to scope by: the
+    // delivery id is the caller's durable identity and is globally unique, so a retry
+    // finds it before it has to resolve who is asking. More than one row under one id
+    // would mean two operators claimed it, which is a conflict rather than a replay.
+    pub async fn intake_committed(
+        &self,
+        delivery_id: &str,
+    ) -> Result<Option<IntakeCommit>, TaskError> {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT task_id, request FROM task_intake WHERE delivery_id = ?1",
+        )
+        .bind(delivery_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [(task_id, request)] => Ok(Some(IntakeCommit {
+                task_id: task_id.clone(),
+                request: request.clone(),
+            })),
+            _ => Err(TaskError::OperationRejected(
+                "this delivery id was committed under more than one operator",
+            )),
+        }
     }
 
     // A task's row and its founding events in one transaction the caller owns, so an

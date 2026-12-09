@@ -12,7 +12,7 @@ use crate::vcs::{PullRequest, PullRequestObservation};
 
 use super::events::RunStart;
 use super::reply::ReplyReceipt;
-use super::{Delivery, IntakeReceipt, StoreOwner, TaskState, TransferStaging};
+use super::{Delivery, IntakeCommit, IntakeReceipt, StoreOwner, TaskState, TransferStaging};
 
 impl TaskState {
     // The store-wide invocation lease a one-shot takes before it recovers anything. A
@@ -99,6 +99,35 @@ impl TaskState {
         match self {
             Self::Sqlite(store) => store.admit(draft, delivery).await,
             Self::Postgres(state) => state.admit(draft, delivery).await,
+        }
+    }
+
+    // The same intake with a caller-supplied request fingerprint and the founding
+    // events a tracker binding needs, so task, binding and delivery record are one
+    // write. A caller that answers replays from the record never has to read mutable
+    // tracker state to name the request.
+    pub async fn admit_bound(
+        &self,
+        draft: TaskDraft,
+        delivery: &Delivery,
+        request: &str,
+        arrival: &[TaskHistoryEvent],
+    ) -> Result<IntakeReceipt, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.admit_bound(draft, delivery, request, arrival).await,
+            Self::Postgres(state) => state.admit_bound(draft, delivery, request, arrival).await,
+        }
+    }
+
+    // The delivery record a replay answers from, before it reads an operator or a
+    // tracker. More than one operator under one id is a conflict, not a replay.
+    pub async fn intake_committed(
+        &self,
+        delivery_id: &str,
+    ) -> Result<Option<IntakeCommit>, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.intake_committed(delivery_id).await,
+            Self::Postgres(state) => state.intake_committed(delivery_id).await,
         }
     }
 
