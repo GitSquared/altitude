@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::remote::TransferProgress;
 use crate::task::{ProjectMemoryFile, SendsTasksHome, Thread};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 
 use crate::{
     agent::Activity,
@@ -79,6 +79,7 @@ pub enum TaskExecutionUpdate {
 pub struct TaskRunner<E> {
     recorder: TaskRecorder<E>,
     admission_enabled: Arc<AtomicBool>,
+    admitting: Arc<RwLock<()>>,
     // Whether the periodic watchers have been started, so a runner started twice does
     // not leave two of each behind.
     watching: Arc<AtomicBool>,
@@ -155,6 +156,7 @@ where
         let runner = Self {
             recorder,
             admission_enabled: Arc::new(AtomicBool::new(enabled)),
+            admitting: Arc::new(RwLock::new(())),
             watching: Arc::new(AtomicBool::new(false)),
             events,
             runs: Arc::new(Mutex::new(HashMap::new())),
