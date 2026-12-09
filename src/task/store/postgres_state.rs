@@ -11,7 +11,9 @@
 use std::env;
 use std::error::Error;
 use std::slice;
+use std::sync::Arc;
 
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::claim::{ClaimBackend, ClaimOutcome, ClaimRead, TaskRevision};
@@ -20,7 +22,7 @@ use super::journey::{
     DueTask, JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft, StartOutcome,
     StartRead, record_settle, record_start,
 };
-use super::owner::{PostgresInvocation, StoreOwner};
+use super::owner::{PostgresInvocation, StoreOwner, invocation_exited, task_write};
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend, threads_from_events};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
@@ -40,6 +42,7 @@ use crate::task::{
 #[derive(Clone)]
 pub struct PostgresState {
     pool: sqlx::PgPool,
+    invocation: Option<Arc<str>>,
 }
 
 impl PostgresState {
@@ -56,7 +59,10 @@ impl PostgresState {
         let url = env::var(variable)
             .map_err(|_| format!("the postgres task store needs {variable} in the environment"))?;
         let pool = sqlx::PgPool::connect(&url).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            invocation: None,
+        })
     }
 
     // The schema is the operator's to create, and this is the reproducible way to do
@@ -71,11 +77,11 @@ impl PostgresState {
     }
 
     fn claim(&self) -> PostgresClaim {
-        PostgresClaim::new(self.pool.clone())
+        PostgresClaim::new(self.pool.clone(), self.invocation.clone())
     }
 
     fn reply(&self) -> PostgresReply {
-        PostgresReply::new(self.pool.clone())
+        PostgresReply::new(self.pool.clone(), self.invocation.clone())
     }
 }
 
@@ -276,6 +282,7 @@ impl JourneyBackend for PostgresState {
         draft: &StartDraft,
     ) -> Result<bool, TaskError> {
         let payload = serde_json::to_string(&draft.event()).map_err(TaskError::HistoryData)?;
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
         let (written,): (bool,) = sqlx::query_as(
             r#"
             WITH won AS (
@@ -306,9 +313,10 @@ impl JourneyBackend for PostgresState {
         .bind(Uuid::new_v4().to_string())
         .bind(now_ms())
         .bind(payload)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(TaskError::Database)?;
+        transaction.commit().await.map_err(TaskError::Database)?;
         Ok(written)
     }
 
@@ -368,7 +376,8 @@ impl JourneyBackend for PostgresState {
         events: &[TaskHistoryEvent],
     ) -> Result<bool, TaskError> {
         append_batch(
-            self.pool.clone(),
+            &self.pool,
+            self.invocation.as_deref(),
             task_id,
             expected,
             Some(turn_id),
@@ -397,7 +406,8 @@ impl JourneyBackend for PostgresState {
         events: &[TaskHistoryEvent],
     ) -> Result<bool, TaskError> {
         append_batch(
-            self.pool.clone(),
+            &self.pool,
+            self.invocation.as_deref(),
             task_id,
             expected,
             None,
@@ -465,7 +475,8 @@ impl PostgresState {
 // started run must still be this one and must not already have ended. `None` is the
 // plain append between a start and a settle.
 async fn append_batch(
-    pool: sqlx::PgPool,
+    pool: &sqlx::PgPool,
+    invocation: Option<&str>,
     task_id: &str,
     expected: TaskRevision,
     turn_id: Option<&str>,
@@ -544,23 +555,29 @@ async fn append_batch(
             .bind(now_ms())
             .bind(payload);
     }
-    let (written,) = query.fetch_one(&pool).await.map_err(TaskError::Database)?;
+    let mut transaction = task_write(pool, invocation).await?;
+    let (written,) = query
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+    transaction.commit().await.map_err(TaskError::Database)?;
     Ok(written)
 }
 
 impl TaskReadBackend for PostgresState {
     async fn read_task_log(&self, task_id: &str) -> Result<Option<TaskLog>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
         let row: Option<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks WHERE id = $1",
         )
         .bind(task_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(TaskError::Database)?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let events = self.task_events(&row.id).await?;
+        let events = Self::events_on(&mut connection, &row.id).await?;
         Ok(Some(TaskLog {
             id: row.id,
             agent_kind: row.agent_kind,
@@ -572,17 +589,24 @@ impl TaskReadBackend for PostgresState {
     }
 
     async fn read_task_logs(&self) -> Result<Vec<TaskLog>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::task_logs_on(&mut connection).await
+    }
+}
+
+impl PostgresState {
+    async fn task_logs_on(connection: &mut PgConnection) -> Result<Vec<TaskLog>, TaskError> {
         let rows: Vec<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks \
              ORDER BY COALESCE((SELECT MAX(sequence) FROM task_event_logs \
              WHERE task_id = tasks.id), 0) DESC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(TaskError::Database)?;
         let mut logs = Vec::with_capacity(rows.len());
         for row in rows {
-            let events = self.task_events(&row.id).await?;
+            let events = Self::events_on(connection, &row.id).await?;
             logs.push(TaskLog {
                 id: row.id,
                 agent_kind: row.agent_kind,
@@ -594,19 +618,20 @@ impl TaskReadBackend for PostgresState {
         }
         Ok(logs)
     }
-}
 
-impl PostgresState {
     // The append log as the shared replay reads it: one row per event, in sequence
     // order, with the payload decoded into the same typed event the SQLite store
     // writes.
-    async fn task_events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+    async fn events_on(
+        connection: &mut PgConnection,
+        task_id: &str,
+    ) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT recorded_at_ms, payload::text FROM task_event_logs \
              WHERE task_id = $1 ORDER BY sequence",
         )
         .bind(task_id)
-        .fetch_all(&self.pool)
+        .fetch_all(connection)
         .await
         .map_err(TaskError::Database)?;
         rows.into_iter()
@@ -616,6 +641,11 @@ impl PostgresState {
                     .map_err(TaskError::HistoryData)
             })
             .collect()
+    }
+
+    async fn task_events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
+        let mut connection = self.pool.acquire().await.map_err(TaskError::Database)?;
+        Self::events_on(&mut connection, task_id).await
     }
 }
 
@@ -631,24 +661,61 @@ impl PostgresState {
         Err(TaskError::Unsupported(operation))
     }
 
-    // Take the store-wide invocation owner, or answer `None` when another process
-    // holds it. There is no expiry and no takeover: a holder that did not release its
-    // owner is reported to the operator rather than assumed gone.
-    pub(super) async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
+    pub(super) async fn acquire_owner(
+        &mut self,
+        owner: &str,
+    ) -> Result<Option<StoreOwner>, TaskError> {
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
         let acquired: Option<(String,)> = sqlx::query_as(
             "INSERT INTO store_invocation (id, owner, acquired_at_ms) \
-             VALUES ('invocation', $1, $2) \
-             ON CONFLICT (id) DO NOTHING \
-             RETURNING owner",
+             VALUES ('invocation', $1, $2) ON CONFLICT (id) DO NOTHING RETURNING owner",
         )
         .bind(owner)
         .bind(now_ms())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(TaskError::Database)?;
         if acquired.is_none() {
-            return Ok(None);
+            let previous: Option<(String,)> = sqlx::query_as(
+                "SELECT owner FROM store_invocation WHERE id = 'invocation' FOR UPDATE",
+            )
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(TaskError::Database)?;
+            let Some((previous,)) = previous else {
+                return Ok(None);
+            };
+            if !invocation_exited(&previous) {
+                return Ok(None);
+            }
+            // The exclusive row lock drains any previous coordinator writes. The
+            // worker transport has no equivalent barrier, so only recover work
+            // whose launch, workspace and source release have already settled.
+            let has_worker_work = Self::task_logs_on(&mut transaction)
+                .await?
+                .into_iter()
+                .filter(|log| log.removed_at_ms.is_none())
+                .map(TaskRead::replay)
+                .any(|task| {
+                    task.has_sandbox
+                        || task.launching_sandbox_id.is_some()
+                        || task.releasing_sandbox_id.is_some()
+                });
+            if has_worker_work {
+                return Ok(None);
+            }
+            sqlx::query(
+                "UPDATE store_invocation SET owner = $1, acquired_at_ms = $2 WHERE id = 'invocation'",
+            )
+            .bind(owner)
+            .bind(now_ms())
+            .execute(&mut *transaction)
+            .await
+            .map_err(TaskError::Database)?;
+            tracing::info!(%previous, "recovered the exited coordinator's task store");
         }
+        transaction.commit().await.map_err(TaskError::Database)?;
+        self.invocation = Some(Arc::from(owner));
         Ok(Some(StoreOwner::postgres(PostgresInvocation::new(
             self.pool.clone(),
             owner.to_owned(),
@@ -765,7 +832,7 @@ impl PostgresState {
             return Err(TaskError::Unsupported("create with recorded history"));
         }
         let task_id = id::task();
-        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
         Self::insert_task(&mut transaction, &task_id, draft, arrival).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         self.read_task(&task_id)
@@ -788,7 +855,7 @@ impl PostgresState {
         let request = super::intake::request_of(&draft)?;
         let operator_id = draft.operator_id.clone();
         let task_id = id::task();
-        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
         let inserted: Option<(String,)> = sqlx::query_as(
             "INSERT INTO task_intake (operator_id, delivery_id, task_id, request, received_at_ms) \
              VALUES ($1, $2, $3, $4, $5) \
@@ -1043,13 +1110,14 @@ impl PostgresState {
     }
 
     pub(super) async fn remove(&self, task_id: &str) -> Result<(), TaskError> {
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
         sqlx::query("UPDATE tasks SET removed_at_ms = $2 WHERE id = $1")
             .bind(task_id)
             .bind(now_ms())
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(TaskError::Database)?;
-        Ok(())
+        transaction.commit().await.map_err(TaskError::Database)
     }
 
     // The agent's thread mutations, under the same open-ask rule the SQLite store

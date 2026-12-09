@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use super::claim::{ClaimBackend, ClaimFacts, ClaimRead, TaskRevision};
+use super::owner::task_write;
 use super::reply::{
     ReplyBackend, ReplyCommit, ReplyContinuation, ReplyFacts, ReplyRead, ReplyReceipt,
 };
@@ -12,11 +15,12 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(super) struct PostgresClaim {
     pool: sqlx::PgPool,
+    invocation: Option<Arc<str>>,
 }
 
 impl PostgresClaim {
-    pub(super) fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(pool: sqlx::PgPool, invocation: Option<Arc<str>>) -> Self {
+        Self { pool, invocation }
     }
 }
 
@@ -138,6 +142,7 @@ impl ClaimBackend for PostgresClaim {
             owner: owner.to_owned(),
         };
         let payload = serde_json::to_string(&event).map_err(TaskError::HistoryData)?;
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
         let (written,): (bool,) = sqlx::query_as(
             r#"
             WITH won AS (
@@ -168,9 +173,10 @@ impl ClaimBackend for PostgresClaim {
         .bind(now_ms())
         .bind(payload)
         .bind(claim_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(TaskError::Database)?;
+        transaction.commit().await.map_err(TaskError::Database)?;
         Ok(written)
     }
 }
@@ -182,11 +188,12 @@ impl ClaimBackend for PostgresClaim {
 #[derive(Clone)]
 pub(super) struct PostgresReply {
     pool: sqlx::PgPool,
+    invocation: Option<Arc<str>>,
 }
 
 impl PostgresReply {
-    pub(super) fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+    pub(super) fn new(pool: sqlx::PgPool, invocation: Option<Arc<str>>) -> Self {
+        Self { pool, invocation }
     }
 }
 
@@ -379,10 +386,12 @@ impl ReplyBackend for PostgresReply {
                 .bind(now_ms())
                 .bind(payload);
         }
+        let mut transaction = task_write(&self.pool, self.invocation.as_deref()).await?;
         let (recorded, applied) = query
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(TaskError::Database)?;
+        transaction.commit().await.map_err(TaskError::Database)?;
         Ok(if recorded {
             ReplyCommit::AlreadyApplied
         } else if applied {

@@ -38,6 +38,7 @@ pub use intake::{Delivery, IntakeReceipt};
 pub(crate) use journey::init_store;
 pub use journey::{StoreKind, StoreSettings, TaskState};
 pub use owner::StoreOwner;
+pub(crate) use owner::invocation_id;
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
 // SQL returns the latest recorded properties without interpreting task lifecycle.
