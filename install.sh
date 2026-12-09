@@ -99,8 +99,12 @@ if [ -n "$from_registry" ]; then
         "https://ghcr.io/token?scope=repository:${registry_image}:pull" | jq -r '.token // empty')" \
         || die "could not reach the container registry"
     [ -n "$registry_token" ] || die "the container registry gave no pull token"
-    manifest="$(registry_manifest "${version#v}")" || die "no build of main named ${version}"
-    if [ "$version" = "main" ]; then
+    if ! manifest="$(registry_manifest "${version#v}")"; then
+        # Builds of main published before the registry exist only as GitHub
+        # pre-releases, under the same name: fetch those from there.
+        [ "$version" != "main" ] || die "could not find the newest build of main"
+        from_registry=""
+    elif [ "$version" = "main" ]; then
         version="$(printf '%s' "$manifest" \
             | jq -r '.annotations["org.opencontainers.image.version"] // empty')"
         [ -n "$version" ] || die "the newest build of main does not say its version"
