@@ -133,7 +133,7 @@ where
         )))
     }
     async fn pull_request_observations(&self, task: &Task) -> Vec<PullRequestObservation> {
-        if !task.facts.has_sandbox {
+        if !task.facts.has_sandbox || !task.has_open_pull_requests() {
             return Vec::new();
         }
         let Some(sandbox_id) = task.facts.sandbox_id.clone() else {

@@ -67,10 +67,7 @@ impl Task {
         self.pull_requests.iter().any(|pull_request| {
             !self.pull_request_observations.iter().any(|observation| {
                 observation.pull_request_id == pull_request.id
-                    && matches!(
-                        observation.state.merge_state,
-                        MergeState::Merged | MergeState::Closed
-                    )
+                    && observation.state.merge_state.is_terminal()
             })
         })
     }
