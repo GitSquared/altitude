@@ -62,8 +62,7 @@ pub struct ClaudeStream {
     // Claude Code counts the conversation, not the run, so what this run spent is
     // what the conversation has reached less what it had reached before.
     recorded: TaskUsage,
-    // When this run began, and whether the account refused the token it holds: a
-    // sign-in renewed after the run began is one the run never had.
+    // A sign-in renewed after the run began is one the run never had.
     began_at_ms: i64,
     sign_in_refused: bool,
 }

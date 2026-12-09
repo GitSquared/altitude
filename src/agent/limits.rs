@@ -53,9 +53,8 @@ pub struct UsageLimits {
 // What the account said when it refused the harness. A window is a clock, and a
 // clock is a wait altitude can take on the task's behalf. A stop is the operator's:
 // it is money, or a limit nobody said when it clears, and neither is a thing to
-// spend on their behalf by retrying. A refused sign-in is the account saying the
-// token the run started with is gone, which is what a renewal elsewhere does to it:
-// the run is worth one more turn only if a newer sign-in arrived since it began.
+// spend on their behalf by retrying. A refused sign-in is worth one more turn only if
+// a newer sign-in arrived since the run began.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRefusal {

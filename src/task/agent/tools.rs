@@ -52,9 +52,7 @@ where
     }
 }
 
-// The pictures a message names in its own sandbox: the byte range of the whole
-// `![alt](path)` and of the path inside it, so the message can be rewritten where it
-// stands, and the alt text, which is the only name a picture that fails to arrive has.
+// The alt text is the only name a picture that fails to arrive has.
 struct ImageReference {
     whole: (usize, usize),
     path: (usize, usize),
@@ -361,9 +359,8 @@ impl TaskAgentTools {
         };
         let mut settled = body.to_owned();
         let mut report = Vec::new();
-        // Back to front, so an earlier rewrite does not move a later reference. A picture
-        // that cannot be read leaves a line saying so rather than its path, which no
-        // reader of the message can open and a tracker shows as a broken picture.
+        // Back to front, so an earlier rewrite does not move a later reference. An
+        // unreadable picture becomes a line saying so: its path would show as broken.
         for reference in references.into_iter().rev() {
             let path = reference.guest_path;
             let read = match sandbox.clone() {

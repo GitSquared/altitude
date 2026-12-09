@@ -179,8 +179,7 @@ jobs:
       - name: Install oras
         uses: oras-project/setup-oras@v1
 
-      # The same files again, so a machine can install a release and a build of main the
-      # same way. A pre-release does not move `latest`, as on GitHub.
+      # So a release installs like a build of main; a pre-release does not move `latest`.
       - name: Push to the container registry
         env:
           GH_TOKEN: ${{ github.token }}

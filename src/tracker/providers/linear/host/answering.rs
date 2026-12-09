@@ -498,9 +498,8 @@ impl RemoteTracker {
     }
 }
 
-// Whether a comment names a person: Linear's mention link, or an `@handle` that starts a
-// word (an address like `name@example.com` does not). Only asked of a comment that does
-// not mention the agent, so any name it finds is somebody else's.
+// Only asked of a comment that does not mention the agent, so any name it finds is
+// somebody else's. An `@` inside a word, as in `name@example.com`, names nobody.
 fn names_someone(body: &str) -> bool {
     if body.contains("mention://user/") {
         return true;

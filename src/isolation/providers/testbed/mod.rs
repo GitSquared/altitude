@@ -275,10 +275,9 @@ impl TestbedIsolation {
     // A host that is about to be destroyed has no machine to come back to, so a
     // capsule is the workspace, and a resume neither clones nor runs setup. It has three
     // kinds of section: `root/`, the sandbox's own tree (task-local state, the
-    // transcript); `checkout/`, the project's checkout directory; `pictures/`, the
-    // pictures anywhere else in the account's home, since a turn may show one a turn
-    // before it took and the rest of the home is what the installs layer builds first;
-    // and `caches/<guest path>/`, the contents of each project cache mount. Credentials, memory
+    // transcript); `checkout/`, the project's checkout directory; `pictures/`, pictures
+    // elsewhere in the home, since a turn may show one an earlier turn took; and
+    // `caches/<guest path>/`, the contents of each project cache mount. Credentials, memory
     // and altitude's own state are the machine's, not the workspace's, and are left out.
     // Everything is carried or the archive is not made: the caller keeps the sandbox when
     // this fails, and a checkout that is absent is a failure.
@@ -430,10 +429,8 @@ impl TestbedIsolation {
             if rest.as_os_str().is_empty() {
                 continue;
             }
-            // A picture is worth a resume only as much as a turn could use it: one that
-            // has no place on this host, because a link or a file now stands where its
-            // directory was, is dropped rather than refusing the whole workspace. The
-            // section carries files only.
+            // A picture with no place on this host, because something else stands where
+            // its directory was, is dropped rather than refusing the whole workspace.
             if is_pictures {
                 let target = base.join(rest);
                 let placed = if entry.header().entry_type().is_file() {
@@ -655,12 +652,6 @@ fn archive_whole_tree(
     Ok(())
 }
 
-// The pictures in the account's home, under their paths there: the formats a thread
-// can carry, each no larger than a thread takes one, and no more of them in all than
-// a checkpoint should grow by. Hidden directories and node_modules are not walked:
-// they hold what tools installed, not what a turn made. A picture that does not fit,
-// or cannot be opened, is left out and said aloud. A directory that is a link is not
-// followed.
 fn archive_pictures(
     builder: &mut Builder<fs::File>,
     home: &Path,
@@ -685,9 +676,8 @@ fn archive_pictures(
                 continue;
             };
             if metadata.is_dir() {
-                // What a tool installed lives in a hidden directory or a node_modules,
-                // and a picture of its own carried to a fresh host would leave a
-                // directory there that says the tool is installed when it is not.
+                // Hidden directories and node_modules hold what tools installed; carried
+                // to a fresh host, they would say a tool is installed when it is not.
                 let file_name = child.file_name();
                 let file_name = file_name.to_string_lossy();
                 if !file_name.starts_with('.') && file_name != "node_modules" {

@@ -355,14 +355,9 @@ where
                                 )
                                 .await?;
                         }
-                        // A launch holds no work: the task's capsule is still here, and
-                        // a turn starts only once a launch is recorded as done. So its
-                        // host is taken down by name and the launch recorded as over,
-                        // and the next start builds a new one and restores into it. A
-                        // host left to come back later would be reattached with nothing
-                        // restored, and deferring here keeps the claim below, so the
-                        // task would never be admitted again. Only if the host cannot
-                        // be taken down is the task left for a later recovery.
+                        // A launch holds no work, the capsule is still here, so it is
+                        // taken down rather than deferred: deferring keeps the claim
+                        // below, and the task would never be admitted again.
                         SandboxLiveness::Unknown => {
                             if let Err(error) = recorder.isolation.abandon_launch(launching.clone()).await {
                                 tracing::warn!(task = %task.id, sandbox = %launching, %error, "could not take down a launch the restart cut off");

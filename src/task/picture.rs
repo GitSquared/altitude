@@ -36,9 +36,7 @@ pub fn take(body: &str) -> (String, Vec<Picture>) {
     (text, pictures)
 }
 
-// The body with each picture it names replaced, where it stands, by what `by` makes of
-// it. Where a picture sits is part of what the message says: "before" and "after" are
-// next to the words that introduce them, not in a pile at the end.
+// In place, not gathered at the end: "before" and "after" stay under their words.
 pub fn substitute(body: &str, mut by: impl FnMut(Picture) -> String) -> String {
     let mut text = String::with_capacity(body.len());
     let mut rest = body;

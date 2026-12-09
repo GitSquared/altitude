@@ -13,17 +13,12 @@ use super::packages::Packages;
 use super::{MicrosandboxIsolation, output_tail};
 use microsandbox::snapshot::Snapshot;
 
-// The official Node image rather than a bare distribution, so Node 22 and npm come
-// prebuilt rather than from a third-party repository. Its slim variant: the full one
-// is about 380 MB to download, mostly development headers and version-control tools
-// no task was promised (PostgreSQL, MySQL, ImageMagick, Mercurial, Subversion), where
-// this is about 76 MB and everything a task may rely on is in the list below.
+// The official Node image, so Node and npm come prebuilt; the slim one, because the
+// full image is 380 MB against 76 MB, mostly headers and tools no task was promised.
 pub(super) const BASE_IMAGE: &str = "node:22-bookworm-slim";
 
-// What a task may rely on in the workspace, and what the environment reports; apt
-// installs whichever the image does not already carry. gcc is the C compiler; clang
-// is not here, because it brings LLVM (about 220 MB unpacked) for the few builds that
-// need libclang, and a project that does installs it in its own setup command. Node and npm come from the image
+// No clang: it brings LLVM (about 220 MB unpacked) for the few builds that need
+// libclang, which install it in their own setup command. Node and npm come from the image
 // rather than a distribution package, so they are not in this list and the
 // description asks them for their versions separately. `gh` is here because the
 // GitHub profile used to install its own tools, which a setup step on a worker host

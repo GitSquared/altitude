@@ -127,8 +127,7 @@ where
             let (is_settled, look) = settle(last_looks.remove(&task.id), &current, now);
             last_looks.insert(task.id.clone(), look);
             // Once every pull request has merged or closed, the task is not looked at
-            // again, so there is no later pass for this news to settle on: it is shown
-            // now or never. An ending is final, which is all the wait was asking for.
+            // again, so this news is shown now or never.
             is_settled || !task.has_open_pull_requests()
         };
         self.record_pull_request_look(&task, |task, history| {
