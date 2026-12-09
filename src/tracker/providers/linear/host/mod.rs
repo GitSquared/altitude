@@ -39,8 +39,9 @@ const STALE_DELEGATION_MS: i64 = 48 * 60 * 60 * 1000;
 // was retried rather than the moment the operator asked — one such replay stopped a
 // task that was working and started a second one from nothing, three times in a row.
 // Past this the delegation belongs to the sweep, which has its own patience for work
-// the webhook never brought.
-const FRESH_DELEGATION_MS: i64 = 5 * 60 * 1000;
+// the webhook never brought. The hosted intake keeps the same window: a delegation it
+// is handed must be this fresh to start a task.
+pub(crate) const FRESH_DELEGATION_MS: i64 = 5 * 60 * 1000;
 
 const WEBHOOK_ROUTE: &str = "/altitude/linear/webhook";
 

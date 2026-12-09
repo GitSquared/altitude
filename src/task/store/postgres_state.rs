@@ -25,14 +25,15 @@ use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
-use super::{Delivery, IntakeReceipt, StoreSettings, TaskError, now_ms};
+use super::{Delivery, IntakeCommit, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
 use crate::id;
 use crate::task::{
     LeadingThread, NewThread, PendingReply, ProjectProposal, Task, TaskDraft, TaskExecutionMode,
-    TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadKind,
-    ThreadMessage, ThreadTransition,
+    TaskExecutionPauseReason, TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread,
+    ThreadAuthor, ThreadKind, ThreadMessage, ThreadTransition,
 };
+use crate::tracker::IssueReference;
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -788,9 +789,32 @@ impl PostgresState {
         delivery: &Delivery,
     ) -> Result<IntakeReceipt, TaskError> {
         let request = super::intake::request_of(&draft)?;
+        self.admit_bound(draft, delivery, &request, &[]).await
+    }
+
+    // The same intake, with a caller-supplied request fingerprint and the founding
+    // events a tracker binding needs. An issue already worked by an active task keeps
+    // that task, so intake and the resident `create` found one task per issue. The
+    // advisory lock serializes the binding check before the first task row exists, the
+    // same way `create` must.
+    pub(super) async fn admit_bound(
+        &self,
+        draft: TaskDraft,
+        delivery: &Delivery,
+        request: &str,
+        arrival: &[TaskHistoryEvent],
+    ) -> Result<IntakeReceipt, TaskError> {
         let operator_id = draft.operator_id.clone();
         let task_id = id::task();
         let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        let bound = match super::tracker_binding(arrival) {
+            Some(reference) => {
+                Self::lock_issue_binding(&mut transaction, reference).await?;
+                Self::active_bound_task(&mut transaction, reference).await?
+            }
+            None => None,
+        };
+        let binding_task_id = bound.clone().unwrap_or_else(|| task_id.clone());
         let inserted: Option<(String,)> = sqlx::query_as(
             "INSERT INTO task_intake (operator_id, delivery_id, task_id, request, received_at_ms) \
              VALUES ($1, $2, $3, $4, $5) \
@@ -799,8 +823,8 @@ impl PostgresState {
         )
         .bind(&operator_id)
         .bind(&delivery.id)
-        .bind(&task_id)
-        .bind(&request)
+        .bind(&binding_task_id)
+        .bind(request)
         .bind(now_ms())
         .fetch_optional(&mut *transaction)
         .await
@@ -827,12 +851,137 @@ impl PostgresState {
                 created: false,
             });
         }
-        Self::insert_task(&mut transaction, &task_id, draft, &[]).await?;
+        if let Some(bound) = bound {
+            transaction.commit().await.map_err(TaskError::Database)?;
+            return Ok(IntakeReceipt {
+                task_id: bound,
+                created: false,
+            });
+        }
+        Self::insert_task(&mut transaction, &task_id, draft, arrival).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(IntakeReceipt {
             task_id,
             created: true,
         })
+    }
+
+    // The delivery record a replay answers from, scoped to the operator resolved from
+    // the signed request. The key is the delivery id, so a retry finds it without
+    // reading the tracker.
+    pub(super) async fn intake_committed(
+        &self,
+        operator_id: &str,
+        delivery_id: &str,
+    ) -> Result<Option<IntakeCommit>, TaskError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT task_id, request FROM task_intake \
+             WHERE operator_id = $1 AND delivery_id = $2",
+        )
+        .bind(operator_id)
+        .bind(delivery_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(row.map(|(task_id, request)| IntakeCommit { task_id, request }))
+    }
+
+    // The first delivery has no task row to lock yet, so creation is serialized on the
+    // issue's own identity. Without it two deliveries for one issue would both find no
+    // active task and each found one.
+    async fn lock_issue_binding(
+        connection: &mut sqlx::PgConnection,
+        reference: &IssueReference,
+    ) -> Result<(), TaskError> {
+        let provider = serde_json::to_value(reference.provider).map_err(TaskError::HistoryData)?;
+        let binding = serde_json::to_string(&(&provider, &reference.workspace_id, &reference.id))
+            .map_err(TaskError::HistoryData)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(binding)
+            .execute(&mut *connection)
+            .await
+            .map_err(TaskError::Database)?;
+        Ok(())
+    }
+
+    // The active task an issue is already being worked by, read in the same transaction
+    // that would found a second one. A task that ended or was taken out of play is a
+    // record, not work: the intake may found its replacement.
+    async fn active_bound_task(
+        connection: &mut sqlx::PgConnection,
+        reference: &IssueReference,
+    ) -> Result<Option<String>, TaskError> {
+        let provider = match serde_json::to_value(reference.provider) {
+            Ok(serde_json::Value::String(provider)) => provider,
+            Ok(_) => unreachable!("a tracker kind serializes to a string"),
+            Err(error) => return Err(TaskError::HistoryData(error)),
+        };
+        let candidates: Vec<String> = sqlx::query_scalar(
+            r#"SELECT tasks.id FROM tasks
+               WHERE tasks.removed_at_ms IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM finished_tasks WHERE task_id = tasks.id)
+                 AND EXISTS (
+                     SELECT 1 FROM task_event_logs AS bound
+                     WHERE bound.task_id = tasks.id
+                       AND bound.event_type = 'tracker_issue_bound'
+                       AND bound.payload #>> '{data,issue,issue,reference,provider}' = $1
+                       AND bound.payload #>> '{data,issue,issue,reference,workspace_id}' = $2
+                       AND bound.payload #>> '{data,issue,issue,reference,id}' = $3
+                 )
+               ORDER BY tasks.created_at_ms DESC
+               LIMIT 5"#,
+        )
+        .bind(provider)
+        .bind(&reference.workspace_id)
+        .bind(&reference.id)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(TaskError::Database)?;
+        for candidate in candidates {
+            let row: Option<TaskLogRow> = sqlx::query_as(
+                "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks WHERE id = $1",
+            )
+            .bind(&candidate)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(TaskError::Database)?;
+            let Some(row) = row else {
+                continue;
+            };
+            let events: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT recorded_at_ms, payload::text FROM task_event_logs \
+                 WHERE task_id = $1 ORDER BY sequence",
+            )
+            .bind(&candidate)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(TaskError::Database)?;
+            let events = events
+                .into_iter()
+                .map(|(recorded_at_ms, payload)| {
+                    serde_json::from_str(&payload)
+                        .map(|event| (recorded_at_ms, event))
+                        .map_err(TaskError::HistoryData)
+                })
+                .collect::<Result<Vec<(i64, TaskHistoryEvent)>, _>>()?;
+            let read = TaskRead::replay(TaskLog {
+                id: row.id,
+                agent_kind: row.agent_kind,
+                host: row.host,
+                removed_at_ms: row.removed_at_ms,
+                created_at_ms: row.created_at_ms,
+                events,
+            });
+            if !read.accepted
+                && !read
+                    .execution_pause_reason
+                    .as_ref()
+                    .is_some_and(TaskExecutionPauseReason::is_out_of_play)
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
     }
 
     // A task's row and its founding events in one transaction the caller owns, so an

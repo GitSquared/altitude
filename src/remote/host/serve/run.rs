@@ -121,10 +121,11 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             }
             // One-shot work is not serving: it parses the same settings the resident
             // reads, checks the boundary of this first slice, drives a single task to
-            // its rest, and exits.
-            ServeCommand::Once => {
+            // its rest, and exits. A signed request is not a task: it is admitted and
+            // acknowledged, and a later invocation claims what it committed.
+            ServeCommand::Once(once_args) => {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
-                return once::run(&config, &settings, args.listen.as_deref()).await;
+                return once::run(&config, &settings, args.listen.as_deref(), once_args).await;
             }
             // The state-only external caller: an operator's reply, recorded without the
             // interface, keyed by the caller's durable id and named by the operator's

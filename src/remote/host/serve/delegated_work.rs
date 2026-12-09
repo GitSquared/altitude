@@ -7,11 +7,38 @@ use iroh::EndpointId;
 
 use crate::{
     config::InstallationIdentity,
+    project::Project,
     task::{TaskHistoryEvent, Thread},
-    tracker::{BoundTask, DelegatedWork, DelegatedWorkFuture, IssueCopy, TrackerStatus},
+    tracker::{
+        BoundTask, DelegatedWork, DelegatedWorkFuture, IssueCopy, IssueScope, TrackerStatus,
+    },
 };
 
 use super::OwnTasks;
+
+// The project a tracker scope is routed to: an exact claim beats a project that claims
+// its whole account, so a workspace that grows a second scope does not start sending
+// both to whichever project was there first. Shared by the resident's start and the
+// hosted Linear intake so the two cannot disagree about whose work an issue is.
+pub(super) fn project_for_scope(projects: &[Project], scope: &IssueScope) -> Option<Project> {
+    projects
+        .iter()
+        .find(|project| {
+            project
+                .tracker
+                .as_ref()
+                .is_some_and(|route| route.claims(&scope.id, &scope.aliases))
+        })
+        .or_else(|| {
+            projects.iter().find(|project| {
+                project
+                    .tracker
+                    .as_ref()
+                    .is_some_and(|route| route.claims_anything())
+            })
+        })
+        .cloned()
+}
 
 impl DelegatedWork for OwnTasks {
     fn start_issue(
@@ -44,27 +71,7 @@ impl DelegatedWork for OwnTasks {
             let Some(scope) = issue.issue.scope.as_ref() else {
                 return Err(StartRefusal::NoScope);
             };
-            // An exact claim beats a project that claims its whole account, so a
-            // workspace that grows a second scope does not start sending both to
-            // whichever project was there first.
-            let projects = settings.settings().projects();
-            let project = projects
-                .iter()
-                .find(|project| {
-                    project
-                        .tracker
-                        .as_ref()
-                        .is_some_and(|route| route.claims(&scope.id, &scope.aliases))
-                })
-                .or_else(|| {
-                    projects.iter().find(|project| {
-                        project
-                            .tracker
-                            .as_ref()
-                            .is_some_and(|route| route.claims_anything())
-                    })
-                })
-                .cloned();
+            let project = project_for_scope(settings.settings().projects(), scope);
             let Some(project) = project else {
                 return Err(StartRefusal::NoProject {
                     scope: scope.label.clone(),

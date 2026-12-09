@@ -22,6 +22,14 @@ pub struct IntakeReceipt {
     pub created: bool,
 }
 
+// The delivery record a replay reads before it does anything mutable: which task the
+// id committed and the request it names. A caller can answer a replay from this alone,
+// without reading the tracker again.
+pub struct IntakeCommit {
+    pub task_id: String,
+    pub request: String,
+}
+
 // The request a delivery id is committed to: the intent, the project and the agent. A
 // replay must name the same one, so a reused id cannot quietly point at different work.
 // The operator label and the agent conversation are the store's to fill when the task is
