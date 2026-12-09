@@ -31,6 +31,7 @@ fn default_deprovision_timeout_secs() -> u64 {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServeSettings {
+    #[serde(default = "default_listen")]
     pub listen: String,
     #[serde(default, rename = "linear", skip_serializing_if = "Option::is_none")]
     pub tracker: Option<LinearSettings>,
@@ -80,12 +81,9 @@ pub struct CheckpointSettings {
     pub path_style: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    // A friendly label for this store, used in every checkpoint reference. The
-    // reference also binds a fingerprint of the endpoint and bucket, so a
-    // configuration repointed at a different store is refused rather than read
-    // from; the label only makes the reference readable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    // Keep references written under existing configurations readable after a downgrade.
+    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    pub reference_label: Option<String>,
 }
 
 // How a remote grows beyond this machine. The scripts are the whole infra
@@ -197,26 +195,21 @@ fn template() -> String {
          # disk, so a resume reads it back wherever it lands. Without this, checkpoints\n\
          # stay under the data directory. Any S3-compatible endpoint is accepted. Set\n\
          # `path_style = true` for MinIO and other local endpoints. The credentials are\n\
-         # read from this machine's environment; the file names the variables.\n\
+         # read from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment.\n\
          # [checkpoints]\n\
          # endpoint = \"https://s3.us-east-1.amazonaws.com\"\n\
          # bucket = \"altitude-checkpoints\"\n\
          # region = \"us-east-1\"\n\
-         # access_key_id_env = \"AWS_ACCESS_KEY_ID\"\n\
-         # secret_access_key_env = \"AWS_SECRET_ACCESS_KEY\"\n\
          # prefix = \"altitude\"\n\
          # path_style = false\n\
-         # name = \"altitude-checkpoints\"\n\
          # The task-state backend. Absent is SQLite, the store every path uses by
          # default. An opt-in external store answers the one-shot journey that
          # `altitude serve once` drives, the reply `serve reply` records and the read
          # `serve state` prints; the resident `serve` refuses it rather than fall back
          # to a different store. Run `altitude serve store init` once to create the
-         # tables it needs. The DSN is a secret and is read from the environment named
-         # here, never written in this file.\n\
+         # tables it needs. Set DATABASE_URL in the environment for Postgres.
          # [store]\n\
          # kind = \"postgres\"\n\
-         # url_env = \"ALTITUDE_POSTGRES_URL\"\n\
          \n\
          # A shared {name} app for work delegated from a task tracker. Install it with\n\
          # `altitude serve connect {slug}`, which prints the exact addresses to register.\n\
