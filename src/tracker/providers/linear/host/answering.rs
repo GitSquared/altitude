@@ -153,12 +153,19 @@ impl RemoteTracker {
             .map_err(|error| error.to_string())?;
             return Ok(());
         }
-        // The delivery this prompt arrived as, named from the signed body rather than
-        // the moment it was retried: a replay keeps its id, so the write it already
-        // made can be recognised. Before routing, because a retry whose timestamp has
-        // moved on could otherwise find a newer question waiting and answer that.
-        let delivery_id = stable_id("linear-prompt", &event.dedupe_key());
-        if delivery_recorded(host, &report.task_id, &delivery_id).await? {
+        // The delivery this prompt arrived as: the provider's own activity id from
+        // the signed body, which a retry keeps however its timestamp moves. A prompt
+        // the tracker sends without one has only the ledger's textual fallback, which
+        // is not a durable identity — two messages the operator meant to send could
+        // match it — so such a prompt is left to the ledger alone and never
+        // deduplicated in the task record.
+        let delivery_id = event
+            .activity_id
+            .as_deref()
+            .map(|activity_id| stable_id("linear-prompt", activity_id));
+        if let Some(delivery_id) = delivery_id.as_deref()
+            && delivery_recorded(host, &report.task_id, delivery_id).await?
+        {
             return Ok(());
         }
         let threads = host.threads(report.task_id.clone()).await?;
@@ -178,7 +185,7 @@ impl RemoteTracker {
                     report.owner.clone(),
                     report.task_id.clone(),
                     answer.to_owned(),
-                    Some(delivery_id),
+                    delivery_id,
                 )
                 .await;
         };
@@ -187,7 +194,7 @@ impl RemoteTracker {
             report.task_id,
             thread.id.clone(),
             answer.to_owned(),
-            Some(delivery_id),
+            delivery_id,
         )
         .await
     }
@@ -567,3 +574,6 @@ fn names_someone(body: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests;
