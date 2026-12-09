@@ -1,10 +1,10 @@
 class Altitude < Formula
   desc "Terminal control plane for delegated coding agents"
   homepage "https://github.com/GitSquared/altitude"
-  url "https://github.com/GitSquared/altitude/releases/download/v0.10.1/altitude-0.10.1-aarch64-apple-darwin.tar.gz"
-  sha256 "851e8a2128ddb6a9558a8468b2073d2a87d204ab563dad16d18fd61a4ad4fda2"
+  url "https://github.com/GitSquared/altitude/releases/download/v0.10.2/altitude-0.10.2-aarch64-apple-darwin.tar.gz"
+  sha256 "4b1647a8cfc6308bb8232a34c459d679c824d7b654c51f22d8eaab53f6d34fa2"
   license "BUSL-1.1"
-  version "0.10.1"
+  version "0.10.2"
 
   depends_on :macos
   depends_on arch: :arm64
