@@ -1358,11 +1358,6 @@ impl PostgresState {
 
 const JOURNEY_ATTEMPTS: usize = 4;
 
-// A task as the recorder reads it: the reduced replay for the runnable facts, plus
-// the two things a run cannot be prepared without — the project and the operator its
-// intent was expressed for — and the leading ask that decides whether a finished turn
-// waits for a person. All of it comes from the same log, so an external store answers
-// the same task the display projection would.
 pub(super) fn task_from_log(log: TaskLog) -> Task {
     let TaskLog {
         id,
@@ -1376,19 +1371,23 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut operator_id = None;
     let mut operator_label = None;
     let mut agent_conversation_id = None;
+    let mut title = None;
     for (_, event) in &events {
-        if let TaskHistoryEvent::IntentExpressed {
-            project: expressed,
-            operator_id: oid,
-            operator_label: label,
-            agent_conversation_id: conversation,
-            ..
-        } = event
-        {
-            project = Some(expressed.clone());
-            operator_id = Some(oid.clone());
-            operator_label = Some(label.clone());
-            agent_conversation_id = conversation.clone();
+        match event {
+            TaskHistoryEvent::IntentExpressed {
+                project: expressed,
+                operator_id: owner,
+                operator_label: label,
+                agent_conversation_id: conversation,
+                ..
+            } => {
+                project = Some(expressed.clone());
+                operator_id = Some(owner.clone());
+                operator_label = Some(label.clone());
+                agent_conversation_id = conversation.clone();
+            }
+            TaskHistoryEvent::TaskTitleSet { title: recorded } => title = Some(recorded.clone()),
+            _ => {}
         }
     }
     let leading_thread = leading_thread(&threads_from_events(&id, &events));
@@ -1411,7 +1410,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             created_at_ms: read.created_at_ms,
             shown_updated_at_ms: read.created_at_ms,
             intent: read.intent,
-            title: None,
+            title,
             operator_id,
             operator_label,
             project,
