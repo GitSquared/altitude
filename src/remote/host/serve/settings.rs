@@ -31,7 +31,6 @@ fn default_deprovision_timeout_secs() -> u64 {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServeSettings {
-    #[serde(default = "default_listen")]
     pub listen: String,
     #[serde(default, rename = "linear", skip_serializing_if = "Option::is_none")]
     pub tracker: Option<LinearSettings>,
