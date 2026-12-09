@@ -144,7 +144,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      packages: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Download archives
         uses: actions/download-artifact@v8
         with:
@@ -169,6 +175,23 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
+
+      - name: Install oras
+        uses: oras-project/setup-oras@v1
+
+      # The same files again, so a machine can install a release and a build of main the
+      # same way. A pre-release does not move `latest`, as on GitHub.
+      - name: Push to the container registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          channel=latest
+          [[ "$PRERELEASE" == "true" ]] && channel=""
+          cd dist
+          ../scripts/publish-dist "$GITHUB_REF_NAME" $channel
 
   homebrew:
     name: update homebrew formula

@@ -1,8 +1,12 @@
 #!/bin/sh
-# Install altitude from a GitHub release.
+# Install altitude from a GitHub release, or a build of main from the container registry.
 set -eu
 
 repo="gitsquared/altitude"
+# Every build is also an OCI artifact here: releases under their version (and `latest`),
+# builds of main under <version>-main.<sha> (and `main`). Main builds live only here, so
+# they do not each publish a GitHub release.
+registry_image="gitsquared/altitude-dist"
 version="${ALTITUDE_VERSION:-}"
 install_dir="${ALTITUDE_INSTALL_DIR:-${HOME}/.local/bin}"
 
@@ -11,7 +15,8 @@ usage() {
 usage: install.sh [--version VERSION] [--dir DIR]
 
 environment:
-  ALTITUDE_VERSION       release tag to install (default: latest)
+  ALTITUDE_VERSION       release tag to install (default: latest), a build of main
+                         such as 0.10.1-main.1a2b3c4, or `main` for the newest one
   ALTITUDE_INSTALL_DIR   directory for the binary (default: ~/.local/bin)
 EOF
 }
@@ -64,6 +69,44 @@ case "$(uname -s)" in
         ;;
 esac
 
+# A registry request carries an anonymous pull token; the registry asks for one even
+# for a public package.
+registry_token=""
+registry_get() {
+    curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+        -H "Authorization: Bearer ${registry_token}" "$@"
+}
+registry_manifest() {
+    registry_get -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+        "https://ghcr.io/v2/${registry_image}/manifests/$1"
+}
+# The layer of a manifest named by its file name, saved under that name.
+registry_file() {
+    digest="$(printf '%s' "$1" | jq -r --arg name "$2" \
+        '.layers[] | select(.annotations["org.opencontainers.image.title"] == $name) | .digest' \
+        | head -n 1)"
+    [ -n "$digest" ] || return 1
+    registry_get -o "$3" "https://ghcr.io/v2/${registry_image}/blobs/${digest}"
+}
+
+from_registry=""
+case "$version" in
+    main|v*-main.*|*-main.*) from_registry=1 ;;
+esac
+if [ -n "$from_registry" ]; then
+    command -v jq >/dev/null 2>&1 || die "jq is required to install a build of main"
+    registry_token="$(curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+        "https://ghcr.io/token?scope=repository:${registry_image}:pull" | jq -r '.token // empty')" \
+        || die "could not reach the container registry"
+    [ -n "$registry_token" ] || die "the container registry gave no pull token"
+    manifest="$(registry_manifest "${version#v}")" || die "no build of main named ${version}"
+    if [ "$version" = "main" ]; then
+        version="$(printf '%s' "$manifest" \
+            | jq -r '.annotations["org.opencontainers.image.version"] // empty')"
+        [ -n "$version" ] || die "the newest build of main does not say its version"
+    fi
+fi
+
 if [ -z "$version" ]; then
     latest="$(curl -fsSIL --retry 3 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' \
         "https://github.com/${repo}/releases/latest")" \
@@ -81,12 +124,17 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$tmp/$asset" \
-    "https://github.com/${repo}/releases/download/${version}/${asset}" \
-    || die "could not download $asset"
-curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$tmp/SHA256SUMS" \
-    "https://github.com/${repo}/releases/download/${version}/SHA256SUMS" \
-    || die "could not download SHA256SUMS"
+if [ -n "$from_registry" ]; then
+    registry_file "$manifest" "$asset" "$tmp/$asset" || die "could not download $asset"
+    registry_file "$manifest" SHA256SUMS "$tmp/SHA256SUMS" || die "could not download SHA256SUMS"
+else
+    curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$tmp/$asset" \
+        "https://github.com/${repo}/releases/download/${version}/${asset}" \
+        || die "could not download $asset"
+    curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$tmp/SHA256SUMS" \
+        "https://github.com/${repo}/releases/download/${version}/SHA256SUMS" \
+        || die "could not download SHA256SUMS"
+fi
 
 expected="$(awk -v asset="$asset" '$2 == asset { print $1; exit }' "$tmp/SHA256SUMS")"
 [ -n "$expected" ] || die "no checksum for $asset"

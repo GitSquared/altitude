@@ -185,7 +185,7 @@ jobs:
           compression-level: 0
 
   # A remote that tracks main (the carbonfact one, while it is being tried out) installs
-  # these with install.sh, which reads only GitHub releases: an Actions artifact needs a
+  # these with install.sh, which reads GitHub releases and the container registry: an Actions artifact needs a
   # token to download. Pre-releases, so `releases/latest` and the Homebrew tap still
   # only ever see a real release. A tag made with this job's token starts no workflow,
   # so release.yml does not run for it.
@@ -197,6 +197,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      packages: write
     concurrency:
       group: publish-main
       cancel-in-progress: false
@@ -231,6 +232,37 @@ jobs:
             --title "altitude $tag" \
             --notes "Build of ${GITHUB_SHA} on main, for trying out before a release. Not a release." \
             ./*.tar.gz SHA256SUMS
+
+      - name: Install oras
+        uses: oras-project/setup-oras@v1
+
+      - name: Push to the container registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          cd dist
+          ../scripts/publish-dist "${version}-main.${GITHUB_SHA:0:7}" main
+
+      # The same twenty as the pre-releases, for the same reason. Only builds of main go:
+      # a version tagged with a release, `latest` or `main` stays.
+      - name: Prune older main builds from the container registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER}"
+          gh api --paginate "users/${owner}/packages/container/altitude-dist/versions?per_page=100" \
+              --jq '.[] | {id, created_at, tags: .metadata.container.tags}' \
+            | jq -s -r '
+                [.[] | select((.tags | length) > 0)
+                     | select(all(.tags[]; test("-main\\.[0-9a-f]+$"))) ]
+                | sort_by(.created_at) | reverse | .[20:] | .[].id' \
+            | while read -r id; do
+                gh api -X DELETE "users/${owner}/packages/container/altitude-dist/versions/${id}"
+              done
 
       # A remote pins the build it booted and hands that same build to every worker
       # host it starts, so a build has to outlive a few more pushes; twenty does.

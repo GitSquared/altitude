@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Push one build's archives and SHA256SUMS to the container registry as an OCI artifact,
+# tagged with its version, and move a channel tag (`latest`, `main`) onto it if given.
+# install.sh reads them back from there. Run from the directory holding the files.
+set -euo pipefail
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+    echo "usage: $0 <version> [channel]" >&2
+    exit 2
+fi
+
+version="${1#v}"
+channel="${2:-}"
+repository="${GITHUB_REPOSITORY:-GitSquared/altitude}"
+image="ghcr.io/${ALTITUDE_DIST_IMAGE:-gitsquared/altitude-dist}"
+
+files=()
+for archive in ./*.tar.gz; do
+    files+=("${archive#./}:application/gzip")
+done
+[[ -f SHA256SUMS ]] || { echo "no SHA256SUMS next to the archives" >&2; exit 1; }
+files+=("SHA256SUMS:text/plain")
+
+# The source annotation links the package to the repository, which is what lets this
+# workflow's token write to it.
+oras push "${image}:${version}" \
+    --artifact-type application/vnd.gitsquared.altitude.dist.v1 \
+    --annotation "org.opencontainers.image.source=https://github.com/${repository}" \
+    --annotation "org.opencontainers.image.version=${version}" \
+    --annotation "org.opencontainers.image.revision=${GITHUB_SHA:-unknown}" \
+    "${files[@]}"
+
+if [[ -n "$channel" ]]; then
+    oras tag "${image}:${version}" "$channel"
+fi
