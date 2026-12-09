@@ -131,16 +131,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             // own identity.
             ServeCommand::Reply(args) => {
                 let settings = ServeSettings::load_or_create(&settings_path)?;
-                return state::reply(
-                    &config,
-                    &settings,
-                    &args.task,
-                    &args.thread,
-                    &args.body,
-                    &args.reply_id,
-                    &args.operator,
-                )
-                .await;
+                return state::reply(&config, &settings, args).await;
             }
             // The read-only external caller: one task or the whole store, printed
             // without the interface and without writing anything.
@@ -167,6 +158,11 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     TaskCommand::Create(create) => {
                         state::create_task(&config, &settings, create).await
                     }
+                    TaskCommand::Question(question) => {
+                        state::question(&config, &settings, &question.task, &question.operator)
+                            .await
+                    }
+                    TaskCommand::Reply(reply) => state::reply(&config, &settings, reply).await,
                 };
             }
         }

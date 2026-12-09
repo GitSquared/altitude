@@ -8,7 +8,6 @@
 // and the resident's other operations are deliberately not here; the opt-in store
 // cannot perform them yet.
 
-use std::cmp::Ordering;
 use std::env;
 use std::error::Error;
 use std::slice;
@@ -23,7 +22,7 @@ use super::journey::{
 };
 use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
-use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
+use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend, threads_from_events};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
 use super::{Delivery, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
@@ -31,7 +30,6 @@ use crate::id;
 use crate::task::{
     LeadingThread, NewThread, PendingReply, ProjectProposal, Task, TaskDraft, TaskExecutionMode,
     TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread, ThreadAuthor, ThreadKind,
-    ThreadMessage, ThreadTransition,
 };
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
@@ -1318,115 +1316,8 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
 // The threads a task's log describes, folded in Rust so an external store needs no
 // `task_threads` view. Resolution is the newest transition, which is what the view
 // derives too.
-pub(super) fn threads_from_events(
-    task_id: &str,
-    events: &[(i64, TaskHistoryEvent)],
-) -> Vec<Thread> {
-    let mut threads: Vec<Thread> = Vec::new();
-    for (at_ms, event) in events {
-        match event {
-            TaskHistoryEvent::ThreadOpened { thread: opened } => {
-                match threads.iter_mut().find(|thread| thread.id == opened.id) {
-                    Some(thread) => {
-                        thread.kind = opened.kind;
-                        thread.title = opened.title.clone();
-                        thread.last_raised_at_ms = *at_ms;
-                        thread.proposal = opened.proposal.clone();
-                        thread.resolving_message_id = None;
-                        thread.resolved = false;
-                        thread.resolved_by = None;
-                        thread.resolved_at_ms = None;
-                        thread.messages.push(ThreadMessage {
-                            id: format!("m{}", thread.messages.len() + 1),
-                            author: ThreadAuthor::Agent,
-                            body: opened.body.clone(),
-                            at_ms: *at_ms,
-                        });
-                    }
-                    None => threads.push(Thread {
-                        id: opened.id.clone(),
-                        task_id: task_id.to_owned(),
-                        kind: opened.kind,
-                        title: opened.title.clone(),
-                        opened_at_ms: opened.raised_at_ms,
-                        last_raised_at_ms: *at_ms,
-                        messages: vec![ThreadMessage {
-                            id: "m1".to_owned(),
-                            author: ThreadAuthor::Agent,
-                            body: opened.body.clone(),
-                            at_ms: *at_ms,
-                        }],
-                        resolved: false,
-                        resolved_by: None,
-                        resolving_message_id: None,
-                        resolved_at_ms: None,
-                        transitions: Vec::new(),
-                        proposal: opened.proposal.clone(),
-                    }),
-                }
-            }
-            TaskHistoryEvent::ThreadMessagePosted {
-                thread_id,
-                author,
-                body,
-                ..
-            } => {
-                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
-                    thread.messages.push(ThreadMessage {
-                        id: format!("m{}", thread.messages.len() + 1),
-                        author: *author,
-                        body: body.clone(),
-                        at_ms: *at_ms,
-                    });
-                }
-            }
-            TaskHistoryEvent::ThreadResolved {
-                thread_id,
-                by,
-                resolving_message_id,
-            } => {
-                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
-                    thread.resolving_message_id = resolving_message_id.clone();
-                    thread.resolved = true;
-                    thread.resolved_by = Some(*by);
-                    thread.resolved_at_ms = Some(*at_ms);
-                    thread.transitions.push(ThreadTransition {
-                        at_ms: *at_ms,
-                        resolved: true,
-                        by: *by,
-                    });
-                }
-            }
-            TaskHistoryEvent::ThreadReopened { thread_id, by } => {
-                if let Some(thread) = threads.iter_mut().find(|thread| thread.id == *thread_id) {
-                    thread.resolving_message_id = None;
-                    thread.resolved = false;
-                    thread.resolved_by = None;
-                    thread.resolved_at_ms = None;
-                    thread.transitions.push(ThreadTransition {
-                        at_ms: *at_ms,
-                        resolved: false,
-                        by: *by,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    threads.sort_by(|left, right| match (left.resolved, right.resolved) {
-        (false, false) => left.opened_at_ms.cmp(&right.opened_at_ms),
-        (false, true) => Ordering::Less,
-        (true, false) => Ordering::Greater,
-        (true, true) => right
-            .resolved_at_ms
-            .cmp(&left.resolved_at_ms)
-            .then(right.opened_at_ms.cmp(&left.opened_at_ms)),
-    });
-    threads
-}
 
-// The ask a task is in the middle of: the newest unresolved thread, which is what the
-// display projection names `leading_thread`.
+// The newest unresolved thread is the display projection's leading thread.
 fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
     threads
         .iter()
