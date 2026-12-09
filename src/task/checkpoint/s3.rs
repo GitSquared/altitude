@@ -22,23 +22,17 @@ use tokio::{
 
 use super::{CheckpointRef, CheckpointStore, CheckpointStoreError};
 
-// Everything an operator has to say to park checkpoints in an S3-compatible bucket.
-// The endpoint is the service root; `path_style` addresses a bucket as a path rather
-// than a subdomain, which is what MinIO and most local fixtures need. `prefix`
-// namespaces objects when the bucket is shared with other writers. `name` is a
-// friendly label in the identity written into every reference; the identity always
-// also binds the canonical endpoint and the bucket, so a configuration pointed at a
-// different store refuses the old reference instead of reading or deleting there.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct S3Config {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+    pub session_token: Option<String>,
     pub path_style: bool,
     pub prefix: Option<String>,
-    pub name: Option<String>,
+    pub reference_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -48,12 +42,21 @@ pub(crate) struct S3Store {
     // Where a capture is staged before it is uploaded and where a fetched blob lands.
     // It is the local store's directory, so the provider that captures is unchanged.
     staging: PathBuf,
-    identity: String,
+    fingerprint: String,
 }
 
 impl S3Store {
     pub(crate) fn new(config: S3Config, staging: PathBuf) -> Result<Self, CheckpointStoreError> {
-        let identity = store_identity(&config)?;
+        if config
+            .reference_label
+            .as_deref()
+            .is_some_and(|label| label.contains('/'))
+        {
+            return Err(CheckpointStoreError::new(
+                "a checkpoint store name cannot contain '/'",
+            ));
+        }
+        let fingerprint = store_fingerprint(&config)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60 * 60))
             .build()
@@ -62,15 +65,22 @@ impl S3Store {
             config,
             client,
             staging,
-            identity,
+            fingerprint,
         })
     }
 
     // The store this one is, as it appears in every reference it writes. Two
     // configurations with the same identity are the same store; a different endpoint
     // or bucket is a different one, even if the name reads the same.
-    pub(crate) fn identity(&self) -> &str {
-        &self.identity
+    pub(crate) fn identity(&self) -> String {
+        let label = self
+            .config
+            .reference_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&self.config.bucket);
+        format!("{label}-{}", self.fingerprint)
     }
 
     // The URL a request uses. AWS Signature Version 4 signs the URL the client sends,
@@ -118,7 +128,7 @@ impl S3Store {
     // who repoints the configuration at another bucket is told rather than served the
     // wrong store's object.
     fn reference_key(&self, object_key: &str) -> String {
-        format!("{}/{}", self.identity, object_key)
+        format!("{}/{object_key}", self.identity())
     }
 
     fn object_key_of<'a>(
@@ -133,10 +143,16 @@ impl S3Store {
         let (identity, object_key) = key.split_once('/').ok_or_else(|| {
             CheckpointStoreError::new(format!("a checkpoint reference names no object: {key}"))
         })?;
-        if identity != self.identity {
+        // Old references included a configurable label. The endpoint and bucket
+        // still have to match, even when that label has since changed.
+        if identity
+            .rsplit_once('-')
+            .map(|(_, fingerprint)| fingerprint)
+            != Some(self.fingerprint.as_str())
+        {
             return Err(CheckpointStoreError::new(format!(
                 "this checkpoint belongs to the store {identity:?}, not {:?}",
-                self.identity
+                self.identity()
             )));
         }
         if object_key.is_empty() {
@@ -167,7 +183,7 @@ impl S3Store {
         let identity = Credentials::new(
             self.config.access_key_id.clone(),
             self.config.secret_access_key.clone(),
-            None,
+            self.config.session_token.clone(),
             None,
             "altitude",
         )
@@ -413,25 +429,12 @@ async fn write_body(
     Ok(())
 }
 
-// The identity a reference carries: a friendly label, then a fingerprint of the
-// canonical endpoint and the bucket. The fingerprint is what actually binds the
-// reference to a store, so changing the endpoint while the bucket name stays is a
-// different store. `name` only chooses the label.
-fn store_identity(config: &S3Config) -> Result<String, CheckpointStoreError> {
-    let label = match config.name.as_deref().map(str::trim) {
-        Some("") | None => config.bucket.clone(),
-        Some(name) => {
-            if name.contains('/') {
-                return Err(CheckpointStoreError::new(format!(
-                    "a checkpoint store name cannot contain '/': {name:?}"
-                )));
-            }
-            name.to_owned()
-        }
-    };
+// Keep the fingerprint spelling so a reference written with an old label
+// still names the same endpoint and bucket.
+fn store_fingerprint(config: &S3Config) -> Result<String, CheckpointStoreError> {
     let canonical = canonical_endpoint(&config.endpoint)?;
     let digest = blake3::hash(format!("{canonical}\n{}", config.bucket).as_bytes()).to_hex();
-    Ok(format!("{label}-{}", &digest[..12]))
+    Ok(digest[..12].to_owned())
 }
 
 // The endpoint as it means, not as it is spelled: scheme and host in lower case, a
