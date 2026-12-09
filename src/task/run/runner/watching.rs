@@ -262,7 +262,8 @@ where
         // once.
         let mut pull_requests: Vec<PullRequest> = Vec::new();
         for task in &watching {
-            for pull_request in task.open_pull_requests() {
+            // While another PR keeps the task watched, a closed PR can reopen.
+            for pull_request in &task.pull_requests {
                 if !pull_requests.iter().any(|seen| seen.id == pull_request.id) {
                     pull_requests.push(pull_request.clone());
                 }
