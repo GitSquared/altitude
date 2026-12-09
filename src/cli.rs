@@ -73,7 +73,7 @@ pub struct ProbeArgs {
     pub patience: u64,
 }
 
-const ONCE_MODE: &str = "Claim at most one task this machine may start, drive it and every turn it starts to a durable rest, print one line saying what happened, and exit. Ordinary admission stays off, so it starts nothing else. It runs this remote's own sandbox; a remote configured with [workers] is refused. 0 means the invocation completed — nothing was due, a task rested (including a failure it recorded), its next turn is already queued, or another owner settled it; 1 means it could not.";
+const ONCE_MODE: &str = "Claim at most one due task, drive one turn to its durable outcome, print one result line, and exit. If another turn is needed, save the workspace and leave that turn queued for the next invocation. Exit 0 means the invocation completed, including an idle or failed task outcome. Exit 1 means the invocation could not complete.";
 
 const SERVE_AFTER_HELP: &str = "\
 A remote can run work delegated from a task tracker. That needs, on this machine:
