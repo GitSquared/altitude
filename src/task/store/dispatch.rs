@@ -312,7 +312,11 @@ impl TaskState {
                     .express_operator_input_as(operator, task_id, body)
                     .await
             }
-            Self::Postgres(state) => state.unsupported("express_operator_input_as"),
+            Self::Postgres(state) => {
+                state
+                    .express_operator_input_as(operator, task_id, body)
+                    .await
+            }
         }
     }
 
