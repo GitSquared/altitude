@@ -1,6 +1,16 @@
-use std::{error::Error, io};
+use std::{error::Error, fs, io, path::Path, sync::Arc};
+
+use axum::{
+    body::{Bytes, to_bytes},
+    extract::State,
+    http::{
+        HeaderMap, StatusCode,
+        header::{HeaderName, HeaderValue},
+    },
+};
 
 use crate::{
+    cli::OnceArgs,
     config::Config,
     instance,
     isolation::{self, IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
@@ -11,7 +21,7 @@ use crate::{
     },
 };
 
-use super::{once_workers, settings::ServeSettings};
+use super::{intake, once_workers, settings::ServeSettings};
 
 // One shot of this remote's own work: take the same single-owner lock the resident
 // client and remote take, recover what a process that is gone left behind, claim at
@@ -22,9 +32,17 @@ pub(super) async fn run(
     config: &Config,
     settings: &ServeSettings,
     listen: Option<&str>,
+    args: &OnceArgs,
 ) -> Result<(), Box<dyn Error>> {
     // Logs go to the file, so stdout carries the one line a caller reads.
     let _log = logging::init(config).ok();
+    // A signed request is admitted and acknowledged, not run: it is not a task yet,
+    // and a later invocation claims what it committed. This path takes no execution
+    // owner, so concurrent deliveries do not serialize on one another and a running
+    // resident does not block one.
+    if let Some(path) = &args.linear_request {
+        return admit_request(config, settings, args, path).await;
+    }
     // This file lock fences one machine's data directory and nothing else. On a shared
     // store it does not make this process the only owner, so the store's own invocation
     // owner below is what makes recovery and worker work safe.
@@ -84,6 +102,50 @@ pub(super) async fn run(
     }
 }
 
+// One signed Linear delegation-create: verify it, commit it, acknowledge it, and
+// return. The acknowledgement is what the caller keeps across a retry; the task it
+// commits is pending, so the next request-free `serve once` claims it.
+async fn admit_request(
+    config: &Config,
+    settings: &ServeSettings,
+    args: &OnceArgs,
+    path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let signature = args
+        .linear_signature
+        .as_deref()
+        .ok_or("--linear-request needs --linear-signature")?;
+    let delivery_id = args
+        .linear_delivery
+        .as_deref()
+        .ok_or("--linear-request needs --linear-delivery")?;
+    let body =
+        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let intake = intake::LinearIntake::open(config, settings).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("linear-signature"),
+        HeaderValue::from_str(signature)?,
+    );
+    headers.insert(
+        HeaderName::from_static("linear-delivery"),
+        HeaderValue::from_str(delivery_id)?,
+    );
+    // The same handler a hosted `POST` reaches, so the acknowledgement and the
+    // refusals the CLI reports are the ones the request path answers.
+    let response = intake::webhook(State(Arc::new(intake)), headers, Bytes::from(body)).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let line = String::from_utf8_lossy(&bytes);
+    let line = line.trim_end();
+    if !line.is_empty() {
+        println!("{line}");
+    }
+    match status {
+        StatusCode::OK => Ok(()),
+        other => Err(format!("the Linear intake was refused with HTTP {other}").into()),
+    }
+}
 async fn work<E>(
     config: &Config,
     settings: &ServeSettings,

@@ -286,31 +286,25 @@ impl TaskStore {
         })
     }
 
-    // The delivery record a replay answers from, without an operator to scope by: the
-    // delivery id is the caller's durable identity and is globally unique, so a retry
-    // finds it before it has to resolve who is asking. More than one row under one id
-    // would mean two operators claimed it, which is a conflict rather than a replay.
+    // The delivery record a replay answers from, scoped to the operator resolved from
+    // the signed request: a receipt belongs to the operator it was committed for, and
+    // another operator's delivery id is not theirs to be answered with. The key is the
+    // delivery id, so a retry finds it without reading the tracker.
     pub async fn intake_committed(
         &self,
+        operator_id: &str,
         delivery_id: &str,
     ) -> Result<Option<IntakeCommit>, TaskError> {
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT task_id, request FROM task_intake WHERE delivery_id = ?1",
+        let row = sqlx::query_as::<_, (String, String)>(
+            "SELECT task_id, request FROM task_intake \
+             WHERE operator_id = ?1 AND delivery_id = ?2",
         )
+        .bind(operator_id)
         .bind(delivery_id)
-        .fetch_all(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(TaskError::Database)?;
-        match rows.as_slice() {
-            [] => Ok(None),
-            [(task_id, request)] => Ok(Some(IntakeCommit {
-                task_id: task_id.clone(),
-                request: request.clone(),
-            })),
-            _ => Err(TaskError::OperationRejected(
-                "this delivery id was committed under more than one operator",
-            )),
-        }
+        Ok(row.map(|(task_id, request)| IntakeCommit { task_id, request }))
     }
 
     // A task's row and its founding events in one transaction the caller owns, so an

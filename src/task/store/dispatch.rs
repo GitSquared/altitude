@@ -119,15 +119,17 @@ impl TaskState {
         }
     }
 
-    // The delivery record a replay answers from, before it reads an operator or a
-    // tracker. More than one operator under one id is a conflict, not a replay.
+    // The delivery record a replay answers from, scoped to the operator resolved from
+    // the signed request. More than one operator under one id is a conflict, not a
+    // replay.
     pub async fn intake_committed(
         &self,
+        operator_id: &str,
         delivery_id: &str,
     ) -> Result<Option<IntakeCommit>, TaskError> {
         match self {
-            Self::Sqlite(store) => store.intake_committed(delivery_id).await,
-            Self::Postgres(state) => state.intake_committed(delivery_id).await,
+            Self::Sqlite(store) => store.intake_committed(operator_id, delivery_id).await,
+            Self::Postgres(state) => state.intake_committed(operator_id, delivery_id).await,
         }
     }
 

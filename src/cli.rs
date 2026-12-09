@@ -79,12 +79,12 @@ const ONCE_MODE: &str = "\
 Claim at most one due task from the configured store. Run it until it stops or waits, \
 print one result line, and exit.
 
+With --linear-request, this command instead verifies one signed Linear \
+delegation-create, commits the task and its issue and session binding without \nrunning anything, prints an acknowledgement, and exits. The request-free tick is \nunchanged, and a later `altitude serve once` claims the committed task.
+
 Compute uses the remote's local isolation or the two scripts in [workers]. SQLite \
 is the default task store. To try Postgres with this command, set [store] kind = \
 \"postgres\", provide DATABASE_URL, and run altitude serve store init once.
-
-The task must already be in the store. This command does not accept client or \
-Linear requests. Use the resident remote for those.
 
 Exit 0 means the invocation finished. Read the result line to distinguish idle, \
 paused, failed, and other outcomes. Exit 1 means the invocation could not finish.";
@@ -149,7 +149,7 @@ pub enum ServeCommand {
     Install,
     Uninstall,
     #[command(about = ONCE_ABOUT, long_about = ONCE_MODE)]
-    Once,
+    Once(OnceArgs),
     #[command(hide = true, long_about = REPLY_MODE)]
     Reply(ReplyArgs),
     #[command(hide = true, long_about = STATE_MODE)]
@@ -166,6 +166,39 @@ pub enum ServeCommand {
 
 const WORKER_TOKEN_ABOUT: &str =
     "Print the token a host named NAME joins this remote with, for a host made outside it";
+
+// The signed request is one Linear webhook: the raw body, the `linear-signature`
+// header, and the `linear-delivery` header. All three travel together, or none does:
+// a body with no signature is not a request this command can authorize.
+#[derive(Debug, Args)]
+pub struct OnceArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        display_order = 1,
+        requires_all = ["linear_signature", "linear_delivery"],
+        help = "Commit this raw signed Linear webhook body and exit, instead of running a task"
+    )]
+    pub linear_request: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "HEX",
+        display_order = 2,
+        requires = "linear_request",
+        help = "The `linear-signature` header value Linear signed the body with"
+    )]
+    pub linear_signature: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        display_order = 3,
+        requires = "linear_request",
+        help = "The `linear-delivery` header value Linear gave this webhook"
+    )]
+    pub linear_delivery: Option<String>,
+}
 
 const REPLY_MODE: &str = "Record an operator's reply in the task store this remote's [store] selects, without the interface. The operator is named explicitly, so the reply is recorded under the identity the caller claims and never silently under this machine's. The store must agree the task belongs to that operator, and a store error refuses the reply rather than being read as an absent one. The reply id is the durable identity a retried caller keeps: an Iroh request id, or a hosted webhook's verified delivery id.";
 
@@ -205,10 +238,6 @@ const TASK_MODE: &str = "Create a runnable task in the task store this remote's 
 
 const CREATE_TASK_ABOUT: &str = "Create one task through the same task rules the resident uses, keyed by a delivery id the caller keeps across retries. The task is created pending, so the next `serve once` claims it.";
 
-const INTAKE_ABOUT: &str = "Commit one signed Linear delegation-create into the task store this remote's [store] selects, without the interface, a worker or the execution owner. The Linear signature, app, workspace and operator are verified; the task, its issue and session binding and the delivery record commit in one write, or nothing does. A retry under the same delivery id answers the receipt it already has, without reading the issue again, and a later `serve once` claims the task.";
-
-const INTAKE_MODE: &str = "A trusted host forwards one Linear webhook delivery. The signature and delivery id travel in --signature and --delivery-id; the raw signed body comes from --body, or stdin when it is absent. The command prints `committed <task-id>`, `replayed <task-id>`, or `ignored <reason>`, and a retry that reuses the delivery id with a different delegation is refused.";
-
 #[derive(Debug, Args)]
 pub struct TaskArgs {
     #[command(subcommand)]
@@ -219,35 +248,6 @@ pub struct TaskArgs {
 pub enum TaskCommand {
     #[command(about = CREATE_TASK_ABOUT)]
     Create(CreateTaskArgs),
-    #[command(hide = true, about = INTAKE_ABOUT, long_about = INTAKE_MODE)]
-    Intake(IntakeArgs),
-}
-
-#[derive(Debug, Args)]
-pub struct IntakeArgs {
-    #[arg(
-        long,
-        value_name = "ID",
-        display_order = 1,
-        help = "The delivery id the tracker gave this webhook; include the source if you have more than one. A retry under the same id answers the same task"
-    )]
-    pub delivery_id: String,
-
-    #[arg(
-        long,
-        value_name = "HEX",
-        display_order = 2,
-        help = "The `linear-signature` header value Linear signed the body with"
-    )]
-    pub signature: String,
-
-    #[arg(
-        long,
-        value_name = "PATH",
-        display_order = 3,
-        help = "The raw signed webhook body; reads stdin when absent"
-    )]
-    pub body: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

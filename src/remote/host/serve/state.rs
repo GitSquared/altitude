@@ -1,25 +1,12 @@
 use std::error::Error;
-use std::fs;
-use std::io::{self, Read};
 use std::str::FromStr;
-use std::sync::Arc;
-
-use axum::{
-    body::{Bytes, to_bytes},
-    extract::State,
-    http::{
-        HeaderMap, StatusCode,
-        header::{HeaderName, HeaderValue},
-    },
-};
 
 use crate::agent::AgentKind;
-use crate::cli::{CreateTaskArgs, IntakeArgs};
+use crate::cli::CreateTaskArgs;
 use crate::config::Config;
 use crate::task::store::{ReplyContinuation, ReplyOutcome, TaskState, init_store};
 use crate::task::{Delivery, TaskDraft};
 
-use super::intake::{LinearIntake, webhook};
 use super::settings::ServeSettings;
 
 // The state-only external caller: record an operator's reply in the configured store,
@@ -154,49 +141,6 @@ pub(super) async fn create_task(
         receipt.task_id
     );
     Ok(())
-}
-
-// The hosted Linear intake: one signed delegation-create, committed without the
-// interface, a worker or the store's execution owner. The body is the raw webhook the
-// tracker signed; a later `serve once` claims the task it committed. It reaches the
-// same handler a hosted `POST` reaches, so the CLI and the request path cannot drift.
-pub(super) async fn linear_intake(
-    config: &Config,
-    settings: &ServeSettings,
-    args: &IntakeArgs,
-) -> Result<(), Box<dyn Error>> {
-    let body = match &args.body {
-        Some(path) => {
-            fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?
-        }
-        None => {
-            let mut body = Vec::new();
-            io::stdin().read_to_end(&mut body)?;
-            body
-        }
-    };
-    let intake = LinearIntake::open(config, settings).await?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        HeaderName::from_static("linear-signature"),
-        HeaderValue::from_str(&args.signature)?,
-    );
-    headers.insert(
-        HeaderName::from_static("linear-delivery"),
-        HeaderValue::from_str(&args.delivery_id)?,
-    );
-    let response = webhook(State(Arc::new(intake)), headers, Bytes::from(body)).await;
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
-    let line = String::from_utf8_lossy(&bytes);
-    let line = line.trim_end();
-    if !line.is_empty() {
-        println!("{line}");
-    }
-    match status {
-        StatusCode::OK => Ok(()),
-        other => Err(format!("the Linear intake was refused with HTTP {other}").into()),
-    }
 }
 
 // The schema an external store needs before it can answer a read or a reply. It is

@@ -866,28 +866,24 @@ impl PostgresState {
         })
     }
 
-    // The delivery record a replay answers from, without an operator to scope by. More
-    // than one row under one id is a conflict rather than a replay.
+    // The delivery record a replay answers from, scoped to the operator resolved from
+    // the signed request. The key is the delivery id, so a retry finds it without
+    // reading the tracker.
     pub(super) async fn intake_committed(
         &self,
+        operator_id: &str,
         delivery_id: &str,
     ) -> Result<Option<IntakeCommit>, TaskError> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT task_id, request FROM task_intake WHERE delivery_id = $1")
-                .bind(delivery_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(TaskError::Database)?;
-        match rows.as_slice() {
-            [] => Ok(None),
-            [(task_id, request)] => Ok(Some(IntakeCommit {
-                task_id: task_id.clone(),
-                request: request.clone(),
-            })),
-            _ => Err(TaskError::OperationRejected(
-                "this delivery id was committed under more than one operator",
-            )),
-        }
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT task_id, request FROM task_intake \
+             WHERE operator_id = $1 AND delivery_id = $2",
+        )
+        .bind(operator_id)
+        .bind(delivery_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(row.map(|(task_id, request)| IntakeCommit { task_id, request }))
     }
 
     // The first delivery has no task row to lock yet, so creation is serialized on the

@@ -1,12 +1,22 @@
-// The hosted front door for a signed Linear delegation: one request verifies the
-// sender, the app, the workspace and the operator, then commits the task, its issue
-// and session binding and its delivery record in one write, and answers. It never
-// takes the store's execution owner and never grows a worker; a later `serve once`
-// tick claims the task and advances it. A retry answers from the delivery record
-// alone, so an edited issue description or a replaced receiver is not read again.
+// The shared Linear intake: one signed delegation-create, verified and committed in
+// one write. A hosted caller reaches it through `altitude serve once` with a signed
+// request, and the same handler is what a resident HTTP route would mount, so the two
+// paths cannot drift.
+//
+// The order matters. The sender is verified first, then the app, workspace and
+// operator the request is authorized against, and only then is the delivery record
+// looked up — within that operator's scope. So an authorized retry is answered from
+// the record without reading the issue, while an unauthorized one is refused before
+// any receipt is returned. A fresh admission still applies the resident's delegation
+// eligibility rules (a session that takes no new work, an issue delegated elsewhere,
+// a project that does not route the team) before it commits.
+//
+// Nothing here takes the store's execution owner or grows a worker; a later
+// `serve once` tick claims the task and advances it.
 
 use std::{error::Error, sync::Arc};
 
+use async_trait::async_trait;
 use axum::{
     body::Bytes,
     extract::State,
@@ -19,13 +29,13 @@ use crate::{
     config::Config,
     task::{Delivery, TaskDraft, TaskError, TaskHistoryEvent, TaskState, store::IntakeReceipt},
     tracker::{
-        IssueReference, TrackerKind, held_accounts,
+        IssueCopy, IssueReference, TrackerKind, held_accounts,
         providers::linear::{
             automation::{
                 AgentSessionEvent, LinearAutomation, WebhookError, parse_agent_session_event,
                 verify_signature,
             },
-            host::credentials_path,
+            host::{FRESH_DELEGATION_MS, credentials_path},
             oauth::AppCredentials,
         },
     },
@@ -37,6 +47,45 @@ const SIGNATURE_HEADER: &str = "linear-signature";
 const DELIVERY_HEADER: &str = "linear-delivery";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+// What a fresh admission asks the tracker. `LinearAutomation` answers it; a test
+// answers it without a network, which is what keeps the eligibility rules testable.
+#[async_trait]
+pub(super) trait DelegationSource: Send + Sync {
+    async fn session_is_eligible(&self, session_id: &str) -> Result<bool, String>;
+    async fn delegated_to(&self, issue_id: &str) -> Result<Option<String>, String>;
+    async fn read_issue(&self, reference: &IssueReference) -> Result<IssueCopy, String>;
+}
+
+#[async_trait]
+impl DelegationSource for LinearAutomation {
+    async fn session_is_eligible(&self, session_id: &str) -> Result<bool, String> {
+        let session = self
+            .session_state(session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        // The resident's own rule: a session the operator dismissed or Linear stopped
+        // takes nothing more, and a delegation older than the freshness window is not
+        // started again by a delivery the tracker retried.
+        Ok(session.can_receive
+            && session.made_at_ms.is_some_and(|made| {
+                chrono::Utc::now().timestamp_millis() - made <= FRESH_DELEGATION_MS
+            }))
+    }
+
+    async fn delegated_to(&self, issue_id: &str) -> Result<Option<String>, String> {
+        self.issue_delegation(issue_id)
+            .await
+            .map(|delegation| delegation.delegate_id)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_issue(&self, reference: &IssueReference) -> Result<IssueCopy, String> {
+        self.read(reference)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LinearIntake {
     config: Config,
@@ -44,9 +93,20 @@ pub(super) struct LinearIntake {
     state: TaskState,
 }
 
-// What a verified delivery did. `Committed` founded a task; `Replayed` found the one a
-// previous delivery committed; `Ignored` is a signed event that is not this machine's
-// work, acknowledged so the tracker stops retrying it.
+// A delivery that has been verified and authorized: the event, the operator it was
+// resolved to, and the request fingerprint the delivery record names.
+struct Authorized {
+    event: AgentSessionEvent,
+    owner: String,
+    author: String,
+    app_user: String,
+    request: String,
+    delivery_id: String,
+}
+
+// What a verified delivery did. `Committed` founded a task; `Replayed` found the one
+// a previous delivery committed for this operator; `Ignored` is a signed event that is
+// not this machine's work, acknowledged so the tracker stops retrying it.
 pub(super) enum IntakeOutcome {
     Committed { task_id: String },
     Replayed { task_id: String },
@@ -54,10 +114,12 @@ pub(super) enum IntakeOutcome {
 }
 
 // Why a delivery was not committed. The status a hosted caller answers with follows
-// from the kind: a missing or wrong signature, a malformed or conflicting delivery,
-// and a store or tracker that cannot be reached are three different problems.
+// from the kind: a missing or wrong signature, a request outside this machine's app,
+// workspace or operator scope, a malformed or conflicting delivery, and a store or
+// tracker that cannot be reached are different problems, and none of them is a task.
 pub(super) enum IntakeRefusal {
     Unauthorized(String),
+    Forbidden(String),
     Rejected(String),
     Unavailable(String),
 }
@@ -77,6 +139,37 @@ impl LinearIntake {
 
     pub(super) async fn commit(
         &self,
+        delivery_id: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<IntakeOutcome, IntakeRefusal> {
+        // The app and workspace a request is authorized against come from the current
+        // credential, not the signed body, so a request for another app or workspace
+        // cannot authorize itself.
+        let credentials = AppCredentials::load(&credentials_path(&self.config))
+            .map_err(IntakeRefusal::Unavailable)?;
+        let source = LinearAutomation::new(
+            credentials.access_token(),
+            &credentials.workspace_id,
+            &credentials.app_user_id,
+        )
+        .map_err(|error| IntakeRefusal::Unavailable(error.to_string()))?;
+        self.commit_with(
+            &credentials.workspace_id,
+            &credentials.app_user_id,
+            &source,
+            delivery_id,
+            signature,
+            body,
+        )
+        .await
+    }
+
+    async fn commit_with<S: DelegationSource + ?Sized>(
+        &self,
+        workspace: &str,
+        app_user: &str,
+        source: &S,
         delivery_id: &str,
         signature: &str,
         body: &[u8],
@@ -115,11 +208,40 @@ impl LinearIntake {
                 reason: "not a delegation-create",
             });
         }
-        // The request fingerprint is built from the signed event's identity, never from
-        // the issue's mutable text. A replay is answered from it before the issue is
-        // read, so a retry after an edit keeps the receipt it already has.
+        if event.oauth_client_id != tracker.client_id {
+            return Err(IntakeRefusal::Forbidden(
+                "this delegation belongs to another OAuth application".to_owned(),
+            ));
+        }
+        if let Err(error) = event.validate(workspace, app_user) {
+            return Err(match error {
+                WebhookError::ForeignWorkspace | WebhookError::ForeignApp => {
+                    IntakeRefusal::Forbidden(format!(
+                        "this delegation is not for this app or workspace: {error}"
+                    ))
+                }
+                other => IntakeRefusal::Rejected(format!(
+                    "this delegation is not for this machine: {other}"
+                )),
+            });
+        }
+        let Some(author) = event.delegation_author_id() else {
+            return Err(IntakeRefusal::Rejected(
+                "the delegation names nobody who asked for it".to_owned(),
+            ));
+        };
+        let author = author.to_owned();
+        let Some(owner) = operator_for_user(&self.config, &author) else {
+            return Err(IntakeRefusal::Forbidden(
+                "this delegation was not made by one of this machine's operators".to_owned(),
+            ));
+        };
         let request = delegation_request(&event);
-        match self.state.intake_committed(delivery_id).await {
+        // The record is looked up within the operator's own scope, after the app,
+        // workspace and operator have all been checked. A retry is answered here, so
+        // it never reads the mutable issue description, and another operator's
+        // delivery id is not answered with a receipt that is not theirs.
+        match self.state.intake_committed(&owner, delivery_id).await {
             Ok(Some(commit)) if commit.request == request => {
                 return Ok(IntakeOutcome::Replayed {
                     task_id: commit.task_id,
@@ -135,57 +257,68 @@ impl LinearIntake {
                 return Err(IntakeRefusal::Unavailable(error.to_string()));
             }
         }
-        self.create(delivery_id, &event, &request).await
+        self.admit(
+            &Authorized {
+                event,
+                owner,
+                author,
+                app_user: app_user.to_owned(),
+                request,
+                delivery_id: delivery_id.to_owned(),
+            },
+            source,
+        )
+        .await
     }
 
-    async fn create(
+    async fn admit<S: DelegationSource + ?Sized>(
         &self,
-        delivery_id: &str,
-        event: &AgentSessionEvent,
-        request: &str,
+        authorized: &Authorized,
+        source: &S,
     ) -> Result<IntakeOutcome, IntakeRefusal> {
-        let tracker = self
-            .settings
-            .tracker
-            .as_ref()
-            .expect("a delivery was verified against a configured tracker");
-        if event.oauth_client_id != tracker.client_id {
-            return Err(IntakeRefusal::Rejected(
-                "this delegation belongs to another OAuth application".to_owned(),
+        let Authorized {
+            event,
+            owner,
+            author,
+            app_user,
+            request,
+            delivery_id,
+        } = authorized;
+        let session_id = event.agent_session.id.as_str();
+        if !source
+            .session_is_eligible(session_id)
+            .await
+            .map_err(IntakeRefusal::Unavailable)?
+        {
+            return Err(IntakeRefusal::Forbidden(
+                "the Linear session this delegation was made in takes no new work".to_owned(),
             ));
         }
-        let credentials = AppCredentials::load(&credentials_path(&self.config))
-            .map_err(IntakeRefusal::Unavailable)?;
-        if let Err(error) = event.validate(&credentials.workspace_id, &credentials.app_user_id) {
-            return Err(IntakeRefusal::Rejected(format!(
-                "this delegation is not for this machine: {error}"
-            )));
-        }
-        let Some(author) = event.delegation_author_id() else {
-            return Ok(IntakeOutcome::Ignored {
-                reason: "a delegation with nobody to answer",
-            });
-        };
-        let Some(owner) = operator_for_user(&self.config, author) else {
-            return Ok(IntakeOutcome::Ignored {
-                reason: "not one of this machine's operators",
-            });
-        };
         let Some(issue_id) = event.agent_session.issue_id.as_deref() else {
-            return Ok(IntakeOutcome::Ignored {
-                reason: "a delegation with no issue",
-            });
+            return Err(IntakeRefusal::Rejected(
+                "the delegation names no issue".to_owned(),
+            ));
         };
-        let scoped = self
-            .config
-            .for_operator(&owner)
-            .map_err(|error| IntakeRefusal::Unavailable(error.to_string()))?;
-        // Read-only: an intake never creates or rewrites the operator's settings, and
-        // several deliveries reading one operator's projects must not contend on the
-        // settings lock.
-        let operator_settings = scoped.settings_if_written().ok_or_else(|| {
-            IntakeRefusal::Rejected(format!("operator {owner} has no settings on this machine"))
-        })?;
+        match source
+            .delegated_to(issue_id)
+            .await
+            .map_err(IntakeRefusal::Unavailable)?
+        {
+            Some(delegate) if &delegate == app_user => {}
+            // The resident's rule: an issue delegated to another app, or to nobody, is
+            // not this machine's work, and a task founded here would be one no sweep
+            // would keep watching.
+            Some(_) => {
+                return Err(IntakeRefusal::Forbidden(
+                    "this issue is delegated to another app".to_owned(),
+                ));
+            }
+            None => {
+                return Err(IntakeRefusal::Forbidden(
+                    "this issue is not delegated to this app".to_owned(),
+                ));
+            }
+        }
         let reference = IssueReference {
             provider: TrackerKind::Linear,
             workspace_id: event.organization_id.clone(),
@@ -193,40 +326,44 @@ impl LinearIntake {
             identifier: String::new(),
             url: String::new(),
         };
-        let automation = LinearAutomation::new(
-            credentials.access_token(),
-            &credentials.workspace_id,
-            &credentials.app_user_id,
-        )
-        .map_err(|error| IntakeRefusal::Unavailable(error.to_string()))?;
-        let issue = automation
-            .read(&reference)
+        let issue = source
+            .read_issue(&reference)
             .await
+            .map_err(IntakeRefusal::Unavailable)?;
+        let scoped = self
+            .config
+            .for_operator(owner)
             .map_err(|error| IntakeRefusal::Unavailable(error.to_string()))?;
+        // Read-only: an intake never creates or rewrites the operator's settings, and
+        // several deliveries reading one operator's projects must not contend on the
+        // settings lock.
+        let operator_settings = scoped.settings_if_written().ok_or_else(|| {
+            IntakeRefusal::Forbidden(format!("operator {owner} has no settings on this machine"))
+        })?;
         let Some(scope) = issue.issue.scope.as_ref() else {
-            return Err(IntakeRefusal::Rejected(
-                "the Linear issue names no team".to_owned(),
+            return Err(IntakeRefusal::Forbidden(
+                "the Linear issue names no team to route".to_owned(),
             ));
         };
         let Some(project) = project_for_scope(operator_settings.projects(), scope) else {
-            return Ok(IntakeOutcome::Ignored {
-                reason: "no project routes this issue's team",
-            });
+            return Err(IntakeRefusal::Forbidden(
+                "no project routes this issue's team".to_owned(),
+            ));
         };
         if !project
             .tracker
             .as_ref()
             .is_some_and(|route| route.accepts_delegated_work)
         {
-            return Ok(IntakeOutcome::Ignored {
-                reason: "the project does not accept delegated work",
-            });
+            return Err(IntakeRefusal::Forbidden(
+                "the project does not accept delegated work".to_owned(),
+            ));
         }
         let agent = project
             .agent
             .or_else(|| operator_settings.agent())
             .ok_or_else(|| {
-                IntakeRefusal::Rejected(format!("no agent is chosen for project {}", project.name))
+                IntakeRefusal::Forbidden(format!("no agent is chosen for project {}", project.name))
             })?;
         let label = event
             .agent_session
@@ -243,7 +380,7 @@ impl LinearIntake {
         let title = issue.issue.title.trim().to_owned();
         let mut arrival = vec![TaskHistoryEvent::TrackerIssueBound {
             issue,
-            delegation: Some(event.agent_session.id.clone()),
+            delegation: Some(session_id.to_owned()),
         }];
         if !title.is_empty() {
             arrival.push(TaskHistoryEvent::TaskTitleSet { title });
@@ -251,7 +388,7 @@ impl LinearIntake {
         let draft = TaskDraft {
             intent,
             project,
-            operator_id: owner,
+            operator_id: owner.to_owned(),
             operator_label: label,
             host: identity.label,
             agent_kind: Some(agent),
@@ -358,6 +495,9 @@ fn refusal_response(refusal: IntakeRefusal) -> Response {
         IntakeRefusal::Unauthorized(reason) => {
             (StatusCode::UNAUTHORIZED, format!("{reason}\n")).into_response()
         }
+        IntakeRefusal::Forbidden(reason) => {
+            (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response()
+        }
         IntakeRefusal::Rejected(reason) => {
             (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response()
         }
@@ -366,3 +506,6 @@ fn refusal_response(refusal: IntakeRefusal) -> Response {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
