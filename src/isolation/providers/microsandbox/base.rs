@@ -17,8 +17,8 @@ use microsandbox::snapshot::Snapshot;
 // full image is 380 MB against 76 MB, mostly headers and tools no task was promised.
 pub(super) const BASE_IMAGE: &str = "node:22-bookworm-slim";
 
-// No clang: it brings LLVM (about 220 MB unpacked) for the few builds that need
-// libclang, which install it in their own setup command. Node and npm come from the image
+// No clang or cmake: clang brings LLVM (about 220 MB unpacked), and the few builds
+// that need either install it in their own setup command. Node and npm come from the image
 // rather than a distribution package, so they are not in this list and the
 // description asks them for their versions separately. `gh` is here because the
 // GitHub profile used to install its own tools, which a setup step on a worker host
@@ -44,7 +44,6 @@ const WORKSPACE_PACKAGES: &[&str] = &[
     "build-essential",
     "pkg-config",
     "libssl-dev",
-    "cmake",
     "perl",
     // A headless browser, so an agent can look at the pages it changes. With
     // libatk-bridge, its libraries are all a browser Playwright downloads needs too, and
