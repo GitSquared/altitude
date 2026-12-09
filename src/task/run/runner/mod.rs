@@ -348,15 +348,17 @@ where
 
     // The same plain message from a transport that says who is asking. The store
     // proves the task is still kept and theirs in the transaction that records the
-    // message; the resident host adds the admission wake that only a driver has.
+    // message; the resident host adds the admission wake that only a driver has. A
+    // caller-owned delivery id makes a retry of the same message land once.
     pub async fn express_input_for_operator(
         &self,
         operator: &str,
         task_id: &str,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<(), TaskRecorderError> {
         self.recorder
-            .express_input_as(operator, task_id, body)
+            .express_input_as(operator, task_id, body, delivery_id)
             .await?;
         self.admit();
         Ok(())

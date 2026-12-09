@@ -81,7 +81,7 @@ impl TaskStore {
             .ok_or(TaskError::OperationRejected(
                 "this task is no longer in play",
             ))?;
-        let task = Self::write_operator_input(&mut transaction, task, body).await?;
+        let task = Self::write_operator_input(&mut transaction, task, body, None).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
     }
@@ -97,6 +97,7 @@ impl TaskStore {
         operator: &str,
         task_id: &str,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<Task, TaskError> {
         let mut transaction = self
             .pool
@@ -113,7 +114,7 @@ impl TaskStore {
                 "this task is not active under your identity",
             ));
         }
-        let task = Self::write_operator_input(&mut transaction, task, body).await?;
+        let task = Self::write_operator_input(&mut transaction, task, body, delivery_id).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
     }
@@ -125,7 +126,18 @@ impl TaskStore {
         transaction: &mut Transaction<'_, Sqlite>,
         task: Task,
         body: String,
+        delivery_id: Option<&str>,
     ) -> Result<Task, TaskError> {
+        // A caller that names its delivery asks for the message to land once: the
+        // input this id already recorded is this same message, and a replay of it is
+        // answered with the task rather than written again. Read in the transaction
+        // that would write it, so a concurrent retry cannot pass the check and append
+        // a second input and wake.
+        if let Some(delivery_id) = delivery_id
+            && Self::has_operator_input_delivery(transaction, &task.id, delivery_id).await?
+        {
+            return Ok(task);
+        }
         if task.facts.accepted {
             return Err(TaskError::OperationRejected(
                 "this task has already been accepted",
@@ -145,7 +157,7 @@ impl TaskStore {
             },
             source: TaskInputSource::Interface,
             body,
-            external_id: None,
+            external_id: delivery_id.map(str::to_owned),
         };
         let intends = if task.facts.is_awake() {
             Vec::new()
@@ -160,6 +172,31 @@ impl TaskStore {
             });
         Self::write_events(transaction, &task.id, &events).await?;
         Self::read_task(transaction, &task.id).await
+    }
+
+    // Whether this task already holds the caller's delivery as an operator input. The
+    // steer and the wake both carry the input the message became, so either is the
+    // write a replay must recognise.
+    async fn has_operator_input_delivery(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task_id: &str,
+        delivery_id: &str,
+    ) -> Result<bool, TaskError> {
+        let recorded: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT 1 FROM task_event_logs
+            WHERE task_id = ?1
+              AND event_type IN ('steer', 'wake')
+              AND json_extract(payload, '$.data.input.external_id') = ?2
+            LIMIT 1
+            "#,
+        )
+        .bind(task_id)
+        .bind(delivery_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(recorded.is_some())
     }
 
     pub async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {

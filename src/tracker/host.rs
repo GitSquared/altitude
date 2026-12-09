@@ -69,12 +69,20 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn resolve_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn reopen_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn events(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<(i64, TaskHistoryEvent)>>;
-    fn steer(&self, task_id: String, message: String) -> DelegatedWorkFuture<'_, ()>;
+    fn steer(
+        &self,
+        owner: String,
+        task_id: String,
+        message: String,
+        delivery_id: Option<String>,
+    ) -> DelegatedWorkFuture<'_, ()>;
     fn reply(
         &self,
+        owner: String,
         task_id: String,
         thread_id: String,
         answer: String,
+        reply_id: Option<String>,
     ) -> DelegatedWorkFuture<'_, ()>;
     // A reaction, which is not an instruction: the machine hands it to a task that is
     // working and does nothing for one that is not.

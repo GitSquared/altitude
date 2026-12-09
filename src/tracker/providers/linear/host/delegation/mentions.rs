@@ -76,11 +76,13 @@ impl RemoteTracker {
             return Ok(());
         }
         host.steer(
+            task.owner.clone(),
             task.task_id.clone(),
             format!(
                 "A mention from the task's operator:\n\n{body}\n\n\
                  This comment was addressed to you. Continue the task with it."
             ),
+            None,
         )
         .await?;
         self.create_system_activity(
