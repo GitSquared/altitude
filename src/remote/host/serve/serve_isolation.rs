@@ -278,6 +278,18 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
+    fn abandon_launch(
+        &self,
+        id: String,
+    ) -> impl Future<Output = Result<(), IsolationError>> + Send {
+        async move {
+            match self {
+                Self::Microsandbox(engine) => engine.abandon_launch(id).await,
+                Self::Workers(engine) => engine.abandon_launch(id).await,
+            }
+        }
+    }
+
     fn stage_capsule(
         &self,
         id: String,

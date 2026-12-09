@@ -628,6 +628,18 @@ pub trait IsolationEngine: Send + Sync {
         async {}
     }
 
+    // Take down a launch nobody can ask about, without asking it. Only for a launch
+    // whose outcome was never recorded: the work it was for is still in the task's
+    // capsule, so the machine is all there is to lose, and a host that came back
+    // later holding a sandbox nothing was restored into would be the worse outcome.
+    // Engines that hold their sandboxes themselves always know, so never get here.
+    fn abandon_launch(
+        &self,
+        id: String,
+    ) -> impl Future<Output = Result<(), IsolationError>> + Send {
+        self.remove(id)
+    }
+
     // Stop everything the sandbox is running. Archiving a tree that is still being written
     // is how a capsule fails, and a turn's processes are not the whole of what writes: a
     // package manager or a dev server keeps going after the turn that started it.

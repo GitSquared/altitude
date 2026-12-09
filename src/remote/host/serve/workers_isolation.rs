@@ -850,6 +850,15 @@ impl IsolationEngine for WorkersIsolation {
         }
     }
 
+    // The host is never asked: it is the one that cannot be reached. The deprovision
+    // script is handed its name and is the place that knows whether it is already gone.
+    async fn abandon_launch(&self, id: String) -> Result<(), IsolationError> {
+        self.fleet
+            .deprovision_worker(&id)
+            .await
+            .map_err(IsolationError::new)
+    }
+
     async fn stage_capsule(
         &self,
         id: String,

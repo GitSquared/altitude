@@ -355,10 +355,32 @@ where
                                 )
                                 .await?;
                         }
+                        // A launch holds no work: the task's capsule is still here, and
+                        // a turn starts only once a launch is recorded as done. So its
+                        // host is taken down by name and the launch recorded as over,
+                        // and the next start builds a new one and restores into it. A
+                        // host left to come back later would be reattached with nothing
+                        // restored, and deferring here keeps the claim below, so the
+                        // task would never be admitted again. Only if the host cannot
+                        // be taken down is the task left for a later recovery.
                         SandboxLiveness::Unknown => {
-                            return Err(TaskRecorderError::SandboxUnreachable {
-                                task_id: task.id.clone(),
-                            });
+                            if let Err(error) = recorder.isolation.abandon_launch(launching.clone()).await {
+                                tracing::warn!(task = %task.id, sandbox = %launching, %error, "could not take down a launch the restart cut off");
+                                return Err(TaskRecorderError::SandboxUnreachable {
+                                    task_id: task.id.clone(),
+                                });
+                            }
+                            tracing::info!(
+                                task = %task.id,
+                                sandbox = %launching,
+                                "a launch the restart cut off was taken down; the next start builds a new one"
+                            );
+                            task = recorder
+                                .record(
+                                    &task.id,
+                                    &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
+                                )
+                                .await?;
                         }
                     }
                 }
