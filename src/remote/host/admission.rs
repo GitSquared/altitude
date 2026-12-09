@@ -33,6 +33,9 @@ pub struct InputFacts {
     pub is_tracked_thread: bool,
     pub is_task_issue: bool,
     pub has_other_humans: bool,
+    // The words name somebody else and not the agent: "@marie, should be better now"
+    // on the task's issue is the operator talking to Marie, wherever it is written.
+    pub addresses_someone_else: bool,
 }
 
 pub fn decide(facts: &InputFacts) -> Admission {
@@ -46,6 +49,12 @@ pub fn decide(facts: &InputFacts) -> Admission {
             Actor::OtherHuman => Admission::Redirect,
             Actor::Agent => Admission::Ignore,
         };
+    }
+
+    // Past this point nothing names the agent, so a comment that names somebody else
+    // is for them: the agent reads it with the rest of the issue when it next works.
+    if facts.addresses_someone_else {
+        return Admission::Context;
     }
 
     if facts.is_tracked_thread && facts.actor == Actor::Operator {

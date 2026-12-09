@@ -222,6 +222,11 @@ impl RemoteTracker {
             .thread_of_comment(&task.task_id, &site, host)
             .await?
             .filter(Thread::is_unresolved);
+        let body = if event.body.trim().is_empty() {
+            site.body.as_str()
+        } else {
+            event.body.as_str()
+        };
         let facts = InputFacts {
             actor,
             is_mention: event.is_mention,
@@ -234,6 +239,7 @@ impl RemoteTracker {
                 && site.issue_id.is_some()
                 && site.parent_id.is_none(),
             has_other_humans,
+            addresses_someone_else: !event.is_mention && names_someone(body),
         };
         let decision = admission::decide(&facts);
         tracing::info!(
@@ -250,11 +256,7 @@ impl RemoteTracker {
             Admission::Ignore | Admission::Context => Ok(()),
             Admission::Wake => {
                 self.react_eyes(&event.comment_id).await;
-                let body = if event.body.trim().is_empty() {
-                    site.body.clone()
-                } else {
-                    event.body.clone()
-                };
+                let body = body.to_owned();
                 if let Some(thread) = &answered {
                     // The reply answers the thread it is in. Whether an answer
                     // settles a question is the agent's to judge and it says so with
@@ -494,4 +496,25 @@ impl RemoteTracker {
         .await
         .map_err(|error| error.to_string())
     }
+}
+
+// Whether a comment names a person: Linear's mention link, or an `@handle` that starts a
+// word (an address like `name@example.com` does not). Only asked of a comment that does
+// not mention the agent, so any name it finds is somebody else's.
+fn names_someone(body: &str) -> bool {
+    if body.contains("mention://user/") {
+        return true;
+    }
+    let mut previous = None;
+    let mut characters = body.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '@'
+            && previous.is_none_or(|before: char| before.is_whitespace() || "([".contains(before))
+            && characters.peek().is_some_and(|next| next.is_alphanumeric())
+        {
+            return true;
+        }
+        previous = Some(character);
+    }
+    false
 }
