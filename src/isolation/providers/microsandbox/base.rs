@@ -13,15 +13,17 @@ use super::packages::Packages;
 use super::{MicrosandboxIsolation, output_tail};
 use microsandbox::snapshot::Snapshot;
 
-// The official Node image rather than a bare distribution: it already carries Node
-// 22, npm, git, and the C toolchain a project's setup expects, so building the
-// workspace is one small apt run rather than a third-party repository and a hundred
-// packages configured one at a time. Its layers are prebuilt, so the runtime unpacks
-// them in one step where dpkg would spend minutes on the same work.
-pub(super) const BASE_IMAGE: &str = "node:22-bookworm";
+// The official Node image rather than a bare distribution, so Node 22 and npm come
+// prebuilt rather than from a third-party repository. Its slim variant: the full one
+// is about 380 MB to download, mostly development headers and version-control tools
+// no task was promised (PostgreSQL, MySQL, ImageMagick, Mercurial, Subversion), where
+// this is about 76 MB and everything a task may rely on is in the list below.
+pub(super) const BASE_IMAGE: &str = "node:22-bookworm-slim";
 
-// What a task may rely on in the workspace, and what the environment reports. Most
-// are already in the image; apt installs the rest. Node and npm come from the image
+// What a task may rely on in the workspace, and what the environment reports; apt
+// installs whichever the image does not already carry. gcc is the C compiler; clang
+// is not here, because it brings LLVM (about 220 MB unpacked) for the few builds that
+// need libclang, and a project that does installs it in its own setup command. Node and npm come from the image
 // rather than a distribution package, so they are not in this list and the
 // description asks them for their versions separately. `gh` is here because the
 // GitHub profile used to install its own tools, which a setup step on a worker host
@@ -48,7 +50,6 @@ const WORKSPACE_PACKAGES: &[&str] = &[
     "pkg-config",
     "libssl-dev",
     "cmake",
-    "clang",
     "perl",
     // A headless browser, so an agent can look at the pages it changes. With
     // libatk-bridge, its libraries are all a browser Playwright downloads needs too, and
@@ -61,7 +62,8 @@ const WORKSPACE_PACKAGES: &[&str] = &[
 
 fn workspace_setup() -> String {
     format!(
-        "set -eu\n\
+        "# on {}: a different base image is a different build\n\
+         set -eu\n\
          export DEBIAN_FRONTEND=noninteractive\n\
          apt-get -o Acquire::Retries=3 update\n\
          apt-get -o Acquire::Retries=3 install -y --no-install-recommends {}\n\
@@ -72,6 +74,7 @@ fn workspace_setup() -> String {
          mkdir -p /altitude\n\
          cat > /root/README.md <<'ALTITUDE_WORKSPACE_README'\n\
          {}ALTITUDE_WORKSPACE_README\n",
+        BASE_IMAGE,
         WORKSPACE_PACKAGES.join(" "),
         include_str!("../assets/workspace.md"),
     )
