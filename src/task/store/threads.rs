@@ -138,38 +138,13 @@ impl TaskStore {
         {
             return Ok(task);
         }
-        if task.facts.accepted {
-            return Err(TaskError::OperationRejected(
-                "this task has already been accepted",
-            ));
-        }
-        if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
-            return Err(TaskError::OperationRejected(
-                "the task is awaiting transfer confirmation",
-            ));
-        }
-        let input = TaskInput {
-            id: uuid::Uuid::new_v4().to_string(),
-            at_ms: now_ms(),
-            author: TaskInputAuthor::Operator {
-                id: task.facts.operator_id.clone().unwrap_or_default(),
-                label: task.facts.operator_label.clone().unwrap_or_default(),
-            },
-            source: TaskInputSource::Interface,
-            body,
-            external_id: delivery_id.map(str::to_owned),
-        };
+        validate_operator_input(&task)?;
         let intends = if task.facts.is_awake() {
             Vec::new()
         } else {
             Self::inputs_in(transaction, &task).await?
         };
-        let events =
-            TaskHistoryEvent::steer_or_wake(task.facts.is_awake(), Cue::Input { input }, |cue| {
-                let mut intends = intends;
-                intends.extend(cue.input().cloned());
-                instruction_wake(&intends)
-            });
+        let events = operator_input_events(&task, body, delivery_id.map(str::to_owned), intends);
         Self::write_events(transaction, &task.id, &events).await?;
         Self::read_task(transaction, &task.id).await
     }
@@ -636,6 +611,51 @@ impl TaskStore {
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(task)
     }
+}
+
+// The two answers that stop a plain message before it is written: an accepted task and
+// one being handed to another machine. Both stores reach this one decision, so neither
+// can record where the other would refuse.
+pub(super) fn validate_operator_input(task: &Task) -> Result<(), TaskError> {
+    if task.facts.accepted {
+        return Err(TaskError::OperationRejected(
+            "this task has already been accepted",
+        ));
+    }
+    if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
+        return Err(TaskError::OperationRejected(
+            "the task is awaiting transfer confirmation",
+        ));
+    }
+    Ok(())
+}
+
+// The message and the steer or wake it becomes, from the task the caller read for the
+// write that records it. The prompt is rendered from the inputs the caller read plus the
+// new message, so a stopped task opens with the same words on both stores. `external_id`
+// is the caller's durable delivery, kept on the input so a retry can recognise the write
+// it already made.
+pub(super) fn operator_input_events(
+    task: &Task,
+    body: String,
+    external_id: Option<String>,
+    mut inputs: Vec<TaskInput>,
+) -> Vec<TaskHistoryEvent> {
+    let input = TaskInput {
+        id: uuid::Uuid::new_v4().to_string(),
+        at_ms: now_ms(),
+        author: TaskInputAuthor::Operator {
+            id: task.facts.operator_id.clone().unwrap_or_default(),
+            label: task.facts.operator_label.clone().unwrap_or_default(),
+        },
+        source: TaskInputSource::Interface,
+        body,
+        external_id,
+    };
+    TaskHistoryEvent::steer_or_wake(task.facts.is_awake(), Cue::Input { input }, |cue| {
+        inputs.extend(cue.input().cloned());
+        instruction_wake(&inputs)
+    })
 }
 
 // The operator's own words, in the order the log recorded them: the founding intent,
