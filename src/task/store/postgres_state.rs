@@ -593,19 +593,7 @@ impl TaskReadBackend for PostgresState {
         .fetch_all(&self.pool)
         .await
         .map_err(TaskError::Database)?;
-        let mut logs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let events = self.task_events(&row.id).await?;
-            logs.push(TaskLog {
-                id: row.id,
-                agent_kind: row.agent_kind,
-                host: row.host,
-                removed_at_ms: row.removed_at_ms,
-                created_at_ms: row.created_at_ms,
-                events,
-            });
-        }
-        Ok(logs)
+        self.read_logs_for_rows(rows).await
     }
 }
 
@@ -629,6 +617,24 @@ impl PostgresState {
                     .map_err(TaskError::HistoryData)
             })
             .collect()
+    }
+
+    // The logs of the rows a query already bounded, in the order the query returned
+    // them. Reading only these rows is what keeps a list from folding the whole store.
+    async fn read_logs_for_rows(&self, rows: Vec<TaskLogRow>) -> Result<Vec<TaskLog>, TaskError> {
+        let mut logs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let events = self.task_events(&row.id).await?;
+            logs.push(TaskLog {
+                id: row.id,
+                agent_kind: row.agent_kind,
+                host: row.host,
+                removed_at_ms: row.removed_at_ms,
+                created_at_ms: row.created_at_ms,
+                events,
+            });
+        }
+        Ok(logs)
     }
 }
 
@@ -712,6 +718,36 @@ impl PostgresState {
             .filter(|log| log.removed_at_ms.is_none())
             .map(task_from_log)
             .filter(|task| !task.facts.accepted)
+            .collect())
+    }
+
+    // The tasks a pull request watch may look at, newest event first. The query bounds
+    // the read to kept tasks that are not yet accepted; `is_pull_request_watch` then
+    // applies the selector from the typed replay both stores fold, so the rule is not
+    // restated in a second SQL dialect. The resident keeps its own
+    // `Task::watches_pull_requests` filter, which also drops the tasks with no linked
+    // pull request.
+    pub(super) async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
+        let rows: Vec<TaskLogRow> = sqlx::query_as(
+            "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks \
+             WHERE removed_at_ms IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM finished_tasks \
+                   WHERE finished_tasks.task_id = tasks.id) \
+             ORDER BY COALESCE((SELECT MAX(sequence) FROM task_event_logs \
+                 WHERE task_id = tasks.id), 0) DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(self
+            .read_logs_for_rows(rows)
+            .await?
+            .into_iter()
+            .filter_map(|log| {
+                let kept = log.removed_at_ms.is_none();
+                let task = task_from_log(log);
+                is_pull_request_watch(kept, &task).then_some(task)
+            })
             .collect())
     }
 
@@ -1622,6 +1658,28 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             pending_inputs: read.pending_inputs,
             pending_replies: read.pending_replies,
         },
+    }
+}
+
+// Whether a task is one the pull request watch's selector reads: kept, not accepted,
+// and either working or stopped on a pause that still watches the pull requests. It
+// is the same rule the SQLite projection states in its `WHERE`, read from the typed
+// replay both stores fold. The resident's `Task::watches_pull_requests` then narrows
+// it to a task that actually linked a pull request and may still work on it.
+fn is_pull_request_watch(kept: bool, task: &Task) -> bool {
+    if !kept || task.facts.accepted {
+        return false;
+    }
+    match task.facts.execution_status {
+        TaskExecutionStatus::Running | TaskExecutionStatus::Pending => true,
+        TaskExecutionStatus::Paused => matches!(
+            task.facts.execution_pause_reason,
+            Some(
+                TaskExecutionPauseReason::AwaitingReviewChecks
+                    | TaskExecutionPauseReason::AwaitingOperator
+            )
+        ),
+        TaskExecutionStatus::Completed | TaskExecutionStatus::Failed => false,
     }
 }
 

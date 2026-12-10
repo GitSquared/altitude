@@ -2,12 +2,20 @@
 // plan replay into the task a resident list/watch reads, a task never renamed or
 // planned keeps `None`, the recorded failure replays until a new turn starts, an
 // empty plan update is an explicit empty plan, the linked pull requests and their
-// latest observations replay as the SQLite views read them, and a batch of
-// observations records only the states that actually changed. They are pure folds
-// over a `TaskLog`, so they run everywhere and touch no database.
+// latest observations replay as the SQLite views read them, a batch of observations
+// records only the states that actually changed, and the pull request watch selector
+// reads the same statuses the SQLite projection's `WHERE` does. The projection tests
+// are pure folds over a `TaskLog`, so they run everywhere and touch no database; the
+// watch selector is also checked against a real SQLite store, and against a live
+// Postgres in a throwaway schema when `ALTITUDE_TEST_POSTGRES` is set.
 
 use super::*;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::env;
+
+use crate::config::Config;
 use crate::project::Project;
+use crate::task::store::journey::{StoreKind, TaskState};
 use crate::task::{TaskPlanStatus, TaskPlanStep};
 use crate::vcs::{MergeState, PullRequestState, VcsProviderKind};
 
@@ -574,4 +582,356 @@ fn only_the_observations_that_changed_are_recorded() {
         ],
     );
     assert_eq!(observed_pairs(&events), [("43", "new")]);
+}
+
+// One pause with a reason the watch selector reads or must refuse.
+fn execution_paused(reason: TaskExecutionPauseReason) -> TaskHistoryEvent {
+    TaskHistoryEvent::ExecutionPaused {
+        execution_status: TaskExecutionStatus::Paused,
+        has_sandbox: false,
+        has_capsule: false,
+        execution_pause_reason: reason,
+        capsule_path: String::new(),
+    }
+}
+
+// The accepted ending the selector must never read as a watch.
+fn task_completed() -> TaskHistoryEvent {
+    TaskHistoryEvent::TaskCompleted {
+        execution_status: TaskExecutionStatus::Completed,
+    }
+}
+
+// Whether a log is a candidate the pull request watch would look at, with the task
+// kept: the typed-replay half of the selector, over the same `task_from_log` the store
+// projects.
+fn is_watch(events: Vec<TaskHistoryEvent>) -> bool {
+    let task = task_from_log(log(events));
+    is_pull_request_watch(true, &task)
+}
+
+// A task that is working or about to, or stopped on something it waits on, is a
+// watch; one paused on a reason it does not watch on is not.
+#[test]
+fn a_pending_task_is_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(is_watch(vec![intent("operator-1", "Gaby", project)]));
+}
+
+#[test]
+fn a_running_task_is_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        turn_started(),
+    ]));
+}
+
+#[test]
+fn a_task_paused_on_its_checks_is_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        execution_paused(TaskExecutionPauseReason::AwaitingReviewChecks),
+    ]));
+}
+
+#[test]
+fn a_task_paused_on_the_operator_is_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        execution_paused(TaskExecutionPauseReason::AwaitingOperator),
+    ]));
+}
+
+#[test]
+fn a_task_paused_for_another_reason_is_not_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(!is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        execution_paused(TaskExecutionPauseReason::AwaitingLimit),
+    ]));
+}
+
+#[test]
+fn an_accepted_task_is_not_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(!is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        task_completed(),
+    ]));
+}
+
+#[test]
+fn a_failed_task_is_not_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    assert!(!is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        execution_failed("the run failed"),
+    ]));
+}
+
+#[test]
+fn a_removed_task_is_not_a_pull_request_watch() {
+    let project = Project::new("alt90");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        turn_started(),
+    ]));
+    assert!(!is_pull_request_watch(false, &task));
+}
+
+// The selector reads the status, not the links: an unlinked running task is a
+// candidate the store returns, and the resident's own `watches_pull_requests` drops it
+// there. A linked one is a candidate too, so the store's membership is the same with
+// or without a link.
+#[test]
+fn a_link_does_not_change_whether_a_task_is_a_candidate() {
+    let project = Project::new("alt90");
+    let unlinked = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project.clone()),
+        turn_started(),
+    ]));
+    let linked = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        turn_started(),
+        linked("42", "42"),
+    ]));
+    assert!(unlinked.pull_requests.is_empty());
+    assert!(!linked.pull_requests.is_empty());
+    assert!(is_pull_request_watch(true, &unlinked));
+    assert!(is_pull_request_watch(true, &linked));
+}
+
+// The newest status and pause reason win: a task that recovered from a wait is read by
+// its newest status, and a task paused after working is read by the pause.
+#[test]
+fn the_newest_status_and_pause_reason_are_what_the_selector_reads() {
+    let project = Project::new("alt90");
+    assert!(is_watch(vec![
+        intent("operator-1", "Gaby", project.clone()),
+        execution_paused(TaskExecutionPauseReason::AwaitingLimit),
+        turn_started(),
+    ]));
+    assert!(!is_watch(vec![
+        intent("operator-1", "Gaby", project),
+        turn_started(),
+        execution_paused(TaskExecutionPauseReason::AwaitingLimit),
+    ]));
+}
+
+// The candidates a store returns, by id, in the order it returns them.
+async fn watch_ids(state: &TaskState) -> Vec<String> {
+    state
+        .list_pull_request_watches()
+        .await
+        .expect("the watch candidates")
+        .into_iter()
+        .map(|task| task.id)
+        .collect()
+}
+
+// The ids the seed says are candidates, in the order the newest event gives them: the
+// tasks are founded and touched one after another, so the newest event order is the
+// creation order reversed.
+fn expected_watch_ids(seeded: &[(String, bool)]) -> Vec<String> {
+    seeded
+        .iter()
+        .rev()
+        .filter(|(_, candidate)| *candidate)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+// The issue's matrix, founded and touched in a known order on one store. Each entry is
+// the task id and whether the selector should return it.
+async fn seed_watch_matrix(state: &TaskState) -> Vec<(String, bool)> {
+    let project = Project::new("alt90");
+    let draft = || TaskDraft {
+        intent: "watch a pull request".to_owned(),
+        project: project.clone(),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Gaby".to_owned(),
+        host: "alt90-host".to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    };
+    let mut seeded: Vec<(String, bool)> = Vec::new();
+    // pending, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(&id, &[linked("10", "10")])
+        .await
+        .expect("a link");
+    seeded.push((id, true));
+    // running, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(&id, &[turn_started(), linked("20", "20")])
+        .await
+        .expect("a run and a link");
+    seeded.push((id, true));
+    // paused on its checks, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(
+            &id,
+            &[
+                execution_paused(TaskExecutionPauseReason::AwaitingReviewChecks),
+                linked("30", "30"),
+            ],
+        )
+        .await
+        .expect("a pause and a link");
+    seeded.push((id, true));
+    // paused on the operator, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(
+            &id,
+            &[
+                execution_paused(TaskExecutionPauseReason::AwaitingOperator),
+                linked("40", "40"),
+            ],
+        )
+        .await
+        .expect("a pause and a link");
+    seeded.push((id, true));
+    // paused for another reason, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(
+            &id,
+            &[
+                execution_paused(TaskExecutionPauseReason::AwaitingLimit),
+                linked("50", "50"),
+            ],
+        )
+        .await
+        .expect("a pause and a link");
+    seeded.push((id, false));
+    // completed, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(&id, &[task_completed(), linked("60", "60")])
+        .await
+        .expect("a completion and a link");
+    seeded.push((id, false));
+    // failed, linked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(
+            &id,
+            &[execution_failed("the run failed"), linked("70", "70")],
+        )
+        .await
+        .expect("a failure and a link");
+    seeded.push((id, false));
+    // running, then removed
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(&id, &[turn_started(), linked("80", "80")])
+        .await
+        .expect("a run and a link");
+    state.remove(&id).await.expect("a removal");
+    seeded.push((id, false));
+    // pending, unlinked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    seeded.push((id, true));
+    // running, unlinked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(&id, &[turn_started()])
+        .await
+        .expect("a run");
+    seeded.push((id, true));
+    // paused for another reason, unlinked
+    let id = state.create(draft(), None, &[]).await.expect("a task").id;
+    state
+        .append_events(
+            &id,
+            &[execution_paused(TaskExecutionPauseReason::AwaitingLimit)],
+        )
+        .await
+        .expect("a pause");
+    seeded.push((id, false));
+    seeded
+}
+
+// A live Postgres+SQLite parity check for the watch selector. Without
+// `ALTITUDE_TEST_POSTGRES` it only asserts the SQLite reference, so CI needs no
+// server. With it, the Postgres side runs in a uniquely named schema that is dropped
+// at the end, so a live run never reads or writes the operator's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_request_watch_candidates_match_sqlite_on_postgres() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    )
+    .serve();
+    let sqlite = TaskState::open(
+        &config,
+        Some(&StoreSettings {
+            kind: StoreKind::Sqlite,
+            url_env: None,
+        }),
+    )
+    .await
+    .expect("a temp sqlite store");
+    let sqlite_seed = seed_watch_matrix(&sqlite).await;
+    assert_eq!(
+        watch_ids(&sqlite).await,
+        expected_watch_ids(&sqlite_seed),
+        "the sqlite selector's membership and order"
+    );
+
+    let Ok(url) = env::var("ALTITUDE_TEST_POSTGRES") else {
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url)
+        .await
+        .expect("the fixture server");
+    let schema = format!("altitude_alt90_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .expect("a fixture schema");
+    let search_path = schema.clone();
+    let options: PgConnectOptions = url.parse().expect("a postgres DSN");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET search_path TO {search_path}"
+                )))
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .expect("a pool for the fixture schema");
+    sqlx::raw_sql(include_str!("../postgres_schema.sql"))
+        .execute(&pool)
+        .await
+        .expect("the fixture schema");
+    let postgres = TaskState::Postgres(PostgresState { pool: pool.clone() });
+    let postgres_seed = seed_watch_matrix(&postgres).await;
+    let observed = watch_ids(&postgres).await;
+    let expected = expected_watch_ids(&postgres_seed);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .expect("the fixture schema is dropped");
+    assert_eq!(
+        observed, expected,
+        "the postgres selector's membership and order"
+    );
 }
