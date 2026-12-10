@@ -1,9 +1,10 @@
 // Regression tests for the Postgres task projection: the newest recorded title and
 // plan replay into the task a resident list/watch reads, a task never renamed or
 // planned keeps `None`, the recorded failure replays until a new turn starts, an
-// empty plan update is an explicit empty plan, and the linked pull requests and
-// their latest observations replay as the SQLite views read them. They are pure
-// folds over a `TaskLog`, so they run everywhere and touch no database.
+// empty plan update is an explicit empty plan, the linked pull requests and their
+// latest observations replay as the SQLite views read them, and a batch of
+// observations records only the states that actually changed. They are pure folds
+// over a `TaskLog`, so they run everywhere and touch no database.
 
 use super::*;
 use crate::project::Project;
@@ -421,4 +422,156 @@ fn a_distinct_pull_request_id_is_recorded_beside_the_one_already_linked() {
         decision_id(link_if_missing(&task, &pull_request("43"))).as_deref(),
         Some("43")
     );
+}
+
+// One observation with an explicit merge state, so the decision's unknown-merge rule
+// can be told apart from a genuine change to another field.
+fn observation(
+    pull_request_id: &str,
+    summary: &str,
+    merge_state: MergeState,
+) -> PullRequestObservation {
+    PullRequestObservation {
+        pull_request_id: pull_request_id.to_owned(),
+        state: PullRequestState {
+            head_sha: "0".repeat(40),
+            checks_passing: 0,
+            checks_failing: 0,
+            checks_pending: 0,
+            checks_cancelled: 0,
+            merge_state,
+            checks_settle_by_ms: 0,
+            failing_checks: Vec::new(),
+            pending_checks: Vec::new(),
+            cancelled_checks: Vec::new(),
+            latest_review: None,
+            comment_count: 0,
+            latest_comment: None,
+        },
+        summary: summary.to_owned(),
+    }
+}
+
+// The `(pull request, summary)` each recorded observation in a decision carries, in
+// the order the batch accepted them.
+fn observed_pairs(events: &[TaskHistoryEvent]) -> Vec<(&str, &str)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TaskHistoryEvent::PullRequestObserved { observation } => Some((
+                observation.pull_request_id.as_str(),
+                observation.summary.as_str(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_exact_repeat_observation_is_not_recorded_again() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("42", "known"),
+    ]));
+    let repeat = observation("42", "known", MergeState::Clear);
+    assert!(observation_events(&task, &[repeat]).is_empty());
+}
+
+// GitHub reads mergeability as unknown before it reports what it is. That is the
+// provider thinking, not the pull request moving, so the known observation stands.
+#[test]
+fn an_unknown_merge_state_over_a_known_state_is_not_recorded() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("42", "known"),
+    ]));
+    let thinking = observation("42", "known", MergeState::Unknown);
+    assert!(observation_events(&task, &[thinking]).is_empty());
+    assert_eq!(summaries(&task), ["known"]);
+}
+
+// An unknown merge state says nothing only when nothing else moved: a check that
+// settled while the merge state was still unknown is still news.
+#[test]
+fn an_unknown_merge_state_with_a_genuine_change_is_recorded() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("42", "known"),
+    ]));
+    let mut moved = observation("42", "known", MergeState::Unknown);
+    moved.state.head_sha = "1".repeat(40);
+    assert_eq!(
+        observed_pairs(&observation_events(&task, &[moved])),
+        [("42", "known")]
+    );
+}
+
+// The SQLite store decides each observation against the row it just wrote in the same
+// transaction, so a repeat of an id in one batch is measured against the copy the
+// batch already accepted, not the older row in the log.
+#[test]
+fn a_repeated_id_in_a_batch_is_measured_against_the_one_just_accepted() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    let events = observation_events(
+        &task,
+        &[
+            observation("42", "first", MergeState::Clear),
+            observation("42", "first", MergeState::Clear),
+        ],
+    );
+    assert_eq!(observed_pairs(&events), [("42", "first")]);
+}
+
+#[test]
+fn a_later_copy_of_a_repeated_id_replaces_the_one_just_accepted() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    let events = observation_events(
+        &task,
+        &[
+            observation("42", "first", MergeState::Clear),
+            observation("42", "second", MergeState::Clear),
+        ],
+    );
+    assert_eq!(observed_pairs(&events), [("42", "first"), ("42", "second")]);
+}
+
+#[test]
+fn distinct_ids_in_a_batch_are_recorded_independently() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    let events = observation_events(
+        &task,
+        &[
+            observation("42", "42 only", MergeState::Clear),
+            observation("43", "43 only", MergeState::Clear),
+        ],
+    );
+    assert_eq!(
+        observed_pairs(&events),
+        [("42", "42 only"), ("43", "43 only")]
+    );
+}
+
+// A batch that only repeats what the log already holds says nothing and writes
+// nothing, even while another id in the same batch does move.
+#[test]
+fn only_the_observations_that_changed_are_recorded() {
+    let project = Project::new("alt89");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("42", "known"),
+    ]));
+    let events = observation_events(
+        &task,
+        &[
+            observation("42", "known", MergeState::Clear),
+            observation("43", "new", MergeState::Clear),
+        ],
+    );
+    assert_eq!(observed_pairs(&events), [("43", "new")]);
 }

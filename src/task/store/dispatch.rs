@@ -518,7 +518,11 @@ impl TaskState {
                     .record_pull_request_observations(task_id, observations)
                     .await
             }
-            Self::Postgres(state) => state.unsupported("record_pull_request_observations"),
+            Self::Postgres(state) => {
+                state
+                    .record_pull_request_observations(task_id, observations)
+                    .await
+            }
         }
     }
 
