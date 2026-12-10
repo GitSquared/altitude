@@ -1167,7 +1167,11 @@ fn show_once(_task: &Task, history: &[(i64, TaskHistoryEvent)]) -> Vec<TaskHisto
 // competing writer commits, so a serial schedule cannot accidentally pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_pull_request_looks_signal_once_on_postgres() {
-    use std::{sync::Mutex, time::Duration};
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    use tokio::{spawn, sync::oneshot, task::block_in_place, time::timeout};
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -1194,11 +1198,11 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
     );
 
     let id = seed_linked_running(&postgres, "60").await;
-    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
-    let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+    let (snapshot_tx, snapshot_rx) = oneshot::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
     let gated = postgres.clone();
     let gated_id = id.clone();
-    let loser = tokio::spawn(async move {
+    let loser = spawn(async move {
         // The production callback is synchronous. Block only this fixture worker;
         // the competing async test task can still run on the other runtime workers.
         let first = Mutex::new(Some((snapshot_tx, continue_rx)));
@@ -1218,7 +1222,7 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
                 let first = first.lock().expect("first callback gate").take();
                 if let Some((snapshot_tx, continue_rx)) = first {
                     snapshot_tx.send(()).expect("the fixture writer is waiting");
-                    tokio::task::block_in_place(|| {
+                    block_in_place(|| {
                         continue_rx
                             .recv_timeout(LIMIT)
                             .expect("the fixture writer committed");
@@ -1242,11 +1246,11 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
         )
     });
 
-    tokio::time::timeout(LIMIT, snapshot_rx)
+    timeout(LIMIT, snapshot_rx)
         .await
         .expect("the first callback starts within the deadline")
         .expect("the first callback has its snapshot");
-    let winner = tokio::time::timeout(
+    let winner = timeout(
         LIMIT,
         postgres.record_pull_request_look(&id, |_, _| vec![shown("winner")]),
     )
@@ -1254,7 +1258,7 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
     .expect("the competing write finishes within the deadline")
     .expect("the competing look commits");
     continue_tx.send(()).expect("the first callback is waiting");
-    let (result, histories) = tokio::time::timeout(LIMIT, loser)
+    let (result, histories) = timeout(LIMIT, loser)
         .await
         .expect("the stale look finishes within the deadline")
         .expect("the stale look task did not panic");
