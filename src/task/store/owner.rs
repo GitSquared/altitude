@@ -14,6 +14,7 @@ pub struct StoreOwner {
 pub(super) struct PostgresInvocation {
     pool: PgPool,
     owner: String,
+    retained: bool,
 }
 
 impl StoreOwner {
@@ -40,16 +41,36 @@ impl StoreOwner {
                     .await;
         }
     }
+
+    // Leave the row for the operator's reconciliation. A process that stops in a state
+    // it cannot prove the next owner may recover from must not hand the store on, and
+    // the ordinary `Drop` would: retaining is how that exit withholds it.
+    pub fn retain(self) {
+        if let Some(inner) = self.postgres {
+            inner.retain();
+        }
+    }
 }
 
 impl PostgresInvocation {
     pub(super) fn new(pool: PgPool, owner: String) -> Self {
-        Self { pool, owner }
+        Self {
+            pool,
+            owner,
+            retained: false,
+        }
+    }
+
+    fn retain(mut self) {
+        self.retained = true;
     }
 }
 
 impl Drop for PostgresInvocation {
     fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
         // A drop cannot await, so a release on an early return is spawned. A runtime
         // that has already gone leaves the row, which is the same as a crash.
         let pool = self.pool.clone();

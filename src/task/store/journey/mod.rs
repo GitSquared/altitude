@@ -437,6 +437,17 @@ impl TaskState {
     pub async fn read_tasks(&self) -> Result<Vec<TaskRead>, TaskError> {
         super::read::read_tasks(self).await
     }
+
+    // Whether any task still owes the store a claim, a launch, a workspace or a source
+    // release. The resident reads it before opening admission and again before giving
+    // its store-wide ownership back.
+    pub(crate) async fn has_unsettled_work(&self) -> Result<bool, TaskError> {
+        Ok(self
+            .read_tasks()
+            .await?
+            .iter()
+            .any(TaskRead::has_unsettled_work))
+    }
 }
 
 impl TaskReadBackend for TaskState {

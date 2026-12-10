@@ -79,6 +79,17 @@ impl TaskRead {
         self.execution_status == TaskExecutionStatus::Pending && self.arrived_from.is_none()
     }
 
+    // Work a coordinator still owes the store rather than the task: a start it claimed
+    // and did not spend, a sandbox it has, a launch whose outcome it never recorded, or
+    // a source release it never confirmed. A resident may release its hold only when
+    // none of these is left behind.
+    pub(crate) fn has_unsettled_work(&self) -> bool {
+        self.start_claim.is_some()
+            || self.has_sandbox
+            || self.launching_sandbox_id.is_some()
+            || self.releasing_sandbox_id.is_some()
+    }
+
     pub(super) fn replay(log: TaskLog) -> Self {
         let mut read = Self {
             id: log.id,
