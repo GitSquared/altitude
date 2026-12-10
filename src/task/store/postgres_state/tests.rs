@@ -1162,25 +1162,15 @@ fn show_once(_task: &Task, history: &[(i64, TaskHistoryEvent)]) -> Vec<TaskHisto
     }
 }
 
-// Show the next snapshot the history has not shown yet: a losing look re-decides
-// `second` from the winner's `first`, rather than repeating the stale decision.
-fn show_next(_task: &Task, history: &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent> {
-    let seen = shown_snapshots(history);
-    if !seen.contains(&"first") {
-        vec![shown("first")]
-    } else if !seen.contains(&"second") {
-        vec![shown("second")]
-    } else {
-        Vec::new()
-    }
-}
-
-// Two overlapping looks over the real revision CAS. The first pair decides the same
-// event, so the loser must re-read the winner and signal nothing; the second pair
-// decides from history, so the loser must record what the winner's append made true
-// rather than its stale decision.
+// Keep the identical no-op outcome, then force a stale decision over the real
+// revision CAS. The first callback has already received its snapshot before the
+// competing writer commits, so a serial schedule cannot accidentally pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_pull_request_looks_signal_once_on_postgres() {
+    use std::{sync::Mutex, time::Duration};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
     let Some((admin, schema, postgres)) = isolated_postgres().await else {
         return;
     };
@@ -1194,7 +1184,7 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
     assert_eq!(
         ended.iter().filter(|task| task.is_some()).count(),
         1,
-        "exactly one of two overlapping identical looks signals"
+        "only the first identical look signals"
     );
     let events = postgres.events(&id).await.expect("history");
     assert_eq!(
@@ -1204,24 +1194,81 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
     );
 
     let id = seed_linked_running(&postgres, "60").await;
-    let (left, right) = tokio::join!(
-        postgres.record_pull_request_look(&id, show_next),
-        postgres.record_pull_request_look(&id, show_next),
-    );
-    let ended = [left.expect("a look"), right.expect("a look")];
-    assert_eq!(
-        ended.iter().filter(|task| task.is_some()).count(),
-        2,
-        "two distinct decisions both signal"
-    );
+    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
+    let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+    let gated = postgres.clone();
+    let gated_id = id.clone();
+    let loser = tokio::spawn(async move {
+        // The production callback is synchronous. Block only this fixture worker;
+        // the competing async test task can still run on the other runtime workers.
+        let first = Mutex::new(Some((snapshot_tx, continue_rx)));
+        let observations = Mutex::new(Vec::new());
+        let result = gated
+            .record_pull_request_look(&gated_id, |_, history| {
+                let seen = shown_snapshots(history);
+                observations
+                    .lock()
+                    .expect("recorded callback histories")
+                    .push(
+                        seen.iter()
+                            .map(|value| (*value).to_owned())
+                            .collect::<Vec<_>>(),
+                    );
+
+                let first = first.lock().expect("first callback gate").take();
+                if let Some((snapshot_tx, continue_rx)) = first {
+                    snapshot_tx.send(()).expect("the fixture writer is waiting");
+                    tokio::task::block_in_place(|| {
+                        continue_rx
+                            .recv_timeout(LIMIT)
+                            .expect("the fixture writer committed");
+                    });
+                    // This decision uses the OLD history provided to the callback.
+                    assert!(
+                        seen.is_empty(),
+                        "the first read precedes the competing write"
+                    );
+                    vec![shown("stale")]
+                } else if seen == ["winner"] {
+                    vec![shown("recomputed")]
+                } else {
+                    Vec::new()
+                }
+            })
+            .await;
+        (
+            result,
+            observations.into_inner().expect("callback histories"),
+        )
+    });
+
+    tokio::time::timeout(LIMIT, snapshot_rx)
+        .await
+        .expect("the first callback starts within the deadline")
+        .expect("the first callback has its snapshot");
+    let winner = tokio::time::timeout(
+        LIMIT,
+        postgres.record_pull_request_look(&id, |_, _| vec![shown("winner")]),
+    )
+    .await
+    .expect("the competing write finishes within the deadline")
+    .expect("the competing look commits");
+    continue_tx.send(()).expect("the first callback is waiting");
+    let (result, histories) = tokio::time::timeout(LIMIT, loser)
+        .await
+        .expect("the stale look finishes within the deadline")
+        .expect("the stale look task did not panic");
     let events = postgres.events(&id).await.expect("history");
-    assert_eq!(
-        shown_snapshots(&events),
-        ["first", "second"],
-        "the losing look re-decided from the winner's history"
-    );
 
     drop_schema(&admin, &schema).await;
+    assert!(winner.is_some(), "the competing look signals");
+    assert!(result.expect("the stale look retries").is_some());
+    assert_eq!(histories, [vec![], vec!["winner".to_owned()]]);
+    assert_eq!(
+        shown_snapshots(&events),
+        ["winner", "recomputed"],
+        "the stale decision never persists; the retry used the new history"
+    );
 }
 
 // A live Postgres store in its own schema, dropped by the caller. `None` without
