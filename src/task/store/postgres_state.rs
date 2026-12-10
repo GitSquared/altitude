@@ -25,6 +25,7 @@ use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
+use super::reports::same_observation;
 use super::{Delivery, IntakeCommit, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
 use crate::id;
@@ -1262,6 +1263,65 @@ impl PostgresState {
         ))
     }
 
+    // Record the observations a pull request look actually changed. The decision is
+    // made from the replayed log with the same comparison SQLite uses, so an exact
+    // repeat and an unknown merge state over an otherwise unchanged known state write
+    // nothing and the known observation stays; the accepted events are committed
+    // together by the same revision CAS every other append uses. Concurrent equal
+    // observations both read the older log, only one CAS wins, and the loser re-reads
+    // the winner's row and answers `false`, so the same observation is not appended
+    // twice. A task that is gone or removed is refused rather than written, the
+    // external store's stricter boundary, even when the batch would have been a no-op.
+    pub(super) async fn record_pull_request_observations(
+        &self,
+        task_id: &str,
+        observations: &[PullRequestObservation],
+    ) -> Result<(Task, bool), TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            // Sample the revision before reading the log so a concurrent write can
+            // only invalidate this decision, never make an older decision current.
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            if !read.kept {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            }
+            // The log's own removal is filtered too: a removal landing between the
+            // kept read and the log read must not let a duplicate no-op report a task
+            // the log already shows as removed.
+            let Some(log) = self
+                .read_task_log(task_id)
+                .await?
+                .filter(|log| log.removed_at_ms.is_none())
+            else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            let task = task_from_log(log);
+            let events = observation_events(&task, observations);
+            if events.is_empty() {
+                return Ok((task, false));
+            }
+            if self.append_guarded(task_id, read.revision, &events).await? {
+                return self
+                    .read_task(task_id)
+                    .await?
+                    .map(|task| (task, true))
+                    .ok_or(TaskError::OperationRejected(
+                        "this task is no longer in play",
+                    ));
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its pull request observations were being recorded; retry",
+        ))
+    }
+
     // The agent's thread mutations, under the same open-ask rule the SQLite store
     // applies: a task that is gone or accepted cannot be asked, and only one thread may
     // be waiting on a person at a time. Each is decided from a read and committed by
@@ -1572,6 +1632,35 @@ fn link_if_missing(task: &Task, pull_request: &PullRequest) -> Vec<TaskHistoryEv
     vec![TaskHistoryEvent::PullRequestLinked {
         pull_request: pull_request.clone(),
     }]
+}
+
+// The observations this batch actually changes, in the order they are accepted. The
+// SQLite store decides each observation against the row it just wrote in the same
+// transaction, so a second copy of an id in the batch is measured against the first
+// rather than the log's older state; folding the batch here does the same. Identity
+// for the comparison is the id and the replayed state: an exact repeat and an unknown
+// merge state over an otherwise unchanged known state are skipped and the prior
+// observation stands.
+fn observation_events(
+    task: &Task,
+    observations: &[PullRequestObservation],
+) -> Vec<TaskHistoryEvent> {
+    let mut latest = task.pull_request_observations.clone();
+    let mut events = Vec::new();
+    for observation in observations {
+        if latest
+            .iter()
+            .find(|previous| previous.pull_request_id == observation.pull_request_id)
+            .is_some_and(|previous| same_observation(previous, observation))
+        {
+            continue;
+        }
+        remember_observation(&mut latest, observation);
+        events.push(TaskHistoryEvent::PullRequestObserved {
+            observation: observation.clone(),
+        });
+    }
+    events
 }
 
 // The SQLite view returns the latest row per pull request in append order.
