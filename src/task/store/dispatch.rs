@@ -247,7 +247,7 @@ impl TaskState {
     pub async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list_pull_request_watches().await,
-            Self::Postgres(state) => state.unsupported("list_pull_request_watches"),
+            Self::Postgres(state) => state.list_pull_request_watches().await,
         }
     }
 
