@@ -1,10 +1,12 @@
-// Regression tests for the Postgres task projection: the newest recorded title
-// replays into the task a resident list/watch reads, and a task never renamed keeps
-// `None`, while the project and operator the intent expressed are left alone. They are
-// pure folds over a `TaskLog`, so they run everywhere and touch no database.
+// Regression tests for the Postgres task projection: the newest recorded title and
+// plan replay into the task a resident list/watch reads, a task never renamed or
+// planned keeps `None`, and an empty plan update is an explicit empty plan, as the
+// SQLite projection reads it. They are pure folds over a `TaskLog`, so they run
+// everywhere and touch no database.
 
 use super::*;
 use crate::project::Project;
+use crate::task::{TaskPlanStatus, TaskPlanStep};
 
 // The founding event every projected task carries, so the owner and project the
 // projection must leave intact are the ones a real `intent_expressed` records.
@@ -58,6 +60,72 @@ fn an_unrenamed_task_has_no_title() {
     let project = Project::new("alt84");
     let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
     assert_eq!(task.facts.title, None);
+}
+
+fn plan_step(content: &str, status: TaskPlanStatus) -> TaskPlanStep {
+    TaskPlanStep {
+        content: content.to_owned(),
+        status,
+    }
+}
+
+#[test]
+fn two_plans_keep_the_newest_steps() {
+    let project = Project::new("alt85");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        TaskHistoryEvent::PlanUpdated {
+            steps: vec![plan_step("first", TaskPlanStatus::Pending)],
+        },
+        TaskHistoryEvent::PlanUpdated {
+            steps: vec![
+                plan_step("first", TaskPlanStatus::Completed),
+                plan_step("second", TaskPlanStatus::InProgress),
+            ],
+        },
+    ]));
+    assert_eq!(
+        task.facts.plan,
+        Some(vec![
+            plan_step("first", TaskPlanStatus::Completed),
+            plan_step("second", TaskPlanStatus::InProgress),
+        ])
+    );
+}
+
+#[test]
+fn a_recorded_plan_is_not_none() {
+    let project = Project::new("alt85");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        TaskHistoryEvent::PlanUpdated {
+            steps: vec![plan_step("only", TaskPlanStatus::Pending)],
+        },
+    ]));
+    assert_eq!(
+        task.facts.plan,
+        Some(vec![plan_step("only", TaskPlanStatus::Pending)])
+    );
+}
+
+#[test]
+fn a_task_without_a_plan_has_none() {
+    let project = Project::new("alt85");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    assert_eq!(task.facts.plan, None);
+}
+
+// The display projection reads `payload -> '$.data.steps'` from the newest
+// `plan_updated`, so an empty update is JSON `[]` rather than NULL: an explicit empty
+// plan, not the absence of one.
+#[test]
+fn an_empty_plan_update_is_an_explicit_empty_plan() {
+    let project = Project::new("alt85");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        TaskHistoryEvent::PlanUpdated { steps: Vec::new() },
+    ]));
+    assert_eq!(task.facts.plan, Some(Vec::new()));
 }
 
 #[test]

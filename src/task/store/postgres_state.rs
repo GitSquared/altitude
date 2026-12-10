@@ -1395,6 +1395,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut operator_label = None;
     let mut agent_conversation_id = None;
     let mut title = None;
+    let mut plan = None;
     for (_, event) in &events {
         match event {
             TaskHistoryEvent::IntentExpressed {
@@ -1412,6 +1413,9 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             // The newest recorded title wins, the rule the display projection's
             // `task_title_set` subquery states; a task never renamed keeps `None`.
             TaskHistoryEvent::TaskTitleSet { title: recorded } => title = Some(recorded.clone()),
+            // The newest recorded plan wins, the rule the display projection's
+            // `plan_updated` subquery states; an empty update is an explicit plan.
+            TaskHistoryEvent::PlanUpdated { steps } => plan = Some(steps.clone()),
             _ => {}
         }
     }
@@ -1441,7 +1445,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             project,
             agent_conversation_id,
             model: None,
-            plan: None,
+            plan,
             execution_status: read.execution_status,
             execution_pause_reason: read.execution_pause_reason,
             execution_mode: read.execution_mode,

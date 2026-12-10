@@ -11,8 +11,8 @@ use sqlx::types::Json;
 use crate::id;
 use crate::task::{
     NewThread, ProjectProposal, Task, TaskError, TaskExecutionPauseReason, TaskExecutionStatus,
-    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, TaskPlanStep, Thread,
-    ThreadAuthor, ThreadKind, ThreadMessage, ThreadTransition,
+    TaskHistoryEvent, TaskInput, TaskInputAuthor, TaskInputSource, Thread, ThreadAuthor,
+    ThreadKind, ThreadMessage, ThreadTransition,
 };
 
 impl TaskStore {
@@ -348,15 +348,6 @@ impl TaskStore {
         body: &str,
     ) -> Result<Task, TaskError> {
         self.message_thread_as(task_id, thread_id, ThreadAuthor::Agent, body)
-            .await
-    }
-
-    pub async fn record_plan(
-        &self,
-        task_id: &str,
-        steps: Vec<TaskPlanStep>,
-    ) -> Result<Task, TaskError> {
-        self.append_events(task_id, &[TaskHistoryEvent::PlanUpdated { steps }])
             .await
     }
 
