@@ -48,6 +48,16 @@ pub struct PostgresState {
     pool: sqlx::PgPool,
 }
 
+// A store over a pool the caller holds, so a fixture can point it at its own schema.
+// The production `open` reads a DSN from the environment and targets the default
+// schema instead.
+#[cfg(test)]
+impl super::journey::TaskState {
+    pub(crate) fn postgres_for_test(pool: sqlx::PgPool) -> Self {
+        Self::Postgres(PostgresState { pool })
+    }
+}
+
 impl PostgresState {
     pub async fn connect(settings: &StoreSettings) -> Result<Self, Box<dyn Error>> {
         // Keep an existing remote pointed at its original database when its host

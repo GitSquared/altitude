@@ -159,6 +159,9 @@ where
 
     pub async fn suspend_all(&self) -> Result<(), TaskRecorderError> {
         self.admission_enabled.store(false, Ordering::Release);
+        // Wait for any claim already in flight before inspecting the tasks to park: a
+        // claim that lands after the list is a start the stop would leave behind.
+        drop(self.admitting.write().await);
         let tasks = self.list().await?;
         // The flag lives on the run it describes, so a task suspended now and
         // resumed later does not carry a stale reason for its next ending.

@@ -31,6 +31,7 @@ mod intake;
 mod keepers;
 mod once;
 mod once_workers;
+mod ownership;
 mod pushed_trackers;
 mod run;
 mod serve_isolation;
@@ -43,6 +44,9 @@ mod workers;
 mod workers_isolation;
 
 pub(crate) use serve_isolation::ServeIsolation;
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 use transfer::TRANSFER_IDLE_MS;
 

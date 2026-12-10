@@ -14,6 +14,7 @@ pub struct StoreOwner {
 pub(super) struct PostgresInvocation {
     pool: PgPool,
     owner: String,
+    retained: bool,
 }
 
 impl StoreOwner {
@@ -40,16 +41,46 @@ impl StoreOwner {
                     .await;
         }
     }
+
+    // A resident may incur work across awaits. Unless it explicitly completes
+    // the drain, cancellation or an error must leave its fence in place.
+    pub(crate) fn retain_on_drop(&mut self) {
+        if let Some(inner) = &mut self.postgres {
+            inner.retained = true;
+        }
+    }
+
+    pub(crate) async fn release_checked(mut self) -> Result<(), sqlx::Error> {
+        self.retain_on_drop();
+        if let Some(inner) = self.postgres {
+            let removed =
+                sqlx::query("DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1")
+                    .bind(&inner.owner)
+                    .execute(&inner.pool)
+                    .await?;
+            if removed.rows_affected() != 1 {
+                return Err(sqlx::Error::RowNotFound);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl PostgresInvocation {
     pub(super) fn new(pool: PgPool, owner: String) -> Self {
-        Self { pool, owner }
+        Self {
+            pool,
+            owner,
+            retained: false,
+        }
     }
 }
 
 impl Drop for PostgresInvocation {
     fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
         // A drop cannot await, so a release on an early return is spawned. A runtime
         // that has already gone leaves the row, which is the same as a crash.
         let pool = self.pool.clone();

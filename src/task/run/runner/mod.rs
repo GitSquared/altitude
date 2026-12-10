@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::remote::TransferProgress;
 use crate::task::{ProjectMemoryFile, SendsTasksHome, Thread};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 
 use crate::{
     agent::Activity,
@@ -79,6 +79,10 @@ pub enum TaskExecutionUpdate {
 pub struct TaskRunner<E> {
     recorder: TaskRecorder<E>,
     admission_enabled: Arc<AtomicBool>,
+    // Held for the whole of one admission pass, so a stop that has just closed
+    // admission waits for the pass already claiming work instead of reading a task
+    // list that misses it.
+    admitting: Arc<RwLock<()>>,
     yields_after_turn: bool,
     // Whether the periodic watchers have been started, so a runner started twice does
     // not leave two of each behind.
@@ -138,8 +142,17 @@ where
 
     // The start every interface shares once the runtime is ready. Pictures nothing names
     // are swept while no turn can be naming one, the tasks this machine held are
-    // recovered, and admission opens.
+    // recovered, and admission opens. A caller that owns a shared store can split the
+    // two: `recover` first, decide whether recovery settled, and only then open.
     pub async fn resume(&self) -> Vec<Result<Task, TaskRecorderError>> {
+        let recovered = self.recover().await;
+        self.enable_admission();
+        recovered
+    }
+
+    // The recovery half of `resume`, without opening admission: sweeping what nothing
+    // names and settling what a previous process left behind.
+    pub(crate) async fn recover(&self) -> Vec<Result<Task, TaskRecorderError>> {
         match self.recorder.sweep_pictures().await {
             Ok(0) => {}
             Ok(swept) => tracing::info!(swept, "swept pictures nothing names"),
@@ -150,9 +163,7 @@ where
             Ok(swept) => tracing::info!(swept, "swept capsules nothing names"),
             Err(error) => tracing::warn!(%error, "capsules could not be swept"),
         }
-        let recovered = self.recorder.recover_all().await;
-        self.enable_admission();
-        recovered
+        self.recorder.recover_all().await
     }
 
     fn with_admission(
@@ -164,6 +175,7 @@ where
         let runner = Self {
             recorder,
             admission_enabled: Arc::new(AtomicBool::new(enabled)),
+            admitting: Arc::new(RwLock::new(())),
             yields_after_turn: false,
             watching: Arc::new(AtomicBool::new(false)),
             events,

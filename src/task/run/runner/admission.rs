@@ -137,7 +137,7 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    pub(super) fn enable_admission(&self) {
+    pub(crate) fn enable_admission(&self) {
         self.admission_enabled.store(true, Ordering::Release);
         self.watch_for_work();
         self.admit();
@@ -254,6 +254,10 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         // the loop sees the tasks it already handed out and counts them against room
         // exactly as one long pass did.
         loop {
+            // A start in flight is part of this pass: the stop waits for the lock before
+            // it reads the tasks it has to park, so it cannot miss a claim this pass is
+            // about to make.
+            let _admitting = self.admitting.read().await;
             if !self.admission_enabled.load(Ordering::Acquire) {
                 break;
             }

@@ -51,7 +51,7 @@ pub(super) async fn run(
     // `TaskState` the reply and state callers use; the worker transport and the
     // checkpoint pipeline below are unchanged.
     let store = TaskState::open(config, settings.store.as_ref()).await?;
-    let owner_id = format!("{}-{}", config.identity()?.id, uuid::Uuid::new_v4());
+    let owner_id = super::run::invocation_id(config)?;
     let Some(owner) = store.acquire_owner(&owner_id).await? else {
         // Another process holds the store. Refuse before a sandbox is grown or anything
         // is recovered, and name what the operator has to reconcile: there is no

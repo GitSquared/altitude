@@ -3,6 +3,7 @@ use std::{
     env,
     error::Error,
     io,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -24,7 +25,6 @@ use crate::{
     agent::{AgentEngines, AgentKind},
     cli::{ServeArgs, ServeCommand, StoreCommand, TaskCommand, Tracker},
     config::{Config, DEFAULT_PORT},
-    db::Database,
     instance,
     isolation::{self, IsolationStatus, MicrosandboxIsolation, Unwatched},
     logging,
@@ -38,12 +38,14 @@ use crate::{
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
     task::checkpoint::{Checkpoints, S3Config, S3Store},
-    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskState, TaskStore},
+    task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskState},
     tracker::providers::linear::host as linear_host,
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
 };
+use uuid::Uuid;
 
 use super::once;
+use super::ownership::{ResidentOwnership, recovery_is_complete};
 use super::pushed_trackers::PushedTrackers;
 use super::settings::{ServeSettings, external_store_error};
 use super::state;
@@ -181,13 +183,48 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     if let Some(store) = settings.external_store() {
         return Err(external_store_error(store).into());
     }
+    serve_owned(&config, &settings_path, &settings, args.listen.as_deref()).await
+}
 
+// The resident's whole life once its store is chosen: take the data-directory lock and
+// the store-wide owner, grow the fleet, open the link and the tracker, recover
+// everything under that owner, open admission only once recovery is settled, and give
+// the owner back only after a drain that left nothing owed. A fixture that owns the
+// lock and has opened the store itself calls `serve_open_store` instead.
+pub(super) async fn serve_owned(
+    config: &Config,
+    settings_path: &Path,
+    settings: &ServeSettings,
+    listen_override: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     // One owner of this data directory. Recovery reads a start claim left behind as
     // proof that the process that made it is gone, so a second live remote may not run
     // it against the same database: take the same lock the standalone client takes,
     // before the database is opened or anything is recovered. One database with more
     // than one live owner needs a distributed decision this does not make.
     let _instance = instance::Instance::claim(&config.database_path())?;
+    let store = TaskState::open(config, settings.store.as_ref()).await?;
+    serve_open_store(config, settings_path, settings, listen_override, store).await
+}
+
+// The resident once its store is open. The caller holds the data-directory lock; this
+// takes the store-wide owner the one-shot also takes, and holds it for the whole life.
+pub(super) async fn serve_open_store(
+    config: &Config,
+    settings_path: &Path,
+    settings: &ServeSettings,
+    listen_override: Option<&str>,
+    store: TaskState,
+) -> Result<(), Box<dyn Error>> {
+    let listen = settings.listen_address(listen_override)?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+
+    // The store-wide owner `serve once` also takes, taken before the fleet, the link or
+    // recovery. A competing resident, one-shot or distinct data root reaching the same
+    // store is refused here.
+    let ownership = ResidentOwnership::take(&store, &invocation_id(config)?).await?;
+    let gate_store = matches!(&store, TaskState::Postgres(_)).then(|| store.clone());
 
     // An empty host is a script plus a token, and the fleet is what keeps the hosts
     // the operator asked for alive and replaced. Which sandboxes land on them is
@@ -198,7 +235,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         )),
         None => None,
     };
-    let credentials_path = linear_host::credentials_path(&config);
+    let credentials_path = linear_host::credentials_path(config);
     logging::init_service();
     tracing::info!("{}  altitude {VERSION} · remote", brand::MOUNTAIN);
     if fleet.is_none() {
@@ -214,12 +251,10 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         "Remote configuration"
     );
 
-    let listen = settings.listen_address(args.listen.as_deref())?;
-
     let mut tracker_integration: Option<Arc<dyn TrackerIntegration>> = None;
     let mut tracker_error = None;
     if let Some(tracker_settings) = settings.tracker.clone() {
-        match linear_host::connect(&config, &tracker_settings, &credentials_path).await {
+        match linear_host::connect(config, &tracker_settings, &credentials_path).await {
             Ok(runtime) => tracker_integration = Some(runtime),
             // Reported once, below, with what to run about it.
             Err(error) => tracker_error = Some(error),
@@ -281,9 +316,9 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             // token, not its key.
             let client =
                 LinkClient::from_endpoint(builder().bind().await.map_err(io::Error::other)?);
-            ServeIsolation::Workers(WorkersIsolation::new(Arc::clone(fleet), client, &config))
+            ServeIsolation::Workers(WorkersIsolation::new(Arc::clone(fleet), client, config))
         }
-        None => ServeIsolation::Microsandbox(MicrosandboxIsolation::new(&config)),
+        None => ServeIsolation::Microsandbox(MicrosandboxIsolation::new(config)),
     };
     let isolation = serve_isolation.clone();
     let prepared = isolation::prepare(isolation.clone());
@@ -292,15 +327,14 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // sandboxes. Environments are built per operator, after a push or before a
     // run, rather than from a shared configuration at startup.
     let (phase, phases) = watch::channel(Phase::Runtime);
-    let database = Database::open(&config).await.map_err(io::Error::other)?;
     let recorder = TaskRecorder::new(
-        TaskState::Sqlite(TaskStore::new(&database)),
+        store,
         isolation,
         config.clone(),
         AgentEngines::new(),
         config.identity().map_err(io::Error::other)?,
     )
-    .with_checkpoints(checkpoint_stores(&config, &settings).map_err(io::Error::other)?);
+    .with_checkpoints(checkpoint_stores(config, settings).map_err(io::Error::other)?);
     // A remote with no tracker app of its own still reports task status, through
     // the credential the task's own peer synced here. When the app is configured,
     // agent sessions own reporting and this would be a second voice.
@@ -454,7 +488,7 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         caches: match &fleet {
             // A cache store is only worth keeping where hosts exist to share it with.
             Some(_) => Some(Arc::new(
-                CacheStore::open(&config).map_err(io::Error::other)?,
+                CacheStore::open(config).map_err(io::Error::other)?,
             )),
             None => None,
         },
@@ -529,11 +563,28 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
             runtime.changed().await.map_err(io::Error::other)?;
         }
         tracing::info!("Sandbox ready · recovering saved tasks");
-        for result in resumed.resume().await {
+        let recovered = resumed.recover().await;
+        for result in &recovered {
             if let Err(error) = result {
                 tracing::warn!(%error, "a task needs attention after restart");
             }
         }
+        // Recovery is what makes the saved work safe to work beside. On a shared store
+        // that did not settle — a failed recovery, or a store still holding a claim,
+        // launch, workspace or source release — admission stays closed rather than
+        // running new work against a state this process cannot vouch for.
+        let interrupted = match &gate_store {
+            Some(store) => !recovery_is_complete(store, &recovered)
+                .await
+                .map_err(io::Error::other)?,
+            None => false,
+        };
+        if interrupted {
+            return Err(io::Error::other(
+                "task recovery is incomplete; admission stays closed and store ownership is retained",
+            ));
+        }
+        resumed.enable_admission();
         // Recovery is the one place a task's history moves without a run to say so,
         // and the tracker wakes on a run's updates: without this, what a restart
         // concluded sits in the history until something else happens to arrive, and
@@ -565,8 +616,6 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     };
     tokio::pin!(preparation);
 
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
     // A transfer nobody is reading is a task nobody is running, and the only thing
     // that can tell is the machine holding it. It knows the moment a transfer in
     // flight would be stale, so that is what this waits for: no transfer, no wait.
@@ -591,6 +640,15 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // Recovery may still be waiting for a worker this process cannot see. A stop here
+    // must not reinterpret that workspace as one it can park or remove: close the link
+    // and keep the record and the ownership for a process that can settle it.
+    if gate_store.is_some() && !is_ready {
+        let _ = server.shutdown().await;
+        result?;
+        return Err("the remote stopped during recovery; store ownership retained".into());
+    }
+
     tracing::info!("Stopping remote · suspending active tasks");
     // Whoever is watching a delegated task sees the session stop, so it is told why
     // before the process goes: a session that just ends reads as a hang. It goes
@@ -605,25 +663,50 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     // loss than work that never reached a capsule. The budget is what keeps the
     // wind-down ours: a host that is going away gives a guest a minute, and being
     // cut off inside a suspend is worse than a task that starts again afterwards.
-    let suspended = match timeout(PARKING_BUDGET, host.runner.suspend_all()).await {
-        Ok(suspended) => suspended,
-        Err(_) => {
-            tracing::warn!(
-                budget_s = PARKING_BUDGET.as_secs(),
-                "stopping took longer than the wind-down has; tasks that were not parked are picked up after the restart"
-            );
-            Ok(())
-        }
-    };
+    let suspended = timeout(PARKING_BUDGET, host.runner.suspend_all()).await;
+    if suspended.is_err() {
+        tracing::warn!(
+            budget_s = PARKING_BUDGET.as_secs(),
+            "stopping took longer than the wind-down has; tasks that were not parked are picked up after the restart"
+        );
+    }
     let stopped = server.shutdown().await.map_err(io::Error::other);
+    // A shared store's owner goes back only when the drain left nothing owed: fleet
+    // teardown can remove the only copy of a workspace, so what could not be parked or
+    // settled keeps the owner and leaves the fleet alone.
+    if let Some(store) = &gate_store {
+        if let Err(error) = &stopped {
+            return Err(format!("link shutdown failed; store ownership retained: {error}").into());
+        }
+        ownership
+            .verify_drained(store, matches!(&suspended, Ok(Ok(()))))
+            .await
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "cannot confirm clean shutdown; store ownership retained: {error}"
+                ))
+            })?;
+    }
     if let Some(fleet) = &fleet {
         fleet.shutdown().await;
     }
     result?;
-    suspended?;
+    if let Ok(suspended) = suspended {
+        suspended?;
+    }
     stopped?;
+    ownership.release().await.map_err(|error| {
+        io::Error::other(format!("could not confirm store owner release: {error}"))
+    })?;
     tracing::info!("Remote stopped");
     Ok(())
+}
+
+// A process name no other process is running under. The owner row carries it, so a
+// refusal names the holder the operator has to reconcile and a replayed reconcile
+// cannot clear a newer one.
+pub(super) fn invocation_id(config: &Config) -> Result<String, Box<dyn Error>> {
+    Ok(format!("{}-{}", config.identity()?.id, Uuid::new_v4()))
 }
 
 pub(super) async fn wait_until_ready(
