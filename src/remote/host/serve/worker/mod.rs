@@ -108,7 +108,7 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
     let service = WorkerService {
         engine,
         config: base.clone(),
-        agents: AgentEngines::new(),
+        agents: crate::agent_engines(),
         token: args.token.clone(),
         client: client.clone(),
         master: peer.clone(),

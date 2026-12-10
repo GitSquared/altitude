@@ -46,6 +46,8 @@ mod workers_isolation;
 pub(crate) use serve_isolation::ServeIsolation;
 
 #[cfg(test)]
+mod checkpoint_recovery_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 
 use transfer::TRANSFER_IDLE_MS;
