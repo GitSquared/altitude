@@ -3,11 +3,13 @@
 // planned keeps `None`, the recorded failure replays until a new turn starts, an
 // empty plan update is an explicit empty plan, the linked pull requests and their
 // latest observations replay as the SQLite views read them, a batch of observations
-// records only the states that actually changed, and the pull request watch selector
-// reads the same statuses the SQLite projection's `WHERE` does. The projection tests
-// are pure folds over a `TaskLog`, so they run everywhere and touch no database; the
-// watch selector is also checked against a real SQLite store, and against a live
-// Postgres in a throwaway schema when `ALTITUDE_TEST_POSTGRES` is set.
+// records only the states that actually changed, the pull request watch selector
+// reads the same statuses the SQLite projection's `WHERE` does, and the task a thread
+// names reads the same thread the SQLite `task_threads` view raises. The projection
+// tests are pure folds over a `TaskLog`, so they run everywhere and touch no database;
+// the watch selector and the thread lookup are also checked against a real SQLite
+// store, and against a live Postgres in a throwaway schema when `ALTITUDE_TEST_POSTGRES`
+// is set.
 
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -1273,6 +1275,276 @@ async fn concurrent_pull_request_looks_signal_once_on_postgres() {
         ["winner", "recomputed"],
         "the stale decision never persists; the retry used the new history"
     );
+}
+
+// A message or a resolution naming a thread nobody opened is not a thread: the fold
+// only makes one from `thread_opened`, the same row the SQLite `task_threads` view
+// joins to, so neither store can mistake it for an open thread.
+#[test]
+fn a_thread_the_log_never_raised_is_not_a_thread() {
+    let project = Project::new("alt92");
+    let log = log(vec![
+        intent("operator-1", "Gaby", project),
+        TaskHistoryEvent::ThreadMessagePosted {
+            thread_id: "alt92-ghost".to_owned(),
+            author: ThreadAuthor::Operator,
+            body: "nobody opened this".to_owned(),
+            id: None,
+        },
+        TaskHistoryEvent::ThreadResolved {
+            thread_id: "alt92-ghost".to_owned(),
+            by: ThreadAuthor::Operator,
+            resolving_message_id: None,
+        },
+    ]);
+    assert!(threads_from_events("alt92-task", &log.events).is_empty());
+}
+
+// A thread the log raised and then resolved is still a thread: resolution is a
+// transition, not a deletion, so its task remains the answer.
+#[test]
+fn a_resolved_thread_is_still_a_thread() {
+    let project = Project::new("alt92");
+    let log = log(vec![
+        intent("operator-1", "Gaby", project),
+        TaskHistoryEvent::ThreadOpened {
+            thread: NewThread {
+                id: "alt92-thread".to_owned(),
+                kind: ThreadKind::BlockingQuestion,
+                title: "A question".to_owned(),
+                body: "Ask".to_owned(),
+                raised_at_ms: 2,
+                proposal: None,
+            },
+        },
+        TaskHistoryEvent::ThreadResolved {
+            thread_id: "alt92-thread".to_owned(),
+            by: ThreadAuthor::Operator,
+            resolving_message_id: None,
+        },
+    ]);
+    let threads = threads_from_events("alt92-task", &log.events);
+    assert_eq!(threads.len(), 1);
+    assert!(threads[0].resolved);
+}
+
+// A task a thread lookup needs, founded with no history of its own.
+fn thread_draft() -> TaskDraft {
+    TaskDraft {
+        intent: "resolve a task's question thread".to_owned(),
+        project: Project::new("alt92"),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Gaby".to_owned(),
+        host: "alt92-host".to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    }
+}
+
+// The issue's lookup matrix, by name rather than task id, so both stores can be
+// compared without sharing identities.
+async fn task_thread_outcomes(state: &TaskState) -> Vec<String> {
+    let mut outcomes = Vec::new();
+
+    // A known, open thread.
+    let open = state
+        .create(thread_draft(), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    let (_, open_thread) = state
+        .open_thread(
+            &open,
+            ThreadKind::BlockingQuestion,
+            "A question",
+            "Ask",
+            None,
+        )
+        .await
+        .expect("a thread");
+    let found = state
+        .task_for_thread(&open, &open_thread)
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("open:{}", found.is_some()));
+
+    // An unknown thread id on a task whose log is known.
+    let found = state
+        .task_for_thread(&open, "alt92-unknown")
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("unknown:{}", found.is_some()));
+
+    // A known thread id under a task that does not exist.
+    let found = state
+        .task_for_thread("alt92-missing", &open_thread)
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("missing-task:{}", found.is_some()));
+
+    // A known thread id under the wrong task.
+    let other = state
+        .create(thread_draft(), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    let found = state
+        .task_for_thread(&other, &open_thread)
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("wrong-task:{}", found.is_some()));
+
+    // A resolved thread is still a thread.
+    let resolved = state
+        .create(thread_draft(), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    let (_, resolved_thread) = state
+        .open_thread(
+            &resolved,
+            ThreadKind::BlockingQuestion,
+            "A question",
+            "Ask",
+            None,
+        )
+        .await
+        .expect("a thread");
+    state
+        .resolve_thread(&resolved, &resolved_thread, ThreadAuthor::Operator, None)
+        .await
+        .expect("a resolution");
+    let found = state
+        .task_for_thread(&resolved, &resolved_thread)
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("resolved:{}", found.is_some()));
+
+    // A message and a resolution naming a thread nobody opened are not a thread.
+    let ghost = state
+        .create(thread_draft(), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &ghost,
+            &[
+                TaskHistoryEvent::ThreadMessagePosted {
+                    thread_id: "alt92-ghost".to_owned(),
+                    author: ThreadAuthor::Operator,
+                    body: "nobody opened this".to_owned(),
+                    id: None,
+                },
+                TaskHistoryEvent::ThreadResolved {
+                    thread_id: "alt92-ghost".to_owned(),
+                    by: ThreadAuthor::Operator,
+                    resolving_message_id: None,
+                },
+            ],
+        )
+        .await
+        .expect("a ghost thread");
+    let found = state
+        .task_for_thread(&ghost, "alt92-ghost")
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("ghost:{}", found.is_some()));
+
+    // A removed task keeps its thread readable; the caller proves it is in play.
+    let removed = state
+        .create(thread_draft(), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    let (_, removed_thread) = state
+        .open_thread(
+            &removed,
+            ThreadKind::BlockingQuestion,
+            "A question",
+            "Ask",
+            None,
+        )
+        .await
+        .expect("a thread");
+    state.remove(&removed).await.expect("a removal");
+    let found = state
+        .task_for_thread(&removed, &removed_thread)
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("removed:{}", found.is_some()));
+
+    // An accepted task keeps its thread readable too.
+    let accepted = state
+        .create(thread_draft(), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    let (_, accepted_thread) = state
+        .open_thread(
+            &accepted,
+            ThreadKind::BlockingQuestion,
+            "A question",
+            "Ask",
+            None,
+        )
+        .await
+        .expect("a thread");
+    state
+        .append_events(&accepted, &[task_completed()])
+        .await
+        .expect("a completion");
+    let found = state
+        .task_for_thread(&accepted, &accepted_thread)
+        .await
+        .expect("a lookup");
+    outcomes.push(format!("accepted:{}", found.is_some()));
+
+    outcomes
+}
+
+// The issue's lookup matrix: open, unknown, missing task, wrong task, resolved,
+// ghost, removed and accepted. The SQLite outcomes are asserted always, so CI needs no
+// server; when `ALTITUDE_TEST_POSTGRES` is set the same matrix runs on a live Postgres
+// in a uniquely named, fixture-owned schema that is dropped at the end, so a live run
+// never reads or writes the operator's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_for_thread_matches_sqlite_on_postgres() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    )
+    .serve();
+    let sqlite = TaskState::open(
+        &config,
+        Some(&StoreSettings {
+            kind: StoreKind::Sqlite,
+            url_env: None,
+        }),
+    )
+    .await
+    .expect("a temp sqlite store");
+    let sqlite_outcomes = task_thread_outcomes(&sqlite).await;
+    let expected = [
+        "open:true",
+        "unknown:false",
+        "missing-task:false",
+        "wrong-task:false",
+        "resolved:true",
+        "ghost:false",
+        "removed:true",
+        "accepted:true",
+    ];
+    assert_eq!(sqlite_outcomes, expected, "the sqlite lookup outcomes");
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    let postgres_outcomes = task_thread_outcomes(&postgres).await;
+    drop_schema(&admin, &schema).await;
+    assert_eq!(postgres_outcomes, expected, "the postgres lookup outcomes");
 }
 
 // A live Postgres store in its own schema, dropped by the caller. `None` without
