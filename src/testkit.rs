@@ -99,6 +99,12 @@ impl AgentEngine for ScriptedAgent {
     }
 
     fn conversation_transcript_path(&self, conversation_id: &str) -> String {
+        // A recovery fixture needs a task-local transcript, not the profile
+        // mount that checkpoints deliberately leave behind.
+        #[cfg(test)]
+        if env::var_os("ALTITUDE_SCRIPTED_TURN").is_some() {
+            return format!("/altitude/scripted-transcripts/sessions/{conversation_id}.jsonl");
+        }
         format!("{SCRIPTED_DIR}/sessions/{conversation_id}.jsonl")
     }
 
@@ -113,6 +119,7 @@ impl AgentEngine for ScriptedAgent {
         // A fixture may replace the fixed turn with a script, so a real journey can
         // write and later read workspace files without a model. The transcript path is
         // exported because the script must write the same file the turn loop reads back.
+        #[cfg(test)]
         if let Ok(script) = env::var("ALTITUDE_SCRIPTED_TURN") {
             return format!(
                 "set -eu\nexport ALTITUDE_SCRIPTED_TRANSCRIPT='{transcript}'\n{script}\n"

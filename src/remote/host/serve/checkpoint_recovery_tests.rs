@@ -24,8 +24,9 @@
 use std::{
     collections::BTreeMap,
     env, fs,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -48,18 +49,14 @@ use super::settings::{CheckpointSettings, ServeSettings, WorkersSettings};
 // the only things this test asks the operator for; everything else is temporary.
 const POSTGRES_ENV: &str = "ALTITUDE_TEST_POSTGRES";
 const S3_BIN_ENV: &str = "ALTITUDE_TEST_S3_BIN";
-const DEFAULT_S3_BIN: &str = "/tmp/versitygw-extract/usr/bin/versitygw";
 const S3_ACCESS: &str = "AKIAAL99FIXTURE";
 const S3_SECRET: &str = "alt99-secret-key";
 
 // Passed to the resident and phase children, which are this same test binary re-invoked.
 const ROOT_ENV: &str = "ALTCP_ROOT";
 const DSN_ENV: &str = "ALTCP_DSN";
-const STORE_ENV: &str = "ALTCP_STORE";
 const PHASE_ENV: &str = "ALTCP_PHASE";
 const CHILD_ENV: &str = "ALTCP_CHILD";
-const PORT_ENV: &str = "ALTCP_PORT";
-const S3_ENDPOINT_ENV: &str = "ALTCP_S3_ENDPOINT";
 const S3_ACCESS_ENV: &str = "ALTCP_S3_ACCESS";
 const S3_SECRET_ENV: &str = "ALTCP_S3_SECRET";
 const TASK_ENV: &str = "ALTCP_TASK";
@@ -136,7 +133,12 @@ fn script(root: &Path, name: &str, body: &str) -> String {
 
 // The fixture's `serve.toml`: workers and checkpoints are independent of the store,
 // which the phase children select separately.
-fn settings_for(root: &Path, port: u16, s3_endpoint: Option<&str>) -> ServeSettings {
+fn settings_for(
+    root: &Path,
+    port: u16,
+    s3_endpoint: Option<&str>,
+    postgres: bool,
+) -> ServeSettings {
     let bin = altitude_bin().display().to_string();
     let workers = root.join("workers").display().to_string();
     let log = root.join("provisions.log").display().to_string();
@@ -185,7 +187,7 @@ fn settings_for(root: &Path, port: u16, s3_endpoint: Option<&str>) -> ServeSetti
             prefix: Some("altcp".to_owned()),
             reference_label: Some(LABEL.to_owned()),
         }),
-        store: Some(StoreSettings {
+        store: postgres.then(|| StoreSettings {
             kind: StoreKind::Postgres,
             url_env: Some(DSN_ENV.to_owned()),
         }),
@@ -196,15 +198,25 @@ fn remote_config(root: &Path) -> Config {
     Config::at(root.join("config"), root.join("data"), root.join("cache")).serve()
 }
 
-fn write_serve_toml(root: &Path, port: u16) {
+fn settings_path(root: &Path) -> PathBuf {
+    root.join("config/serve.toml")
+}
+
+fn write_serve_toml(root: &Path, settings: &ServeSettings) {
     fs::create_dir_all(root.join("config")).expect("the config directory");
     fs::write(
-        root.join("config/serve.toml"),
-        format!(
-            "listen = \"127.0.0.1:{port}\"\n[store]\nkind = \"postgres\"\nurl_env = {DSN_ENV:?}\n"
-        ),
+        settings_path(root),
+        toml::to_string(settings).expect("serializable fixture settings"),
     )
     .expect("the fixture serve.toml");
+}
+
+async fn configured_store(root: &Path) -> Result<TaskState, String> {
+    let settings =
+        ServeSettings::load_or_create(&settings_path(root)).map_err(|error| error.to_string())?;
+    TaskState::open(&remote_config(root), settings.store.as_ref())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 // The operator's own project settings, so the resident has a project to build for.
@@ -260,19 +272,6 @@ async fn postgres_state(dsn: &str) -> TaskState {
     TaskState::postgres_for_test(pool)
 }
 
-// The store a phase child uses: the selected SQLite database, or the fixture Postgres.
-async fn child_store(root: &Path, dsn: Option<&str>) -> Result<TaskState, String> {
-    if env::var(STORE_ENV).as_deref() == Ok("sqlite") {
-        let config = remote_config(root);
-        TaskState::open(&config, None)
-            .await
-            .map_err(|error| error.to_string())
-    } else {
-        let dsn = dsn.ok_or_else(|| "a postgres child needs a DSN".to_owned())?;
-        Ok(postgres_state(dsn).await)
-    }
-}
-
 fn wait_for_line(log: &Path, needle: &str, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
@@ -286,20 +285,91 @@ fn wait_for_line(log: &Path, needle: &str, budget: Duration) -> bool {
     false
 }
 
-fn stop(child: &mut Child) {
-    // `kill` is a shell builtin here, not a binary.
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -TERM {}", child.id()))
-        .status();
-    let _ = child.wait();
+// Each resident has its own process group. Its provision script uses nohup, but
+// does not start a new session, so fallback cleanup also owns the worker.
+struct FixtureProcess {
+    child: Child,
+    group: Option<u32>,
+}
+
+impl FixtureProcess {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        let child = command.process_group(0).spawn()?;
+        Ok(Self {
+            group: Some(child.id()),
+            child,
+        })
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        if let Some(group) = self.group {
+            let status =
+                send_signal("TERM", &group.to_string()).map_err(|error| error.to_string())?;
+            if !status.success() {
+                return Err("could not signal the fixture resident".to_owned());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|error| error.to_string())? {
+                self.kill_group();
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "fixture resident didn't shut down cleanly: {status}"
+                    ))
+                };
+            }
+            if Instant::now() >= deadline {
+                return Err("fixture resident didn't stop within 30 seconds".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn kill_group(&mut self) {
+        if let Some(group) = self.group.take() {
+            let _ = send_signal("KILL", &format!("-{group}"));
+        }
+    }
+}
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        self.kill_group();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn send_signal(signal: &str, pid: &str) -> std::io::Result<ExitStatus> {
+    Command::new("/bin/kill")
+        .args([&format!("-{signal}"), "--", pid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+}
+
+fn clear_fixture_dir(path: PathBuf) -> Result<(), String> {
+    match fs::remove_dir_all(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("clear {}: {error}", path.display())),
+    }
+    if path.try_exists().map_err(|error| error.to_string())? {
+        return Err(format!(
+            "fixture directory still exists: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 // A phase subprocess against one home, over the store the parent selected.
 fn run_phase(
     root: &Path,
     dsn: Option<&str>,
-    store: &str,
     phase: &str,
     extra: &[(&str, &str)],
 ) -> std::process::Output {
@@ -311,7 +381,6 @@ fn run_phase(
             "--test-threads=1",
         ])
         .env(ROOT_ENV, root)
-        .env(STORE_ENV, store)
         .env(DSN_ENV, dsn.unwrap_or_default())
         .env(PHASE_ENV, phase)
         .env(S3_ACCESS_ENV, S3_ACCESS)
@@ -325,18 +394,12 @@ fn run_phase(
     command.output().expect("run a fixture phase")
 }
 
-fn spawn_resident(
-    root: &Path,
-    dsn: Option<&str>,
-    store: &str,
-    endpoint: Option<&str>,
-    port: u16,
-    phase: &str,
-) -> Result<Child, String> {
+fn spawn_resident(root: &Path, dsn: Option<&str>, phase: &str) -> Result<FixtureProcess, String> {
     let log = root.join(format!("{phase}.log"));
     let stdout = fs::File::create(&log).map_err(|error| error.to_string())?;
     let stderr = stdout.try_clone().map_err(|error| error.to_string())?;
-    let child = Command::new(env::current_exe().expect("the test executable"))
+    let mut command = Command::new(env::current_exe().expect("the test executable"));
+    command
         .args([
             "resident_checkpoint_child",
             "--nocapture",
@@ -344,20 +407,15 @@ fn spawn_resident(
         ])
         .env(CHILD_ENV, "1")
         .env(ROOT_ENV, root)
-        .env(STORE_ENV, store)
         .env(DSN_ENV, dsn.unwrap_or_default())
-        .env(PORT_ENV, port.to_string())
-        .env(S3_ENDPOINT_ENV, endpoint.unwrap_or_default())
         .env(S3_ACCESS_ENV, S3_ACCESS)
         .env(S3_SECRET_ENV, S3_SECRET)
         .env("ALTITUDE_SCRIPTED_AGENT", "1")
         .env("ALTITUDE_SCRIPTED_TURN", SCRIPTED_TURN)
         .env("ALTITUDE_ISOLATION", "testbed")
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    Ok(child)
+        .stderr(Stdio::from(stderr));
+    FixtureProcess::spawn(&mut command).map_err(|error| error.to_string())
 }
 
 // The real competing `serve once`, from a separate data root sharing the store.
@@ -377,8 +435,9 @@ fn run_competitor(home: &Path, dsn: &str) -> Result<std::process::Output, String
         .map_err(|error| error.to_string())
 }
 
-fn start_gateway(bin: &str, posix_root: &Path, port: u16) -> Child {
-    let child = Command::new(bin)
+fn start_gateway(bin: &str, posix_root: &Path, port: u16) -> FixtureProcess {
+    let mut command = Command::new(bin);
+    command
         .args([
             "-p",
             &format!("127.0.0.1:{port}"),
@@ -393,9 +452,8 @@ fn start_gateway(bin: &str, posix_root: &Path, port: u16) -> Child {
         ])
         .arg(posix_root)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start versitygw");
+        .stderr(Stdio::null());
+    let child = FixtureProcess::spawn(&mut command).expect("start versitygw");
     wait_for_port(port);
     child
 }
@@ -454,7 +512,8 @@ async fn read_capsule(
             .into_owned();
         let wanted = path.ends_with("work/known.txt")
             || path.ends_with("work/untracked.txt")
-            || (path.contains("altitude/scripted/sessions/") && path.ends_with(".jsonl"));
+            || (path.contains("altitude/scripted-transcripts/sessions/")
+                && path.ends_with(".jsonl"));
         if !wanted {
             continue;
         }
@@ -512,27 +571,16 @@ async fn resident_checkpoint_child() {
         return;
     }
     let root = PathBuf::from(env::var(ROOT_ENV).expect("the fixture root"));
-    let dsn = env::var(DSN_ENV).ok();
-    let dsn = dsn.as_deref().filter(|value| !value.is_empty());
-    let port: u16 = env::var(PORT_ENV)
-        .expect("the fixture port")
-        .parse()
-        .unwrap();
-    let endpoint = env::var(S3_ENDPOINT_ENV).ok();
-    let endpoint = endpoint.as_deref().filter(|value| !value.is_empty());
     let config = remote_config(&root);
-    let settings = settings_for(&root, port, endpoint);
-    let store = child_store(&root, dsn).await.expect("the child store");
+    let path = settings_path(&root);
+    let settings = ServeSettings::load_or_create(&path).expect("configured resident providers");
+    let store = TaskState::open(&config, settings.store.as_ref())
+        .await
+        .expect("the configured child store");
     let _instance = crate::instance::Instance::claim(&config.database_path()).expect("the lock");
-    let result = super::run::serve_open_store(
-        &config,
-        &root.join("config/serve.toml"),
-        &settings,
-        None,
-        store,
-    )
-    .await;
-    eprintln!("resident returned: {result:?}");
+    super::run::serve_open_store(&config, &path, &settings, None, store)
+        .await
+        .expect("resident shutdown");
 }
 
 // The store-side phase child: the agent's question the first turn will rest on, and the
@@ -543,16 +591,14 @@ async fn checkpoint_recovery_phase() {
         return;
     }
     let root = PathBuf::from(env::var(ROOT_ENV).expect("the fixture root"));
-    let dsn = env::var(DSN_ENV).ok();
-    let dsn = dsn.as_deref().filter(|value| !value.is_empty());
     let phase = env::var(PHASE_ENV).unwrap();
-    if let Err(error) = phase_work(&root, dsn, &phase).await {
+    if let Err(error) = phase_work(&root, &phase).await {
         panic!("{error}");
     }
 }
 
-async fn phase_work(root: &Path, dsn: Option<&str>, phase: &str) -> Result<(), String> {
-    let state = child_store(root, dsn).await?;
+async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
+    let state = configured_store(root).await?;
     let task_id = env::var(TASK_ENV).map_err(|error| error.to_string())?;
     match phase {
         "ask" => {
@@ -621,8 +667,13 @@ async fn create_database(admin_url: &str, db: &str) -> Result<(), String> {
 }
 
 fn s3_binary() -> Option<String> {
-    let candidate = env::var(S3_BIN_ENV).unwrap_or_else(|_| DEFAULT_S3_BIN.to_owned());
-    Path::new(&candidate).is_file().then_some(candidate)
+    let candidate = env::var(S3_BIN_ENV).ok()?;
+    let path = Path::new(&candidate);
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "{S3_BIN_ENV} must name an absolute file"
+    );
+    Some(candidate)
 }
 
 #[test]
@@ -633,12 +684,12 @@ fn resident_checkpoint_recovery() {
     let Some(s3_bin) = s3_binary() else {
         return;
     };
-    let root = tempfile::tempdir().expect("the resident home").keep();
-    let competitor = tempfile::tempdir().expect("the competitor home").keep();
-    let posix_root = tempfile::tempdir().expect("the S3 root").keep();
-    fs::create_dir_all(posix_root.join(BUCKET)).expect("the bucket directory");
+    let root = tempfile::tempdir().expect("the resident home");
+    let competitor = tempfile::tempdir().expect("the competitor home");
+    let posix_root = tempfile::tempdir().expect("the S3 root");
+    fs::create_dir_all(posix_root.path().join(BUCKET)).expect("the bucket directory");
     let gateway_port = free_port();
-    let mut gateway = start_gateway(&s3_bin, &posix_root, gateway_port);
+    let gateway = start_gateway(&s3_bin, posix_root.path(), gateway_port);
     let endpoint = format!("http://127.0.0.1:{gateway_port}");
 
     let db = format!("altitude_altcp_{}", uuid::Uuid::new_v4().simple());
@@ -653,25 +704,27 @@ fn resident_checkpoint_recovery() {
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(run_journey(
-            &root,
-            &competitor,
-            &posix_root,
+            root.path(),
+            competitor.path(),
+            posix_root.path(),
             &endpoint,
             &dsn,
         ))
     }));
 
-    let _ = gateway.kill();
-    let _ = gateway.wait();
-    runtime.block_on(async {
-        if let Ok(pool) = PgPoolOptions::new().connect(&admin_url).await {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP DATABASE IF EXISTS {db} WITH (FORCE)"
-            )))
-            .execute(&pool)
-            .await;
-        }
+    drop(gateway);
+    let cleanup = runtime.block_on(async {
+        let pool = PgPoolOptions::new().connect(&admin_url).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {db} WITH (FORCE)"
+        )))
+        .execute(&pool)
+        .await?;
+        Ok::<(), sqlx::Error>(())
     });
+    if let Err(error) = cleanup {
+        panic!("failed to remove owned checkpoint database {db}: {error}");
+    }
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => panic!("{error}"),
@@ -686,8 +739,9 @@ async fn run_journey(
     endpoint: &str,
     dsn: &str,
 ) -> Result<(), String> {
-    write_serve_toml(root, free_port());
-    write_serve_toml(competitor, free_port());
+    let settings = settings_for(root, free_port(), Some(endpoint), true);
+    write_serve_toml(root, &settings);
+    write_serve_toml(competitor, &settings);
     let config = remote_config(root);
     let operator = config.identity().map_err(|error| error.to_string())?.id;
     seed_operator_settings(root, &operator)?;
@@ -708,13 +762,7 @@ async fn run_journey(
     println!("create: committed {task_id} (created={})", receipt.created);
 
     // Open the question the first turn will rest on.
-    let ask = run_phase(
-        root,
-        Some(dsn),
-        "postgres",
-        "ask",
-        &[(TASK_ENV, task_id.as_str())],
-    );
+    let ask = run_phase(root, Some(dsn), "ask", &[(TASK_ENV, task_id.as_str())]);
     if !ask.status.success() {
         return Err(format!(
             "ask failed:\n{}\n{}",
@@ -725,20 +773,12 @@ async fn run_journey(
     println!("{}", String::from_utf8_lossy(&ask.stdout).trim());
 
     // Turn one: the resident grows a worker and parks a capsule in the bucket.
-    let mut resident = spawn_resident(
-        root,
-        Some(dsn),
-        "postgres",
-        Some(endpoint),
-        free_port(),
-        "turn-one",
-    )?;
+    let mut resident = spawn_resident(root, Some(dsn), "turn-one")?;
     if !wait_for_line(
         &root.join("turn-one.log"),
         "Remote ready",
         Duration::from_secs(90),
     ) {
-        stop(&mut resident);
         return Err(format!(
             "the resident did not reach ready:\n{}",
             fs::read_to_string(root.join("turn-one.log")).unwrap_or_default()
@@ -761,6 +801,13 @@ async fn run_journey(
     if files.get("known").map(String::as_str) != Some("checkpoint bytes one\n") {
         return Err(format!("turn one captured {:?}", files.get("known")));
     }
+    if files.get("untracked").map(String::as_str) != Some("untracked one\n")
+        || !files
+            .get("transcript")
+            .is_some_and(|text| text.contains("turn one complete"))
+    {
+        return Err("turn one did not capture its untracked bytes and transcript".into());
+    }
     println!(
         "turn: paused {task_id} awaiting_operator, capsule {capsule_one} carried known.txt \
          and untracked.txt, sandbox {old_sandbox}"
@@ -769,10 +816,10 @@ async fn run_journey(
     // A real competing `serve once` from a separate data root is refused while the
     // resident holds the store, and the task does not move.
     let before = state
-        .get(&task_id)
+        .events(&task_id)
         .await
-        .map_err(|error| error.to_string())?
-        .map(|task| format!("{:?}", task.facts));
+        .map_err(|error| error.to_string())?;
+    let before = serde_json::to_string(&before).map_err(|error| error.to_string())?;
     let competitor_out = run_competitor(competitor, dsn)?;
     let text = format!(
         "{}{}",
@@ -783,17 +830,17 @@ async fn run_journey(
         return Err(format!("the competitor was not refused: {text}"));
     }
     let after = state
-        .get(&task_id)
+        .events(&task_id)
         .await
-        .map_err(|error| error.to_string())?
-        .map(|task| format!("{:?}", task.facts));
+        .map_err(|error| error.to_string())?;
+    let after = serde_json::to_string(&after).map_err(|error| error.to_string())?;
     if before != after {
         return Err("the refused competitor changed the task".to_owned());
     }
     println!("compete: a separate data root's `serve once` printed store_busy and changed nothing");
 
     // A clean stop hands the store back.
-    stop(&mut resident);
+    resident.stop()?;
     let handoff = state
         .acquire_owner("altcp-after-stop")
         .await
@@ -806,15 +853,14 @@ async fn run_journey(
 
     // Clear the local disposable artifacts so a successful resume proves the read came
     // from the object store.
-    let _ = fs::remove_dir_all(config.capsules_dir());
-    let _ = fs::remove_dir_all(root.join("workers"));
+    clear_fixture_dir(config.capsules_dir())?;
+    clear_fixture_dir(root.join("workers"))?;
     println!("clear: removed the local capsule cache and every worker directory");
 
     // Queue the continuation from outside the resident.
     let reply = run_phase(
         root,
         Some(dsn),
-        "postgres",
         "reply",
         &[
             (TASK_ENV, task_id.as_str()),
@@ -831,20 +877,12 @@ async fn run_journey(
     println!("{}", String::from_utf8_lossy(&reply.stdout).trim());
 
     // Restart on the same providers with a fresh worker.
-    let mut resumed = spawn_resident(
-        root,
-        Some(dsn),
-        "postgres",
-        Some(endpoint),
-        free_port(),
-        "turn-two",
-    )?;
+    let mut resumed = spawn_resident(root, Some(dsn), "turn-two")?;
     if !wait_for_line(
         &root.join("turn-two.log"),
         "Remote ready",
         Duration::from_secs(90),
     ) {
-        stop(&mut resumed);
         return Err(format!(
             "the restarted resident did not reach ready:\n{}",
             fs::read_to_string(root.join("turn-two.log")).unwrap_or_default()
@@ -858,7 +896,7 @@ async fn run_journey(
         paused_with_capsule,
     )
     .await?;
-    stop(&mut resumed);
+    resumed.stop()?;
 
     let new_sandbox = task.facts.sandbox_id.clone().unwrap_or_default();
     if new_sandbox.is_empty() || new_sandbox == old_sandbox {
@@ -925,13 +963,11 @@ fn paused_with_capsule(task: &Task) -> bool {
 // caller. It proves the store and the checkpoint bytes are independently selected: the
 // same local state store leaves an `s3:` reference with a bucket and a local one without.
 async fn one_sqlite_turn(root: &Path, endpoint: Option<&str>) -> Result<String, String> {
-    write_serve_toml(root, free_port());
+    write_serve_toml(root, &settings_for(root, free_port(), endpoint, false));
     let config = remote_config(root);
     let operator = config.identity().map_err(|error| error.to_string())?.id;
     seed_operator_settings(root, &operator)?;
-    let state = TaskState::open(&config, None)
-        .await
-        .map_err(|error| error.to_string())?;
+    let state = configured_store(root).await?;
     let host = config.identity().map_err(|error| error.to_string())?.label;
     let receipt = state
         .admit(
@@ -944,7 +980,7 @@ async fn one_sqlite_turn(root: &Path, endpoint: Option<&str>) -> Result<String, 
         .map_err(|error| error.to_string())?;
     let task_id = receipt.task_id.clone();
 
-    let ask = run_phase(root, None, "sqlite", "ask", &[(TASK_ENV, task_id.as_str())]);
+    let ask = run_phase(root, None, "ask", &[(TASK_ENV, task_id.as_str())]);
     if !ask.status.success() {
         return Err(format!(
             "ask failed:\n{}\n{}",
@@ -952,13 +988,12 @@ async fn one_sqlite_turn(root: &Path, endpoint: Option<&str>) -> Result<String, 
             String::from_utf8_lossy(&ask.stderr)
         ));
     }
-    let mut resident = spawn_resident(root, None, "sqlite", endpoint, free_port(), "pair")?;
+    let mut resident = spawn_resident(root, None, "pair")?;
     if !wait_for_line(
         &root.join("pair.log"),
         "Remote ready",
         Duration::from_secs(90),
     ) {
-        stop(&mut resident);
         return Err(format!(
             "the resident did not reach ready:\n{}",
             fs::read_to_string(root.join("pair.log")).unwrap_or_default()
@@ -972,7 +1007,7 @@ async fn one_sqlite_turn(root: &Path, endpoint: Option<&str>) -> Result<String, 
         paused_with_capsule,
     )
     .await?;
-    stop(&mut resident);
+    resident.stop()?;
     if !config.database_path().is_file() {
         return Err("the SQLite task store was not left on disk".to_owned());
     }
@@ -987,14 +1022,14 @@ fn resident_checkpoint_configuration_pairings() {
     let Some(s3_bin) = s3_binary() else {
         return;
     };
-    let posix_root = tempfile::tempdir().expect("the S3 root").keep();
-    fs::create_dir_all(posix_root.join(BUCKET)).expect("the bucket directory");
+    let posix_root = tempfile::tempdir().expect("the S3 root");
+    fs::create_dir_all(posix_root.path().join(BUCKET)).expect("the bucket directory");
     let gateway_port = free_port();
-    let mut gateway = start_gateway(&s3_bin, &posix_root, gateway_port);
+    let gateway = start_gateway(&s3_bin, posix_root.path(), gateway_port);
     let endpoint = format!("http://127.0.0.1:{gateway_port}");
 
-    let cross = tempfile::tempdir().expect("the cross-pairing home").keep();
-    let local = tempfile::tempdir().expect("the local-default home").keep();
+    let cross = tempfile::tempdir().expect("the cross-pairing home");
+    let local = tempfile::tempdir().expect("the local-default home");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1002,7 +1037,7 @@ fn resident_checkpoint_configuration_pairings() {
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(async {
-            let remote = one_sqlite_turn(&cross, Some(&endpoint)).await?;
+            let remote = one_sqlite_turn(cross.path(), Some(&endpoint)).await?;
             if !remote.starts_with("s3:") {
                 return Err(format!(
                     "a remote checkpoint store left a local reference: {remote}"
@@ -1010,7 +1045,7 @@ fn resident_checkpoint_configuration_pairings() {
             }
             println!("cross: a SQLite task store wrote checkpoint {remote} to the bucket");
 
-            let kept = one_sqlite_turn(&local, None).await?;
+            let kept = one_sqlite_turn(local.path(), None).await?;
             if kept.starts_with("s3:") {
                 return Err(format!(
                     "the local default wrote a remote reference: {kept}"
@@ -1021,8 +1056,7 @@ fn resident_checkpoint_configuration_pairings() {
         })
     }));
 
-    let _ = gateway.kill();
-    let _ = gateway.wait();
+    drop(gateway);
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => panic!("{error}"),
