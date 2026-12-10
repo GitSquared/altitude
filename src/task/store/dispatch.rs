@@ -503,7 +503,7 @@ impl TaskState {
     ) -> Result<(Task, bool), TaskError> {
         match self {
             Self::Sqlite(store) => store.link_pull_request(task_id, pull_request).await,
-            Self::Postgres(state) => state.unsupported("link_pull_request"),
+            Self::Postgres(state) => state.link_pull_request(task_id, pull_request).await,
         }
     }
 
