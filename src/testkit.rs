@@ -110,6 +110,14 @@ impl AgentEngine for ScriptedAgent {
         _resume: bool,
     ) -> String {
         let transcript = self.conversation_transcript_path(conversation_id);
+        // A fixture may replace the fixed turn with a script, so a real journey can
+        // write and later read workspace files without a model. The transcript path is
+        // exported because the script must write the same file the turn loop reads back.
+        if let Ok(script) = env::var("ALTITUDE_SCRIPTED_TURN") {
+            return format!(
+                "set -eu\nexport ALTITUDE_SCRIPTED_TRANSCRIPT='{transcript}'\n{script}\n"
+            );
+        }
         format!(
             "set -eu\nmkdir -p {SCRIPTED_DIR}/sessions\ncat > {transcript} <<'SCRIPTED_TURN'\n{SCRIPTED_STREAM}SCRIPTED_TURN\ncat {transcript}\n"
         )

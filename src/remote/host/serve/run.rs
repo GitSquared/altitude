@@ -22,7 +22,7 @@ use tokio::{
 };
 
 use crate::{
-    agent::{AgentEngines, AgentKind},
+    agent::AgentKind,
     cli::{ServeArgs, ServeCommand, StoreCommand, TaskCommand, Tracker},
     config::{Config, DEFAULT_PORT},
     instance,
@@ -331,7 +331,9 @@ pub(super) async fn serve_open_store(
         store,
         isolation,
         config.clone(),
-        AgentEngines::new(),
+        // The same engine selection the one-shot host makes, so a debug build's
+        // scripted harness drives a resident turn too.
+        crate::agent_engines(),
         config.identity().map_err(io::Error::other)?,
     )
     .with_checkpoints(checkpoint_stores(config, settings).map_err(io::Error::other)?);
