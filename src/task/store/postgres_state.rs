@@ -800,6 +800,26 @@ impl PostgresState {
             .find(|thread| thread.id == thread_id))
     }
 
+    // The task a thread belongs to, if the log raised that thread for it. The fold is
+    // the same one `threads` reads and a thread only comes from a `thread_opened`, so a
+    // message or a resolution that names a thread nobody opened is not one — the same
+    // row the SQLite `task_threads` view would have. The task is returned whether or
+    // not it was removed or accepted; proving the operator owns it and that it is still
+    // in play is the caller's.
+    pub(super) async fn task_for_thread(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<Task>, TaskError> {
+        let Some(log) = self.read_task_log(task_id).await? else {
+            return Ok(None);
+        };
+        let known = threads_from_events(task_id, &log.events)
+            .iter()
+            .any(|thread| thread.id == thread_id);
+        Ok(known.then(|| task_from_log(log)))
+    }
+
     // The reduced create the one-shot's fixture bootstrap uses: a task's row and its
     // `intent_expressed`, through the same production path a recorder's create takes.
     // A handover's recorded history is deliberately not here; that is the transfer

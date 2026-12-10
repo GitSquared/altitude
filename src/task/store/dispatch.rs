@@ -258,7 +258,7 @@ impl TaskState {
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.task_for_thread(task_id, thread_id).await,
-            Self::Postgres(state) => state.unsupported("task_for_thread"),
+            Self::Postgres(state) => state.task_for_thread(task_id, thread_id).await,
         }
     }
 
