@@ -509,22 +509,6 @@ impl TaskStore {
         .map(|row| row.map(Task::from))
     }
 
-    pub async fn request_control(
-        &self,
-        task_id: &str,
-        requested_mode: TaskExecutionMode,
-        turn_id: &str,
-    ) -> Result<Task, TaskError> {
-        self.append_events(
-            task_id,
-            &[TaskHistoryEvent::ControlRequested {
-                requested_mode,
-                turn_id: turn_id.to_owned(),
-            }],
-        )
-        .await
-    }
-
     pub async fn relinquish(
         &self,
         task_id: &str,
