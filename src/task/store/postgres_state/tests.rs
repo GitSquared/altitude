@@ -1732,6 +1732,213 @@ async fn project_memory_state_matches_sqlite_on_postgres() {
     assert_eq!(postgres_outcomes, expected, "the postgres memory state");
 }
 
+// A task to hang a control request on, with no history of its own.
+fn control_draft(host: &str) -> TaskDraft {
+    TaskDraft {
+        intent: "record a control request".to_owned(),
+        project: Project::new("alt94"),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Gaby".to_owned(),
+        host: host.to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    }
+}
+
+// A running turn the request can name, told apart by its id.
+fn turn_started_on(turn_id: &str) -> TaskHistoryEvent {
+    TaskHistoryEvent::TurnStarted {
+        execution_status: TaskExecutionStatus::Running,
+        turn_id: turn_id.to_owned(),
+        sandbox_id: "alt94-sandbox".to_owned(),
+        execution_mode: TaskExecutionMode::Autopilot,
+        answering_thread_id: None,
+    }
+}
+
+// The control requests a history holds, as `mode@turn`, so the exact payload and the
+// turn each one is addressed to are both visible.
+fn control_events(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TaskHistoryEvent::ControlRequested {
+                requested_mode,
+                turn_id,
+            } => Some(format!("{requested_mode:?}@{turn_id}")),
+            _ => None,
+        })
+        .collect()
+}
+
+// The turns a history started, so a request can be shown to start none of its own.
+fn started_turns(events: &[(i64, TaskHistoryEvent)]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TaskHistoryEvent::TurnStarted { turn_id, .. } => Some(turn_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+// The event is the whole record of a control request: the mode asked for and the turn
+// that receives it, and nothing else. Its exact JSON is the payload both stores write.
+#[test]
+fn a_control_request_records_only_its_mode_and_turn() {
+    let event = TaskHistoryEvent::ControlRequested {
+        requested_mode: TaskExecutionMode::Operator,
+        turn_id: "alt94-turn-1".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_string(&event).expect("a payload"),
+        r#"{"type":"control_requested","data":{"requested_mode":"operator","turn_id":"alt94-turn-1"}}"#
+    );
+}
+
+// One direct request, as the recorded event and the fact that it implied neither a
+// claim nor a start. A refused request is `err`, since the two stores refuse a gone
+// task by different names.
+async fn request_outcome(
+    state: &TaskState,
+    task_id: &str,
+    requested_mode: TaskExecutionMode,
+    turn_id: &str,
+) -> String {
+    match state
+        .request_control(task_id, requested_mode, turn_id)
+        .await
+    {
+        Ok(task) => {
+            let events = state.events(task_id).await.expect("history");
+            format!(
+                "ok:controls={:?}:status={:?}:claimed={}:started={:?}",
+                control_events(&events),
+                task.facts.execution_status,
+                task.facts.active_start_claim().is_some(),
+                started_turns(&events),
+            )
+        }
+        Err(_) => "err".to_owned(),
+    }
+}
+
+// The issue's synthetic matrix, seeded only through the store API both stores share:
+// a running task takes a request for the mode it names on the turn it names, the other
+// mode and turn are not confused, a task that does not exist is refused, and a removed
+// task is the observed divergence -- SQLite's append writes to it and reads it back,
+// while the external store refuses it the way it refuses every other append.
+async fn control_request_outcomes(state: &TaskState) -> Vec<String> {
+    let existing = state
+        .create(control_draft("alt94-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&existing, &[turn_started_on("alt94-turn-1")])
+        .await
+        .expect("a run");
+    let existing = request_outcome(
+        state,
+        &existing,
+        TaskExecutionMode::Operator,
+        "alt94-turn-1",
+    )
+    .await;
+
+    let other = state
+        .create(control_draft("alt94-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&other, &[turn_started_on("alt94-turn-2")])
+        .await
+        .expect("a run");
+    let other = request_outcome(state, &other, TaskExecutionMode::Autopilot, "alt94-turn-2").await;
+
+    let missing = request_outcome(
+        state,
+        "alt94-missing",
+        TaskExecutionMode::Operator,
+        "alt94-turn-1",
+    )
+    .await;
+
+    let removed = state
+        .create(control_draft("alt94-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&removed, &[turn_started_on("alt94-turn-3")])
+        .await
+        .expect("a run");
+    state.remove(&removed).await.expect("a removal");
+    let removed =
+        request_outcome(state, &removed, TaskExecutionMode::Operator, "alt94-turn-3").await;
+
+    vec![
+        format!("existing:{existing}"),
+        format!("other-mode:{other}"),
+        format!("missing:{missing}"),
+        format!("removed:{removed}"),
+    ]
+}
+
+// The issue's control-request matrix. The SQLite outcomes are asserted always, so CI
+// needs no server; when `ALTITUDE_TEST_POSTGRES` is set the same matrix runs on a live
+// Postgres in a uniquely named, fixture-owned schema that is dropped at the end, so a
+// live run never reads or writes the operator's data. The recorded cases are identical
+// on both stores; a removed task is the one case they answer differently, and each
+// store's own answer is asserted rather than hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_request_outcomes_match_sqlite_on_postgres() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    )
+    .serve();
+    let sqlite = TaskState::open(
+        &config,
+        Some(&StoreSettings {
+            kind: StoreKind::Sqlite,
+            url_env: None,
+        }),
+    )
+    .await
+    .expect("a temp sqlite store");
+    let sqlite_outcomes = control_request_outcomes(&sqlite).await;
+    let expected_sqlite = [
+        "existing:ok:controls=[\"Operator@alt94-turn-1\"]:status=Running:claimed=false:started=[\"alt94-turn-1\"]",
+        "other-mode:ok:controls=[\"Autopilot@alt94-turn-2\"]:status=Running:claimed=false:started=[\"alt94-turn-2\"]",
+        "missing:err",
+        "removed:ok:controls=[\"Operator@alt94-turn-3\"]:status=Running:claimed=false:started=[\"alt94-turn-3\"]",
+    ];
+    assert_eq!(
+        sqlite_outcomes, expected_sqlite,
+        "the sqlite control requests"
+    );
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    let postgres_outcomes = control_request_outcomes(&postgres).await;
+    drop_schema(&admin, &schema).await;
+    let expected_postgres = [
+        "existing:ok:controls=[\"Operator@alt94-turn-1\"]:status=Running:claimed=false:started=[\"alt94-turn-1\"]",
+        "other-mode:ok:controls=[\"Autopilot@alt94-turn-2\"]:status=Running:claimed=false:started=[\"alt94-turn-2\"]",
+        "missing:err",
+        "removed:err",
+    ];
+    assert_eq!(
+        postgres_outcomes, expected_postgres,
+        "the postgres control requests"
+    );
+}
+
 // A live Postgres store in its own schema, dropped by the caller. `None` without
 // `ALTITUDE_TEST_POSTGRES`, so CI needs no server and the operator's database is
 // never touched.

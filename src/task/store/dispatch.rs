@@ -262,20 +262,23 @@ impl TaskState {
         }
     }
 
+    // The request is one event and nothing more: the mode asked for and the turn that
+    // receives it. It writes through the shared append dispatch, so both stores record
+    // it and neither reads a claim or a start into it.
     pub async fn request_control(
         &self,
         task_id: &str,
         requested_mode: TaskExecutionMode,
         turn_id: &str,
     ) -> Result<Task, TaskError> {
-        match self {
-            Self::Sqlite(store) => {
-                store
-                    .request_control(task_id, requested_mode, turn_id)
-                    .await
-            }
-            Self::Postgres(state) => state.unsupported("request_control"),
-        }
+        self.append_events(
+            task_id,
+            &[TaskHistoryEvent::ControlRequested {
+                requested_mode,
+                turn_id: turn_id.to_owned(),
+            }],
+        )
+        .await
     }
 
     pub async fn relinquish(
