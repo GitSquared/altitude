@@ -520,16 +520,23 @@ async fn append_batch(
         if index > 0 {
             sql.push(',');
         }
+        // The ordinal is the event's position in the batch. The identity `sequence`
+        // is assigned in the order the INSERT's SELECT emits rows, and an unordered
+        // SELECT from a VALUES list has no guaranteed order, so the batch is ordered
+        // by this ordinal: two observations of the same pull request replay in the
+        // order they were submitted, the later one last.
         sql.push_str(&format!(
-            "(${next}::text, ${}::bigint, ${}::jsonb)",
+            "(${next}::int, ${}::text, ${}::bigint, ${}::jsonb)",
             next + 1,
-            next + 2
+            next + 2,
+            next + 3
         ));
-        next += 3;
+        next += 4;
     }
     sql.push_str(
-        ") AS v(id, recorded_at_ms, payload)\n\
+        ") AS v(ordinal, id, recorded_at_ms, payload)\n\
          CROSS JOIN won\n\
+         ORDER BY v.ordinal\n\
          RETURNING 1)\n\
          SELECT EXISTS (SELECT 1 FROM appended)",
     );
@@ -542,9 +549,10 @@ async fn append_batch(
             .bind(guarded_turn.to_owned())
             .bind(guarded_turn.to_owned());
     }
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
         let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
         query = query
+            .bind(index as i32)
             .bind(Uuid::new_v4().to_string())
             .bind(now_ms())
             .bind(payload);
