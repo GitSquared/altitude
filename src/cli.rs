@@ -76,8 +76,9 @@ pub struct ProbeArgs {
 const ONCE_ABOUT: &str = "Run at most one queued task, then exit";
 
 const ONCE_MODE: &str = "\
-Claim at most one due task from the configured store. Run it until it stops or waits, \
-print one result line, and exit.
+Claim at most one due task from the configured store. Run one turn, print one \
+result line, and exit. If another turn is needed, save the workspace and leave \
+it queued for the next invocation.
 
 With --linear-request, this command instead verifies one signed Linear \
 delegation-create, commits the task and its issue and session binding without \nrunning anything, prints an acknowledgement, and exits. The request-free tick is \nunchanged, and a later `altitude serve once` claims the committed task.

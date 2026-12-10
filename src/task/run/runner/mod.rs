@@ -79,6 +79,7 @@ pub enum TaskExecutionUpdate {
 pub struct TaskRunner<E> {
     recorder: TaskRecorder<E>,
     admission_enabled: Arc<AtomicBool>,
+    yields_after_turn: bool,
     // Whether the periodic watchers have been started, so a runner started twice does
     // not leave two of each behind.
     watching: Arc<AtomicBool>,
@@ -127,6 +128,14 @@ where
         Self::with_admission(recorder, false)
     }
 
+    pub(crate) fn for_one_turn(
+        recorder: TaskRecorder<E>,
+    ) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
+        let (mut runner, updates) = Self::new(recorder);
+        runner.yields_after_turn = true;
+        (runner, updates)
+    }
+
     // The start every interface shares once the runtime is ready. Pictures nothing names
     // are swept while no turn can be naming one, the tasks this machine held are
     // recovered, and admission opens.
@@ -155,6 +164,7 @@ where
         let runner = Self {
             recorder,
             admission_enabled: Arc::new(AtomicBool::new(enabled)),
+            yields_after_turn: false,
             watching: Arc::new(AtomicBool::new(false)),
             events,
             runs: Arc::new(Mutex::new(HashMap::new())),

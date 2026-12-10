@@ -491,16 +491,7 @@ where
                     task = %task.id,
                     "the account refused a sign-in renewed during the run; resuming with the newer one"
                 );
-                if !self.recorder.continue_turn(run).await? {
-                    return Ok(TurnObservation::SettledElsewhere);
-                }
-                return match self.recorder.continue_autopilot(task.clone()).await {
-                    Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
-                    Err(error) => {
-                        self.announce_start_failure(&error);
-                        Ok(TurnObservation::StartFailed(Box::new(error)))
-                    }
-                };
+                return self.continue_autopilot(task, run).await;
             }
             // What the account said is a better account of the ending than the exit
             // code is, and it is the only sentence a stopped task has to offer.
@@ -556,16 +547,7 @@ where
                         "a message arrived mid-turn; the next turn reads it"
                     );
                 }
-                if !self.recorder.continue_turn(run).await? {
-                    return Ok(TurnObservation::SettledElsewhere);
-                }
-                return match self.recorder.continue_autopilot(task.clone()).await {
-                    Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
-                    Err(error) => {
-                        self.announce_start_failure(&error);
-                        Ok(TurnObservation::StartFailed(Box::new(error)))
-                    }
-                };
+                self.continue_autopilot(task, run).await
             }
             // An operator's terminal ending is dropping the task off their desk,
             // which is the same thing as handing it back deliberately: the work
@@ -621,6 +603,27 @@ where
                         Ok(TurnObservation::StartFailed(Box::new(error)))
                     }
                 };
+            }
+        }
+    }
+
+    async fn continue_autopilot(
+        &self,
+        task: Task,
+        run: &Turn,
+    ) -> Result<TurnObservation, TaskRecorderError> {
+        if self.yields_after_turn {
+            let result = self.recorder.yield_continuation(&task, run).await;
+            return self.settled(&task, result);
+        }
+        if !self.recorder.continue_turn(run).await? {
+            return Ok(TurnObservation::SettledElsewhere);
+        }
+        match self.recorder.continue_autopilot(task).await {
+            Ok(started) => Ok(TurnObservation::Continued(Box::new(started))),
+            Err(error) => {
+                self.announce_start_failure(&error);
+                Ok(TurnObservation::StartFailed(Box::new(error)))
             }
         }
     }

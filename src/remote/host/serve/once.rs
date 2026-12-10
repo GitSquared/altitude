@@ -25,7 +25,7 @@ use super::{intake, once_workers, settings::ServeSettings};
 
 // One shot of this remote's own work: take the same single-owner lock the resident
 // client and remote take, recover what a process that is gone left behind, claim at
-// most one due task, and drive it and every turn it starts to a durable rest.
+// most one due task, and drive one turn to its durable outcome.
 // Ordinary admission is never enabled, so the command starts nothing else. The one
 // line and the status are this command's contract and live here with it.
 pub(super) async fn run(
@@ -206,7 +206,7 @@ where
     // The runner's notifications have no reader here, and an unbounded channel
     // nothing drains is memory a long run would spend for nothing: close it before
     // the run starts, so every notification is dropped rather than held.
-    let (runner, updates) = TaskRunner::new(recorder);
+    let (runner, updates) = TaskRunner::for_one_turn(recorder);
     drop(updates);
     let Some(claimed) = runner.claim_due().await? else {
         return Ok(Report::Idle);

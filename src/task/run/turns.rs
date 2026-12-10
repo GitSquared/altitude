@@ -1,3 +1,4 @@
+use super::suspension::Suspension;
 use crate::{
     isolation::{
         CommandEvent, IsolationEngine, OutputStream, RunningCommand, Unwatched, guest_absolute,
@@ -13,8 +14,8 @@ use crate::{
     agent::AgentWindow,
     task::{
         IsolationError, Task, TaskError, TaskExecutionMode, TaskExecutionPauseReason,
-        TaskHistoryEvent, TaskRecorder, TaskRecorderError, ThreadAuthor, ThreadKind, Turn,
-        TurnOutcome, run_ended,
+        TaskExecutionStatus, TaskHistoryEvent, TaskRecorder, TaskRecorderError, ThreadAuthor,
+        ThreadKind, Turn, TurnOutcome, run_ended,
     },
 };
 
@@ -456,6 +457,33 @@ where
             .await
             .map_err(TaskRecorderError::Isolation)
     }
+    pub(super) async fn yield_continuation(
+        &self,
+        task: &Task,
+        turn: &Turn,
+    ) -> Result<Option<Task>, TaskRecorderError> {
+        if !self.run_can_settle(turn).await? {
+            return Ok(None);
+        }
+        let suspension = self.suspend_sandbox(task).await;
+        let events = if let Suspension::Staged { .. } = &suspension {
+            let mut events = vec![run_ended(turn, TurnOutcome::Continued, Some(0))];
+            events.extend(suspension.workspace_events());
+            events.push(TaskHistoryEvent::ExecutionQueued {
+                execution_status: TaskExecutionStatus::Pending,
+                opening: None,
+            });
+            events.extend(suspension.release_pending_event());
+            events
+        } else {
+            let mut events = vec![run_ended(turn, TurnOutcome::Failed, None)];
+            events.extend(suspension.unpaused_events(task, "The next turn could not be queued."));
+            events
+        };
+        self.record_run_outcome_capsule(task, turn, &suspension, &events)
+            .await
+    }
+
     pub async fn continue_turn(&self, turn: &Turn) -> Result<bool, TaskRecorderError> {
         Ok(self
             .record_run_outcome(turn, &[run_ended(turn, TurnOutcome::Continued, Some(0))])
