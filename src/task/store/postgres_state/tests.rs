@@ -1,12 +1,14 @@
 // Regression tests for the Postgres task projection: the newest recorded title and
 // plan replay into the task a resident list/watch reads, a task never renamed or
-// planned keeps `None`, the recorded failure replays until a new turn starts, and an
-// empty plan update is an explicit empty plan, as the SQLite projection reads it.
-// They are pure folds over a `TaskLog`, so they run everywhere and touch no database.
+// planned keeps `None`, the recorded failure replays until a new turn starts, an
+// empty plan update is an explicit empty plan, and the linked pull requests and
+// their latest observations replay as the SQLite views read them. They are pure
+// folds over a `TaskLog`, so they run everywhere and touch no database.
 
 use super::*;
 use crate::project::Project;
 use crate::task::{TaskPlanStatus, TaskPlanStep};
+use crate::vcs::{MergeState, PullRequestState, VcsProviderKind};
 
 // The founding event every projected task carries, so the owner and project the
 // projection must leave intact are the ones a real `intent_expressed` records.
@@ -58,6 +60,59 @@ fn turn_started() -> TaskHistoryEvent {
         execution_mode: TaskExecutionMode::Autopilot,
         answering_thread_id: None,
     }
+}
+
+// One linked pull request, carrying the fields the projection must pass through.
+fn linked(id: &str, reference: &str) -> TaskHistoryEvent {
+    TaskHistoryEvent::PullRequestLinked {
+        pull_request: PullRequest {
+            id: id.to_owned(),
+            provider: VcsProviderKind::GitHub,
+            forge: "github.com".to_owned(),
+            repository: "GitSquared/altitude".to_owned(),
+            reference: reference.to_owned(),
+            url: format!("https://github.com/GitSquared/altitude/pull/{reference}"),
+        },
+    }
+}
+
+// One observation of a pull request, told apart by the summary it carries.
+fn observed(pull_request_id: &str, summary: &str) -> TaskHistoryEvent {
+    TaskHistoryEvent::PullRequestObserved {
+        observation: PullRequestObservation {
+            pull_request_id: pull_request_id.to_owned(),
+            state: PullRequestState {
+                head_sha: "0".repeat(40),
+                checks_passing: 0,
+                checks_failing: 0,
+                checks_pending: 0,
+                checks_cancelled: 0,
+                merge_state: MergeState::Clear,
+                checks_settle_by_ms: 0,
+                failing_checks: Vec::new(),
+                pending_checks: Vec::new(),
+                cancelled_checks: Vec::new(),
+                latest_review: None,
+                comment_count: 0,
+                latest_comment: None,
+            },
+            summary: summary.to_owned(),
+        },
+    }
+}
+
+fn linked_ids(task: &Task) -> Vec<&str> {
+    task.pull_requests
+        .iter()
+        .map(|pull_request| pull_request.id.as_str())
+        .collect()
+}
+
+fn summaries(task: &Task) -> Vec<&str> {
+    task.pull_request_observations
+        .iter()
+        .map(|observation| observation.summary.as_str())
+        .collect()
 }
 
 #[test]
@@ -210,4 +265,93 @@ fn a_rename_leaves_the_owner_and_project_unchanged() {
     assert_eq!(renamed.facts.project, Some(project));
     assert_eq!(renamed.facts.operator_id.as_deref(), Some("operator-1"));
     assert_eq!(renamed.facts.operator_label.as_deref(), Some("Gaby"));
+}
+
+#[test]
+fn a_task_without_pull_request_history_has_none() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    assert!(task.pull_requests.is_empty());
+    assert!(task.pull_request_observations.is_empty());
+}
+
+#[test]
+fn distinct_linked_pull_requests_keep_append_order() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+        linked("43", "43"),
+    ]));
+    assert_eq!(linked_ids(&task), ["42", "43"]);
+}
+
+// The display projection groups every `pull_request_linked` row without breaking a
+// tie, so a link recorded twice reads back twice rather than as a link that was
+// still the same one.
+#[test]
+fn a_replayed_link_keeps_every_recorded_row() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+        linked("42", "42"),
+        linked("43", "43"),
+    ]));
+    assert_eq!(linked_ids(&task), ["42", "42", "43"]);
+}
+
+#[test]
+fn the_newest_observation_per_pull_request_wins() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("42", "first"),
+        observed("42", "second"),
+        observed("43", "only"),
+    ]));
+    assert_eq!(summaries(&task), ["second", "only"]);
+}
+
+// The view keeps one row per pull request — the greatest sequence — and emits the
+// kept rows in sequence order, so an id whose latest look is the older row moves
+// back behind the id observed after it.
+#[test]
+fn observation_order_follows_each_latest_sequence() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("43", "43 first"),
+        observed("42", "42 only"),
+        observed("43", "43 second"),
+    ]));
+    assert_eq!(summaries(&task), ["42 only", "43 second"]);
+}
+
+// The observation view does not join the link view, so an observation of a pull
+// request the task never linked still reads back.
+#[test]
+fn an_observation_of_an_unlinked_pull_request_is_kept() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        observed("99", "unlinked"),
+    ]));
+    assert!(task.pull_requests.is_empty());
+    assert_eq!(summaries(&task), ["unlinked"]);
+}
+
+#[test]
+fn a_later_look_reorders_the_pull_requests_it_touched() {
+    let project = Project::new("alt87");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+        observed("42", "42 first"),
+        linked("43", "43"),
+        observed("43", "43 only"),
+        observed("42", "42 second"),
+    ]));
+    assert_eq!(linked_ids(&task), ["42", "43"]);
+    assert_eq!(summaries(&task), ["43 only", "42 second"]);
 }

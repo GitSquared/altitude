@@ -34,6 +34,7 @@ use crate::task::{
     ThreadAuthor, ThreadKind, ThreadMessage, ThreadTransition,
 };
 use crate::tracker::IssueReference;
+use crate::vcs::{PullRequest, PullRequestObservation};
 
 // The journey over a Postgres task log: the discovery, start, settle and guarded
 // appends the one-shot host needs, each a reduced projection and a conditional batch
@@ -1396,6 +1397,8 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut agent_conversation_id = None;
     let mut title = None;
     let mut plan = None;
+    let mut pull_requests: Vec<PullRequest> = Vec::new();
+    let mut pull_request_observations: Vec<PullRequestObservation> = Vec::new();
     let mut last_error = None;
     for (_, event) in &events {
         match event {
@@ -1417,6 +1420,21 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             // The newest recorded plan wins, the rule the display projection's
             // `plan_updated` subquery states; an empty update is an explicit plan.
             TaskHistoryEvent::PlanUpdated { steps } => plan = Some(steps.clone()),
+            // Every `pull_request_linked` row stays, in append order. The display
+            // projection's `task_pull_requests` view groups the rows of every link
+            // event without collapsing a repeated link, so a replayed link is a
+            // second entry rather than one the fold silently drops.
+            TaskHistoryEvent::PullRequestLinked { pull_request } => {
+                pull_requests.push(pull_request.clone())
+            }
+            // The newest observation of each pull request, the rule the display
+            // projection's `task_pull_request_observations` subquery states: the row
+            // with the greatest sequence per `pull_request_id`, in the order those
+            // latest rows landed. An observation for a pull request this task never
+            // linked is kept too; the view does not join the two.
+            TaskHistoryEvent::PullRequestObserved { observation } => {
+                remember_observation(&mut pull_request_observations, observation)
+            }
             // The failure the task is in, the rule the display projection's
             // `last_error` subquery states: `execution_failed` is the only event
             // carrying an error, and a `turn_started` after it is the task going
@@ -1439,8 +1457,8 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
         id: read.id,
         agent_kind: read.agent_kind,
         host: read.host,
-        pull_requests: Vec::new(),
-        pull_request_observations: Vec::new(),
+        pull_requests,
+        pull_request_observations,
         facts: TaskFacts {
             accepted: read.accepted,
             created_at_ms: read.created_at_ms,
@@ -1479,6 +1497,15 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             pending_replies: read.pending_replies,
         },
     }
+}
+
+// The SQLite view returns the latest row per pull request in append order.
+fn remember_observation(
+    observations: &mut Vec<PullRequestObservation>,
+    observation: &PullRequestObservation,
+) {
+    observations.retain(|previous| previous.pull_request_id != observation.pull_request_id);
+    observations.push(observation.clone());
 }
 
 // The threads a task's log describes, folded in Rust so an external store needs no
