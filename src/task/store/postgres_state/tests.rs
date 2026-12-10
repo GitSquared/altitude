@@ -2007,11 +2007,8 @@ async fn input_outcome(
     body: &str,
     delivery_id: Option<&str>,
 ) -> String {
-    let before = state
-        .events(task_id)
-        .await
-        .map(|events| events.len())
-        .unwrap_or(0);
+    let existed = state.get(task_id).await.expect("task lookup").is_some();
+    let before = state.events(task_id).await.expect("history before input");
     match state
         .express_operator_input_as(operator, task_id, body.to_owned(), delivery_id)
         .await
@@ -2023,10 +2020,30 @@ async fn input_outcome(
                 task.facts.execution_status,
                 cue_inputs(&events),
                 queued_openings(&events),
-                events.len().saturating_sub(before),
+                events.len().saturating_sub(before.len()),
             )
         }
-        Err(error) => format!("err:{error}:added=0"),
+        Err(error) => {
+            let after = state.events(task_id).await.expect("history after refusal");
+            assert_eq!(
+                serde_json::to_value(&before).expect("history before refusal"),
+                serde_json::to_value(&after).expect("history after refusal"),
+                "refusing an operator input must leave its history unchanged",
+            );
+            assert_eq!(
+                state
+                    .get(task_id)
+                    .await
+                    .expect("task lookup after refusal")
+                    .is_some(),
+                existed,
+                "refusing an operator input must not create or remove a task",
+            );
+            format!(
+                "err:{error}:added={}",
+                after.len().saturating_sub(before.len())
+            )
+        }
     }
 }
 
