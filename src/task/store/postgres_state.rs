@@ -30,9 +30,9 @@ use super::{Delivery, IntakeCommit, IntakeReceipt, StoreSettings, TaskError, now
 use crate::agent::TaskUsage;
 use crate::id;
 use crate::task::{
-    LeadingThread, NewThread, PendingReply, ProjectProposal, Task, TaskDraft, TaskExecutionMode,
-    TaskExecutionPauseReason, TaskExecutionStatus, TaskFacts, TaskHistoryEvent, TaskInput, Thread,
-    ThreadAuthor, ThreadKind, ThreadMessage, ThreadTransition,
+    LeadingThread, NewThread, PendingReply, ProjectMemoryFile, ProjectProposal, Task, TaskDraft,
+    TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus, TaskFacts, TaskHistoryEvent,
+    TaskInput, Thread, ThreadAuthor, ThreadKind, ThreadMessage, ThreadTransition,
 };
 use crate::tracker::IssueReference;
 use crate::vcs::{PullRequest, PullRequestObservation};
@@ -818,6 +818,51 @@ impl PostgresState {
             .iter()
             .any(|thread| thread.id == thread_id);
         Ok(known.then(|| task_from_log(log)))
+    }
+
+    // The newest event about each file of a project's memory, across every task's log:
+    // the state the memory directory is written from. A path whose newest event has no
+    // contents was removed, and it is returned as a tombstone with its original time so
+    // the caller can decide whether a newer file on disk survives it. `written_at_ms`
+    // picks the winner — records that reached this machine out of order still settle on
+    // the newest writing — and the append sequence breaks a tie. The project filter and
+    // the ordering are both in the query, and paths are ordered by their bytes as SQLite's
+    // BINARY collation would, so nothing beyond this project's rows leaves the database.
+    pub(super) async fn project_memory_state(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<ProjectMemoryFile>, TaskError> {
+        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            r#"
+            SELECT path, contents, at_ms FROM (
+                SELECT payload #>> '{data,path}' AS path,
+                       payload #>> '{data,contents}' AS contents,
+                       (payload #>> '{data,written_at_ms}')::bigint AS at_ms,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY (payload #>> '{data,path}') COLLATE "C"
+                           ORDER BY (payload #>> '{data,written_at_ms}')::bigint DESC,
+                                    sequence DESC
+                       ) AS newest
+                FROM task_event_logs
+                WHERE event_type = 'project_memory_file_written'
+                  AND payload #>> '{data,project_id}' = $1
+            ) ranked
+            WHERE newest = 1
+            ORDER BY path COLLATE "C"
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, contents, at_ms)| ProjectMemoryFile {
+                path,
+                contents,
+                at_ms,
+            })
+            .collect())
     }
 
     // The reduced create the one-shot's fixture bootstrap uses: a task's row and its
