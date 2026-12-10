@@ -1204,6 +1204,64 @@ impl PostgresState {
         Ok(())
     }
 
+    // Link a pull request to a task, at most once. Identity is the task and the pull
+    // request id, the same key the SQLite store's fixed event id carries. The decision
+    // is made from the replayed log and committed by the same revision CAS every other
+    // append uses, so two concurrent calls over separate connections cannot both
+    // append: the loser re-reads, sees the link the winner recorded, and answers
+    // `false` for the insert. A task that is gone or removed is refused rather than
+    // written, the external store's stricter boundary; SQLite appends to a removed
+    // task and reads it back.
+    pub(super) async fn link_pull_request(
+        &self,
+        task_id: &str,
+        pull_request: &PullRequest,
+    ) -> Result<(Task, bool), TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            // Sample the revision before reading the log so a concurrent write can
+            // only invalidate this decision, never make an older decision current.
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            if !read.kept {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            }
+            // The kept read and the log read are separate: a removal landing between
+            // them must not let the duplicate no-op report a task the log already
+            // shows as removed, so the log's own removal is filtered here too.
+            let Some(log) = self
+                .read_task_log(task_id)
+                .await?
+                .filter(|log| log.removed_at_ms.is_none())
+            else {
+                return Err(TaskError::OperationRejected(
+                    "this task is no longer in play",
+                ));
+            };
+            let task = task_from_log(log);
+            let events = link_if_missing(&task, pull_request);
+            if events.is_empty() {
+                return Ok((task, false));
+            }
+            if self.append_guarded(task_id, read.revision, &events).await? {
+                return self
+                    .read_task(task_id)
+                    .await?
+                    .map(|task| (task, true))
+                    .ok_or(TaskError::OperationRejected(
+                        "this task is no longer in play",
+                    ));
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its pull request was being linked; retry",
+        ))
+    }
+
     // The agent's thread mutations, under the same open-ask rule the SQLite store
     // applies: a task that is gone or accepted cannot be asked, and only one thread may
     // be waiting on a person at a time. Each is decided from a read and committed by
@@ -1497,6 +1555,23 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             pending_replies: read.pending_replies,
         },
     }
+}
+
+// The one event that records a link this task is still missing, or nothing when its
+// replayed log already carries the pull request. Identity is the task and the pull
+// request id, the same key the SQLite store's fixed event id carries, so a link that
+// was already recorded is never appended a second time.
+fn link_if_missing(task: &Task, pull_request: &PullRequest) -> Vec<TaskHistoryEvent> {
+    if task
+        .pull_requests
+        .iter()
+        .any(|linked| linked.id == pull_request.id)
+    {
+        return Vec::new();
+    }
+    vec![TaskHistoryEvent::PullRequestLinked {
+        pull_request: pull_request.clone(),
+    }]
 }
 
 // The SQLite view returns the latest row per pull request in append order.

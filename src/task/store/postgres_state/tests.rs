@@ -76,6 +76,18 @@ fn linked(id: &str, reference: &str) -> TaskHistoryEvent {
     }
 }
 
+// The pull request a link decision is asked about, with the id as its reference.
+fn pull_request(id: &str) -> PullRequest {
+    PullRequest {
+        id: id.to_owned(),
+        provider: VcsProviderKind::GitHub,
+        forge: "github.com".to_owned(),
+        repository: "GitSquared/altitude".to_owned(),
+        reference: id.to_owned(),
+        url: format!("https://github.com/GitSquared/altitude/pull/{id}"),
+    }
+}
+
 // One observation of a pull request, told apart by the summary it carries.
 fn observed(pull_request_id: &str, summary: &str) -> TaskHistoryEvent {
     TaskHistoryEvent::PullRequestObserved {
@@ -354,4 +366,59 @@ fn a_later_look_reorders_the_pull_requests_it_touched() {
     ]));
     assert_eq!(linked_ids(&task), ["42", "43"]);
     assert_eq!(summaries(&task), ["43 only", "42 second"]);
+}
+
+// The id of the single link a decision carries, or nothing when it carries none.
+fn decision_id(events: Vec<TaskHistoryEvent>) -> Option<String> {
+    match events.as_slice() {
+        [TaskHistoryEvent::PullRequestLinked { pull_request }] => Some(pull_request.id.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_pull_request_the_task_never_linked_is_recorded() {
+    let project = Project::new("alt88");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    assert_eq!(
+        decision_id(link_if_missing(&task, &pull_request("42"))).as_deref(),
+        Some("42")
+    );
+}
+
+#[test]
+fn a_pull_request_already_replayed_is_not_linked_again() {
+    let project = Project::new("alt88");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+    ]));
+    assert!(link_if_missing(&task, &pull_request("42")).is_empty());
+}
+
+// The display projection keeps every recorded link row, so a hand-appended duplicate
+// replays as two rows. The decision still sees the pull request as linked and records
+// nothing more.
+#[test]
+fn a_replayed_duplicate_link_still_counts_as_linked() {
+    let project = Project::new("alt88");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+        linked("42", "42"),
+    ]));
+    assert!(link_if_missing(&task, &pull_request("42")).is_empty());
+}
+
+#[test]
+fn a_distinct_pull_request_id_is_recorded_beside_the_one_already_linked() {
+    let project = Project::new("alt88");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+    ]));
+    assert_eq!(
+        decision_id(link_if_missing(&task, &pull_request("43"))).as_deref(),
+        Some("43")
+    );
 }
