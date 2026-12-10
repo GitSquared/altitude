@@ -192,28 +192,47 @@ impl DelegatedWork for OwnTasks {
     // The same thing the interface does with a message typed into a task: it is
     // recorded as an operator input and the agent reads it on its next turn. What it
     // must not do is stop the run to rewrite the intent, which throws away the
-    // sandbox it was working in.
-    fn steer(&self, task_id: String, message: String) -> DelegatedWorkFuture<'_, ()> {
+    // sandbox it was working in. A delivery id means the message came from a tracker
+    // that can retry it, so the write proves the owner and records the id, and a
+    // redelivery lands once.
+    fn steer(
+        &self,
+        owner: String,
+        task_id: String,
+        message: String,
+        delivery_id: Option<String>,
+    ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.runner
-                .express_input(&task_id, message)
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            let outcome = match delivery_id.as_deref() {
+                Some(delivery_id) => {
+                    self.runner
+                        .express_input_for_operator(&owner, &task_id, message, Some(delivery_id))
+                        .await
+                }
+                None => self.runner.express_input(&task_id, message).await,
+            };
+            outcome.map_err(|error| error.to_string())
         })
     }
 
     fn reply(
         &self,
+        owner: String,
         task_id: String,
         thread_id: String,
         answer: String,
+        reply_id: Option<String>,
     ) -> DelegatedWorkFuture<'_, ()> {
         Box::pin(async move {
-            self.runner
-                .reply(&task_id, &thread_id, answer)
-                .await
-                .map_err(|error| error.to_string())
+            let outcome = match reply_id {
+                Some(reply_id) => {
+                    self.runner
+                        .reply_for_operator(&owner, &task_id, &thread_id, Some(reply_id), answer)
+                        .await
+                }
+                None => self.runner.reply(&task_id, &thread_id, answer).await,
+            };
+            outcome.map_err(|error| error.to_string())
         })
     }
 

@@ -153,6 +153,21 @@ impl RemoteTracker {
             .map_err(|error| error.to_string())?;
             return Ok(());
         }
+        // The delivery this prompt arrived as: the provider's own activity id from
+        // the signed body, which a retry keeps however its timestamp moves. A prompt
+        // the tracker sends without one has only the ledger's textual fallback, which
+        // is not a durable identity — two messages the operator meant to send could
+        // match it — so such a prompt is left to the ledger alone and never
+        // deduplicated in the task record.
+        let delivery_id = event
+            .activity_id
+            .as_deref()
+            .map(|activity_id| stable_id("linear-prompt", activity_id));
+        if let Some(delivery_id) = delivery_id.as_deref()
+            && delivery_recorded(host, &report.task_id, delivery_id).await?
+        {
+            return Ok(());
+        }
         let threads = host.threads(report.task_id.clone()).await?;
         // A prompt answers only what was already waiting when it was written. A
         // prompt that predates a thread is stale, and letting it resolve the
@@ -165,10 +180,23 @@ impl RemoteTracker {
         // An answer in the issue belongs in the ask it answers. One is open at a time,
         // so there is nothing to choose between; a task with none is steered directly.
         let Some(thread) = waiting.first().copied() else {
-            return host.steer(report.task_id.clone(), answer.to_owned()).await;
+            return host
+                .steer(
+                    report.owner.clone(),
+                    report.task_id.clone(),
+                    answer.to_owned(),
+                    delivery_id,
+                )
+                .await;
         };
-        host.reply(report.task_id.clone(), thread.id.clone(), answer.to_owned())
-            .await
+        host.reply(
+            report.owner,
+            report.task_id,
+            thread.id.clone(),
+            answer.to_owned(),
+            delivery_id,
+        )
+        .await
     }
 
     pub(super) async fn answer_comment(
@@ -265,7 +293,13 @@ impl RemoteTracker {
                     // moving the issue to Done, which is theirs to do and cannot be
                     // misread as a comment.
                     return host
-                        .reply(task.task_id.clone(), thread.id.clone(), body)
+                        .reply(
+                            task.owner.clone(),
+                            task.task_id.clone(),
+                            thread.id.clone(),
+                            body,
+                            None,
+                        )
                         .await;
                 }
                 let source = if site.document_id.is_some() {
@@ -278,7 +312,8 @@ impl RemoteTracker {
                     "A comment from {author} on the task's {source}:\n\n{body}\n\n\
                      This comment was addressed to you. Continue the task with it."
                 );
-                host.steer(task.task_id, instruction).await
+                host.steer(task.owner, task.task_id, instruction, None)
+                    .await
             }
             Admission::Redirect => {
                 self.react_eyes(&event.comment_id).await;
@@ -498,6 +533,28 @@ impl RemoteTracker {
     }
 }
 
+// Whether this task already holds the delivery, as the plain input it steered or
+// woke with or as the reply it posted: whichever it became, a replay names the same
+// id and must not write again. Both are the durable identities a write leaves on the
+// event it recorded, so neither side keeps a table.
+async fn delivery_recorded(
+    host: &dyn DelegatedWork,
+    task_id: &str,
+    delivery_id: &str,
+) -> Result<bool, String> {
+    Ok(host
+        .events(task_id.to_owned())
+        .await?
+        .iter()
+        .any(|(_, event)| match event {
+            TaskHistoryEvent::ThreadMessagePosted { id: Some(id), .. } => id == delivery_id,
+            TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => cue
+                .input()
+                .is_some_and(|input| input.external_id.as_deref() == Some(delivery_id)),
+            _ => false,
+        }))
+}
+
 // Only asked of a comment that does not mention the agent, so any name it finds is
 // somebody else's. An `@` inside a word, as in `name@example.com`, names nobody.
 fn names_someone(body: &str) -> bool {
@@ -517,3 +574,6 @@ fn names_someone(body: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests;
