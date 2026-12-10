@@ -167,10 +167,14 @@ where
 
     // Every ending of a wait on pull requests goes through the one transaction, and what
     // it wrote is what happens next: a queued task is admission's.
+    // `decide` runs under the store's write guard and, on an external store, is
+    // re-run when a concurrent append wins the revision. It must be a pure decision
+    // over the task and history it is handed: it may not read a forge or notify
+    // anyone, or a retry would repeat that side effect.
     pub(super) async fn record_pull_request_look(
         &self,
         task: &Task,
-        decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
     ) {
         match self
             .recorder
