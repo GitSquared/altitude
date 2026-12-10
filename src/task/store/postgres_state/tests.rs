@@ -935,3 +935,389 @@ async fn pull_request_watch_candidates_match_sqlite_on_postgres() {
         "the postgres selector's membership and order"
     );
 }
+
+// The gate a look applies under the write guard: a linked task that is awake or
+// stopped on something it waits on watches its pull requests, and nothing else does.
+#[test]
+fn a_linked_awake_task_watches_its_pull_requests() {
+    let project = Project::new("alt91");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        turn_started(),
+        linked("42", "42"),
+    ]));
+    assert!(task.watches_pull_requests());
+}
+
+#[test]
+fn an_unlinked_awake_task_does_not_watch_its_pull_requests() {
+    let project = Project::new("alt91");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        turn_started(),
+    ]));
+    assert!(!task.watches_pull_requests());
+}
+
+#[test]
+fn an_accepted_linked_task_does_not_watch_its_pull_requests() {
+    let project = Project::new("alt91");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        linked("42", "42"),
+        task_completed(),
+    ]));
+    assert!(!task.watches_pull_requests());
+}
+
+// The snapshot a look records, told apart by the pull request state it carries.
+fn shown(snapshot: &str) -> TaskHistoryEvent {
+    TaskHistoryEvent::PullRequestsShown {
+        pull_requests: snapshot.to_owned(),
+        is_nudge: false,
+    }
+}
+
+// The snapshots a history holds, in the order they replay.
+fn shown_snapshots(events: &[(i64, TaskHistoryEvent)]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TaskHistoryEvent::PullRequestsShown { pull_requests, .. } => {
+                Some(pull_requests.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn look_draft(host: &str) -> TaskDraft {
+    TaskDraft {
+        intent: "watch a pull request".to_owned(),
+        project: Project::new("alt91"),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Gaby".to_owned(),
+        host: host.to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    }
+}
+
+// A running task with one linked pull request, the shape a look is asked about.
+async fn seed_linked_running(state: &TaskState, reference: &str) -> String {
+    let id = state
+        .create(look_draft("alt91-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&id, &[turn_started(), linked(reference, reference)])
+        .await
+        .expect("a run and a link");
+    id
+}
+
+// The deterministic look outcomes, by name rather than task id, so both stores can be
+// compared without sharing identities: `ended` is whether the look returned the task,
+// and the snapshots are the `pull_requests_shown` events it recorded, in replay order.
+async fn look_outcomes(state: &TaskState) -> Vec<String> {
+    let mut outcomes = Vec::new();
+
+    let eligible = seed_linked_running(state, "10").await;
+    let ended = state
+        .record_pull_request_look(&eligible, |_, _| vec![shown("one")])
+        .await
+        .expect("a look");
+    outcomes.push(format!(
+        "eligible:{}:{:?}",
+        ended.is_some(),
+        shown_snapshots(&state.events(&eligible).await.expect("history"))
+    ));
+
+    let ended = state
+        .record_pull_request_look(&eligible, |_, _| Vec::new())
+        .await
+        .expect("a look");
+    outcomes.push(format!("no-op:{}", ended.is_some()));
+
+    let ended = state
+        .record_pull_request_look("alt91-missing", |_, _| vec![shown("x")])
+        .await
+        .expect("a look");
+    outcomes.push(format!("missing:{}", ended.is_some()));
+
+    let unlinked = state
+        .create(look_draft("alt91-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&unlinked, &[turn_started()])
+        .await
+        .expect("a run");
+    let ended = state
+        .record_pull_request_look(&unlinked, |_, _| vec![shown("x")])
+        .await
+        .expect("a look");
+    outcomes.push(format!(
+        "unlinked:{}:{:?}",
+        ended.is_some(),
+        shown_snapshots(&state.events(&unlinked).await.expect("history"))
+    ));
+
+    let removed = seed_linked_running(state, "20").await;
+    state.remove(&removed).await.expect("a removal");
+    let ended = state
+        .record_pull_request_look(&removed, |_, _| vec![shown("x")])
+        .await
+        .expect("a look");
+    outcomes.push(format!(
+        "removed:{}:{:?}",
+        ended.is_some(),
+        shown_snapshots(&state.events(&removed).await.expect("history"))
+    ));
+
+    let accepted = seed_linked_running(state, "30").await;
+    state
+        .append_events(&accepted, &[task_completed()])
+        .await
+        .expect("a completion");
+    let ended = state
+        .record_pull_request_look(&accepted, |_, _| vec![shown("x")])
+        .await
+        .expect("a look");
+    outcomes.push(format!(
+        "accepted:{}:{:?}",
+        ended.is_some(),
+        shown_snapshots(&state.events(&accepted).await.expect("history"))
+    ));
+
+    let ordered = seed_linked_running(state, "40").await;
+    let ended = state
+        .record_pull_request_look(&ordered, |_, _| vec![shown("first"), shown("second")])
+        .await
+        .expect("a look");
+    outcomes.push(format!(
+        "ordered:{}:{:?}",
+        ended.is_some(),
+        shown_snapshots(&state.events(&ordered).await.expect("history"))
+    ));
+
+    outcomes
+}
+
+// The issue's look matrix: eligible, no-op, missing, unlinked, removed, accepted and
+// an ordered multi-event batch. The SQLite outcomes are asserted always, so CI needs
+// no server; when `ALTITUDE_TEST_POSTGRES` is set the same matrix runs on a live
+// Postgres in a uniquely named, fixture-owned schema that is dropped at the end, so a
+// live run never reads or writes the operator's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pull_request_look_matches_sqlite_on_postgres() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    )
+    .serve();
+    let sqlite = TaskState::open(
+        &config,
+        Some(&StoreSettings {
+            kind: StoreKind::Sqlite,
+            url_env: None,
+        }),
+    )
+    .await
+    .expect("a temp sqlite store");
+    let sqlite_outcomes = look_outcomes(&sqlite).await;
+    let expected = [
+        "eligible:true:[\"one\"]",
+        "no-op:false",
+        "missing:false",
+        "unlinked:false:[]",
+        "removed:false:[]",
+        "accepted:false:[]",
+        "ordered:true:[\"first\", \"second\"]",
+    ];
+    assert_eq!(sqlite_outcomes, expected, "the sqlite look outcomes");
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    let postgres_outcomes = look_outcomes(&postgres).await;
+    drop_schema(&admin, &schema).await;
+    assert_eq!(postgres_outcomes, expected, "the postgres look outcomes");
+}
+
+// Show `one` only while the history has shown nothing, so an overlapping look whose
+// CAS lost re-reads the winner's snapshot and decides nothing.
+fn show_once(_task: &Task, history: &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent> {
+    if history
+        .iter()
+        .any(|(_, event)| matches!(event, TaskHistoryEvent::PullRequestsShown { .. }))
+    {
+        Vec::new()
+    } else {
+        vec![shown("one")]
+    }
+}
+
+// Keep the identical no-op outcome, then force a stale decision over the real
+// revision CAS. The first callback has already received its snapshot before the
+// competing writer commits, so a serial schedule cannot accidentally pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_pull_request_looks_signal_once_on_postgres() {
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    use tokio::{spawn, sync::oneshot, task::block_in_place, time::timeout};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+
+    let id = seed_linked_running(&postgres, "50").await;
+    let (left, right) = tokio::join!(
+        postgres.record_pull_request_look(&id, show_once),
+        postgres.record_pull_request_look(&id, show_once),
+    );
+    let ended = [left.expect("a look"), right.expect("a look")];
+    assert_eq!(
+        ended.iter().filter(|task| task.is_some()).count(),
+        1,
+        "only the first identical look signals"
+    );
+    let events = postgres.events(&id).await.expect("history");
+    assert_eq!(
+        shown_snapshots(&events),
+        ["one"],
+        "the snapshot is recorded once"
+    );
+
+    let id = seed_linked_running(&postgres, "60").await;
+    let (snapshot_tx, snapshot_rx) = oneshot::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let gated = postgres.clone();
+    let gated_id = id.clone();
+    let loser = spawn(async move {
+        // The production callback is synchronous. Block only this fixture worker;
+        // the competing async test task can still run on the other runtime workers.
+        let first = Mutex::new(Some((snapshot_tx, continue_rx)));
+        let observations = Mutex::new(Vec::new());
+        let result = gated
+            .record_pull_request_look(&gated_id, |_, history| {
+                let seen = shown_snapshots(history);
+                observations
+                    .lock()
+                    .expect("recorded callback histories")
+                    .push(
+                        seen.iter()
+                            .map(|value| (*value).to_owned())
+                            .collect::<Vec<_>>(),
+                    );
+
+                let first = first.lock().expect("first callback gate").take();
+                if let Some((snapshot_tx, continue_rx)) = first {
+                    snapshot_tx.send(()).expect("the fixture writer is waiting");
+                    block_in_place(|| {
+                        continue_rx
+                            .recv_timeout(LIMIT)
+                            .expect("the fixture writer committed");
+                    });
+                    // This decision uses the OLD history provided to the callback.
+                    assert!(
+                        seen.is_empty(),
+                        "the first read precedes the competing write"
+                    );
+                    vec![shown("stale")]
+                } else if seen == ["winner"] {
+                    vec![shown("recomputed")]
+                } else {
+                    Vec::new()
+                }
+            })
+            .await;
+        (
+            result,
+            observations.into_inner().expect("callback histories"),
+        )
+    });
+
+    timeout(LIMIT, snapshot_rx)
+        .await
+        .expect("the first callback starts within the deadline")
+        .expect("the first callback has its snapshot");
+    let winner = timeout(
+        LIMIT,
+        postgres.record_pull_request_look(&id, |_, _| vec![shown("winner")]),
+    )
+    .await
+    .expect("the competing write finishes within the deadline")
+    .expect("the competing look commits");
+    continue_tx.send(()).expect("the first callback is waiting");
+    let (result, histories) = timeout(LIMIT, loser)
+        .await
+        .expect("the stale look finishes within the deadline")
+        .expect("the stale look task did not panic");
+    let events = postgres.events(&id).await.expect("history");
+
+    drop_schema(&admin, &schema).await;
+    assert!(winner.is_some(), "the competing look signals");
+    assert!(result.expect("the stale look retries").is_some());
+    assert_eq!(histories, [vec![], vec!["winner".to_owned()]]);
+    assert_eq!(
+        shown_snapshots(&events),
+        ["winner", "recomputed"],
+        "the stale decision never persists; the retry used the new history"
+    );
+}
+
+// A live Postgres store in its own schema, dropped by the caller. `None` without
+// `ALTITUDE_TEST_POSTGRES`, so CI needs no server and the operator's database is
+// never touched.
+async fn isolated_postgres() -> Option<(sqlx::PgPool, String, TaskState)> {
+    let Ok(url) = env::var("ALTITUDE_TEST_POSTGRES") else {
+        return None;
+    };
+    let admin = sqlx::PgPool::connect(&url)
+        .await
+        .expect("the fixture server");
+    let schema = format!("altitude_alt91_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .expect("a fixture schema");
+    let search_path = schema.clone();
+    let options: PgConnectOptions = url.parse().expect("a postgres DSN");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET search_path TO {search_path}"
+                )))
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .expect("a pool for the fixture schema");
+    sqlx::raw_sql(include_str!("../postgres_schema.sql"))
+        .execute(&pool)
+        .await
+        .expect("the fixture schema");
+    Some((admin, schema, TaskState::Postgres(PostgresState { pool })))
+}
+
+async fn drop_schema(admin: &sqlx::PgPool, schema: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(admin)
+        .await
+        .expect("the fixture schema is dropped");
+}

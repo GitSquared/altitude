@@ -290,14 +290,17 @@ impl TaskState {
         }
     }
 
+    // The decision is repeatable because the Postgres arm may re-evaluate it when
+    // another append wins the revision: only a pure decision over the task and its
+    // history may be passed, never a closure that reads a forge or notifies anyone.
     pub async fn record_pull_request_look(
         &self,
         task_id: &str,
-        decide: impl FnOnce(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
     ) -> Result<Option<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.record_pull_request_look(task_id, decide).await,
-            Self::Postgres(state) => state.unsupported("record_pull_request_look"),
+            Self::Postgres(state) => state.record_pull_request_look(task_id, decide).await,
         }
     }
 

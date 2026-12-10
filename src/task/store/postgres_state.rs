@@ -1366,6 +1366,58 @@ impl PostgresState {
         ))
     }
 
+    // Show a stopped task what a look at its pull requests found. The decision is
+    // made from the replayed log under the same revision CAS every other append uses,
+    // and only while the task still watches its pull requests: an operator's reply, a
+    // stop or another look that landed since the caller read the task changes that,
+    // so the decision is re-made from the task as it is now rather than written over
+    // it. `None` is the wait going on: a no-op decision, a task that no longer
+    // watches, and one that is gone or removed all answer nothing, the same three
+    // cases SQLite answers under its own lock.
+    pub(super) async fn record_pull_request_look(
+        &self,
+        task_id: &str,
+        decide: impl Fn(&Task, &[(i64, TaskHistoryEvent)]) -> Vec<TaskHistoryEvent>,
+    ) -> Result<Option<Task>, TaskError> {
+        for _ in 0..JOURNEY_ATTEMPTS {
+            // Sample the revision before reading the log so a concurrent write can
+            // only invalidate this decision, never make an older decision current.
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Ok(None);
+            };
+            if !read.kept {
+                return Ok(None);
+            }
+            // The kept read and the log read are separate: a removal landing between
+            // them must not let a decision made from a removed task be written, so
+            // the log's own removal is filtered here too.
+            let Some(log) = self
+                .read_task_log(task_id)
+                .await?
+                .filter(|log| log.removed_at_ms.is_none())
+            else {
+                return Ok(None);
+            };
+            let history = log.events.clone();
+            let task = task_from_log(log);
+            // The gate is read from the task just folded, not the caller's copy: only
+            // the task the write would land on decides whether the look still counts.
+            if !task.watches_pull_requests() {
+                return Ok(None);
+            }
+            let events = decide(&task, &history);
+            if events.is_empty() {
+                return Ok(None);
+            }
+            if self.append_guarded(task_id, read.revision, &events).await? {
+                return self.read_task(task_id).await;
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while its pull requests were being looked at; retry",
+        ))
+    }
+
     // The agent's thread mutations, under the same open-ask rule the SQLite store
     // applies: a task that is gone or accepted cannot be asked, and only one thread may
     // be waiting on a person at a time. Each is decided from a read and committed by
