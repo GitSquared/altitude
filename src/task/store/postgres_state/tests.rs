@@ -1,8 +1,8 @@
 // Regression tests for the Postgres task projection: the newest recorded title and
 // plan replay into the task a resident list/watch reads, a task never renamed or
-// planned keeps `None`, and an empty plan update is an explicit empty plan, as the
-// SQLite projection reads it. They are pure folds over a `TaskLog`, so they run
-// everywhere and touch no database.
+// planned keeps `None`, the recorded failure replays until a new turn starts, and an
+// empty plan update is an explicit empty plan, as the SQLite projection reads it.
+// They are pure folds over a `TaskLog`, so they run everywhere and touch no database.
 
 use super::*;
 use crate::project::Project;
@@ -37,6 +37,26 @@ fn log(events: Vec<TaskHistoryEvent>) -> TaskLog {
             .enumerate()
             .map(|(index, event)| (index as i64 + 1, event))
             .collect(),
+    }
+}
+
+// A run that failed, carrying the error the display projection reads back.
+fn execution_failed(error: &str) -> TaskHistoryEvent {
+    TaskHistoryEvent::ExecutionFailed {
+        execution_status: TaskExecutionStatus::Failed,
+        error: error.to_owned(),
+    }
+}
+
+// A run that started, which is the task going back to work and forgetting the error
+// the previous run left behind.
+fn turn_started() -> TaskHistoryEvent {
+    TaskHistoryEvent::TurnStarted {
+        execution_status: TaskExecutionStatus::Running,
+        turn_id: "turn-1".to_owned(),
+        sandbox_id: "sandbox-1".to_owned(),
+        execution_mode: TaskExecutionMode::Autopilot,
+        answering_thread_id: None,
     }
 }
 
@@ -126,6 +146,50 @@ fn an_empty_plan_update_is_an_explicit_empty_plan() {
         TaskHistoryEvent::PlanUpdated { steps: Vec::new() },
     ]));
     assert_eq!(task.facts.plan, Some(Vec::new()));
+}
+
+#[test]
+fn a_task_without_a_failure_has_no_error() {
+    let project = Project::new("alt86");
+    let task = task_from_log(log(vec![intent("operator-1", "Gaby", project)]));
+    assert_eq!(task.facts.last_error, None);
+}
+
+#[test]
+fn the_newest_failure_is_the_error() {
+    let project = Project::new("alt86");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        execution_failed("the first failure"),
+        execution_failed("the newest failure"),
+    ]));
+    assert_eq!(task.facts.last_error.as_deref(), Some("the newest failure"));
+}
+
+#[test]
+fn a_turn_started_clears_the_error() {
+    let project = Project::new("alt86");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        execution_failed("the failure"),
+        turn_started(),
+    ]));
+    assert_eq!(task.facts.last_error, None);
+}
+
+#[test]
+fn a_failure_after_a_retry_is_visible() {
+    let project = Project::new("alt86");
+    let task = task_from_log(log(vec![
+        intent("operator-1", "Gaby", project),
+        execution_failed("the first failure"),
+        turn_started(),
+        execution_failed("the failure after the retry"),
+    ]));
+    assert_eq!(
+        task.facts.last_error.as_deref(),
+        Some("the failure after the retry")
+    );
 }
 
 #[test]

@@ -1396,6 +1396,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut agent_conversation_id = None;
     let mut title = None;
     let mut plan = None;
+    let mut last_error = None;
     for (_, event) in &events {
         match event {
             TaskHistoryEvent::IntentExpressed {
@@ -1416,6 +1417,12 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             // The newest recorded plan wins, the rule the display projection's
             // `plan_updated` subquery states; an empty update is an explicit plan.
             TaskHistoryEvent::PlanUpdated { steps } => plan = Some(steps.clone()),
+            // The failure the task is in, the rule the display projection's
+            // `last_error` subquery states: `execution_failed` is the only event
+            // carrying an error, and a `turn_started` after it is the task going
+            // back to work, so it clears the error it left behind.
+            TaskHistoryEvent::ExecutionFailed { error, .. } => last_error = Some(error.clone()),
+            TaskHistoryEvent::TurnStarted { .. } => last_error = None,
             _ => {}
         }
     }
@@ -1459,7 +1466,7 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             limit_window: read.limit_window,
             usage: TaskUsage::default(),
             usage_limits: None,
-            last_error: None,
+            last_error,
             latest_operator_message: None,
             tracker_issue: None,
             tracker_delegation: None,
