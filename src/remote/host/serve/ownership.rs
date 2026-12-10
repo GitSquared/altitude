@@ -19,22 +19,26 @@ impl ResidentOwnership {
     // a one-shot, or a resident on a different data directory that reaches the same
     // store is refused here, before this process recovers or grows anything.
     pub(crate) async fn take(store: &TaskState, owner_id: &str) -> Result<Self, Box<dyn Error>> {
-        let Some(owner) = store.acquire_owner(owner_id).await? else {
+        let Some(mut owner) = store.acquire_owner(owner_id).await? else {
             return Err(held_message(store).await?.into());
         };
+        owner.retain_on_drop();
         Ok(Self { owner })
     }
 
-    // A clean stop gives the owner back so the next invocation may take it.
-    pub(crate) async fn release(self) {
-        self.owner.release().await;
+    pub(crate) async fn release(self) -> Result<(), sqlx::Error> {
+        self.owner.release_checked().await
     }
 
-    // A stop that could not settle what it owed leaves the row behind: the next
-    // invocation has to be told the store is held and the operator has to establish the
-    // holder is gone before it may recover.
-    pub(crate) fn retain(self) {
-        self.owner.retain();
+    pub(crate) async fn verify_drained(
+        &self,
+        store: &TaskState,
+        parked: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        if !parked || store.has_unsettled_work().await? {
+            return Err("the remote still owes task work; store ownership retained".into());
+        }
+        Ok(())
     }
 }
 

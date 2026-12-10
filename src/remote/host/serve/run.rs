@@ -216,6 +216,10 @@ pub(super) async fn serve_open_store(
     listen_override: Option<&str>,
     store: TaskState,
 ) -> Result<(), Box<dyn Error>> {
+    let listen = settings.listen_address(listen_override)?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+
     // The store-wide owner `serve once` also takes, taken before the fleet, the link or
     // recovery. A competing resident, one-shot or distinct data root reaching the same
     // store is refused here.
@@ -246,8 +250,6 @@ pub(super) async fn serve_open_store(
         data = %config.data_dir().display(),
         "Remote configuration"
     );
-
-    let listen = settings.listen_address(listen_override)?;
 
     let mut tracker_integration: Option<Arc<dyn TrackerIntegration>> = None;
     let mut tracker_error = None;
@@ -614,8 +616,6 @@ pub(super) async fn serve_open_store(
     };
     tokio::pin!(preparation);
 
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
     // A transfer nobody is reading is a task nobody is running, and the only thing
     // that can tell is the machine holding it. It knows the moment a transfer in
     // flight would be stale, so that is what this waits for: no transfer, no wait.
@@ -645,7 +645,6 @@ pub(super) async fn serve_open_store(
     // and keep the record and the ownership for a process that can settle it.
     if gate_store.is_some() && !is_ready {
         let _ = server.shutdown().await;
-        ownership.retain();
         result?;
         return Err("the remote stopped during recovery; store ownership retained".into());
     }
@@ -676,11 +675,17 @@ pub(super) async fn serve_open_store(
     // teardown can remove the only copy of a workspace, so what could not be parked or
     // settled keeps the owner and leaves the fleet alone.
     if let Some(store) = &gate_store {
-        let parked = matches!(&suspended, Ok(Ok(())));
-        if !parked || store.has_unsettled_work().await.map_err(io::Error::other)? {
-            ownership.retain();
-            return Err("the remote still owes task work; store ownership retained".into());
+        if let Err(error) = &stopped {
+            return Err(format!("link shutdown failed; store ownership retained: {error}").into());
         }
+        ownership
+            .verify_drained(store, matches!(&suspended, Ok(Ok(()))))
+            .await
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "cannot confirm clean shutdown; store ownership retained: {error}"
+                ))
+            })?;
     }
     if let Some(fleet) = &fleet {
         fleet.shutdown().await;
@@ -690,7 +695,9 @@ pub(super) async fn serve_open_store(
         suspended?;
     }
     stopped?;
-    ownership.release().await;
+    ownership.release().await.map_err(|error| {
+        io::Error::other(format!("could not confirm store owner release: {error}"))
+    })?;
     tracing::info!("Remote stopped");
     Ok(())
 }

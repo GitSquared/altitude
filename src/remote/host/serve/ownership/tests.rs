@@ -113,11 +113,40 @@ async fn a_clean_stop_hands_the_store_back() {
             .is_err(),
         "a competitor is refused while the store is held"
     );
-    held.release().await;
+    held.release().await.expect("owner released");
     let restarted = ResidentOwnership::take(&store, "alt97-restart")
         .await
         .expect("the store is free after a clean stop");
-    restarted.release().await;
+    restarted.release().await.expect("owner released");
+
+    // Make only the task projection unreadable; ownership queries still work
+    // and would allow a competitor to acquire if error unwinding released it.
+    let unverified = ResidentOwnership::take(&store, "alt97-unverified")
+        .await
+        .expect("take the store before the drain error");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {schema}.tasks RENAME TO tasks_unavailable"
+    )))
+    .execute(&admin)
+    .await
+    .expect("disable the fixture's settlement read");
+    assert!(unverified.verify_drained(&store, true).await.is_err());
+    drop(unverified);
+    assert_eq!(
+        store
+            .held_owner()
+            .await
+            .expect("ownership stays readable")
+            .map(|(owner, _)| owner),
+        Some("alt97-unverified".to_owned())
+    );
+    assert!(
+        store
+            .acquire_owner("alt97-after-error")
+            .await
+            .expect("ownership can still be checked")
+            .is_none()
+    );
 
     drop_schema(&admin, &schema).await;
 }
@@ -137,7 +166,7 @@ async fn unsettled_work_keeps_admission_closed_and_ownership() {
     let held = ResidentOwnership::take(&store, "alt97-dirty")
         .await
         .expect("the owner takes the store");
-    held.retain();
+    drop(held);
     assert!(
         ResidentOwnership::take(&store, "alt97-competitor")
             .await

@@ -42,13 +42,27 @@ impl StoreOwner {
         }
     }
 
-    // Leave the row for the operator's reconciliation. A process that stops in a state
-    // it cannot prove the next owner may recover from must not hand the store on, and
-    // the ordinary `Drop` would: retaining is how that exit withholds it.
-    pub fn retain(self) {
-        if let Some(inner) = self.postgres {
-            inner.retain();
+    // A resident may incur work across awaits. Unless it explicitly completes
+    // the drain, cancellation or an error must leave its fence in place.
+    pub(crate) fn retain_on_drop(&mut self) {
+        if let Some(inner) = &mut self.postgres {
+            inner.retained = true;
         }
+    }
+
+    pub(crate) async fn release_checked(mut self) -> Result<(), sqlx::Error> {
+        self.retain_on_drop();
+        if let Some(inner) = self.postgres {
+            let removed =
+                sqlx::query("DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1")
+                    .bind(&inner.owner)
+                    .execute(&inner.pool)
+                    .await?;
+            if removed.rows_affected() != 1 {
+                return Err(sqlx::Error::RowNotFound);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -59,10 +73,6 @@ impl PostgresInvocation {
             owner,
             retained: false,
         }
-    }
-
-    fn retain(mut self) {
-        self.retained = true;
     }
 }
 
