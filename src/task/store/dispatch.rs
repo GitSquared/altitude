@@ -535,7 +535,7 @@ impl TaskState {
     ) -> Result<Vec<ProjectMemoryFile>, TaskError> {
         match self {
             Self::Sqlite(store) => store.project_memory_state(project_id).await,
-            Self::Postgres(state) => state.unsupported("project_memory_state"),
+            Self::Postgres(state) => state.project_memory_state(project_id).await,
         }
     }
 }

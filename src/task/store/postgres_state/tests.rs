@@ -5,11 +5,12 @@
 // latest observations replay as the SQLite views read them, a batch of observations
 // records only the states that actually changed, the pull request watch selector
 // reads the same statuses the SQLite projection's `WHERE` does, and the task a thread
-// names reads the same thread the SQLite `task_threads` view raises. The projection
+// names reads the same thread the SQLite `task_threads` view raises, and a project's
+// memory state reads the same newest-write-per-path SQLite projects. The projection
 // tests are pure folds over a `TaskLog`, so they run everywhere and touch no database;
-// the watch selector and the thread lookup are also checked against a real SQLite
-// store, and against a live Postgres in a throwaway schema when `ALTITUDE_TEST_POSTGRES`
-// is set.
+// the watch selector, the thread lookup and the memory state are also checked against a
+// real SQLite store, and against a live Postgres in a throwaway schema when
+// `ALTITUDE_TEST_POSTGRES` is set.
 
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -1545,6 +1546,190 @@ async fn task_for_thread_matches_sqlite_on_postgres() {
     let postgres_outcomes = task_thread_outcomes(&postgres).await;
     drop_schema(&admin, &schema).await;
     assert_eq!(postgres_outcomes, expected, "the postgres lookup outcomes");
+}
+
+// One recorded memory write as a task carries it: the project the file belongs to, the
+// path, the contents (or a tombstone), and the time the writing is claimed for.
+fn memory_event(
+    project_id: &str,
+    path: &str,
+    contents: Option<&str>,
+    written_at_ms: i64,
+) -> TaskHistoryEvent {
+    TaskHistoryEvent::ProjectMemoryFileWritten {
+        project_id: project_id.to_owned(),
+        path: path.to_owned(),
+        contents: contents.map(str::to_owned),
+        written_at_ms,
+    }
+}
+
+// A memory state as stable lines, a tombstone distinguished from a write by its absent
+// `=` and its original time.
+fn memory_state(files: &[ProjectMemoryFile]) -> String {
+    files
+        .iter()
+        .map(|file| match &file.contents {
+            Some(contents) => format!("{}@{}={}", file.path, file.at_ms, contents),
+            None => format!("{}@{}", file.path, file.at_ms),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// A task to hang a project's memory events on, with no history of its own.
+fn memory_draft(project: &str) -> TaskDraft {
+    TaskDraft {
+        intent: "carry the project's memory".to_owned(),
+        project: Project::new(project),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Gaby".to_owned(),
+        host: "alt93-host".to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    }
+}
+
+// The issue's synthetic parity fixture, seeded only through the store API both stores
+// share. Out-of-order writes settle on the newest time; an equal-time pair is broken by
+// the append order, so a write then a tombstone removes and a tombstone then a write
+// revives; a path's winner is per path and per project; a removed or accepted task's
+// memory still reads; and a project with no recorded write answers empty. Paths use a
+// mix of case and directories so the byte order (SQLite's BINARY, Postgres's `C`) is
+// observable.
+async fn project_memory_outcomes(state: &TaskState) -> Vec<String> {
+    let project_a = state
+        .create(memory_draft("alt93-a"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &project_a,
+            &[
+                // Out of order: the 300ms write is appended first and the 100ms after,
+                // and the newest time still wins over the higher sequence.
+                memory_event("alt93-a", "a.md", Some("newest"), 300),
+                memory_event("alt93-a", "a.md", Some("older"), 100),
+                // Equal time, later append wins: a write then a tombstone removes.
+                memory_event("alt93-a", "docs/beta.md", Some("first"), 200),
+                memory_event("alt93-a", "docs/beta.md", None, 200),
+                // Equal time the other way: a tombstone then a write revives the file,
+                // keeping the tombstone's original time.
+                memory_event("alt93-a", "Z.md", None, 400),
+                memory_event("alt93-a", "Z.md", Some("revived"), 400),
+                // Two more paths, so the result has to be ordered.
+                memory_event("alt93-a", "docs/alpha.md", Some("alpha"), 10),
+                memory_event("alt93-a", "z.md", Some("zed"), 20),
+            ],
+        )
+        .await
+        .expect("memory events");
+
+    // A second project's identical path is independent of the first's.
+    let project_b = state
+        .create(memory_draft("alt93-b"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &project_b,
+            &[memory_event("alt93-b", "a.md", Some("other project"), 50)],
+        )
+        .await
+        .expect("memory events");
+
+    // A removed task's memory is not filtered out: the read is over events, not tasks.
+    let removed = state
+        .create(memory_draft("alt93-removed"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &removed,
+            &[memory_event("alt93-removed", "kept.md", Some("kept"), 5)],
+        )
+        .await
+        .expect("memory events");
+    state.remove(&removed).await.expect("a removal");
+
+    // An accepted task's memory is not filtered out either.
+    let accepted = state
+        .create(memory_draft("alt93-accepted"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &accepted,
+            &[
+                memory_event("alt93-accepted", "done.md", Some("done"), 5),
+                task_completed(),
+            ],
+        )
+        .await
+        .expect("memory events");
+
+    let mut outcomes = Vec::new();
+    for project in [
+        "alt93-a",
+        "alt93-b",
+        "alt93-removed",
+        "alt93-accepted",
+        "alt93-empty",
+    ] {
+        let files = state
+            .project_memory_state(project)
+            .await
+            .expect("a memory read");
+        outcomes.push(format!("{project}:{}", memory_state(&files)));
+    }
+    outcomes
+}
+
+// The issue's parity fixture: the newest write per path wins by time with the append
+// sequence breaking a tie, tombstones come back with their original time, paths and
+// projects are independent, a removed or accepted task's memory still reads, and an
+// unknown project is empty. The SQLite outcomes are asserted always, so CI needs no
+// server; with `ALTITUDE_TEST_POSTGRES` the same fixture runs on a live Postgres in a
+// uniquely named, fixture-owned schema that is dropped at the end, so a live run never
+// reads or writes the operator's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_memory_state_matches_sqlite_on_postgres() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    )
+    .serve();
+    let sqlite = TaskState::open(
+        &config,
+        Some(&StoreSettings {
+            kind: StoreKind::Sqlite,
+            url_env: None,
+        }),
+    )
+    .await
+    .expect("a temp sqlite store");
+    let sqlite_outcomes = project_memory_outcomes(&sqlite).await;
+    let expected = [
+        "alt93-a:Z.md@400=revived, a.md@300=newest, docs/alpha.md@10=alpha, docs/beta.md@200, z.md@20=zed",
+        "alt93-b:a.md@50=other project",
+        "alt93-removed:kept.md@5=kept",
+        "alt93-accepted:done.md@5=done",
+        "alt93-empty:",
+    ];
+    assert_eq!(sqlite_outcomes, expected, "the sqlite memory state");
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    let postgres_outcomes = project_memory_outcomes(&postgres).await;
+    drop_schema(&admin, &schema).await;
+    assert_eq!(postgres_outcomes, expected, "the postgres memory state");
 }
 
 // A live Postgres store in its own schema, dropped by the caller. `None` without
