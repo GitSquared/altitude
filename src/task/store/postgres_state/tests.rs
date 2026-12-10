@@ -1939,6 +1939,364 @@ async fn control_request_outcomes_match_sqlite_on_postgres() {
     );
 }
 
+// A stopped task's plain-message draft, the shape every case in the matrix starts
+// from.
+fn operator_input_draft(host: &str) -> TaskDraft {
+    TaskDraft {
+        intent: "do the work".to_owned(),
+        project: Project::new("alt95"),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Gaby".to_owned(),
+        host: host.to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    }
+}
+
+// The operator words a steer or wake carries, as `body|delivery`, in replay order, so
+// the message both stores recorded and the delivery it kept are visible.
+fn cue_inputs(events: &[(i64, TaskHistoryEvent)]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => {
+                cue.input().map(|input| {
+                    format!(
+                        "{}|{}",
+                        input.body,
+                        input.external_id.as_deref().unwrap_or("-")
+                    )
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// The bullets of a wake opening, without the timestamp each line carries, so a stopped
+// task's prompt can be compared between stores that wrote it at different times while
+// its order is still asserted.
+fn opening_bodies(opening: &str) -> Vec<String> {
+    opening
+        .lines()
+        .filter_map(|line| line.strip_prefix("- ["))
+        .filter_map(|line| line.split_once("] ").map(|(_, body)| body.to_owned()))
+        .collect()
+}
+
+fn queued_openings(events: &[(i64, TaskHistoryEvent)]) -> Vec<Vec<String>> {
+    events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TaskHistoryEvent::ExecutionQueued { opening, .. } => {
+                Some(opening.as_deref().map(opening_bodies).unwrap_or_default())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// One plain message and what it left in the log: the status the task is in after, the
+// inputs a steer or wake carried, the wake openings, and how many events the call
+// added, so a refusal can be shown to have written nothing. A refusal is its exact
+// words.
+async fn input_outcome(
+    state: &TaskState,
+    operator: &str,
+    task_id: &str,
+    body: &str,
+    delivery_id: Option<&str>,
+) -> String {
+    let before = state
+        .events(task_id)
+        .await
+        .map(|events| events.len())
+        .unwrap_or(0);
+    match state
+        .express_operator_input_as(operator, task_id, body.to_owned(), delivery_id)
+        .await
+    {
+        Ok(task) => {
+            let events = state.events(task_id).await.expect("history");
+            format!(
+                "ok:status={:?}:inputs={:?}:queued={:?}:added={}",
+                task.facts.execution_status,
+                cue_inputs(&events),
+                queued_openings(&events),
+                events.len().saturating_sub(before),
+            )
+        }
+        Err(error) => format!("err:{error}:added=0"),
+    }
+}
+
+// The issue's plain-message matrix, seeded only through the store API both stores
+// share: a running task is steered, a stopped one is woken and queued with the prompt
+// its history renders, a task that is missing, removed or another operator's is
+// refused with the same words and no write, an accepted task and one awaiting transfer
+// are refused with their own words, and a delivery replay lands once.
+async fn operator_input_outcomes(state: &TaskState) -> Vec<String> {
+    let mut outcomes = Vec::new();
+
+    let running = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&running, &[turn_started()])
+        .await
+        .expect("a run");
+    outcomes.push(format!(
+        "running:{}",
+        input_outcome(state, "operator-1", &running, "steer it", None).await
+    ));
+
+    let stopped = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &stopped,
+            &[execution_paused(TaskExecutionPauseReason::AwaitingOperator)],
+        )
+        .await
+        .expect("a pause");
+    outcomes.push(format!(
+        "stopped:{}",
+        input_outcome(state, "operator-1", &stopped, "first", None).await
+    ));
+    outcomes.push(format!(
+        "stopped-again:{}",
+        input_outcome(state, "operator-1", &stopped, "second", None).await
+    ));
+
+    let wrong = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &wrong,
+            &[execution_paused(TaskExecutionPauseReason::AwaitingOperator)],
+        )
+        .await
+        .expect("a pause");
+    outcomes.push(format!(
+        "wrong-owner:{}",
+        input_outcome(state, "operator-2", &wrong, "not yours", None).await
+    ));
+
+    outcomes.push(format!(
+        "missing:{}",
+        input_outcome(state, "operator-1", "alt95-missing", "nowhere", None).await
+    ));
+
+    let removed = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &removed,
+            &[execution_paused(TaskExecutionPauseReason::AwaitingOperator)],
+        )
+        .await
+        .expect("a pause");
+    state.remove(&removed).await.expect("a removal");
+    outcomes.push(format!(
+        "removed:{}",
+        input_outcome(state, "operator-1", &removed, "too late", None).await
+    ));
+
+    let accepted = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &accepted,
+            &[
+                execution_paused(TaskExecutionPauseReason::AwaitingOperator),
+                task_completed(),
+            ],
+        )
+        .await
+        .expect("a completion");
+    outcomes.push(format!(
+        "accepted:{}",
+        input_outcome(state, "operator-1", &accepted, "done", None).await
+    ));
+
+    let transfer = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &transfer,
+            &[execution_paused(TaskExecutionPauseReason::Transfer)],
+        )
+        .await
+        .expect("a transfer pause");
+    outcomes.push(format!(
+        "transfer:{}",
+        input_outcome(state, "operator-1", &transfer, "handover", None).await
+    ));
+
+    let replay = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(
+            &replay,
+            &[execution_paused(TaskExecutionPauseReason::AwaitingOperator)],
+        )
+        .await
+        .expect("a pause");
+    outcomes.push(format!(
+        "delivery-first:{}",
+        input_outcome(state, "operator-1", &replay, "once", Some("alt95-delivery")).await
+    ));
+    outcomes.push(format!(
+        "delivery-replay:{}",
+        input_outcome(state, "operator-1", &replay, "once", Some("alt95-delivery")).await
+    ));
+
+    let ordered = state
+        .create(operator_input_draft("alt95-host"), None, &[])
+        .await
+        .expect("a task")
+        .id;
+    state
+        .append_events(&ordered, &[turn_started()])
+        .await
+        .expect("a run");
+    let _ = input_outcome(state, "operator-1", &ordered, "prior", None).await;
+    state
+        .append_events(
+            &ordered,
+            &[
+                execution_paused(TaskExecutionPauseReason::AwaitingOperator),
+                TaskHistoryEvent::ThreadMessagePosted {
+                    thread_id: "alt95-thread".to_owned(),
+                    author: ThreadAuthor::Operator,
+                    body: "in the thread".to_owned(),
+                    id: None,
+                },
+            ],
+        )
+        .await
+        .expect("a pause and a message");
+    outcomes.push(format!(
+        "ordered:{}",
+        input_outcome(state, "operator-1", &ordered, "newest", None).await
+    ));
+
+    outcomes
+}
+
+// The issue's plain-message matrix. The SQLite outcomes are asserted always, so CI
+// needs no server; when `ALTITUDE_TEST_POSTGRES` is set the same matrix runs on a live
+// Postgres in a uniquely named, fixture-owned schema that is dropped at the end, so a
+// live run never reads or writes the operator's data. Every case is identical on both
+// stores: both refuse a missing, removed or wrong-owner task with the same words and
+// no write, because the authorized path proves ownership from the same read that builds
+// the events on either backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_input_outcomes_match_sqlite_on_postgres() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    )
+    .serve();
+    let sqlite = TaskState::open(
+        &config,
+        Some(&StoreSettings {
+            kind: StoreKind::Sqlite,
+            url_env: None,
+        }),
+    )
+    .await
+    .expect("a temp sqlite store");
+    let sqlite_outcomes = operator_input_outcomes(&sqlite).await;
+    let expected = [
+        "running:ok:status=Running:inputs=[\"steer it|-\"]:queued=[]:added=1",
+        "stopped:ok:status=Pending:inputs=[\"first|-\"]:queued=[[\"do the work\", \"first\"]]:added=2",
+        "stopped-again:ok:status=Pending:inputs=[\"first|-\", \"second|-\"]:queued=[[\"do the work\", \"first\"]]:added=1",
+        "wrong-owner:err:this task is not active under your identity:added=0",
+        "missing:err:this task is not active under your identity:added=0",
+        "removed:err:this task is not active under your identity:added=0",
+        "accepted:err:this task has already been accepted:added=0",
+        "transfer:err:the task is awaiting transfer confirmation:added=0",
+        "delivery-first:ok:status=Pending:inputs=[\"once|alt95-delivery\"]:queued=[[\"do the work\", \"once\"]]:added=2",
+        "delivery-replay:ok:status=Pending:inputs=[\"once|alt95-delivery\"]:queued=[[\"do the work\", \"once\"]]:added=0",
+        "ordered:ok:status=Pending:inputs=[\"prior|-\", \"newest|-\"]:queued=[[\"do the work\", \"prior\", \"in the thread\", \"newest\"]]:added=2",
+    ];
+    assert_eq!(sqlite_outcomes, expected, "the sqlite plain messages");
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    let postgres_outcomes = operator_input_outcomes(&postgres).await;
+    drop_schema(&admin, &schema).await;
+    assert_eq!(postgres_outcomes, expected, "the postgres plain messages");
+}
+
+// Two plain messages landing on one stopped task at once: the revision CAS lets only
+// one wake and queue it, and the loser re-reads the pending task and steers the turn
+// the winner queued. Whatever the interleaving, both messages are kept and the wake
+// happens once, so a lost race can neither drop a message nor queue two turns. The
+// rounds only make the CAS-lost path likely; the assertion holds for every schedule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_operator_inputs_wake_once_on_postgres() {
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    for round in 0..16 {
+        let id = postgres
+            .create(operator_input_draft("alt95-host"), None, &[])
+            .await
+            .expect("a task")
+            .id;
+        postgres
+            .append_events(
+                &id,
+                &[execution_paused(TaskExecutionPauseReason::AwaitingOperator)],
+            )
+            .await
+            .expect("a pause");
+        let (left, right) = tokio::join!(
+            postgres.express_operator_input_as("operator-1", &id, format!("left-{round}"), None,),
+            postgres.express_operator_input_as("operator-1", &id, format!("right-{round}"), None,),
+        );
+        left.expect("the left message");
+        right.expect("the right message");
+        let events = postgres.events(&id).await.expect("history");
+        let queued = events
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::ExecutionQueued { .. }))
+            .count();
+        assert_eq!(queued, 1, "round {round}: exactly one wake queues");
+        assert_eq!(
+            cue_inputs(&events).len(),
+            2,
+            "round {round}: both messages kept"
+        );
+    }
+    drop_schema(&admin, &schema).await;
+}
+
 // A live Postgres store in its own schema, dropped by the caller. `None` without
 // `ALTITUDE_TEST_POSTGRES`, so CI needs no server and the operator's database is
 // never touched.

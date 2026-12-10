@@ -26,6 +26,7 @@ use super::postgres::{PostgresClaim, PostgresReply};
 use super::read::{TaskLog, TaskLogRow, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyCommit, ReplyRead};
 use super::reports::same_observation;
+use super::threads::{inputs_from_events, operator_input_events, validate_operator_input};
 use super::{Delivery, IntakeCommit, IntakeReceipt, StoreSettings, TaskError, now_ms};
 use crate::agent::TaskUsage;
 use crate::id;
@@ -1180,6 +1181,77 @@ impl PostgresState {
         ))
     }
 
+    // The authorized plain message, proven against the task under the same revision
+    // its events are built from. The read that decides the message and the batch that
+    // records it are joined by a compare-and-swap on the task's revision, so a write
+    // landing between them loses and the caller re-reads the log: the message, the
+    // steer or the wake and its queue are built from the task as it still is, and land
+    // together or not at all. The task must be kept and the operator's; both refusals
+    // say the same words, so a caller learns nothing about whether a task it does not
+    // own exists here. A caller that names its delivery is answered with the task when
+    // this store already holds that message, the one write a retry keeps.
+    pub(super) async fn express_operator_input_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        body: String,
+        delivery_id: Option<&str>,
+    ) -> Result<Task, TaskError> {
+        let refused =
+            || TaskError::OperationRejected("this task is not active under your identity");
+        for _ in 0..JOURNEY_ATTEMPTS {
+            // Sample the revision before reading the log so a concurrent write can
+            // only invalidate this decision, never make an older decision current.
+            let Some(read) = self.read_kept(task_id).await? else {
+                return Err(refused());
+            };
+            if !read.kept {
+                return Err(refused());
+            }
+            // The kept read and the log read are separate: a removal landing between
+            // them must not let a message be written to a task the log already shows
+            // as removed, so the log's own removal is filtered here too.
+            let Some(log) = self
+                .read_task_log(task_id)
+                .await?
+                .filter(|log| log.removed_at_ms.is_none())
+            else {
+                return Err(refused());
+            };
+            let history = log.events.clone();
+            let task = task_from_log(log);
+            // Ownership is read from the same log the events are built from, so the
+            // proof and the write cannot disagree about who the task belongs to.
+            if task.operator_id() != Some(operator) {
+                return Err(refused());
+            }
+            if let Some(delivery_id) = delivery_id
+                && operator_input_delivery_recorded(&history, delivery_id)
+            {
+                return Ok(task);
+            }
+            validate_operator_input(&task)?;
+            let inputs = if task.facts.is_awake() {
+                Vec::new()
+            } else {
+                inputs_from_events(
+                    &task.id,
+                    task.facts.operator_id.as_deref(),
+                    task.facts.operator_label.as_deref(),
+                    &history,
+                )
+            };
+            let events =
+                operator_input_events(&task, body.clone(), delivery_id.map(str::to_owned), inputs);
+            if self.append_guarded(task_id, read.revision, &events).await? {
+                return self.read_task(task_id).await?.ok_or_else(refused);
+            }
+        }
+        Err(TaskError::OperationRejected(
+            "the task changed while the operator's message was being recorded; retry",
+        ))
+    }
+
     pub(super) async fn claim_start(
         &self,
         task_id: &str,
@@ -1798,6 +1870,19 @@ fn is_pull_request_watch(kept: bool, task: &Task) -> bool {
         ),
         TaskExecutionStatus::Completed | TaskExecutionStatus::Failed => false,
     }
+}
+
+// Whether the log already holds this delivery as an operator input. The steer and the
+// wake both carry the input the message became, so either is the write a retry must
+// recognise. The Postgres twin of the SQLite `has_operator_input_delivery`, over the
+// same events and the same field.
+fn operator_input_delivery_recorded(events: &[(i64, TaskHistoryEvent)], delivery_id: &str) -> bool {
+    events.iter().any(|(_, event)| match event {
+        TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => {
+            cue.input().and_then(|input| input.external_id.as_deref()) == Some(delivery_id)
+        }
+        _ => false,
+    })
 }
 
 // The one event that records a link this task is still missing, or nothing when its
