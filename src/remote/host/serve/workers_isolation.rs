@@ -49,11 +49,87 @@ const REMOVE_MARGIN: Duration = Duration::from_secs(60);
 const RECONNECT_PATIENCE: Duration = Duration::from_secs(30);
 const RECONNECT_POLL: Duration = Duration::from_millis(250);
 
+// These calls return one answer and do not carry profiles, credentials or file streams.
+enum WorkerControlCall {
+    Create {
+        id: String,
+        options: SandboxOptions,
+        kind: SandboxKind,
+    },
+    Stop {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    HasSandbox {
+        id: String,
+    },
+    GuestFileExists {
+        id: String,
+        path: String,
+    },
+}
+
+impl From<WorkerControlCall> for WorkerCall {
+    fn from(call: WorkerControlCall) -> Self {
+        match call {
+            WorkerControlCall::Create { id, options, kind } => Self::Create { id, options, kind },
+            WorkerControlCall::Stop { id } => Self::Stop { id },
+            WorkerControlCall::Remove { id } => Self::Remove { id },
+            WorkerControlCall::HasSandbox { id } => Self::HasSandbox { id },
+            WorkerControlCall::GuestFileExists { id, path } => Self::GuestFileExists { id, path },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+trait WorkerControl: Send + Sync {
+    fn is_connected(&self, worker: &str) -> bool;
+
+    async fn call(
+        &self,
+        worker: &str,
+        call: WorkerControlCall,
+    ) -> Result<WorkerReply, IsolationError>;
+}
+
+struct IrohWorkerControl {
+    fleet: Arc<WorkerFleet>,
+    client: LinkClient,
+}
+
+#[async_trait::async_trait]
+impl WorkerControl for IrohWorkerControl {
+    fn is_connected(&self, worker: &str) -> bool {
+        self.fleet.peer(worker).is_some()
+    }
+
+    async fn call(
+        &self,
+        worker: &str,
+        call: WorkerControlCall,
+    ) -> Result<WorkerReply, IsolationError> {
+        let peer = self.fleet.peer(worker).ok_or_else(|| {
+            IsolationError::new(format!("isolation worker {worker} is not connected"))
+        })?;
+        let request = WorkerRequest {
+            token: self.fleet.host_token(worker),
+            call: call.into(),
+        };
+        self.client
+            .worker_call(peer, &request)
+            .await
+            .map_err(|error| IsolationError::new(error.to_string()))
+    }
+}
+
 // The isolation provider for a master that has no sandbox runtime of its own: it
 // spawns a disposable host per sandbox and speaks to it over the link. The master
 // keeps every task's state; a host only ever holds one sandbox's compute.
 #[derive(Clone)]
 pub(crate) struct WorkersIsolation {
+    control: Arc<dyn WorkerControl>,
     fleet: Arc<WorkerFleet>,
     client: LinkClient,
     config: Config,
@@ -67,6 +143,10 @@ pub(crate) struct WorkersIsolation {
 impl WorkersIsolation {
     pub(crate) fn new(fleet: Arc<WorkerFleet>, client: LinkClient, config: &Config) -> Self {
         Self {
+            control: Arc::new(IrohWorkerControl {
+                fleet: Arc::clone(&fleet),
+                client: client.clone(),
+            }),
             fleet,
             client,
             config: config.clone(),
@@ -79,11 +159,11 @@ impl WorkersIsolation {
     // this sandbox. A host that is not connected may join again with the sandbox
     // still on it, so the question is left open rather than answered for it.
     async fn sandbox_liveness_of(&self, id: &str) -> SandboxLiveness {
-        if self.fleet.peer(id).is_none() {
+        if !self.control.is_connected(id) {
             return SandboxLiveness::Unknown;
         }
         match self
-            .call_on(id, WorkerCall::HasSandbox { id: id.to_owned() })
+            .call_on(id, WorkerControlCall::HasSandbox { id: id.to_owned() })
             .await
         {
             Ok(WorkerReply::Bool(true)) => SandboxLiveness::Live,
@@ -112,16 +192,12 @@ impl WorkersIsolation {
         })
     }
 
-    async fn call_on(&self, worker: &str, call: WorkerCall) -> Result<WorkerReply, IsolationError> {
-        let peer = self.peer_of(worker)?;
-        let request = WorkerRequest {
-            token: self.fleet.host_token(worker),
-            call,
-        };
-        self.client
-            .worker_call(peer, &request)
-            .await
-            .map_err(|error| IsolationError::new(error.to_string()))
+    async fn call_on(
+        &self,
+        worker: &str,
+        call: WorkerControlCall,
+    ) -> Result<WorkerReply, IsolationError> {
+        self.control.call(worker, call).await
     }
 
     async fn provision_on(
@@ -170,7 +246,7 @@ impl WorkersIsolation {
         answer
     }
 
-    async fn call(&self, id: &str, call: WorkerCall) -> Result<WorkerReply, IsolationError> {
+    async fn call(&self, id: &str, call: WorkerControlCall) -> Result<WorkerReply, IsolationError> {
         self.call_on(id, call).await
     }
 
@@ -206,7 +282,7 @@ impl WorkersIsolation {
         let bound = CACHE_PATIENCE + REMOVE_MARGIN;
         let removed = match time::timeout(
             bound,
-            self.call_on(id, WorkerCall::Remove { id: id.to_owned() }),
+            self.call_on(id, WorkerControlCall::Remove { id: id.to_owned() }),
         )
         .await
         {
@@ -734,7 +810,7 @@ impl IsolationEngine for WorkersIsolation {
             }
         }
 
-        let call = WorkerCall::Create {
+        let call = WorkerControlCall::Create {
             id: id.clone(),
             options,
             kind,
@@ -805,7 +881,7 @@ impl IsolationEngine for WorkersIsolation {
     }
 
     async fn stop_work(&self, id: String) -> Result<(), IsolationError> {
-        self.call_on(&id, WorkerCall::Stop { id: id.clone() })
+        self.call_on(&id, WorkerControlCall::Stop { id: id.clone() })
             .await
             .and_then(expect_ok)
     }
@@ -840,7 +916,7 @@ impl IsolationEngine for WorkersIsolation {
     async fn await_reconnect(&self, sandbox_ids: &[String]) {
         let deadline = Instant::now() + RECONNECT_PATIENCE;
         loop {
-            if sandbox_ids.iter().all(|id| self.fleet.peer(id).is_some()) {
+            if sandbox_ids.iter().all(|id| self.control.is_connected(id)) {
                 return;
             }
             if Instant::now() >= deadline {
@@ -930,7 +1006,7 @@ impl IsolationEngine for WorkersIsolation {
         match self
             .call(
                 &id,
-                WorkerCall::GuestFileExists {
+                WorkerControlCall::GuestFileExists {
                     id: id.clone(),
                     path,
                 },
@@ -1049,4 +1125,30 @@ fn rewritten_sign_in(
     let contents = String::from_utf8(contents).map_err(|_| refused())?;
     let rewritten = rewrite(&contents).ok_or_else(refused)?;
     Ok(BASE64.encode(rewritten))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_control_keeps_existing_iroh_request_format() {
+        let request = WorkerRequest {
+            token: "test-token".into(),
+            call: WorkerControlCall::GuestFileExists {
+                id: "sandbox".into(),
+                path: "/workspace/marker".into(),
+            }
+            .into(),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({
+                "token": "test-token",
+                "call": {
+                    "GuestFileExists": {"id": "sandbox", "path": "/workspace/marker"}
+                }
+            })
+        );
+    }
 }
