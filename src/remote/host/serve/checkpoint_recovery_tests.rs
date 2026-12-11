@@ -1063,3 +1063,65 @@ fn resident_checkpoint_configuration_pairings() {
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+#[test]
+fn one_shot_worker_startup_failure_releases_postgres_owner() {
+    let Ok(admin_url) = env::var(POSTGRES_ENV) else {
+        return;
+    };
+    let root = tempfile::tempdir().expect("isolated one-shot root");
+    let root = root.path();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let database = format!("altcp_{}", uuid::Uuid::new_v4().simple());
+    let dsn = with_database(&admin_url, &database);
+    let state = runtime.block_on(async {
+        create_database(&admin_url, &database).await.unwrap();
+        postgres_state(&dsn).await
+    });
+    write_serve_toml(root, &settings_for(root, 0, None, true));
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for _ in 0..2 {
+            let output = Command::new(altitude_bin())
+                .args(["serve", "--listen", "invalid-address", "--data-dir"])
+                .arg(root.join("data"))
+                .arg("--config")
+                .arg(settings_path(root))
+                .arg("once")
+                .env("HOME", &home)
+                .env("ALTITUDE_CONFIG_DIR", root.join("config"))
+                .env("ALTITUDE_CACHE_DIR", root.join("cache"))
+                .env(DSN_ENV, &dsn)
+                .output()
+                .expect("run the isolated one-shot");
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("invalid-address is not an address and port"),
+                "{stderr}"
+            );
+            assert!(
+                runtime.block_on(state.held_owner()).unwrap().is_none(),
+                "a rejected worker startup must not leave the store busy"
+            );
+            assert!(!root.join("provisions.log").exists());
+        }
+    }));
+    drop(state);
+    runtime.block_on(async {
+        let pool = PgPoolOptions::new().connect(&admin_url).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {database} WITH (FORCE)"
+        )))
+        .execute(&pool)
+        .await
+        .expect("remove the isolated postgres database");
+    });
+    if let Err(failure) = result {
+        std::panic::resume_unwind(failure);
+    }
+}
