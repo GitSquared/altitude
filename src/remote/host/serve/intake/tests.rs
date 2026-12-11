@@ -6,7 +6,9 @@
 
 use std::{
     env, fs,
+    io::Write,
     path::Path,
+    process::{Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -15,11 +17,12 @@ use std::{
 
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::Sha256;
 
 use super::*;
 use crate::{
+    instance::Instance,
     task::store::{StoreKind, StoreSettings, init_store},
     tracker::{IssueScope, IssueSummary, providers::linear::settings::LinearSettings},
 };
@@ -510,12 +513,7 @@ async fn intake_journey_postgres() {
     }
 }
 
-fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-
+fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> Output {
     let executable = env::current_exe().expect("test executable");
     let binary = executable
         .ancestors()
@@ -541,7 +539,7 @@ fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
     child.wait_with_output().expect("wait for the one-shot")
 }
 
-fn machine_result(output: &std::process::Output, success: bool) -> serde_json::Value {
+fn machine_result(output: &Output, success: bool) -> Value {
     assert_eq!(
         output.status.success(),
         success,
@@ -550,7 +548,7 @@ fn machine_result(output: &std::process::Output, success: bool) -> serde_json::V
     );
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
-    let result: serde_json::Value = serde_json::from_str(stdout).expect("one JSON result");
+    let result: Value = serde_json::from_str(stdout).expect("one JSON result");
     assert_eq!(result["version"], 1);
     result
 }
@@ -588,7 +586,7 @@ fn the_cli_can_tick_or_report_a_local_busy_store_in_json_or_text() {
     assert!(plain.status.success());
     assert_eq!(plain.stdout, b"idle\n");
 
-    let _instance = crate::instance::Instance::claim(&config(root).database_path()).unwrap();
+    let _instance = Instance::claim(&config(root).database_path()).unwrap();
     assert_eq!(
         machine_result(&once_cli(root, &["--json"], tick), false)["status"],
         "store_busy"
