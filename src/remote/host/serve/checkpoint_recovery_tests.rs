@@ -1125,3 +1125,100 @@ fn one_shot_worker_startup_failure_releases_postgres_owner() {
         std::panic::resume_unwind(failure);
     }
 }
+
+#[test]
+#[ignore = "requires a Linux host with Unix sockets and worker namespaces"]
+fn one_shot_scripted_worker_without_kvm() {
+    assert!(!Path::new("/dev/kvm").exists(), "use a host without KVM");
+    let root = tempfile::tempdir().expect("isolated one-shot root");
+    let root = root.path();
+    write_serve_toml(root, &settings_for(root, free_port(), None, false));
+    let config = remote_config(root);
+    let identity = config.identity().expect("fixture identity");
+    seed_operator_settings(root, &identity.id).expect("fixture operator and project");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let task_id = runtime.block_on(async {
+        configured_store(root)
+            .await
+            .unwrap()
+            .admit(
+                draft(&identity.label, &identity.id),
+                &Delivery {
+                    id: "one-shot-no-kvm".to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+            .task_id
+    });
+    let question = run_phase(root, None, "ask", &[(TASK_ENV, task_id.as_str())]);
+    assert!(
+        question.status.success(),
+        "fixture question intake: {}",
+        String::from_utf8_lossy(&question.stderr)
+    );
+    let log_path = root.join("once.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    let mut command = Command::new(altitude_bin());
+    command
+        .args([
+            "serve",
+            "--data-dir",
+            root.join("data").to_str().unwrap(),
+            "--config",
+            settings_path(root).to_str().unwrap(),
+            "once",
+        ])
+        .env("HOME", home)
+        .env("ALTITUDE_CONFIG_DIR", root.join("config"))
+        .env("ALTITUDE_CACHE_DIR", root.join("cache"))
+        .env("ALTITUDE_SCRIPTED_AGENT", "1")
+        .env("ALTITUDE_SCRIPTED_TURN", SCRIPTED_TURN)
+        .env_remove("ALTITUDE_ISOLATION")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let mut invocation = FixtureProcess::spawn(&mut command).unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = invocation.child.try_wait().unwrap() {
+            let output = fs::read_to_string(&log_path).unwrap();
+            assert!(status.success(), "serve once failed: {output}");
+            assert!(
+                output.contains(task_id.as_str()),
+                "serve once did not report the seeded task: {output}"
+            );
+            let task = runtime.block_on(async {
+                configured_store(root)
+                    .await
+                    .unwrap()
+                    .get(&task_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            assert!(
+                paused_with_capsule(&task),
+                "the turn did not pause with a durable checkpoint: {output}"
+            );
+            let provisions = fs::read_to_string(root.join("provisions.log")).unwrap();
+            assert_eq!(
+                provisions.lines().count(),
+                1,
+                "expected one scripted worker"
+            );
+            println!("completed one CLI turn via a scripted worker on a KVM-free host: {output}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "serve once timed out: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
