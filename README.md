@@ -30,6 +30,33 @@ the installer verifies the release checksum and puts the binary in `~/.local/bin
 set `ALTITUDE_VERSION` to pin a release, or `ALTITUDE_INSTALL_DIR` to install
 somewhere else.
 
+## call a remote from a script
+
+`altitude serve once --json` reads one version 1 request to EOF and emits one
+JSON line. Without `--json`, the existing text and request-file commands are
+unchanged.
+
+```sh
+printf '%s\n' '{"version":1,"request":{"type":"tick"}}' | altitude serve once --json
+# {"status":"idle","version":1}
+```
+
+A Linear receiver sends a request of type `linear` instead, with
+`body_base64` (standard base64 of the original request bytes, up to 1 MiB),
+`signature` (the `linear-signature` header), and `delivery_id` (the
+`linear-delivery` header). Do not reserialize the webhook body. An
+`admitted` or `duplicate` result includes the same durable `task_id`;
+admission does not run the task. Schedule a separate tick.
+
+Exit 0 means the invocation finished, not that a task succeeded. A tick may
+return `idle`, `queued`, `settled`, `paused`, `completed`, `failed` or
+`rested`; inspect its status before taking action. Exit 1 distinguishes
+`input_refused`, `store_busy`, `reconnecting`, `recovery_failed` and
+`unavailable`. Retry a delivery with the same id and bytes, and back off if
+the store is busy or a worker is reconnecting. If ownership stays stuck after
+a crash, verify the previous invocation is gone before running store
+reconciliation; never assume a busy store is abandoned.
+
 ## development
 
 altitude is built as a single Rust binary.

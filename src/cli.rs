@@ -175,6 +175,13 @@ const WORKER_TOKEN_ABOUT: &str =
 pub struct OnceArgs {
     #[arg(
         long,
+        conflicts_with_all = ["linear_request", "linear_signature", "linear_delivery"],
+        help = "Read one versioned JSON request from stdin and write one JSON result"
+    )]
+    pub json: bool,
+
+    #[arg(
+        long,
         value_name = "PATH",
         display_order = 1,
         requires_all = ["linear_signature", "linear_delivery"],

@@ -1,0 +1,226 @@
+use std::{
+    error::Error,
+    io::{self, Read},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{cli::ServeArgs, logging};
+
+use super::{
+    intake::{IntakeOutcome, IntakeRefusal, LinearIntake, MAX_BODY_BYTES},
+    once::{self, Report},
+    run::{base_config, settings_path},
+    settings::ServeSettings,
+};
+
+const VERSION: u32 = 1;
+const MAX_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    version: u32,
+    request: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Tick {},
+    Linear {
+        body_base64: String,
+        signature: String,
+        delivery_id: String,
+    },
+}
+
+enum Command {
+    Tick,
+    Linear {
+        body: Vec<u8>,
+        signature: String,
+        delivery_id: String,
+    },
+}
+
+fn read(input: impl Read) -> Result<Command, &'static str> {
+    let mut buffer = Vec::new();
+    input
+        .take(MAX_ENVELOPE_BYTES as u64 + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|_| "could not read stdin")?;
+    if buffer.len() > MAX_ENVELOPE_BYTES {
+        return Err("stdin envelope is too large");
+    }
+    let envelope: Envelope =
+        serde_json::from_slice(&buffer).map_err(|_| "invalid stdin envelope")?;
+    if envelope.version != VERSION {
+        return Err("unsupported stdin envelope version");
+    }
+    match envelope.request {
+        Request::Tick {} => Ok(Command::Tick),
+        Request::Linear {
+            body_base64,
+            signature,
+            delivery_id,
+        } => {
+            if signature.len() != 64 || !signature.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("invalid Linear signature header");
+            }
+            if delivery_id.is_empty()
+                || delivery_id.len() > 256
+                || delivery_id.trim() != delivery_id
+                || !delivery_id.bytes().all(|byte| byte.is_ascii_graphic())
+            {
+                return Err("invalid Linear delivery id");
+            }
+            let body = STANDARD
+                .decode(body_base64)
+                .map_err(|_| "invalid base64 in Linear body")?;
+            if body.len() > MAX_BODY_BYTES {
+                return Err("Linear body is too large");
+            }
+            Ok(Command::Linear {
+                body,
+                signature,
+                delivery_id,
+            })
+        }
+    }
+}
+
+pub(super) async fn run(args: &ServeArgs) -> Result<(), Box<dyn Error>> {
+    let (result, success) = match read(io::stdin().lock()) {
+        Err(reason) => (json!({"status": "input_refused", "reason": reason}), false),
+        Ok(command) => match execute(args, command).await {
+            Ok(outcome) => outcome,
+            Err(_) => (json!({"status": "unavailable"}), false),
+        },
+    };
+    let mut result = result;
+    result["version"] = json!(VERSION);
+    println!("{result}");
+    if success {
+        Ok(())
+    } else {
+        Err("the JSON invocation did not finish; see the result status".into())
+    }
+}
+
+async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Box<dyn Error>> {
+    let config = base_config(args)?.serve();
+    let settings = ServeSettings::load_or_create(&settings_path(args, &config))?;
+    let _log = logging::init(&config).ok();
+    Ok(match command {
+        Command::Tick => report(once::tick(&config, &settings, args.listen.as_deref()).await?),
+        Command::Linear {
+            body,
+            signature,
+            delivery_id,
+        } => {
+            let intake = LinearIntake::open(&config, &settings).await?;
+            match intake.commit(&delivery_id, &signature, &body).await {
+                Ok(IntakeOutcome::Committed { task_id }) => {
+                    (json!({"status": "admitted", "task_id": task_id}), true)
+                }
+                Ok(IntakeOutcome::Replayed { task_id }) => {
+                    (json!({"status": "duplicate", "task_id": task_id}), true)
+                }
+                Ok(IntakeOutcome::Ignored { reason }) => {
+                    (json!({"status": "ignored", "reason": reason}), true)
+                }
+                Err(IntakeRefusal::Unauthorized(_)) => refused("invalid_signature"),
+                Err(IntakeRefusal::Forbidden(_)) => refused("forbidden"),
+                Err(IntakeRefusal::Rejected(_)) => refused("invalid_delivery"),
+                Err(IntakeRefusal::Unavailable(_)) => (json!({"status": "unavailable"}), false),
+            }
+        }
+    })
+}
+
+fn refused(reason: &'static str) -> (Value, bool) {
+    (json!({"status": "input_refused", "reason": reason}), false)
+}
+
+fn report(report: Report) -> (Value, bool) {
+    match report {
+        Report::Idle => (json!({"status": "idle"}), true),
+        Report::LocalBusy { .. } | Report::StoreBusy { .. } => {
+            (json!({"status": "store_busy"}), false)
+        }
+        Report::Rested {
+            task_id,
+            state,
+            reason,
+        } => {
+            let mut result = json!({"status": state, "task_id": task_id});
+            if let Some(reason) = reason {
+                result["reason"] = json!(reason);
+            }
+            (result, true)
+        }
+        Report::Queued { task_id } => (json!({"status": "queued", "task_id": task_id}), true),
+        Report::Settled { task_id } => (json!({"status": "settled", "task_id": task_id}), true),
+        Report::RecoveryFailed { failed } => {
+            (json!({"status": "recovery_failed", "tasks": failed}), false)
+        }
+        Report::Reconnecting { deferred } => {
+            (json!({"status": "reconnecting", "tasks": deferred}), false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn bounded_single_envelope_distinguishes_tick_and_exact_signed_bytes() {
+        let tick = br#"{"version":1,"request":{"type":"tick"}}"#;
+        assert!(matches!(read(tick.as_slice()), Ok(Command::Tick)));
+        let body = b"{ \"signed\" : true }\n";
+        let input = json!({
+            "version": 1,
+            "request": {
+                "type": "linear",
+                "body_base64": STANDARD.encode(body),
+                "signature": "a".repeat(64),
+                "delivery_id": "test-delivery"
+            }
+        })
+        .to_string();
+        let Command::Linear {
+            body: decoded,
+            signature,
+            delivery_id,
+        } = read(input.as_bytes()).unwrap()
+        else {
+            panic!("expected Linear admission");
+        };
+        assert_eq!(decoded, body);
+        assert_eq!(signature, "a".repeat(64));
+        assert_eq!(delivery_id, "test-delivery");
+    }
+
+    #[test]
+    fn malformed_concatenated_and_oversized_input_is_refused() {
+        let input = [
+            r#"{"version":2,"request":{"type":"tick"}}"#,
+            r#"{"version":1,"request":{"type":"tick","unrecognized":true}}"#,
+            r#"{"version":1,"request":{"type":"tick"}}{}"#,
+        ];
+        for item in input {
+            assert!(read(item.as_bytes()).is_err(), "{item}");
+        }
+        let oversized = io::repeat(b'x').take(MAX_ENVELOPE_BYTES as u64 + 1);
+        assert!(matches!(
+            read(oversized),
+            Err("stdin envelope is too large")
+        ));
+    }
+}

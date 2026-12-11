@@ -3,7 +3,7 @@ use std::{
     env,
     error::Error,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -59,16 +59,27 @@ use crate::remote::host::{admin, install};
 // that, so parking gets most of it and the rest is left to close the links.
 const PARKING_BUDGET: Duration = Duration::from_secs(45);
 
-pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
-    let base = match &args.data_dir {
-        Some(dir) => Config::load()?.with_data_dir(dir.clone()),
-        None => Config::load()?,
-    };
-    let config = base.serve();
-    let settings_path = args
-        .config
+pub(super) fn base_config(args: &ServeArgs) -> io::Result<Config> {
+    let base = Config::load()?;
+    Ok(match &args.data_dir {
+        Some(dir) => base.with_data_dir(dir.clone()),
+        None => base,
+    })
+}
+
+pub(super) fn settings_path(args: &ServeArgs, config: &Config) -> PathBuf {
+    args.config
         .clone()
-        .unwrap_or_else(|| config.serve_settings_path());
+        .unwrap_or_else(|| config.serve_settings_path())
+}
+
+pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
+    if matches!(&args.command, Some(ServeCommand::Once(once_args)) if once_args.json) {
+        return super::once_machine::run(&args).await;
+    }
+    let base = base_config(&args)?;
+    let config = base.serve();
+    let settings_path = settings_path(&args, &config);
     // Everything below happens instead of serving, and before the log is pointed
     // at stdout: what it prints is the answer, not a report about it.
     if let Some(command) = &args.command {
