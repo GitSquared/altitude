@@ -96,6 +96,8 @@ jobs:
             | jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable' \
             | tail -n1)"
           sudo --preserve-env=MSB_HOME,RUST_BACKTRACE "$binary" --test-threads=1
+          sudo --preserve-env=MSB_HOME,RUST_BACKTRACE "$binary" \
+            one_shot_scripted_worker_without_kvm --ignored --nocapture --test-threads=1
 
       - name: Smoke test
         run: ./target/debug/altitude --version
