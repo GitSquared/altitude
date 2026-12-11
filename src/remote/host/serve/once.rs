@@ -72,7 +72,19 @@ pub(super) async fn run(
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
     let report = if settings.workers.is_some() {
-        let workers = once_workers::start(config, settings, listen).await?;
+        let workers = match once_workers::start(config, settings, listen).await {
+            Ok(workers) => workers,
+            Err(error) => {
+                // No task has been claimed. Don't leave a stale owner if the CLI
+                // exits before the asynchronous Drop cleanup can run.
+                if let Err(release) = owner.release_checked().await {
+                    return Err(
+                        format!("{error}; could not release the task store: {release}").into(),
+                    );
+                }
+                return Err(error);
+            }
+        };
         work(config, settings, store, workers.isolation()).await
     } else {
         match IsolationBackend::from_env_var() {
