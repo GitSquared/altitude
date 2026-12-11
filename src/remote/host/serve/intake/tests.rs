@@ -509,3 +509,157 @@ async fn intake_journey_postgres() {
         panic!("postgres intake journey: {error}");
     }
 }
+
+fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let executable = env::current_exe().expect("test executable");
+    let binary = executable
+        .ancestors()
+        .map(|path| path.join("altitude"))
+        .find(|path| path.is_file())
+        .expect("build the altitude CLI before testing");
+    let mut child = Command::new(binary)
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .arg("once")
+        .args(args)
+        .env("HOME", root)
+        .env("ALTITUDE_CONFIG_DIR", root.join("config"))
+        .env("ALTITUDE_CACHE_DIR", root.join("cache"))
+        .env("ALTITUDE_ISOLATION", "testbed")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch the real altitude CLI");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().expect("wait for the one-shot")
+}
+
+fn machine_result(output: &std::process::Output, success: bool) -> serde_json::Value {
+    assert_eq!(
+        output.status.success(),
+        success,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let result: serde_json::Value = serde_json::from_str(stdout).expect("one JSON result");
+    assert_eq!(result["version"], 1);
+    result
+}
+
+#[test]
+fn the_cli_rejects_bad_machine_input_before_touching_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bad = once_cli(
+        root,
+        &["--json"],
+        br#"{"version":1,"request":{"type":"wrong"}}"#,
+    );
+    assert_eq!(machine_result(&bad, false)["status"], "input_refused");
+    let huge = vec![b'x'; 4 * MAX_BODY_BYTES.div_ceil(3) + 4097];
+    let oversized = once_cli(root, &["--json"], &huge);
+    assert_eq!(
+        machine_result(&oversized, false)["reason"],
+        "stdin envelope is too large"
+    );
+    assert!(!root.join("data").exists());
+    assert!(!root.join("config").exists());
+}
+
+#[test]
+fn the_cli_can_tick_or_report_a_local_busy_store_in_json_or_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tick = br#"{"version":1,"request":{"type":"tick"}}"#;
+    assert_eq!(
+        machine_result(&once_cli(root, &["--json"], tick), true)["status"],
+        "idle"
+    );
+    let plain = once_cli(root, &[], b"");
+    assert!(plain.status.success());
+    assert_eq!(plain.stdout, b"idle\n");
+
+    let _instance = crate::instance::Instance::claim(&config(root).database_path()).unwrap();
+    assert_eq!(
+        machine_result(&once_cli(root, &["--json"], tick), false)["status"],
+        "store_busy"
+    );
+    let plain = once_cli(root, &[], b"");
+    assert!(!plain.status.success());
+    assert!(plain.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn the_cli_replays_the_scoped_receipt_and_rejects_a_bad_signature() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secret = uuid::Uuid::new_v4().to_string();
+    let store = StoreSettings {
+        kind: StoreKind::Sqlite,
+        url_env: None,
+    };
+    let (intake, _) = setup(root, store.clone(), &secret).await.unwrap();
+    write(
+        &config(root).serve_settings_path(),
+        &toml::to_string(&settings(Some(store), &secret)).unwrap(),
+    );
+    let mut body = delegation(USER_A, "machine-session", "machine-issue");
+    body.extend_from_slice(b" \n");
+    let IntakeOutcome::Committed { task_id } = commit(
+        &intake,
+        &Fake::eligible(),
+        "machine-delivery",
+        &body,
+        &secret,
+    )
+    .await
+    .map_err(reason)
+    .unwrap() else {
+        panic!("seed the scoped receipt");
+    };
+    let machine = |signature: &str| {
+        json!({"version": 1, "request": {"type": "linear", "body_base64": STANDARD.encode(&body),
+            "signature": signature, "delivery_id": "machine-delivery"}})
+        .to_string()
+    };
+    let signed = sign(&secret, &body);
+    let response = once_cli(root, &["--json"], machine(&signed).as_bytes());
+    assert_eq!(
+        machine_result(&response, true),
+        json!({"version": 1, "status": "duplicate", "task_id": task_id})
+    );
+    let wrong = once_cli(root, &["--json"], machine(&"0".repeat(64)).as_bytes());
+    assert_eq!(machine_result(&wrong, false)["reason"], "invalid_signature");
+    let path = root.join("legacy.json");
+    fs::write(&path, &body).unwrap();
+    let old = once_cli(
+        root,
+        &[
+            "--linear-request",
+            path.to_str().unwrap(),
+            "--linear-signature",
+            &signed,
+            "--linear-delivery",
+            "machine-delivery",
+        ],
+        b"",
+    );
+    assert!(
+        old.status.success(),
+        "{}",
+        String::from_utf8_lossy(&old.stderr)
+    );
+    assert_eq!(old.stdout, format!("replayed {task_id}\n").as_bytes());
+    assert_eq!(task_ids(&intake).await, vec![task_id]);
+}

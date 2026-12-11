@@ -30,6 +30,7 @@ mod delegated_work;
 mod intake;
 mod keepers;
 mod once;
+mod once_machine;
 mod once_workers;
 mod ownership;
 mod pushed_trackers;

@@ -43,10 +43,28 @@ pub(super) async fn run(
     if let Some(path) = &args.linear_request {
         return admit_request(config, settings, args, path).await;
     }
+    let report = tick(config, settings, listen).await?;
+    if !matches!(report, Report::LocalBusy { .. }) {
+        println!("{}", report.line());
+    }
+    report.finish()
+}
+
+pub(super) async fn tick(
+    config: &Config,
+    settings: &ServeSettings,
+    listen: Option<&str>,
+) -> Result<Report, Box<dyn Error>> {
     // This file lock fences one machine's data directory and nothing else. On a shared
     // store it does not make this process the only owner, so the store's own invocation
     // owner below is what makes recovery and worker work safe.
-    let _instance = instance::Instance::claim(&config.database_path())?;
+    let _instance = match instance::Instance::claim(&config.database_path()) {
+        Ok(instance) => instance,
+        Err(error @ instance::ClaimError::InUse { .. }) => {
+            return Ok(Report::LocalBusy { error });
+        }
+        Err(error) => return Err(error.into()),
+    };
     // A `[store]` selecting an external backend is opened here through the same
     // `TaskState` the reply and state callers use; the worker transport and the
     // checkpoint pipeline below are unchanged.
@@ -56,16 +74,9 @@ pub(super) async fn run(
         // Another process holds the store. Refuse before a sandbox is grown or anything
         // is recovered, and name what the operator has to reconcile: there is no
         // takeover by expiry, because an expired row cannot show the holder is gone.
-        println!("store_busy");
-        return Err(match store.held_owner().await? {
-            Some((holder, _)) => format!(
-                "altitude invocation {holder} owns this task store; if it is gone, run \
-                 `altitude serve store reconcile --owner {holder} --yes` once you have \
-                 established that"
-            ),
-            None => "another altitude invocation owns this task store; retry later".to_owned(),
-        }
-        .into());
+        return Ok(Report::StoreBusy {
+            holder: store.held_owner().await?.map(|(holder, _)| holder),
+        });
     };
     // A remote configured with [workers] owns no sandbox runtime: it grows one
     // disposable host through the operator's scripts and drives the claimed task on
@@ -99,19 +110,7 @@ pub(super) async fn run(
     // Give the owner back on a graceful exit. A crash leaves the row for the operator to
     // reconcile, which is the point of a fail-closed owner.
     owner.release().await;
-    let report = report?;
-    println!("{}", report.line());
-    match report {
-        Report::RecoveryFailed { failed } => {
-            Err(format!("{failed} task(s) could not be recovered; nothing was claimed").into())
-        }
-        Report::Reconnecting { deferred } => Err(format!(
-            "{deferred} task(s) are on a host that has not rejoined yet; they were kept and \
-             this invocation should be retried"
-        )
-        .into()),
-        _ => Ok(()),
-    }
+    report
 }
 
 // One signed Linear delegation-create: verify it, commit it, acknowledge it, and
@@ -245,8 +244,14 @@ where
 // the store's own answer; a scan that could not read some tasks reports that instead
 // of pretending nothing was due; and a task whose next turn is already queued is a
 // continuation another invocation owns rather than a rest.
-enum Report {
+pub(super) enum Report {
     Idle,
+    LocalBusy {
+        error: instance::ClaimError,
+    },
+    StoreBusy {
+        holder: Option<String>,
+    },
     Rested {
         task_id: String,
         state: &'static str,
@@ -270,6 +275,7 @@ impl Report {
     fn line(&self) -> String {
         match self {
             Report::Idle => "idle".to_owned(),
+            Report::LocalBusy { .. } | Report::StoreBusy { .. } => "store_busy".to_owned(),
             Report::Rested {
                 task_id,
                 state,
@@ -282,6 +288,32 @@ impl Report {
             Report::Settled { task_id } => format!("settled {task_id}"),
             Report::RecoveryFailed { failed } => format!("recovery_failed {failed}"),
             Report::Reconnecting { deferred } => format!("reconnecting {deferred}"),
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<(), Box<dyn Error>> {
+        match self {
+            Report::LocalBusy { error } => Err(error.into()),
+            Report::StoreBusy {
+                holder: Some(holder),
+            } => Err(format!(
+                "altitude invocation {holder} owns this task store; if it is gone, run \
+                 `altitude serve store reconcile --owner {holder} --yes` once you have \
+                 established that"
+            )
+            .into()),
+            Report::StoreBusy { holder: None } => {
+                Err("another altitude invocation owns this task store; retry later".into())
+            }
+            Report::RecoveryFailed { failed } => {
+                Err(format!("{failed} task(s) could not be recovered; nothing was claimed").into())
+            }
+            Report::Reconnecting { deferred } => Err(format!(
+                "{deferred} task(s) are on a host that has not rejoined yet; they were kept and \
+                 this invocation should be retried"
+            )
+            .into()),
+            _ => Ok(()),
         }
     }
 }
