@@ -9,6 +9,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    str::from_utf8,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -546,7 +547,7 @@ fn machine_result(output: &Output, success: bool) -> Value {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let stdout = from_utf8(&output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     let result: Value = serde_json::from_str(stdout).expect("one JSON result");
     assert_eq!(result["version"], 1);
