@@ -29,7 +29,7 @@ struct Message {
     id: Option<Uuid>,
     coordinator: Option<EndpointId>,
     #[serde(default)]
-    read_only_probe: bool,
+    probe_pending: bool,
     probe_id: Option<Uuid>,
     delivery_id: Option<Uuid>,
     sandbox_id: Option<String>,
@@ -133,7 +133,7 @@ impl ClientAdmission<'_> {
         if reply.status != "worker_admitted" {
             return Err(bad_response());
         }
-        Ok(reply.read_only_probe)
+        Ok(reply.probe_pending)
     }
 
     async fn probe(&self, engine: &TestbedIsolation) -> io::Result<()> {
@@ -221,12 +221,12 @@ pub(super) async fn run(
             result = admission.admit(operation) => result,
         };
         match result {
-            Ok(read_only_probe) => {
+            Ok(probe_pending) => {
                 if !registered {
                     tracing::info!("HTTPS worker enrolled");
                 }
                 registered = true;
-                if read_only_probe {
+                if probe_pending {
                     let result = tokio::select! {
                         _ = term.recv() => return Ok(()),
                         result = time::timeout(Duration::from_secs(8), admission.probe(&engine)) => result,

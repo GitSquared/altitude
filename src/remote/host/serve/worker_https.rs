@@ -234,10 +234,13 @@ pub(super) async fn execute(
                         refused()
                     }
                 }
-                (Operation::Register | Operation::Heartbeat, None) => (
-                    json!({"status": "worker_admitted", "read_only_probe": true}),
-                    true,
-                ),
+                (Operation::Register | Operation::Heartbeat, None) => {
+                    let pending = state.worker_probe_pending(&probe_scope).await?;
+                    (
+                        json!({"status": "worker_admitted", "probe_pending": pending}),
+                        true,
+                    )
+                }
                 _ => refused(),
             }
         }

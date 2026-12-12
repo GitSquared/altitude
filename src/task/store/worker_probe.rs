@@ -47,6 +47,25 @@ macro_rules! backend {
                 Ok(affected == 1)
             }
 
+            pub(super) async fn pending(
+                pool: &$pool,
+                scope: &Scope<'_>,
+            ) -> Result<bool, sqlx::Error> {
+                let sql = concat!(
+                    "SELECT 1 FROM worker_probe
+                     WHERE worker = ", $marker, "1 AND coordinator = ", $marker, "2
+                      AND endpoint_key = ", $marker, "3 AND deadline_ms > ", $marker, "4
+                      AND result IS NULL
+                      AND EXISTS (SELECT 1 FROM worker_admission a
+                        WHERE a.worker = worker_probe.worker AND a.coordinator = worker_probe.coordinator
+                          AND a.endpoint_key = worker_probe.endpoint_key AND a.lease_expiry_ms > ", $marker, "4)"
+                );
+                let pending: Option<i32> = sqlx::query_scalar(sql)
+                    .bind(scope.worker).bind(scope.coordinator).bind(scope.key).bind(scope.now)
+                    .fetch_optional(pool).await?;
+                Ok(pending.is_some())
+            }
+
             pub(super) async fn claim(
                 pool: &$pool,
                 scope: &Scope<'_>,
@@ -130,6 +149,16 @@ impl TaskState {
         match self {
             Self::Sqlite(state) => sqlite::enqueue(&state.pool, scope, probe, sandbox).await,
             Self::Postgres(state) => postgres::enqueue(state.pool(), scope, probe, sandbox).await,
+        }
+    }
+
+    pub(crate) async fn worker_probe_pending(
+        &self,
+        scope: &Scope<'_>,
+    ) -> Result<bool, sqlx::Error> {
+        match self {
+            Self::Sqlite(state) => sqlite::pending(&state.pool, scope).await,
+            Self::Postgres(state) => postgres::pending(state.pool(), scope).await,
         }
     }
 
@@ -256,6 +285,7 @@ mod tests {
             key: "fixture-key",
             now: auth.now_ms,
         };
+        assert!(!b.worker_probe_pending(&scope).await.unwrap());
         assert!(
             a.queue_worker_probe(&scope, "first", "sandbox-1")
                 .await
@@ -270,6 +300,7 @@ mod tests {
             b.read_worker_probe_result(&scope, "first").await.unwrap(),
             None
         );
+        assert!(b.worker_probe_pending(&scope).await.unwrap());
         let original = a.claim_worker_probe(&scope).await.unwrap().unwrap();
         assert_eq!(
             b.claim_worker_probe(&scope).await.unwrap(),
@@ -280,6 +311,7 @@ mod tests {
             ..scope
         };
         assert_eq!(a.claim_worker_probe(&wrong).await.unwrap(), None);
+        assert!(!a.worker_probe_pending(&wrong).await.unwrap());
         scope.now += DELIVER_MS;
         assert!(
             !a.finish_worker_probe(&scope, "first", &original.2, false)
@@ -304,6 +336,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(b.claim_worker_probe(&scope).await.unwrap(), None);
+        assert!(!b.worker_probe_pending(&scope).await.unwrap());
         assert_eq!(
             b.read_worker_probe_result(&scope, "first").await.unwrap(),
             Some(false)

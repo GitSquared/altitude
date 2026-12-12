@@ -115,6 +115,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-worker-smoke-") as directory:
 
     server = ThreadingHTTPServer(("127.0.0.1",0),Shim)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(work/"server.pem",work/"server.key")
     server.socket = tls.wrap_socket(server.socket,server_side=True)
     thread = threading.Thread(target=server.serve_forever,daemon=True)
@@ -147,6 +148,17 @@ with tempfile.TemporaryDirectory(prefix="altitude-worker-smoke-") as directory:
                 break
         else:
             raise RuntimeError("worker did not enroll")
+        idle = [receipts.get(timeout=15), receipts.get(timeout=5)]
+        assert idle == [
+            ("challenge", "heartbeat", "worker_challenge"),
+            ("prove", "heartbeat", "worker_admitted"),
+        ], idle
+        try:
+            extra = receipts.get(timeout=0.75)
+        except queue.Empty:
+            pass
+        else:
+            raise AssertionError(f"unexpected HTTP request after idle heartbeat: {extra}")
         (worker / "isolation" / "testbed" / "present-fixture" / "root").mkdir(parents=True)
         db_path = coordinator / "serve" / "altitude.db"
         assert db_path.is_file(), "fixture did not create its coordinator database"
