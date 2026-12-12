@@ -33,6 +33,10 @@ mod reply;
 mod reports;
 mod starts;
 mod threads;
+mod worker_admission;
+mod worker_probe;
+pub(crate) use worker_admission::WorkerAdmission;
+pub(crate) use worker_probe::Scope as WorkerProbeScope;
 
 pub use intake::{Delivery, IntakeCommit, IntakeReceipt};
 pub(crate) use journey::init_store;

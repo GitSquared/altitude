@@ -51,7 +51,7 @@ use super::settings::{ServeSettings, external_store_error};
 use super::state;
 use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
-use super::{worker, workers, workers::WorkerFleet};
+use super::{worker, worker_https, workers, workers::WorkerFleet};
 use crate::remote::host::{admin, install};
 
 // A machine stopped for host maintenance gives its guest a minute to shut down.
@@ -104,9 +104,13 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     .map_err(|error| error.to_string())?;
                 return Ok(());
             }
-            ServeCommand::WorkerToken { name } => {
-                let token = workers::token_for_host(config.data_dir(), name)
-                    .map_err(|error| error.to_string())?;
+            ServeCommand::WorkerToken { name, https } => {
+                let token = if *https {
+                    worker_https::mint_grant(config.data_dir(), name)
+                } else {
+                    workers::token_for_host(config.data_dir(), name)
+                }
+                .map_err(|error| error.to_string())?;
                 println!("{token}");
                 return Ok(());
             }

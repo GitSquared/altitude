@@ -41,6 +41,7 @@ mod state;
 mod task_host;
 mod transfer;
 mod worker;
+mod worker_https;
 mod workers;
 mod workers_isolation;
 
@@ -312,3 +313,6 @@ impl OwnTasks {
             .join(id.to_string()))
     }
 }
+
+#[cfg(test)]
+mod worker_https_proof;

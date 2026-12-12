@@ -587,6 +587,18 @@ pub(crate) fn token_for_host(data_dir: &Path, name: &str) -> io::Result<String> 
     Ok(host_token(secret.trim(), name).to_hex().to_string())
 }
 
+pub(super) fn https_worker_secret(data_dir: &Path, mint: bool) -> io::Result<String> {
+    let path = data_dir.join(SECRET_FILE);
+    if mint {
+        return load_or_create_secret(&path);
+    }
+    let secret = fs::read_to_string(path)?;
+    if secret.trim().is_empty() {
+        return Err(io::Error::other("the worker secret file is empty"));
+    }
+    Ok(secret)
+}
+
 // The secret every host's per-name token is made from. It is read from disk when it
 // is there, so a host a previous process handed a token to still answers to it after
 // a restart; only a machine that has never made one gets a new secret. Two UUIDs are

@@ -146,6 +146,11 @@ pub enum ServeCommand {
     WorkerToken {
         #[arg(long, value_name = "NAME")]
         name: String,
+        #[arg(
+            long,
+            help = "Issue an HTTPS admission token instead of an Iroh worker token"
+        )]
+        https: bool,
     },
     Install,
     Uninstall,
