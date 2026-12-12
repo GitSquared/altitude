@@ -77,3 +77,30 @@ END $$;
 DROP TRIGGER IF EXISTS task_event_logs_revision ON task_event_logs;
 CREATE TRIGGER task_event_logs_revision AFTER INSERT ON task_event_logs
     FOR EACH ROW EXECUTE FUNCTION bump_task_revision();
+
+-- One admission slot per worker and coordinator; this does not make
+-- an HTTPS worker a dispatchable member of the native Iroh fleet.
+CREATE TABLE IF NOT EXISTS worker_admission (
+    worker TEXT NOT NULL,
+    coordinator TEXT NOT NULL,
+    endpoint_key TEXT,
+    lease_expiry_ms BIGINT,
+    challenge_id TEXT,
+    challenge_expiry_ms BIGINT,
+    operation TEXT,
+    PRIMARY KEY (worker, coordinator)
+);
+-- A single bounded read-only command/result slot. Occupancy does not imply
+-- reachability over Iroh or permission to run arbitrary worker commands.
+CREATE TABLE IF NOT EXISTS worker_probe (
+    worker TEXT NOT NULL,
+    coordinator TEXT NOT NULL,
+    endpoint_key TEXT NOT NULL,
+    probe_id TEXT NOT NULL,
+    sandbox_id TEXT NOT NULL,
+    deadline_ms BIGINT NOT NULL,
+    delivery_id TEXT,
+    delivery_expiry_ms BIGINT NOT NULL DEFAULT 0,
+    result BIGINT CHECK (result IN (0, 1)),
+    PRIMARY KEY (worker, coordinator)
+);

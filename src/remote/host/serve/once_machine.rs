@@ -14,6 +14,7 @@ use super::{
     once::{self, Report},
     run::{base_config, settings_path},
     settings::ServeSettings,
+    worker_https,
 };
 
 const VERSION: u32 = 1;
@@ -30,6 +31,10 @@ struct Envelope {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Tick {},
+    Worker {
+        grant: String,
+        request: worker_https::Request,
+    },
     Linear {
         body_base64: String,
         signature: String,
@@ -39,6 +44,10 @@ enum Request {
 
 enum Command {
     Tick,
+    Worker {
+        grant: String,
+        request: worker_https::Request,
+    },
     Linear {
         body: Vec<u8>,
         signature: String,
@@ -62,6 +71,12 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
     }
     match envelope.request {
         Request::Tick {} => Ok(Command::Tick),
+        Request::Worker { grant, request } => {
+            if buffer.len() > 4096 {
+                return Err("worker envelope is too large");
+            }
+            Ok(Command::Worker { grant, request })
+        }
         Request::Linear {
             body_base64,
             signature,
@@ -116,6 +131,9 @@ async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Bo
     let _log = logging::init(&config).ok();
     Ok(match command {
         Command::Tick => report(once::tick(&config, &settings, args.listen.as_deref()).await?),
+        Command::Worker { grant, request } => {
+            worker_https::execute(&config, &settings, &grant, request).await?
+        }
         Command::Linear {
             body,
             signature,

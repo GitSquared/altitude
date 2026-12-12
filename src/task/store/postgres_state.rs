@@ -59,6 +59,10 @@ impl super::journey::TaskState {
 }
 
 impl PostgresState {
+    pub(super) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+
     pub async fn connect(settings: &StoreSettings) -> Result<Self, Box<dyn Error>> {
         // Keep an existing remote pointed at its original database when its host
         // also has DATABASE_URL for another application.
