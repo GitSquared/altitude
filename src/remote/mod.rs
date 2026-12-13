@@ -5,6 +5,8 @@ pub(crate) mod caches;
 pub(crate) mod host;
 pub(crate) mod identity;
 mod link;
+pub(crate) mod operator_client;
+mod operator_proof;
 pub(crate) mod sync;
 pub(crate) mod transfer;
 

@@ -72,6 +72,7 @@ async fn main() -> ExitCode {
         Some(Command::Serve(args)) => remote::serve::run(args).await,
         Some(Command::Poster) => tui::poster().await.map_err(Into::into),
         Some(Command::Probe(args)) => probe::run(args).await,
+        Some(Command::Remote { command }) => remote::operator_client::run(command).await,
         None => client().await,
     };
     match result {
