@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    io,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -56,7 +57,7 @@ pub(super) async fn execute(
     proof: Proof,
 ) -> Result<(Value, bool), Box<dyn Error>> {
     let key = InstallationKey::load_existing(&config.data_dir().join("identity.key"))
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        .map_err(|error| io::Error::other(error.to_string()))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let Some(operator) = proof.authenticate(key.id(), now) else {
         return Ok((
@@ -76,20 +77,17 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{project::Project, task::TaskDraft};
+    use crate::{db::Database, project::Project, task::TaskDraft};
     use iroh::SecretKey;
+    use std::{env, ffi::OsStr, fs, path::Path};
 
-    fn invoke_native(
-        binary: &std::ffi::OsStr,
-        root: &std::path::Path,
-        proof: &Proof,
-    ) -> (bool, serde_json::Value) {
+    fn invoke_native(binary: &OsStr, root: &Path, proof: &Proof) -> (bool, serde_json::Value) {
         invoke_native_in_store(binary, root, proof, None)
     }
 
     fn invoke_native_in_store(
-        binary: &std::ffi::OsStr,
-        root: &std::path::Path,
+        binary: &OsStr,
+        root: &Path,
         proof: &Proof,
         postgres: Option<&str>,
     ) -> (bool, serde_json::Value) {
@@ -166,7 +164,7 @@ mod tests {
         let config = Config::at(root.join("config"), root.join("data"), root.join("cache")).serve();
         let settings_path = config.serve_settings_path();
         let key_path = config.data_dir().join("identity.key");
-        let binary = std::env::var_os("ALTITUDE_OPERATOR_CLI_PROOF");
+        let binary = env::var_os("ALTITUDE_OPERATOR_CLI_PROOF");
         let owner = SecretKey::generate();
         let other = SecretKey::generate();
         let signed = |key: &SecretKey, audience, task_id: &str| {
@@ -261,7 +259,7 @@ mod tests {
                 (expected, success)
             );
         }
-        let database = crate::db::Database::open(&config).await.unwrap();
+        let database = Database::open(&config).await.unwrap();
         for (index, (id, payload)) in status_events(other.public()).into_iter().enumerate() {
             sqlx::query("INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) VALUES (?, ?, ?, ?)")
                 .bind(id).bind(&task.id).bind(0_i64).bind(payload.to_string())
@@ -307,9 +305,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an explicitly configured disposable loopback Postgres and native binary"]
     async fn operator_status_postgres_native_contract() {
-        let binary = std::env::var_os("ALTITUDE_OPERATOR_CLI_PROOF")
+        let binary = env::var_os("ALTITUDE_OPERATOR_CLI_PROOF")
             .expect("set ALTITUDE_OPERATOR_CLI_PROOF to the just-built binary");
-        let dsn = std::env::var("ALTITUDE_OPERATOR_POSTGRES_TEST_DSN")
+        let dsn = env::var("ALTITUDE_OPERATOR_POSTGRES_TEST_DSN")
             .expect("set ALTITUDE_OPERATOR_POSTGRES_TEST_DSN to an isolated local test database");
         let mut scoped = url::Url::parse(&dsn).unwrap();
         assert!(matches!(
@@ -336,8 +334,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let config = Config::at(root.join("config"), root.join("data"), root.join("cache")).serve();
-        std::fs::create_dir_all(config.serve_settings_path().parent().unwrap()).unwrap();
-        std::fs::write(
+        fs::create_dir_all(config.serve_settings_path().parent().unwrap()).unwrap();
+        fs::write(
             config.serve_settings_path(),
             "listen = \"127.0.0.1:0\"\n[store]\nkind = \"postgres\"\nurl_env = \"ALTITUDE_OPERATOR_FIXTURE_SCOPE\"\n",
         ).unwrap();

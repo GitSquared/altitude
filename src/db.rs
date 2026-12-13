@@ -42,7 +42,9 @@ impl Database {
             .filename(config.database_path())
             .read_only(true)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePool::connect_with(options).await.map_err(DatabaseError::Open)?;
+        let pool = SqlitePool::connect_with(options)
+            .await
+            .map_err(DatabaseError::Open)?;
         Ok(Self { pool })
     }
 

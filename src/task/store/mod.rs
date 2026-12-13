@@ -604,8 +604,8 @@ fn now_ms() -> i64 {
 #[derive(serde::Serialize)]
 pub(crate) struct OperatorStatus {
     task_id: String,
-    execution_status: crate::task::TaskExecutionStatus,
-    pause_reason: Option<crate::task::TaskExecutionPauseReason>,
+    execution_status: TaskExecutionStatus,
+    pause_reason: Option<TaskExecutionPauseReason>,
 }
 
 impl OperatorStatus {
