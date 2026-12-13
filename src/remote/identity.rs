@@ -16,6 +16,11 @@ pub struct InstallationKey {
 }
 
 impl InstallationKey {
+    pub(crate) fn load_existing(path: &Path) -> LinkResult<Self> {
+        let secret_key = parse_secret(&fs::read_to_string(path)?)?;
+        Ok(Self { secret_key })
+    }
+
     pub fn load_or_create(path: impl Into<PathBuf>) -> LinkResult<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {

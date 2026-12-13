@@ -12,6 +12,7 @@ use crate::{cli::ServeArgs, logging};
 use super::{
     intake::{IntakeOutcome, IntakeRefusal, LinearIntake, MAX_BODY_BYTES},
     once::{self, Report},
+    operator_status,
     run::{base_config, settings_path},
     settings::ServeSettings,
     worker_https,
@@ -30,6 +31,9 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    OperatorStatus {
+        proof: operator_status::Proof,
+    },
     Tick {},
     Worker {
         grant: String,
@@ -43,6 +47,9 @@ enum Request {
 }
 
 enum Command {
+    OperatorStatus {
+        proof: operator_status::Proof,
+    },
     Tick,
     Worker {
         grant: String,
@@ -70,6 +77,12 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
         return Err("unsupported stdin envelope version");
     }
     match envelope.request {
+        Request::OperatorStatus { proof } => {
+            if buffer.len() > 4096 {
+                return Err("operator envelope is too large");
+            }
+            Ok(Command::OperatorStatus { proof })
+        }
         Request::Tick {} => Ok(Command::Tick),
         Request::Worker { grant, request } => {
             if buffer.len() > 4096 {
@@ -127,9 +140,17 @@ pub(super) async fn run(args: &ServeArgs) -> Result<(), Box<dyn Error>> {
 
 async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Box<dyn Error>> {
     let config = base_config(args)?.serve();
-    let settings = ServeSettings::load_or_create(&settings_path(args, &config))?;
+    let path = settings_path(args, &config);
+    if let Command::OperatorStatus { proof } = command {
+        let settings = ServeSettings::load_existing(&path)?;
+        return operator_status::execute(&config, &settings, proof).await;
+    }
+    let settings = ServeSettings::load_or_create(&path)?;
     let _log = logging::init(&config).ok();
     Ok(match command {
+        Command::OperatorStatus { .. } => {
+            unreachable!("operator status handled before initialization")
+        }
         Command::Tick => report(once::tick(&config, &settings, args.listen.as_deref()).await?),
         Command::Worker { grant, request } => {
             worker_https::execute(&config, &settings, &grant, request).await?

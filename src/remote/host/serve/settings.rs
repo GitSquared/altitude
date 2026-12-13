@@ -141,6 +141,11 @@ impl ServeSettings {
             .filter(|store| store.kind != StoreKind::Sqlite)
     }
 
+    pub(super) fn load_existing(path: &Path) -> Result<Self, SettingsError> {
+        let source = fs::read_to_string(path).map_err(SettingsError::Io)?;
+        toml::from_str(&source).map_err(SettingsError::Parse)
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
             Ok(source) => toml::from_str(&source).map_err(SettingsError::Parse),

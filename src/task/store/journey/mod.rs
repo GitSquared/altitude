@@ -341,6 +341,20 @@ impl TaskState {
         }
     }
 
+    pub(crate) async fn open_read_only(
+        config: &Config,
+        store: Option<&StoreSettings>,
+    ) -> Result<Self, Box<dyn Error>> {
+        match store {
+            Some(settings) if settings.kind == StoreKind::Postgres => Ok(Self::Postgres(
+                super::postgres_state::PostgresState::connect(settings).await?,
+            )),
+            _ => Ok(Self::Sqlite(TaskStore::new(
+                &Database::open_read_only(config).await?,
+            ))),
+        }
+    }
+
     // The candidates a start may ask about, in the order the store would take them.
     pub async fn discover_due(&self) -> Result<Vec<DueTask>, TaskError> {
         match self {
