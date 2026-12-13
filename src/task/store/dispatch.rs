@@ -70,6 +70,17 @@ impl TaskState {
         }
     }
 
+    pub(crate) async fn operator_status(
+        &self,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<Option<super::OperatorStatus>, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.operator_status(task_id, owner).await,
+            Self::Postgres(state) => state.operator_status(task_id, owner).await,
+        }
+    }
+
     pub async fn is_kept(&self, task_id: &str) -> Result<bool, TaskError> {
         match self {
             Self::Sqlite(store) => store.is_kept(task_id).await,

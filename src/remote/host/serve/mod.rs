@@ -32,6 +32,7 @@ mod keepers;
 mod once;
 mod once_machine;
 mod once_workers;
+mod operator_status;
 mod ownership;
 mod pushed_trackers;
 mod run;

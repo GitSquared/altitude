@@ -188,6 +188,34 @@ impl TaskStore {
         .map_err(TaskError::Database)
     }
 
+    pub(super) async fn operator_status(
+        &self,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<Option<OperatorStatus>, TaskError> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(r#"
+SELECT tasks.id,
+    CASE WHEN EXISTS (SELECT 1 FROM finished_tasks f WHERE f.task_id = tasks.id)
+         THEN 'completed'
+         ELSE COALESCE((SELECT payload ->> '$.data.execution_status'
+                        FROM task_event_logs
+                        WHERE task_id = tasks.id AND json_type(payload, '$.data.execution_status') IS NOT NULL
+                        ORDER BY sequence DESC LIMIT 1), 'pending')
+    END AS execution_status,
+    (SELECT payload ->> '$.data.execution_pause_reason'
+     FROM task_event_logs
+     WHERE task_id = tasks.id AND json_type(payload, '$.data.execution_pause_reason') IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1) AS execution_pause_reason
+FROM tasks
+WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
+  AND (SELECT payload ->> '$.data.operator_id' FROM task_event_logs
+       WHERE task_id = tasks.id AND event_type = 'intent_expressed'
+       ORDER BY sequence ASC LIMIT 1) = ?2
+        "#).bind(task_id).bind(owner).fetch_optional(&self.pool)
+            .await.map_err(TaskError::Database)?;
+        row.map(OperatorStatus::decode).transpose()
+    }
+
     pub async fn create(
         &self,
         draft: TaskDraft,
@@ -571,4 +599,29 @@ fn tracker_binding(events: &[TaskHistoryEvent]) -> Option<&IssueReference> {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct OperatorStatus {
+    task_id: String,
+    execution_status: TaskExecutionStatus,
+    pause_reason: Option<TaskExecutionPauseReason>,
+}
+
+impl OperatorStatus {
+    fn decode(
+        (task_id, status, pause_reason): (String, String, Option<String>),
+    ) -> Result<Self, TaskError> {
+        let execution_status = serde_json::from_value(serde_json::Value::String(status))
+            .map_err(TaskError::HistoryData)?;
+        let pause_reason = pause_reason
+            .map(|reason| serde_json::from_value(serde_json::Value::String(reason)))
+            .transpose()
+            .map_err(TaskError::HistoryData)?;
+        Ok(Self {
+            task_id,
+            execution_status,
+            pause_reason,
+        })
+    }
 }

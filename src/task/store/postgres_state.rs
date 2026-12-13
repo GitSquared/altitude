@@ -770,6 +770,34 @@ impl PostgresState {
         self.read_task(task_id).await
     }
 
+    pub(super) async fn operator_status(
+        &self,
+        task_id: &str,
+        owner: &str,
+    ) -> Result<Option<super::OperatorStatus>, TaskError> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(r#"
+SELECT tasks.id,
+    CASE WHEN EXISTS (SELECT 1 FROM finished_tasks f WHERE f.task_id = tasks.id)
+         THEN 'completed'
+         ELSE COALESCE((SELECT payload #>> '{data,execution_status}'
+                        FROM task_event_logs
+                        WHERE task_id = tasks.id AND (payload #> '{data,execution_status}') IS NOT NULL
+                        ORDER BY sequence DESC LIMIT 1), 'pending')
+    END AS execution_status,
+    (SELECT payload #>> '{data,execution_pause_reason}'
+     FROM task_event_logs
+     WHERE task_id = tasks.id AND (payload #> '{data,execution_pause_reason}') IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1) AS execution_pause_reason
+FROM tasks
+WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
+  AND (SELECT payload #>> '{data,operator_id}' FROM task_event_logs
+       WHERE task_id = tasks.id AND event_type = 'intent_expressed'
+       ORDER BY sequence ASC LIMIT 1) = $2
+        "#).bind(task_id).bind(owner).fetch_optional(&self.pool)
+            .await.map_err(TaskError::Database)?;
+        row.map(super::OperatorStatus::decode).transpose()
+    }
+
     pub(super) async fn is_kept(&self, task_id: &str) -> Result<bool, TaskError> {
         let kept: Option<bool> =
             sqlx::query_scalar("SELECT removed_at_ms IS NULL FROM tasks WHERE id = $1")
