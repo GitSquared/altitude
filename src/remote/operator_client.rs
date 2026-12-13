@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{Client, StatusCode, Url, header::CACHE_CONTROL, redirect::Policy};
 use serde::{Deserialize, Serialize};
 
 use crate::{cli::RemoteCommand, config::Config, task::OperatorStatus};
@@ -80,7 +80,7 @@ async fn get_status(client: &Client, url: Url, proof: &Proof) -> io::Result<Repl
     // Don't retain the underlying HTTP error, which may contain request context.
     let mut response = client
         .post(url)
-        .header(reqwest::header::CACHE_CONTROL, "no-store")
+        .header(CACHE_CONTROL, "no-store")
         .json(proof)
         .send()
         .await
