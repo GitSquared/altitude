@@ -42,6 +42,25 @@ pub enum Command {
     Poster,
     #[command(long_about = PROBE_MODE)]
     Probe(ProbeArgs),
+    /// Check the status of an owned task on an HTTPS remote.
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommand {
+    /// Read one task status as JSON without running work on the remote.
+    Status {
+        task_id: String,
+        /// HTTPS origin of the task-status adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+    },
 }
 
 const PROBE_MODE: &str = "Send one intent to a project on a remote and print every change it makes, until it stops. The exit code is the verdict: nothing running and nothing wrong is a success.";

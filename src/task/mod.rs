@@ -51,6 +51,7 @@ mod progress;
 mod queue;
 pub(crate) mod store;
 pub use state::*;
+pub(crate) use store::OperatorStatus;
 pub use store::{Delivery, TaskDraft, TaskState, TaskStore, TransferStaging};
 
 pub(crate) use mirror::tracker;

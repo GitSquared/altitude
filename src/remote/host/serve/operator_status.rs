@@ -4,51 +4,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use iroh::{EndpointId, Signature};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) use crate::remote::operator_proof::Proof;
 use crate::{config::Config, remote::identity::InstallationKey, task::TaskState};
 
 use super::settings::ServeSettings;
-
-const MAX_PROOF_LIFETIME_SECONDS: u64 = 30;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Proof {
-    audience: EndpointId,
-    operator: EndpointId,
-    task_id: String,
-    expires_at: u64,
-    signature: Signature,
-}
-
-impl Proof {
-    fn signing_bytes(&self) -> Vec<u8> {
-        format!(
-            "altitude-https-operator:v1\ntask_status\n{}\n{}\n{}\n{}",
-            self.audience, self.operator, self.expires_at, self.task_id
-        )
-        .into_bytes()
-    }
-
-    fn authenticate(&self, expected_audience: EndpointId, now: u64) -> Option<EndpointId> {
-        if self.audience != expected_audience
-            || self.expires_at <= now
-            || self.expires_at - now > MAX_PROOF_LIFETIME_SECONDS
-            || self.task_id.is_empty()
-            || self.task_id.len() > 128
-            || !self.task_id.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return None;
-        }
-        self.operator
-            .verify(&self.signing_bytes(), &self.signature)
-            .ok()
-            .map(|()| self.operator)
-    }
-}
 
 // Read-only signed inputs and their responses must not be logged or shared-cached.
 pub(super) async fn execute(
@@ -67,7 +28,7 @@ pub(super) async fn execute(
     };
     let state = TaskState::open_read_only(config, settings.store.as_ref()).await?;
     let owner = operator.to_string();
-    let task = state.operator_status(&proof.task_id, &owner).await?;
+    let task = state.operator_status(proof.task_id(), &owner).await?;
     Ok(match task {
         Some(task) => (json!({"status":"task_status","task":task}), true),
         None => (json!({"status":"not_found"}), true),
@@ -78,7 +39,7 @@ pub(super) async fn execute(
 mod tests {
     use super::*;
     use crate::{db::Database, project::Project, task::TaskDraft};
-    use iroh::SecretKey;
+    use iroh::{EndpointId, SecretKey};
     use std::{env, ffi::OsStr, fs, path::Path};
 
     fn invoke_native(binary: &OsStr, root: &Path, proof: &Proof) -> (bool, serde_json::Value) {
@@ -168,20 +129,11 @@ mod tests {
         let owner = SecretKey::generate();
         let other = SecretKey::generate();
         let signed = |key: &SecretKey, audience, task_id: &str| {
-            let expires_at = SystemTime::now()
+            let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_secs()
-                + 30;
-            let mut proof = Proof {
-                operator: key.public(),
-                audience,
-                task_id: task_id.to_owned(),
-                expires_at,
-                signature: key.sign(b"placeholder"),
-            };
-            proof.signature = key.sign(&proof.signing_bytes());
-            proof
+                .as_secs();
+            Proof::sign(key, audience, task_id, now).unwrap()
         };
         let invented = other.public();
         if let Some(binary) = &binary {
@@ -228,13 +180,17 @@ mod tests {
         });
         let missing = json!({"status":"not_found"});
         let rejected = json!({"status":"input_refused","reason":"invalid_proof"});
-        let mut tampered = signed(&owner, coordinator, &task.id);
-        tampered.task_id = "missing".to_owned();
-        let mut wrong_role = signed(&owner, coordinator, &task.id);
-        wrong_role.signature = owner.sign(b"altitude-https-worker:v1\nheartbeat");
-        let mut expired = signed(&owner, coordinator, &task.id);
-        expired.expires_at = 0;
-        expired.signature = owner.sign(&expired.signing_bytes());
+        let changed = |field: &str, value: serde_json::Value| {
+            let mut proof = json!(signed(&owner, coordinator, &task.id));
+            proof[field] = value;
+            serde_json::from_value(proof).unwrap()
+        };
+        let tampered = changed("task_id", json!("missing"));
+        let wrong_role = changed(
+            "signature",
+            json!(owner.sign(b"altitude-https-worker:v1\nheartbeat")),
+        );
+        let expired = Proof::sign(&owner, coordinator, &task.id, 0).unwrap();
         let cases = [
             (signed(&owner, coordinator, &task.id), expected, true),
             (signed(&other, coordinator, &task.id), missing.clone(), true),
@@ -362,19 +318,11 @@ mod tests {
             .await
             .unwrap();
         let invoke = |key: &SecretKey, task_id: &str| {
-            let expires_at = SystemTime::now()
+            let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_secs()
-                + 30;
-            let mut proof = Proof {
-                operator: key.public(),
-                audience: coordinator,
-                task_id: task_id.to_owned(),
-                expires_at,
-                signature: key.sign(b"placeholder"),
-            };
-            proof.signature = key.sign(&proof.signing_bytes());
+                .as_secs();
+            let proof = Proof::sign(key, coordinator, task_id, now).unwrap();
             invoke_native_in_store(&binary, root, &proof, Some(scoped.as_str()))
         };
         let permitted = invoke(&owner, &task.id);

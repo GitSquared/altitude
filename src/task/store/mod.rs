@@ -601,7 +601,8 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct OperatorStatus {
     task_id: String,
     execution_status: TaskExecutionStatus,
@@ -609,6 +610,10 @@ pub(crate) struct OperatorStatus {
 }
 
 impl OperatorStatus {
+    pub(crate) fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
     fn decode(
         (task_id, status, pause_reason): (String, String, Option<String>),
     ) -> Result<Self, TaskError> {
