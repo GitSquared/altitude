@@ -642,6 +642,9 @@ impl RemoteTracker {
                 },
             )
             .await
+            // A session Linear no longer has takes no goodbye, and waiting to say
+            // one there kept the report open, trying again on every pass.
+            && !is_absence(&error.to_string())
         {
             tracing::warn!(task = %report.task_id, %error, "could not say why a task was unhooked");
             return;
