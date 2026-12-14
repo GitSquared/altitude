@@ -4,7 +4,7 @@ use crate::{
     task::mirror::pull_requests::Look,
     task::{
         Task, TaskExecutionMode, TaskExecutionPauseReason, TaskHistoryEvent, TaskRecorderError,
-        Turn,
+        Turn, TurnOutcome,
     },
     vcs::{PullRequest, PullRequestObservation},
 };
@@ -546,6 +546,16 @@ where
                         messages = task.facts.pending_inputs.len(),
                         "a message arrived mid-turn; the next turn reads it"
                     );
+                } else if self.nudge_changed_nothing(&task, run).await {
+                    // Resuming it again would find the same state and end the same way,
+                    // turn after turn: an agent that answered a reply in its review and
+                    // left it open has nothing to raise. It waits for the operator.
+                    tracing::info!(task = %task.id, "a resumed turn said nothing; waiting on the operator");
+                    let result = self
+                        .recorder
+                        .await_operator(&task, run, TaskExecutionPauseReason::AwaitingOperator)
+                        .await;
+                    return self.settled(&task, result);
                 }
                 self.continue_autopilot(task, run).await
             }
@@ -605,6 +615,38 @@ where
                 };
             }
         }
+    }
+
+    // Whether this turn was the resume that follows a turn ending with nothing handed
+    // back, and the agent spent it without opening, answering or closing a thread.
+    async fn nudge_changed_nothing(&self, task: &Task, run: &Turn) -> bool {
+        let Ok(events) = self.recorder.store.events(&task.id).await else {
+            return false;
+        };
+        let Some(started) = events.iter().rposition(|(_, event)| {
+            matches!(event, TaskHistoryEvent::TurnStarted { turn_id, .. } if *turn_id == run.id)
+        }) else {
+            return false;
+        };
+        let is_nudge = started > 0
+            && matches!(
+                events[started - 1].1,
+                TaskHistoryEvent::TurnEnded {
+                    outcome: TurnOutcome::Continued,
+                    ..
+                }
+            );
+        is_nudge
+            && !events[started + 1..].iter().any(|(_, event)| {
+                matches!(
+                    event,
+                    TaskHistoryEvent::ThreadOpened { .. }
+                        | TaskHistoryEvent::ThreadMessagePosted { .. }
+                        | TaskHistoryEvent::ThreadResolved { .. }
+                        | TaskHistoryEvent::ThreadReopened { .. }
+                        | TaskHistoryEvent::PullRequestLinked { .. }
+                )
+            })
     }
 
     async fn continue_autopilot(
