@@ -269,6 +269,11 @@ impl RemoteTracker {
                 } else {
                     None
                 };
+                // In a discussion the ask is already the agent's last comment, and
+                // what it said after asking is the same thing again in a second one.
+                if report.discussion.is_some() && asking.is_some() {
+                    self.forget_held_message(report);
+                }
                 let content = if waits_on_a_person(execution_pause_reason) {
                     let operator = self.operator_name(&report.tracker_user_id);
                     // The last thing a run says is the handoff, and it is said to a
