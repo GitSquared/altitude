@@ -629,6 +629,13 @@ where
     }
 
     pub(crate) async fn fail(&self, task: &Task, error: String) -> Result<Task, TaskRecorderError> {
+        // A release retried against a worker that never comes back fails the same way on
+        // every pass, and each record of it was said again in the task's tracker.
+        if task.facts.execution_status == TaskExecutionStatus::Failed
+            && task.facts.last_error.as_deref() == Some(error.as_str())
+        {
+            return Ok(task.clone());
+        }
         tracing::error!(task_id = %task.id, %error, "task execution failed");
         let events = self.stopped_events(error);
         self.record(&task.id, &events).await
