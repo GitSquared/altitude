@@ -436,9 +436,9 @@ impl RemoteTracker {
         &self,
         report: &Cursor,
         host: &dyn DelegatedWork,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(discussion) = &report.discussion else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(resolution) = self
             .config
@@ -447,10 +447,10 @@ impl RemoteTracker {
             .await
             .map_err(|error| error.to_string())?
         else {
-            return Ok(());
+            return Ok(false);
         };
         if resolution.resolved_by != report.tracker_user_id {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(review) = self
             .waiting_review(report, resolution.resolved_at_ms, host)
@@ -459,9 +459,11 @@ impl RemoteTracker {
             host.accept(report.task_id.clone(), review.id.clone())
                 .await?;
             let events = host.events(report.task_id.clone()).await?;
-            return self.finish_accepted(host, report, &events).await;
+            self.finish_accepted(host, report, &events).await?;
+            return Ok(true);
         }
-        self.stop_for_ending(host, report, true).await
+        self.stop_for_ending(host, report, true).await?;
+        Ok(true)
     }
 
     // A reaction is the operator answering with a symbol. What it means is theirs and

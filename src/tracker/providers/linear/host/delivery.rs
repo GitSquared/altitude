@@ -690,10 +690,14 @@ impl RemoteTracker {
                 .ok()
                 .flatten()
                 .is_some();
-            if report.discussion.is_some()
-                && let Err(error) = self.follow_discussion(&report, host).await
-            {
-                tracing::warn!(task = %report.task_id, %error, "could not read whether a discussion was resolved");
+            if report.discussion.is_some() {
+                match self.follow_discussion(&report, host).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(task = %report.task_id, %error, "could not read whether a discussion was resolved");
+                    }
+                }
             }
             if delegated && let Some(issue_id) = report.issue_id.as_deref() {
                 let delegation = match self.config.automation.issue_delegation(issue_id).await {
