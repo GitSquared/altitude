@@ -105,9 +105,14 @@ pub(super) struct Delivery {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Cursor {
-    pub(super) issue_id: String,
+    // The issue the work is reported on, or none when it was asked for in a
+    // conversation that belongs to no issue: then the thread it was asked in is what
+    // the operator closes to say the work is done.
+    pub(super) issue_id: Option<String>,
     #[serde(default)]
     pub(super) issue_identifier: String,
+    #[serde(default)]
+    pub(super) thread_root: Option<String>,
     pub(super) session: String,
     pub(super) owner: String,
     pub(super) tracker_user_id: String,
@@ -280,6 +285,8 @@ pub(super) struct IssueStateChanged {
 pub(super) struct CommentResolution {
     pub(super) comment_id: String,
     pub(super) resolved: bool,
+    #[serde(default)]
+    pub(super) actor_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -7,7 +7,7 @@ use crate::{
         QueuePlace, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, Thread,
         ThreadKind,
     },
-    tracker::{IssueCopy, IssueReader, IssueReference, TrackerStatus},
+    tracker::{DelegatedSession, IssueCopy, IssueReader, IssueReference, TrackerStatus},
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +36,9 @@ impl TrackerReadiness {
 pub struct BoundTask {
     pub task_id: String,
     pub owner: String,
-    pub issue: IssueReference,
+    // None for work asked for in a tracker conversation that belongs to no issue: its
+    // delegation, the session, is then the only thing binding it.
+    pub issue: Option<IssueReference>,
     pub delegation: Option<String>,
     pub session_agent: Option<String>,
     pub status: TaskExecutionStatus,
@@ -55,6 +57,12 @@ pub trait DelegatedWork: Send + Sync + 'static {
         issue: IssueCopy,
         label: String,
         delegation: Option<String>,
+    ) -> StartFuture<'_, String>;
+    fn start_session(
+        &self,
+        peer: iroh::EndpointId,
+        session: DelegatedSession,
+        label: String,
     ) -> StartFuture<'_, String>;
     fn stop(
         &self,

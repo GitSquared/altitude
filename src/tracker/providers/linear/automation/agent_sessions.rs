@@ -60,6 +60,7 @@ pub struct CommentSite {
 pub enum AgentActivityContent {
     Thought { body: String },
     Response { body: String },
+    Elicitation { body: String },
     Error { body: String },
 }
 
@@ -73,6 +74,9 @@ impl AgentActivityContent {
                 body: brand::mark(body),
             },
             Self::Response { body } => Self::Response {
+                body: brand::mark(body),
+            },
+            Self::Elicitation { body } => Self::Elicitation {
                 body: brand::mark(body),
             },
             Self::Error { body } => Self::Error {

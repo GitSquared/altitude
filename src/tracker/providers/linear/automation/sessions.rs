@@ -1,12 +1,50 @@
 use serde_json::{Value, json};
 
 use crate::task::{TaskPlanStatus, TaskPlanStep};
-use crate::tracker::TrackerError;
+use crate::tracker::{IssueScope, TrackerError};
 
 use super::agent_sessions::AgentActivityContent;
 use super::issues::mutation_succeeded;
 use super::queries::*;
 use super::*;
+
+pub struct SessionRequest {
+    pub thread_root: Option<String>,
+    pub asked: String,
+    pub document: Option<AskedInDocument>,
+}
+
+pub struct AskedInDocument {
+    pub title: String,
+    pub url: String,
+    pub content: String,
+    pub scope: Option<IssueScope>,
+}
+
+impl AskedInDocument {
+    pub fn intent(&self, asked: &str, delegated_by: &str) -> String {
+        let mut prompt = format!(
+            "Work asked for in a comment on the tracker document \"{}\": {}\n",
+            self.title.trim(),
+            self.url
+        );
+        prompt.push_str(&format!(
+            "Delegated by: {delegated_by}, through the tracker. They are away from the \
+             terminal: your updates and questions appear in the thread they asked in, and \
+             altitude answers you here when they reply.\n"
+        ));
+        prompt.push_str("\nWhat they asked:\n");
+        prompt.push_str(asked.trim_end());
+        prompt.push_str("\n\nThe document:\n");
+        if self.content.trim().is_empty() {
+            prompt.push_str("(empty)\n");
+        } else {
+            prompt.push_str(self.content.trim_end());
+            prompt.push('\n');
+        }
+        prompt
+    }
+}
 
 pub struct SessionState {
     pub can_receive: bool,
@@ -112,6 +150,47 @@ impl LinearAutomation {
                         .ok()
                         .map(|at| at.timestamp_millis())
                 }),
+        })
+    }
+
+    pub async fn session_request(&self, session_id: &str) -> Result<SessionRequest, TrackerError> {
+        let data = self
+            .graphql(SESSION_REQUEST_QUERY, json!({ "id": session_id }))
+            .await?;
+        let comment = data
+            .pointer("/agentSession/comment")
+            .filter(|comment| !comment.is_null());
+        let text = |value: Option<&Value>, key: &str| {
+            value
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let document = comment
+            .and_then(|comment| comment.pointer("/documentContent/document"))
+            .filter(|document| !document.is_null());
+        // A reply's thread is its parent's: Linear threads are one level deep.
+        let thread_root = comment.and_then(|comment| {
+            comment
+                .get("parentId")
+                .and_then(Value::as_str)
+                .or_else(|| comment.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        Ok(SessionRequest {
+            thread_root,
+            asked: text(comment, "body"),
+            document: document
+                .map(|document| -> Result<_, TrackerError> {
+                    Ok(AskedInDocument {
+                        title: text(Some(document), "title"),
+                        url: text(Some(document), "url"),
+                        content: text(Some(document), "content"),
+                        scope: scope_of(document)?,
+                    })
+                })
+                .transpose()?,
         })
     }
 

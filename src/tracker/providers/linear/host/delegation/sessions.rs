@@ -52,22 +52,25 @@ impl RemoteTracker {
         // The work is gone, so the app has nothing left to be asked for: the issue
         // goes back to whoever owns it rather than pointing at a machine that
         // stopped listening.
-        if let Err(error) = self
-            .config
-            .automation
-            .release_issue(&self.issue_reference(&report.issue_id))
-            .await
+        let issue = self.report_issue(&report);
+        if let Some(issue) = &issue
+            && let Err(error) = self.config.automation.release_issue(issue).await
         {
-            tracing::warn!(issue = %report.issue_id, %error, "could not release a stopped task's issue");
+            tracing::warn!(issue = %issue.id, %error, "could not release a stopped task's issue");
         }
+        let body = if issue.is_some() {
+            "Stopped. altitude stopped this task and handed the issue back; the work it \
+             had done is still in altitude, if you want it."
+        } else {
+            "Stopped. altitude stopped this task; the work it had done is still in \
+             altitude, if you want it."
+        };
         self.hold_last_words(host, &report).await;
         self.say_system(
             &report,
             &stable_id(&report.task_id, "stopped"),
             AgentActivityContent::Response {
-                body: "Stopped. altitude stopped this task and handed the issue back; \
-                       the work it had done is still in altitude, if you want it."
-                    .to_owned(),
+                body: body.to_owned(),
             },
         )
         .await
@@ -111,14 +114,14 @@ impl RemoteTracker {
             }
             return Ok(());
         };
-        if let Err(error) = self.forget_status(&report.issue_id) {
-            tracing::warn!(issue = %report.issue_id, %error, "could not forget the issue's status");
+        if let Err(error) = self.forget_status(issue_id) {
+            tracing::warn!(issue = %issue_id, %error, "could not forget the issue's status");
         }
         let is_done = delegation.state.state_type == "completed";
         if !is_done && delegation.state.state_type != "canceled" {
             return Ok(());
         }
-        self.settle(&report.issue_id)?;
+        self.settle(issue_id)?;
         let review = if is_done {
             self.waiting_review(&report, occurred_at_ms, host).await?
         } else {
@@ -188,7 +191,12 @@ impl RemoteTracker {
             Some(first) => format!("{}{}", first.to_uppercase(), operator_initial.as_str()),
             None => operator,
         };
-        let notice = if is_done {
+        let notice = if is_done && report.issue_id.is_none() {
+            format!(
+                "{operator} resolved this thread, which accepts the work, so the task is \
+                 finished. Ask again in a new thread when you want more from it."
+            )
+        } else if is_done {
             format!(
                 "{operator} moved this issue to Done, which accepts the work, so the task is \
                  finished. Create a new task when you want more from it."

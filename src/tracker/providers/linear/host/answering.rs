@@ -1,4 +1,4 @@
-use super::ledger::{CommentInput, CommentResolution, SessionEvent};
+use super::ledger::{CommentInput, CommentResolution, Cursor, SessionEvent};
 use crate::remote::StartRefusal;
 use crate::remote::host::admission::{self, Actor, Admission, InputFacts};
 use crate::tracker::thread_marker;
@@ -86,7 +86,17 @@ impl RemoteTracker {
             // is actually asking for becomes work: a prompt on anything else must
             // not found a task nobody asked for.
             let Some(issue_id) = event.issue_id.as_deref() else {
-                tracing::info!(session = %event.session_id, "a prompt arrived in a session with no issue");
+                // A session asked in a thread is its own delegation: its author asking
+                // again is the start that did not happen the first time.
+                if let Some(author) = event.prompt_author_id.as_deref()
+                    && event.creator_id.as_deref() == Some(author)
+                    && !self.is_terminated(&event.session_id)
+                {
+                    let label = event.creator_name.as_deref().unwrap_or(author);
+                    return self
+                        .delegate_session(&event.session_id, author, label, host)
+                        .await;
+                }
                 return Ok(());
             };
             // A prompt in a session this machine has not reported into is either a
@@ -345,6 +355,9 @@ impl RemoteTracker {
         event: &CommentResolution,
         host: &dyn DelegatedWork,
     ) -> Result<(), String> {
+        if let Some(report) = self.report_for_thread_root(&event.comment_id) {
+            return self.close_asked_thread(event, &report, host).await;
+        }
         let site = self
             .config
             .automation
@@ -378,6 +391,28 @@ impl RemoteTracker {
             "the operator closed or reopened a thread in the tracker"
         );
         Ok(())
+    }
+
+    // Work asked for in a thread that belongs to no issue ends where it was asked: the
+    // operator closing that thread is what moving an issue to Done is, and it accepts
+    // the work the same way. Reopening it asks for nothing, because the task it held is
+    // over; a teammate closing it is not the operator's decision.
+    async fn close_asked_thread(
+        &self,
+        event: &CommentResolution,
+        report: &Cursor,
+        host: &dyn DelegatedWork,
+    ) -> Result<(), String> {
+        if !event.resolved || event.actor_id.as_deref() != Some(report.tracker_user_id.as_str()) {
+            return Ok(());
+        }
+        if let Some(review) = self.waiting_review(report, now_ms(), host).await? {
+            host.accept(report.task_id.clone(), review.id.clone())
+                .await?;
+            let events = host.events(report.task_id.clone()).await?;
+            return self.finish_accepted(host, report, &events).await;
+        }
+        self.stop_for_ending(host, report, true).await
     }
 
     // A reaction is the operator answering with a symbol. What it means is theirs and

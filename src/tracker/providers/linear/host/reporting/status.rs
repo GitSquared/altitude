@@ -11,11 +11,13 @@ impl RemoteTracker {
         if held.as_ref().and_then(|held| held.last_status) == Some(status) {
             return Ok(());
         }
-        self.config
-            .automation
-            .status(&self.issue_reference(&report.issue_id), status)
-            .await
-            .map_err(|error| error.to_string())?;
+        if let Some(issue) = self.report_issue(report) {
+            self.config
+                .automation
+                .status(&issue, status)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         // The task's own history says what the issue says, so a card reads it
         // from the record rather than a second field that can disagree.
         if let Err(error) = host.record_status(report.task_id.clone(), status).await {
@@ -45,7 +47,7 @@ impl RemoteTracker {
             for held in ledger
                 .cursors
                 .iter_mut()
-                .filter(|held| held.issue_id == issue_id)
+                .filter(|held| held.issue_id.as_deref() == Some(issue_id))
             {
                 held.last_status = None;
             }
@@ -61,9 +63,9 @@ impl RemoteTracker {
         // Accepted is finished, whichever door the acceptance came through, so the
         // threads the task was waiting in close here rather than in each caller.
         self.resolve_thread_comments(report, events).await;
-        if !self.is_settled(&report.issue_id) {
+        if !self.is_report_settled(report) {
             self.write_status(host, report, TrackerStatus::Done).await?;
-            self.settle(&report.issue_id)?;
+            self.settle_report(report)?;
         }
         // The activity is what the session shows, not the issue's state: a failure
         // to say it must not hold the cursor on an ending that has been written.

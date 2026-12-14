@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::agent::Activity;
+use crate::agent::{Activity, AgentKind};
 use crate::remote::{StartFuture, StartRefusal};
 use crate::task::{QueuePlace, TaskExecutionPauseReason, TaskExecutionStatus};
 use iroh::EndpointId;
@@ -10,7 +10,8 @@ use crate::{
     project::Project,
     task::{TaskHistoryEvent, Thread},
     tracker::{
-        BoundTask, DelegatedWork, DelegatedWorkFuture, IssueCopy, IssueScope, TrackerStatus,
+        BoundTask, DelegatedSession, DelegatedWork, DelegatedWorkFuture, IssueCopy, IssueScope,
+        TrackerStatus,
     },
 };
 
@@ -40,6 +41,55 @@ pub(super) fn project_for_scope(projects: &[Project], scope: &IssueScope) -> Opt
         .cloned()
 }
 
+impl OwnTasks {
+    // The project and agent delegated work in a scope goes to, for the operator who
+    // delegated it: the same answer whether the work came as an issue or as a session.
+    fn delegation_target(
+        &self,
+        owner: &str,
+        scope: &IssueScope,
+    ) -> Result<(Project, AgentKind), StartRefusal> {
+        if self.delegation_paused {
+            return Err(StartRefusal::Paused);
+        }
+        let scoped =
+            self.config
+                .for_operator(owner)
+                .map_err(|error| StartRefusal::Unavailable {
+                    reason: error.to_string(),
+                })?;
+        if !scoped.settings_path().is_file() {
+            return Err(StartRefusal::NoSetup);
+        }
+        let settings =
+            scoped
+                .load_or_create_settings()
+                .map_err(|error| StartRefusal::Unavailable {
+                    reason: error.to_string(),
+                })?;
+        let Some(project) = project_for_scope(settings.settings().projects(), scope) else {
+            return Err(StartRefusal::NoProject {
+                scope: scope.label.clone(),
+            });
+        };
+        if !project
+            .tracker
+            .as_ref()
+            .is_some_and(|route| route.accepts_delegated_work)
+        {
+            return Err(StartRefusal::NotAccepting {
+                project: project.name.clone(),
+                scope: scope.label.clone(),
+            });
+        }
+        let agent = project
+            .agent
+            .or_else(|| settings.settings().agent())
+            .ok_or(StartRefusal::NoAgent)?;
+        Ok((project, agent))
+    }
+}
+
 impl DelegatedWork for OwnTasks {
     fn start_issue(
         &self,
@@ -53,44 +103,10 @@ impl DelegatedWork for OwnTasks {
                 return Err(StartRefusal::Paused);
             }
             let owner = peer.to_string();
-            let scoped =
-                self.config
-                    .for_operator(&owner)
-                    .map_err(|error| StartRefusal::Unavailable {
-                        reason: error.to_string(),
-                    })?;
-            if !scoped.settings_path().is_file() {
-                return Err(StartRefusal::NoSetup);
-            }
-            let settings =
-                scoped
-                    .load_or_create_settings()
-                    .map_err(|error| StartRefusal::Unavailable {
-                        reason: error.to_string(),
-                    })?;
             let Some(scope) = issue.issue.scope.as_ref() else {
                 return Err(StartRefusal::NoScope);
             };
-            let project = project_for_scope(settings.settings().projects(), scope);
-            let Some(project) = project else {
-                return Err(StartRefusal::NoProject {
-                    scope: scope.label.clone(),
-                });
-            };
-            if !project
-                .tracker
-                .as_ref()
-                .is_some_and(|route| route.accepts_delegated_work)
-            {
-                return Err(StartRefusal::NotAccepting {
-                    project: project.name.clone(),
-                    scope: scope.label.clone(),
-                });
-            }
-            let agent = project
-                .agent
-                .or_else(|| settings.settings().agent())
-                .ok_or(StartRefusal::NoAgent)?;
+            let (project, agent) = self.delegation_target(&owner, scope)?;
             let task = self
                 .runner
                 .create_issue_for_operator(
@@ -102,6 +118,31 @@ impl DelegatedWork for OwnTasks {
                         label,
                     },
                     delegation,
+                )
+                .await
+                .map_err(|error| StartRefusal::Unavailable {
+                    reason: error.to_string(),
+                })?;
+            Ok(task.id)
+        })
+    }
+
+    fn start_session(
+        &self,
+        peer: EndpointId,
+        session: DelegatedSession,
+        label: String,
+    ) -> StartFuture<'_, String> {
+        Box::pin(async move {
+            let owner = peer.to_string();
+            let (project, agent) = self.delegation_target(&owner, &session.scope)?;
+            let task = self
+                .runner
+                .create_session_for_operator(
+                    session,
+                    project,
+                    agent,
+                    InstallationIdentity { id: owner, label },
                 )
                 .await
                 .map_err(|error| StartRefusal::Unavailable {
@@ -278,11 +319,10 @@ impl DelegatedWork for OwnTasks {
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(task.and_then(|task| {
-                let issue = task.facts.tracker_issue.clone()?;
                 Some(BoundTask {
                     task_id: task.id.clone(),
                     owner: task.operator_id()?.to_owned(),
-                    issue,
+                    issue: task.facts.tracker_issue.clone(),
                     delegation: task.facts.tracker_delegation.clone(),
                     session_agent: task.session_agent(),
                     status: task.facts.execution_status,
@@ -353,7 +393,10 @@ impl DelegatedWork for OwnTasks {
                     {
                         return None;
                     }
-                    let issue = task.facts.tracker_issue.clone()?;
+                    let issue = task.facts.tracker_issue.clone();
+                    if issue.is_none() && task.facts.tracker_delegation.is_none() {
+                        return None;
+                    }
                     let owner = task.operator_id()?.to_owned();
                     Some(BoundTask {
                         task_id: task.id.clone(),

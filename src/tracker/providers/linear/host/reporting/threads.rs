@@ -39,9 +39,22 @@ impl RemoteTracker {
                 (body, Some(TrackerStatus::InReview))
             }
         };
+        // Work asked for outside an issue has no issue to open a discussion on. The
+        // session it was asked in is the conversation, and a reply there answers the
+        // ask that is waiting.
+        let Some(issue) = self.report_issue(report) else {
+            self.say_system(
+                report,
+                &stable_id(&marker, "ask"),
+                AgentActivityContent::Elicitation { body },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(status);
+        };
         self.config
             .automation
-            .open_thread(&self.issue_reference(&report.issue_id), &marker, &body)
+            .open_thread(&issue, &marker, &body)
             .await
             .map_err(|error| error.to_string())?;
         Ok(status)
@@ -64,6 +77,9 @@ impl RemoteTracker {
         thread_id: &str,
         body: &str,
     ) {
+        let Some(issue) = self.report_issue(report) else {
+            return;
+        };
         let marker = thread_marker(&report.task_id, thread_id);
         match self.config.automation.has_thread(&marker).await {
             Ok(true) => {}
@@ -82,12 +98,7 @@ impl RemoteTracker {
         if let Err(error) = self
             .config
             .automation
-            .answer_thread(
-                &self.issue_reference(&report.issue_id),
-                &marker,
-                &id,
-                &hosted,
-            )
+            .answer_thread(&issue, &marker, &id, &hosted)
             .await
         {
             tracing::warn!(

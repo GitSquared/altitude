@@ -8,7 +8,10 @@ use crate::{
     credentials::{Service, Slot},
     isolation::IsolationEngine,
     project::Project,
-    tracker::{self, IssueCopy, TrackerError, TrackerKind, TrackerProvider, TrackerStatus},
+    tracker::{
+        self, DelegatedSession, IssueCopy, TrackerError, TrackerKind, TrackerProvider,
+        TrackerStatus,
+    },
     vcs::pull_request_from_url,
 };
 
@@ -180,6 +183,28 @@ where
             }
         }
         Ok(task)
+    }
+
+    pub async fn create_from_session_bound(
+        &self,
+        session: DelegatedSession,
+        project: Project,
+        agent: AgentKind,
+        requester: InstallationIdentity,
+    ) -> Result<Task, TaskRecorderError> {
+        let mut arrival = vec![TaskHistoryEvent::TrackerSessionBound {
+            session: session.session,
+        }];
+        let title = session.title.trim().to_owned();
+        if !title.is_empty() {
+            arrival.push(TaskHistoryEvent::TaskTitleSet { title });
+        }
+        self.adopt(
+            self.draft(session.intent, project, agent, None, Some(requester)),
+            None,
+            &arrival,
+        )
+        .await
     }
 
     async fn assign_linked_issue(&self, task: &Task) {

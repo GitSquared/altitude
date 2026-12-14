@@ -299,8 +299,7 @@ impl RemoteTracker {
                 // the issue said In Progress because the run that just ended put it
                 // there. Leaving it says the agent is still busy when the only thing
                 // busy is the operator's attention.
-                if asking == Some(ThreadKind::ReadyForReview) && !self.is_settled(&report.issue_id)
-                {
+                if asking == Some(ThreadKind::ReadyForReview) && !self.is_report_settled(report) {
                     *status = Some(TrackerStatus::InReview);
                 }
             }
@@ -490,7 +489,7 @@ impl RemoteTracker {
                 // said In Review while the task was waiting, and it is not waiting
                 // any more. An issue whose ending was already written is left as
                 // the operator left it.
-                if !self.is_settled(&report.issue_id) {
+                if !self.is_report_settled(report) {
                     *status = Some(TrackerStatus::InProgress);
                 }
             }
@@ -499,7 +498,7 @@ impl RemoteTracker {
                 // tracker shows it open and the issue is waiting on the operator.
                 self.follow_comment_thread(report, thread_id, false, None)
                     .await;
-                if !self.is_settled(&report.issue_id) {
+                if !self.is_report_settled(report) {
                     *status = Some(TrackerStatus::InReview);
                 }
             }
@@ -555,6 +554,7 @@ impl RemoteTracker {
                 event,
                 TaskHistoryEvent::IntentExpressed { .. }
                     | TaskHistoryEvent::TrackerIssueBound { .. }
+                    | TaskHistoryEvent::TrackerSessionBound { .. }
                     | TaskHistoryEvent::TaskTitleSet { .. }
             )
         });
@@ -692,16 +692,13 @@ impl RemoteTracker {
                 .ok()
                 .flatten()
                 .is_some();
-            if delegated {
-                let delegation = match self
-                    .config
-                    .automation
-                    .issue_delegation(&report.issue_id)
-                    .await
-                {
+            // Work asked for outside an issue has no delegation to lapse: it ends when
+            // the operator closes the thread it was asked in, or stops the session.
+            if delegated && let Some(issue_id) = report.issue_id.as_deref() {
+                let delegation = match self.config.automation.issue_delegation(issue_id).await {
                     Ok(delegation) => delegation,
                     Err(error) => {
-                        tracing::warn!(issue = %report.issue_id, %error, "could not read the issue's delegation");
+                        tracing::warn!(issue = %issue_id, %error, "could not read the issue's delegation");
                         continue;
                     }
                 };

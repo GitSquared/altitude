@@ -51,8 +51,9 @@ impl RemoteTracker {
             None => self.open_session(&issue.id).await?,
         };
         self.upsert_report(Cursor {
-            issue_id: issue.id.clone(),
+            issue_id: Some(issue.id.clone()),
             issue_identifier: issue.identifier.clone(),
+            thread_root: None,
             session: session_id.clone(),
             owner: owner.to_owned(),
             tracker_user_id: tracker_user_id.clone(),
@@ -86,13 +87,10 @@ impl RemoteTracker {
         let Some(report) = self.report_for_task(task_id) else {
             return;
         };
-        if let Err(error) = self
-            .config
-            .automation
-            .release_issue(&self.issue_reference(&report.issue_id))
-            .await
+        if let Some(issue) = self.report_issue(&report)
+            && let Err(error) = self.config.automation.release_issue(&issue).await
         {
-            tracing::warn!(issue = %report.issue_id, %error, "could not release a deleted task's issue");
+            tracing::warn!(issue = %issue.id, %error, "could not release a deleted task's issue");
         }
         if let Err(error) = self
             .say_system(
@@ -284,15 +282,10 @@ impl RemoteTracker {
             .ok()
             .flatten()
             .is_some();
-        if !delegated {
+        let Some(issue_id) = report.issue_id.as_deref().filter(|_| delegated) else {
             return false;
-        }
-        match self
-            .config
-            .automation
-            .issue_delegation(&report.issue_id)
-            .await
-        {
+        };
+        match self.config.automation.issue_delegation(issue_id).await {
             Ok(delegation) => {
                 delegation.delegate_id.as_deref() != Some(self.config.automation.app_user_id())
             }
@@ -305,7 +298,13 @@ impl RemoteTracker {
     // the next pass says again — so this is only reached by the paths that ask Linear
     // whether a session can still receive: the way up, and the start of a task.
     async fn replace_session(&self, host: &dyn DelegatedWork, report: &Cursor) {
-        let session = match self.open_session(&report.issue_id).await {
+        // Linear opens a session on an issue for an app that asks, and on nothing else:
+        // work asked for in a thread keeps the one session it was asked in.
+        let Some(issue_id) = report.issue_id.as_deref() else {
+            tracing::warn!(task = %report.task_id, session = %report.session, "a session asked for outside an issue went away");
+            return;
+        };
+        let session = match self.open_session(issue_id).await {
             Ok(session) => session,
             Err(error) => {
                 tracing::warn!(task = %report.task_id, %error, "could not open a session for a report");
@@ -329,7 +328,7 @@ impl RemoteTracker {
         }
         tracing::info!(
             task = %report.task_id,
-            issue = %report.issue_id,
+            issue = %issue_id,
             session = %session,
             "a session had gone away, so the report has a new one"
         );
@@ -384,7 +383,7 @@ impl RemoteTracker {
             {
                 Some(TrackerStatus::InReview)
             }
-            Some((TaskExecutionStatus::Completed, _, _)) if !self.is_settled(&report.issue_id) => {
+            Some((TaskExecutionStatus::Completed, _, _)) if !self.is_report_settled(report) => {
                 Some(TrackerStatus::Done)
             }
             _ => None,

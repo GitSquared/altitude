@@ -40,6 +40,29 @@ impl RemoteTracker {
             .unwrap_or(false)
     }
 
+    // Work asked for outside an issue has no issue state for an ending to be written
+    // in, so its ending is never already written: the report is what finishes.
+    pub(super) fn is_report_settled(&self, report: &Cursor) -> bool {
+        report
+            .issue_id
+            .as_deref()
+            .is_some_and(|issue_id| self.is_settled(issue_id))
+    }
+
+    pub(super) fn settle_report(&self, report: &Cursor) -> Result<(), String> {
+        match report.issue_id.as_deref() {
+            Some(issue_id) => self.settle(issue_id),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn report_issue(&self, report: &Cursor) -> Option<IssueReference> {
+        report
+            .issue_id
+            .as_deref()
+            .map(|issue_id| self.issue_reference(issue_id))
+    }
+
     pub(super) fn report_for_task(&self, task_id: &str) -> Option<Cursor> {
         let ledger = self.lock().ok()?;
         ledger
@@ -90,7 +113,7 @@ impl RemoteTracker {
         let reports: Vec<&Cursor> = ledger
             .cursors
             .iter()
-            .filter(|report| report.issue_id == issue_id)
+            .filter(|report| report.issue_id.as_deref() == Some(issue_id))
             .collect();
         reports
             .iter()
@@ -105,6 +128,15 @@ impl RemoteTracker {
     pub(super) fn report_in_play_for_session(&self, session_id: &str) -> Option<Cursor> {
         self.report_for_session(session_id)
             .filter(|report| !report.finished)
+    }
+
+    pub(super) fn report_for_thread_root(&self, comment_id: &str) -> Option<Cursor> {
+        let ledger = self.lock().ok()?;
+        ledger
+            .cursors
+            .iter()
+            .find(|report| !report.finished && report.thread_root.as_deref() == Some(comment_id))
+            .cloned()
     }
 
     pub(super) fn cursors(&self) -> Vec<Cursor> {
