@@ -46,6 +46,13 @@ pub(super) const SESSION_REQUEST_QUERY: &str = "query SessionRequest($id: String
     documentContent { document { id title url content \
     team { id key name organization { id } } } } } } }";
 
+// The app's newest sessions, newest first. A session asked outside an issue that
+// arrived while this machine was not listening is found here, because no issue is
+// delegated for the issue sweep to find.
+pub(super) const RECENT_SESSIONS_QUERY: &str = "query RecentSessions { \
+    agentSessions(first: 50, orderBy: createdAt) { nodes { id createdAt status \
+    dismissedAt lastAgentReplyAt creator { id name } issue { id } } } }";
+
 pub(super) const CREATE_ACTIVITY_MUTATION: &str = "mutation CreateAgentActivity($input: AgentActivityCreateInput!) { \
     agentActivityCreate(input: $input) { success agentActivity { id } } }";
 

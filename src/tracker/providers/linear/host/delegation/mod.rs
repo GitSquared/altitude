@@ -14,6 +14,7 @@ mod sessions;
 
 impl RemoteTracker {
     pub(super) async fn recover_delegations(&self, host: &dyn DelegatedWork) {
+        self.recover_session_delegations(host).await;
         let delegated = match self.config.automation.delegated_issues().await {
             Ok(delegated) => delegated,
             Err(error) => {
@@ -147,6 +148,44 @@ impl RemoteTracker {
                 continue;
             }
             tracing::warn!(issue = %reference.identifier, %error, "could not start a recovered delegation");
+        }
+    }
+
+    async fn recover_session_delegations(&self, host: &dyn DelegatedWork) {
+        let unanswered = match self
+            .config
+            .automation
+            .unanswered_sessions_outside_issues()
+            .await
+        {
+            Ok(unanswered) => unanswered,
+            Err(error) => {
+                tracing::debug!(%error, "could not ask which sessions were never answered");
+                return;
+            }
+        };
+        for session in unanswered {
+            if self.report_for_session(&session.id).is_some()
+                || self.is_terminated(&session.id)
+                || now_ms() - session.created_at_ms > STALE_DELEGATION_MS
+            {
+                continue;
+            }
+            tracing::info!(
+                session = %session.id,
+                "picked up a session the webhook did not bring"
+            );
+            if let Err(error) = self
+                .delegate_session(
+                    &session.id,
+                    &session.creator_id,
+                    &session.creator_name,
+                    host,
+                )
+                .await
+            {
+                tracing::warn!(session = %session.id, %error, "could not start a recovered session");
+            }
         }
     }
 

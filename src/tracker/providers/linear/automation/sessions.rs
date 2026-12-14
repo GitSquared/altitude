@@ -8,6 +8,13 @@ use super::issues::mutation_succeeded;
 use super::queries::*;
 use super::*;
 
+pub struct UnansweredSession {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub creator_id: String,
+    pub creator_name: String,
+}
+
 pub struct SessionRequest {
     pub thread_root: Option<String>,
     pub asked: String,
@@ -151,6 +158,54 @@ impl LinearAutomation {
                         .map(|at| at.timestamp_millis())
                 }),
         })
+    }
+
+    // Sessions asked outside an issue that nothing has answered yet. An answer of any
+    // kind — the line that says a task is starting, or the one that says it cannot —
+    // is what Linear records as the agent's last reply, so a session is found here
+    // once and never again, without this machine keeping a list of the ones it saw.
+    pub async fn unanswered_sessions_outside_issues(
+        &self,
+    ) -> Result<Vec<UnansweredSession>, TrackerError> {
+        let data = self.graphql(RECENT_SESSIONS_QUERY, json!({})).await?;
+        let nodes = data
+            .pointer("/agentSessions/nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(nodes
+            .iter()
+            .filter(|session| session.get("issue").is_none_or(Value::is_null))
+            .filter(|session| session.get("lastAgentReplyAt").is_none_or(Value::is_null))
+            .filter(|session| {
+                let dismissed = session.get("dismissedAt").is_some_and(|at| !at.is_null());
+                let status = session
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                can_receive(dismissed, status)
+            })
+            .filter_map(|session| {
+                let creator_id = session.pointer("/creator/id").and_then(Value::as_str)?;
+                if creator_id == self.app_user_id {
+                    return None;
+                }
+                Some(UnansweredSession {
+                    id: session.get("id").and_then(Value::as_str)?.to_owned(),
+                    created_at_ms: session
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
+                        .map(|at| at.timestamp_millis())?,
+                    creator_id: creator_id.to_owned(),
+                    creator_name: session
+                        .pointer("/creator/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(creator_id)
+                        .to_owned(),
+                })
+            })
+            .collect())
     }
 
     pub async fn session_request(&self, session_id: &str) -> Result<SessionRequest, TrackerError> {
