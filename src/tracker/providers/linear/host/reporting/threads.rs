@@ -240,6 +240,11 @@ impl RemoteTracker {
         threads: &[Thread],
         events: &[(i64, TaskHistoryEvent)],
     ) -> Result<(), String> {
+        // An ask in a discussion is a reply in it, not a comment of its own to look for:
+        // the event that raised it is not passed until the reply lands.
+        if report.discussion.is_some() {
+            return Ok(());
+        }
         let pull_requests = pull_request_details(events);
         for thread in threads.iter().filter(|thread| thread.is_unresolved()) {
             let marker = thread_marker(&report.task_id, &thread.id);
