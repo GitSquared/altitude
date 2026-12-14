@@ -695,7 +695,7 @@ impl RemoteTracker {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => {
-                        tracing::warn!(task = %report.task_id, %error, "could not read whether a discussion was resolved");
+                        tracing::warn!(task = %report.task_id, %error, "could not follow the discussion a task was asked in");
                     }
                 }
             }
