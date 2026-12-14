@@ -27,18 +27,34 @@ impl RemoteTracker {
         if site.is_artificial_session_root {
             return Ok(None);
         }
-        let Some(issue_id) = issue_id else {
-            tracing::debug!(comment = %site.comment_id, "a Linear comment belongs to no issue");
-            return Ok(None);
+        // A discussion that holds a task is that task's whatever the document belongs
+        // to: it was asked there, and its replies are the conversation about it.
+        let in_discussion = match self.report_for_discussion(&site.root_comment_id) {
+            Some(report) => host
+                .bound_tasks()
+                .await?
+                .into_iter()
+                .find(|task| task.task_id == report.task_id),
+            None => None,
         };
-        // The task holding the issue is what decides whether a comment has anywhere to
-        // go. Asking whether *this pass* already reports on it made a message reach
-        // nothing whenever the report was not there yet, and said nothing about it: an
-        // operator writing on a delegated issue is the one thing this machine must
-        // never swallow.
-        let Some(task) = host.work_for_issue(issue_id.to_owned(), Vec::new()).await? else {
-            tracing::info!(comment = %site.comment_id, issue = %issue_id, "a Linear comment reached no task on this machine");
-            return Ok(None);
+        let task = match (in_discussion, issue_id) {
+            (Some(task), _) => task,
+            // The task holding the issue is what decides whether a comment has anywhere
+            // to go. Asking whether *this pass* already reports on it made a message
+            // reach nothing whenever the report was not there yet, and said nothing
+            // about it: an operator writing on a delegated issue is the one thing this
+            // machine must never swallow.
+            (None, Some(issue_id)) => {
+                let Some(task) = host.work_for_issue(issue_id.to_owned(), Vec::new()).await? else {
+                    tracing::info!(comment = %site.comment_id, issue = %issue_id, "a Linear comment reached no task on this machine");
+                    return Ok(None);
+                };
+                task
+            }
+            (None, None) => {
+                tracing::debug!(comment = %site.comment_id, "a Linear comment belongs to no issue and no task's discussion");
+                return Ok(None);
+            }
         };
         if !host.is_kept(task.task_id.clone()).await? {
             tracing::info!(comment = %site.comment_id, task = %task.task_id, "a Linear comment reached a task that is gone");
@@ -86,17 +102,7 @@ impl RemoteTracker {
             // is actually asking for becomes work: a prompt on anything else must
             // not found a task nobody asked for.
             let Some(issue_id) = event.issue_id.as_deref() else {
-                // A session asked in a thread is its own delegation: its author asking
-                // again is the start that did not happen the first time.
-                if let Some(author) = event.prompt_author_id.as_deref()
-                    && event.creator_id.as_deref() == Some(author)
-                    && !self.is_terminated(&event.session_id)
-                {
-                    let label = event.creator_name.as_deref().unwrap_or(author);
-                    return self
-                        .delegate_session(&event.session_id, author, label, host)
-                        .await;
-                }
+                tracing::info!(session = %event.session_id, "a prompt arrived in a session with no issue");
                 return Ok(());
             };
             // A prompt in a session this machine has not reported into is either a
@@ -228,10 +234,33 @@ impl RemoteTracker {
             .await
             .map_err(|error| error.to_string())?;
         let issue_id = site.issue_id.clone().or_else(|| event.issue_id.clone());
+        // A mention on an issue also opens a session, and the session is what answers
+        // it. One on a document opens nothing, so the comment is all there is of it.
+        let is_mention =
+            event.is_mention || (site.document_content_id.is_some() && site.mentions_app);
+        let body = if event.body.trim().is_empty() {
+            site.body.as_str()
+        } else {
+            event.body.as_str()
+        };
         let Some(task) = self
             .task_holding_comment(&site, issue_id.as_deref(), host)
             .await?
         else {
+            // A mention on a document that no task is answering for is work asked for
+            // there. A document inside an issue that has its task was answered above,
+            // by that task: the issue is the fuller account of the work.
+            if is_mention && site.document_content_id.is_some() {
+                return self
+                    .delegate_discussion(
+                        &event.comment_id,
+                        &site.root_comment_id,
+                        body,
+                        &event.actor_id,
+                        host,
+                    )
+                    .await;
+            }
             return Ok(());
         };
         let operator = self.user_for_owner(&task.owner);
@@ -256,18 +285,25 @@ impl RemoteTracker {
         // A reply inside a thread this machine published is an answer to the question
         // that thread asked. One is open at a time, so only an open thread is an
         // answer rather than a memory of one.
-        let answered = self
-            .thread_of_comment(&task.task_id, &site, host)
-            .await?
-            .filter(Thread::is_unresolved);
-        let body = if event.body.trim().is_empty() {
-            site.body.as_str()
-        } else {
-            event.body.as_str()
-        };
+        let is_task_discussion = self
+            .report_for_discussion(&site.root_comment_id)
+            .is_some_and(|report| report.task_id == task.task_id);
+        // In the discussion a task was asked in, its asks are said as replies, so there
+        // is no thread of their own to answer in: the operator answering there is
+        // answering the ask that is waiting.
+        let answered = match self.thread_of_comment(&task.task_id, &site, host).await? {
+            Some(thread) => Some(thread),
+            None if is_task_discussion => host
+                .threads(task.task_id.clone())
+                .await?
+                .into_iter()
+                .find(Thread::is_unresolved),
+            None => None,
+        }
+        .filter(Thread::is_unresolved);
         let facts = InputFacts {
             actor,
-            is_mention: event.is_mention,
+            is_mention,
             is_agent_thread: site.root_author_id.as_deref() == Some(app_user_id),
             is_agent_document_comment: site.document_content_id.is_some()
                 && site.parent_id.is_none()
@@ -276,8 +312,9 @@ impl RemoteTracker {
             is_task_issue: site.document_content_id.is_none()
                 && site.issue_id.is_some()
                 && site.parent_id.is_none(),
+            is_task_discussion,
             has_other_humans,
-            addresses_someone_else: !event.is_mention && names_someone(body),
+            addresses_someone_else: !is_mention && names_someone(body),
         };
         let decision = admission::decide(&facts);
         tracing::info!(
@@ -287,7 +324,7 @@ impl RemoteTracker {
             task = %task.task_id,
             ?decision,
             reason = decision.reason(),
-            mention = event.is_mention,
+            mention = is_mention,
             "Linear comment admitted"
         );
         match decision {
@@ -355,8 +392,8 @@ impl RemoteTracker {
         event: &CommentResolution,
         host: &dyn DelegatedWork,
     ) -> Result<(), String> {
-        if let Some(report) = self.report_for_thread_root(&event.comment_id) {
-            return self.close_asked_thread(event, &report, host).await;
+        if let Some(report) = self.report_for_discussion(&event.comment_id) {
+            return self.close_discussion(event, &report, host).await;
         }
         let site = self
             .config
@@ -393,11 +430,11 @@ impl RemoteTracker {
         Ok(())
     }
 
-    // Work asked for in a thread that belongs to no issue ends where it was asked: the
-    // operator closing that thread is what moving an issue to Done is, and it accepts
-    // the work the same way. Reopening it asks for nothing, because the task it held is
-    // over; a teammate closing it is not the operator's decision.
-    async fn close_asked_thread(
+    // Work asked for in a document's discussion ends where it was asked: the operator
+    // resolving that discussion is what moving an issue to Done is, and it accepts the
+    // work the same way. Reopening it asks for nothing, because the task it held is
+    // over; a teammate resolving it is not the operator's decision.
+    async fn close_discussion(
         &self,
         event: &CommentResolution,
         report: &Cursor,
@@ -531,15 +568,7 @@ impl RemoteTracker {
     }
 
     pub(super) async fn post_sync_guidance(&self, session_id: &str) -> Result<(), String> {
-        let tracker = TrackerKind::Linear.label();
-        let body = format!(
-            "**altitude does not know whose work this is.**\n\n\
-             This remote holds no {tracker} credential from a person it could report to, so it \
-             cannot start a task for you.\n\n\
-             On your computer, in Settings → Task tracker, sign in to {tracker} as \
-             yourself. The credential is passed to this remote in the background; reply here \
-             once that's done."
-        );
+        let body = sync_guidance("reply here once that's done");
         self.create_system_activity(
             session_id,
             &stable_id(session_id, "sync-error"),
@@ -554,10 +583,7 @@ impl RemoteTracker {
         session_id: &str,
         refusal: &StartRefusal,
     ) -> Result<(), String> {
-        let body = format!(
-            "**Nothing was started.**\n\n{refusal}\n\n\
-             Reply here once that's sorted, and altitude will try again."
-        );
+        let body = start_guidance(refusal, "Reply here");
         self.create_system_activity(
             session_id,
             &stable_id(session_id, "start-error"),
@@ -566,6 +592,24 @@ impl RemoteTracker {
         .await
         .map_err(|error| error.to_string())
     }
+}
+
+pub(super) fn sync_guidance(retry: &str) -> String {
+    let tracker = TrackerKind::Linear.label();
+    format!(
+        "**altitude does not know whose work this is.**\n\n\
+         This remote holds no {tracker} credential from a person it could report to, so it \
+         cannot start a task for you.\n\n\
+         On your computer, in Settings → Task tracker, sign in to {tracker} as \
+         yourself. The credential is passed to this remote in the background; {retry}."
+    )
+}
+
+pub(super) fn start_guidance(refusal: &StartRefusal, retry: &str) -> String {
+    format!(
+        "**Nothing was started.**\n\n{refusal}\n\n\
+         {retry} once that's sorted, and altitude will try again."
+    )
 }
 
 // Whether this task already holds the delivery, as the plain input it steered or

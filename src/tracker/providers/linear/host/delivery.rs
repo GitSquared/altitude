@@ -228,13 +228,11 @@ impl RemoteTracker {
         let (_, event) = &events[index];
         match event {
             TaskHistoryEvent::AgentModelObserved { .. } => {
-                if let Ok(Some(session_agent)) = host.session_agent(report.task_id.clone()).await
+                if let Some(session) = report.session.as_deref()
+                    && let Ok(Some(session_agent)) =
+                        host.session_agent(report.task_id.clone()).await
                     && let Err(error) = self
-                        .summarise_session(
-                            &report.session,
-                            &report.tracker_user_id,
-                            Some(&session_agent),
-                        )
+                        .summarise_session(session, &report.tracker_user_id, Some(&session_agent))
                         .await
                 {
                     tracing::warn!(task = %report.task_id, %error, "could not update the session model label");
@@ -554,7 +552,7 @@ impl RemoteTracker {
                 event,
                 TaskHistoryEvent::IntentExpressed { .. }
                     | TaskHistoryEvent::TrackerIssueBound { .. }
-                    | TaskHistoryEvent::TrackerSessionBound { .. }
+                    | TaskHistoryEvent::TrackerDiscussionBound { .. }
                     | TaskHistoryEvent::TaskTitleSet { .. }
             )
         });
@@ -692,8 +690,8 @@ impl RemoteTracker {
                 .ok()
                 .flatten()
                 .is_some();
-            // Work asked for outside an issue has no delegation to lapse: it ends when
-            // the operator closes the thread it was asked in, or stops the session.
+            // Work asked for in a document's discussion has no delegation to lapse: it
+            // ends when the operator resolves the discussion it was asked in.
             if delegated && let Some(issue_id) = report.issue_id.as_deref() {
                 let delegation = match self.config.automation.issue_delegation(issue_id).await {
                     Ok(delegation) => delegation,

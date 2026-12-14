@@ -193,8 +193,8 @@ impl RemoteTracker {
         };
         let notice = if is_done && report.issue_id.is_none() {
             format!(
-                "{operator} resolved this thread, which accepts the work, so the task is \
-                 finished. Ask again in a new thread when you want more from it."
+                "{operator} resolved this discussion, which accepts the work, so the task is \
+                 finished. Mention altitude in a new discussion when you want more from it."
             )
         } else if is_done {
             format!(

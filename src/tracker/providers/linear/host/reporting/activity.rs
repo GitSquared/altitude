@@ -1,4 +1,4 @@
-use super::super::ledger::HeldMessage;
+use super::super::ledger::{Discussion, HeldMessage};
 use super::*;
 use crate::agent::Activity;
 
@@ -13,12 +13,47 @@ impl RemoteTracker {
         activity_id: &str,
         content: AgentActivityContent,
     ) -> Result<(), TrackerError> {
-        self.config
-            .automation
-            .create_activity(&report.session, activity_id, content)
-            .await?;
+        match (&report.session, &report.discussion) {
+            (Some(session), _) => {
+                self.config
+                    .automation
+                    .create_activity(session, activity_id, content)
+                    .await?
+            }
+            (None, Some(discussion)) => {
+                self.reply_in_discussion(discussion, activity_id, content)
+                    .await?
+            }
+            (None, None) => return Ok(()),
+        }
         self.stamp_session_write(report);
         Ok(())
+    }
+
+    // Every reply in a discussion notifies the people in it, so a discussion is told
+    // what there is to read — a turn's ending, an ask, a failure — and not what the
+    // agent is thinking on the way: a session shows that as a status that the next
+    // line replaces, and a comment cannot be replaced.
+    async fn reply_in_discussion(
+        &self,
+        discussion: &Discussion,
+        activity_id: &str,
+        content: AgentActivityContent,
+    ) -> Result<(), TrackerError> {
+        let body = match content {
+            AgentActivityContent::Thought { .. } => return Ok(()),
+            AgentActivityContent::Response { body } | AgentActivityContent::Error { body } => body,
+        };
+        self.config
+            .automation
+            .comment_reply(
+                None,
+                Some(&discussion.document_content_id),
+                &discussion.root_comment_id,
+                &body,
+                activity_id,
+            )
+            .await
     }
 
     // Every line written through a report says the session is not quiet, so the
@@ -117,9 +152,12 @@ impl RemoteTracker {
         activity_id: &str,
         body: String,
     ) -> Result<(), TrackerError> {
+        let Some(session) = report.session.as_deref() else {
+            return Ok(());
+        };
         self.config
             .automation
-            .create_ephemeral_thought(&report.session, activity_id, body)
+            .create_ephemeral_thought(session, activity_id, body)
             .await?;
         self.stamp_session_write(report);
         Ok(())
@@ -131,9 +169,12 @@ impl RemoteTracker {
         activity_id: &str,
         body: String,
     ) -> Result<(), TrackerError> {
+        let Some(session) = report.session.as_deref() else {
+            return Ok(());
+        };
         self.config
             .automation
-            .create_continuing_response(&report.session, activity_id, body)
+            .create_continuing_response(session, activity_id, body)
             .await?;
         self.stamp_session_write(report);
         Ok(())
@@ -158,9 +199,12 @@ impl RemoteTracker {
         report: &Cursor,
         steps: &[TaskPlanStep],
     ) -> Result<(), TrackerError> {
+        let Some(session) = report.session.as_deref() else {
+            return Ok(());
+        };
         self.config
             .automation
-            .update_session_plan(&report.session, steps)
+            .update_session_plan(session, steps)
             .await
     }
 

@@ -47,8 +47,13 @@ impl RemoteTracker {
                 }
                 continue;
             }
+            // A discussion is told about the work when there is something to read, not
+            // where it stands in a queue: every reply there notifies whoever is in it.
+            let Some(session) = report.session.as_deref() else {
+                continue;
+            };
             let stamp = now_ms();
-            let activity_id = stable_id(&report.session, &format!("queue-{stamp}-{}", place.ahead));
+            let activity_id = stable_id(session, &format!("queue-{stamp}-{}", place.ahead));
             if let Err(error) = self
                 .say_system_ephemerally(&report, &activity_id, body)
                 .await

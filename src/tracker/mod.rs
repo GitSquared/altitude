@@ -102,11 +102,11 @@ pub struct IssueScope {
     pub label: String,
 }
 
-// A tracker conversation that belongs to no issue, asking for work: the session it
+// A tracker discussion that belongs to no issue, asking for work: the discussion it
 // was asked in, the scope that names the project, and what was asked.
 #[derive(Clone, Debug)]
-pub struct DelegatedSession {
-    pub session: String,
+pub struct DelegatedDiscussion {
+    pub discussion: String,
     pub scope: IssueScope,
     pub title: String,
     pub intent: String,

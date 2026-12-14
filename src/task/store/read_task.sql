@@ -172,10 +172,10 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
      FROM task_event_logs
      WHERE task_id = tasks.id AND event_type = 'tracker_issue_bound'
      ORDER BY sequence DESC LIMIT 1) AS tracker_issue,
-    (SELECT COALESCE(payload ->> '$.data.delegation', payload ->> '$.data.session')
+    (SELECT COALESCE(payload ->> '$.data.delegation', payload ->> '$.data.discussion')
      FROM task_event_logs
      WHERE task_id = tasks.id
-       AND event_type IN ('tracker_issue_bound', 'tracker_session_bound')
+       AND event_type IN ('tracker_issue_bound', 'tracker_discussion_bound')
      ORDER BY sequence DESC LIMIT 1) AS tracker_delegation,
     (SELECT payload ->> '$.data.status'
      FROM task_event_logs
@@ -268,7 +268,7 @@ SELECT tasks.id, tasks.agent_kind, tasks.host,
                     'task_handed_back', 'thread_opened', 'thread_resolved', 'thread_reopened',
                     'review_accepted',
                     'pull_request_linked', 'pull_request_observed',
-                    'tracker_issue_bound', 'tracker_session_bound', 'transfer_staged', 'transfer_arriving', 'transfer_landed',
+                    'tracker_issue_bound', 'tracker_discussion_bound', 'transfer_staged', 'transfer_arriving', 'transfer_landed',
                     'transfer_committed', 'transfer_abandoned',
                     'limit_held', 'agent_usage_reported'
                 )), tasks.created_at_ms) AS shown_updated_at_ms,

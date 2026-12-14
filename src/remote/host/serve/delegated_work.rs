@@ -10,7 +10,7 @@ use crate::{
     project::Project,
     task::{TaskHistoryEvent, Thread},
     tracker::{
-        BoundTask, DelegatedSession, DelegatedWork, DelegatedWorkFuture, IssueCopy, IssueScope,
+        BoundTask, DelegatedDiscussion, DelegatedWork, DelegatedWorkFuture, IssueCopy, IssueScope,
         TrackerStatus,
     },
 };
@@ -43,7 +43,7 @@ pub(super) fn project_for_scope(projects: &[Project], scope: &IssueScope) -> Opt
 
 impl OwnTasks {
     // The project and agent delegated work in a scope goes to, for the operator who
-    // delegated it: the same answer whether the work came as an issue or as a session.
+    // delegated it: the same answer whether the work came as an issue or as a discussion.
     fn delegation_target(
         &self,
         owner: &str,
@@ -127,19 +127,19 @@ impl DelegatedWork for OwnTasks {
         })
     }
 
-    fn start_session(
+    fn start_discussion(
         &self,
         peer: EndpointId,
-        session: DelegatedSession,
+        discussion: DelegatedDiscussion,
         label: String,
     ) -> StartFuture<'_, String> {
         Box::pin(async move {
             let owner = peer.to_string();
-            let (project, agent) = self.delegation_target(&owner, &session.scope)?;
+            let (project, agent) = self.delegation_target(&owner, &discussion.scope)?;
             let task = self
                 .runner
-                .create_session_for_operator(
-                    session,
+                .create_discussion_for_operator(
+                    discussion,
                     project,
                     agent,
                     InstallationIdentity { id: owner, label },

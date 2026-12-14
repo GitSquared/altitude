@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use crate::tracker::{IssueReference, ThreadSurface, TrackerError, TrackerFuture};
 
 use super::agent_sessions::CommentSite;
+use super::discussions::mentions;
 use super::issues::mutation_succeeded;
 use super::queries::*;
 use super::string_field;
@@ -60,7 +61,13 @@ impl LinearAutomation {
                 }
             }
         }
+        let mentions_app = comment
+            .get("bodyData")
+            .and_then(Value::as_str)
+            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+            .is_some_and(|body| mentions(&body, &self.app_user_id));
         Ok(CommentSite {
+            mentions_app,
             comment_id: string_field(comment, "id")?,
             body: comment
                 .get("body")

@@ -53,8 +53,8 @@ impl RemoteTracker {
         self.upsert_report(Cursor {
             issue_id: Some(issue.id.clone()),
             issue_identifier: issue.identifier.clone(),
-            thread_root: None,
-            session: session_id.clone(),
+            discussion: None,
+            session: Some(session_id.clone()),
             owner: owner.to_owned(),
             tracker_user_id: tracker_user_id.clone(),
             task_id,
@@ -135,7 +135,9 @@ impl RemoteTracker {
             if task.status != TaskExecutionStatus::Running {
                 continue;
             }
-            let session = report.session;
+            let Some(session) = report.session else {
+                continue;
+            };
             let activity = stable_id(&report.task_id, &format!("shutdown:{shutdown}"));
             let automation = Arc::clone(&automation);
             notices.push(async move {
@@ -201,7 +203,10 @@ impl RemoteTracker {
             .into_iter()
             .filter(|report| !report.finished && in_play.contains(&report.task_id))
         {
-            match self.config.automation.session_state(&report.session).await {
+            let Some(session_id) = report.session.as_deref() else {
+                continue;
+            };
+            match self.config.automation.session_state(session_id).await {
                 Ok(session) if !session.can_receive => {
                     if !self.delegation_lapsed(host, &report).await {
                         self.replace_session(host, &report).await;
@@ -212,7 +217,7 @@ impl RemoteTracker {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::debug!(session = %report.session, %error, "could not ask whether a session can receive");
+                    tracing::debug!(session = %session_id, %error, "could not ask whether a session can receive");
                 }
             }
         }
@@ -232,6 +237,9 @@ impl RemoteTracker {
     }
 
     async fn introduce_task(&self, report: &Cursor, task: &BoundTask) {
+        let Some(session) = report.session.as_deref() else {
+            return;
+        };
         let operator = self.operator_name(&report.tracker_user_id);
         let body = match (&task.status, task.pause_reason.as_ref()) {
             (TaskExecutionStatus::Running, _) => {
@@ -263,7 +271,7 @@ impl RemoteTracker {
         if let Err(error) = self
             .say_system(
                 report,
-                &stable_id(&report.task_id, &format!("introduced:{}", report.session)),
+                &stable_id(&report.task_id, &format!("introduced:{session}")),
                 content,
             )
             .await
@@ -298,10 +306,7 @@ impl RemoteTracker {
     // the next pass says again — so this is only reached by the paths that ask Linear
     // whether a session can still receive: the way up, and the start of a task.
     async fn replace_session(&self, host: &dyn DelegatedWork, report: &Cursor) {
-        // Linear opens a session on an issue for an app that asks, and on nothing else:
-        // work asked for in a thread keeps the one session it was asked in.
         let Some(issue_id) = report.issue_id.as_deref() else {
-            tracing::warn!(task = %report.task_id, session = %report.session, "a session asked for outside an issue went away");
             return;
         };
         let session = match self.open_session(issue_id).await {

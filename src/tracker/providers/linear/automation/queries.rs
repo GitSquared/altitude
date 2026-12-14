@@ -38,23 +38,6 @@ pub(super) const ISSUE_STATES_QUERY: &str = "query IssueStates($id: String!) { \
 pub(super) const SESSION_STATE_QUERY: &str = "query SessionState($id: String!) { \
     agentSession(id: $id) { status dismissedAt lastAgentReplyAt createdAt } }";
 
-// What a session belonging to no issue was asked: the comment that asked, the thread
-// it is in, and the document that thread is on. The document's team is what names the
-// project, the same way an issue's team does.
-pub(super) const SESSION_REQUEST_QUERY: &str = "query SessionRequest($id: String!) { \
-    agentSession(id: $id) { \
-    comment { id parentId body documentContent { document { id title url content \
-    team { id key name organization { id } } } } } \
-    sourceComment { id parentId body documentContent { document { id title url content \
-    team { id key name organization { id } } } } } } }";
-
-// The app's newest sessions, newest first. A session asked outside an issue that
-// arrived while this machine was not listening is found here, because no issue is
-// delegated for the issue sweep to find.
-pub(super) const RECENT_SESSIONS_QUERY: &str = "query RecentSessions { \
-    agentSessions(first: 50, orderBy: createdAt) { nodes { id createdAt status \
-    dismissedAt lastAgentReplyAt creator { id name } issue { id } } } }";
-
 pub(super) const CREATE_ACTIVITY_MUTATION: &str = "mutation CreateAgentActivity($input: AgentActivityCreateInput!) { \
     agentActivityCreate(input: $input) { success agentActivity { id } } }";
 
@@ -72,7 +55,7 @@ pub(super) const UPDATE_STATE_MUTATION: &str = "mutation UpdateIssueState($id: S
     issueUpdate(id: $id, input: $input) { success } }";
 
 pub(super) const COMMENT_SITE_QUERY: &str = "query CommentSite($id: String!) { comment(id: $id) { \
-    id body parentId issueId documentContentId isArtificialAgentSessionRoot \
+    id body bodyData parentId issueId documentContentId isArtificialAgentSessionRoot \
     user { id name } \
     parent { id parentId issueId documentContentId user { id } } \
     issue { id team { id } comments(first: 100) { pageInfo { hasNextPage } \
@@ -103,3 +86,18 @@ pub(super) const USER_URL_QUERY: &str =
 
 pub(super) const UPDATE_SESSION_SUMMARY_MUTATION: &str = "mutation UpdateSession($id: String!, $input: AgentSessionUpdateInput!) { \
     agentSessionUpdate(id: $id, input: $input) { success } }";
+
+// The document a discussion is on, read for what the work asked in it is about. A
+// document inside an issue has no team of its own, so the issue's team names the
+// project, the same way it would for the issue.
+pub(super) const ASKED_IN_DOCUMENT_QUERY: &str = "query AskedInDocument($id: String!) { \
+    comment(id: $id) { id body documentContent { id document { id title url content \
+    team { id key name organization { id } } \
+    issue { team { id key name organization { id } } } } } } }";
+
+// Comments on documents since a moment, newest first. Linear filters neither on who a
+// comment mentions nor on whether it is resolved, so both are read off each comment.
+pub(super) const RECENT_DOCUMENT_COMMENTS_QUERY: &str = "query RecentDocumentComments($since: DateTimeOrDuration!) { \
+    comments(first: 100, orderBy: createdAt, \
+    filter: { documentContent: { null: false }, createdAt: { gt: $since } }) { \
+    nodes { id createdAt resolvedAt bodyData user { id } reactions { user { id } } } } }";

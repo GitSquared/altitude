@@ -41,6 +41,10 @@ pub struct WorkflowState {
 #[derive(Clone, Debug)]
 pub struct CommentSite {
     pub comment_id: String,
+    // Read off the comment itself: a mention arrives both as a comment and as a
+    // notification, and only the notification says it was a mention, so whichever
+    // delivery came first must not decide it.
+    pub mentions_app: bool,
     pub body: String,
     pub parent_id: Option<String>,
     pub issue_id: Option<String>,
@@ -60,7 +64,6 @@ pub struct CommentSite {
 pub enum AgentActivityContent {
     Thought { body: String },
     Response { body: String },
-    Elicitation { body: String },
     Error { body: String },
 }
 
@@ -74,9 +77,6 @@ impl AgentActivityContent {
                 body: brand::mark(body),
             },
             Self::Response { body } => Self::Response {
-                body: brand::mark(body),
-            },
-            Self::Elicitation { body } => Self::Elicitation {
                 body: brand::mark(body),
             },
             Self::Error { body } => Self::Error {

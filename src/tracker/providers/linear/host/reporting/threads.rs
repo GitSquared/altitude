@@ -39,14 +39,14 @@ impl RemoteTracker {
                 (body, Some(TrackerStatus::InReview))
             }
         };
-        // Work asked for outside an issue has no issue to open a discussion on. The
-        // session it was asked in is the conversation, and a reply there answers the
-        // ask that is waiting.
+        // Work asked for in a document's discussion has no issue to open another
+        // discussion on. The one it was asked in is the conversation, and a reply there
+        // answers the ask that is waiting.
         let Some(issue) = self.report_issue(report) else {
             self.say_system(
                 report,
                 &stable_id(&marker, &body),
-                AgentActivityContent::Elicitation { body },
+                AgentActivityContent::Response { body },
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -87,7 +87,7 @@ impl RemoteTracker {
                 .say_agent(report, &id, AgentActivityContent::Response { body: hosted })
                 .await
             {
-                tracing::warn!(task = %report.task_id, thread = thread_id, %error, "could not post the agent's reply in the session");
+                tracing::warn!(task = %report.task_id, thread = thread_id, %error, "could not post the agent's reply in the discussion");
             }
             return;
         };

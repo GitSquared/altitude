@@ -40,8 +40,8 @@ impl RemoteTracker {
             .unwrap_or(false)
     }
 
-    // Work asked for outside an issue has no issue state for an ending to be written
-    // in, so its ending is never already written: the report is what finishes.
+    // Work asked for in a document's discussion has no issue state for an ending to be
+    // written in, so its ending is never already written: the report is what finishes.
     pub(super) fn is_report_settled(&self, report: &Cursor) -> bool {
         report
             .issue_id
@@ -81,7 +81,7 @@ impl RemoteTracker {
         let reports: Vec<&Cursor> = ledger
             .cursors
             .iter()
-            .filter(|report| report.session == session_id)
+            .filter(|report| report.session.as_deref() == Some(session_id))
             .collect();
         reports
             .iter()
@@ -96,7 +96,7 @@ impl RemoteTracker {
     pub(super) fn move_session(&self, task_id: &str, session: &str) -> Result<(), String> {
         self.mutate(|ledger| {
             if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {
-                report.session = session.to_owned();
+                report.session = Some(session.to_owned());
                 report.activity_line = None;
                 report.activities = 0;
             }
@@ -119,7 +119,7 @@ impl RemoteTracker {
             .iter()
             .find(|report| !report.finished)
             .or_else(|| reports.last())
-            .map(|report| report.session.clone())
+            .and_then(|report| report.session.clone())
     }
 
     // A report that is over says nothing about what this machine is doing now: its
@@ -130,12 +130,18 @@ impl RemoteTracker {
             .filter(|report| !report.finished)
     }
 
-    pub(super) fn report_for_thread_root(&self, comment_id: &str) -> Option<Cursor> {
+    pub(super) fn report_for_discussion(&self, root_comment_id: &str) -> Option<Cursor> {
         let ledger = self.lock().ok()?;
         ledger
             .cursors
             .iter()
-            .find(|report| !report.finished && report.thread_root.as_deref() == Some(comment_id))
+            .find(|report| {
+                !report.finished
+                    && report
+                        .discussion
+                        .as_ref()
+                        .is_some_and(|discussion| discussion.root_comment_id == root_comment_id)
+            })
             .cloned()
     }
 
@@ -170,13 +176,15 @@ impl RemoteTracker {
             ledger
                 .cursors
                 .retain(|existing| existing.task_id != report.task_id);
-            ledger
-                .terminated_sessions
-                .retain(|session| session.session_id != report.session);
-            ledger.terminated_sessions.push(TerminatedSession {
-                session_id: report.session.clone(),
-                terminated_at_ms: now,
-            });
+            if let Some(session) = &report.session {
+                ledger
+                    .terminated_sessions
+                    .retain(|terminated| &terminated.session_id != session);
+                ledger.terminated_sessions.push(TerminatedSession {
+                    session_id: session.clone(),
+                    terminated_at_ms: now,
+                });
+            }
             ledger.prune_terminated(now);
         })
     }

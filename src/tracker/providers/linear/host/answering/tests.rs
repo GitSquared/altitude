@@ -24,7 +24,9 @@ use crate::task::{
 use crate::testkit;
 use crate::tracker::host::DelegatedWork;
 use crate::tracker::providers::linear::automation::LinearAutomation;
-use crate::tracker::{BoundTask, DelegatedSession, DelegatedWorkFuture, IssueCopy, TrackerStatus};
+use crate::tracker::{
+    BoundTask, DelegatedDiscussion, DelegatedWorkFuture, IssueCopy, TrackerStatus,
+};
 use tokio::sync::Barrier;
 
 const OPERATOR: &str = "operator-1";
@@ -109,10 +111,10 @@ impl DelegatedWork for FakeHost {
     ) -> StartFuture<'_, String> {
         unimplemented!()
     }
-    fn start_session(
+    fn start_discussion(
         &self,
         _peer: iroh::EndpointId,
-        _session: DelegatedSession,
+        _discussion: DelegatedDiscussion,
         _label: String,
     ) -> StartFuture<'_, String> {
         unimplemented!()
@@ -207,8 +209,8 @@ fn tracker(root: &Path, task_id: &str) -> Arc<RemoteTracker> {
         .upsert_report(Cursor {
             issue_id: Some(ISSUE.to_owned()),
             issue_identifier: "ALT-83".to_owned(),
-            thread_root: None,
-            session: SESSION.to_owned(),
+            discussion: None,
+            session: Some(SESSION.to_owned()),
             owner: OPERATOR.to_owned(),
             tracker_user_id: TRACKER_USER.to_owned(),
             task_id: task_id.to_owned(),

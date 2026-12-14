@@ -9,6 +9,7 @@ use crate::tracker::{IssueCopy, IssueReference, TrackerError};
 
 mod agent_sessions;
 mod comments;
+mod discussions;
 mod issues;
 mod queries;
 mod sessions;

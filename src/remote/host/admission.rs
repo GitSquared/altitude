@@ -32,6 +32,7 @@ pub struct InputFacts {
     pub is_agent_document_comment: bool,
     pub is_tracked_thread: bool,
     pub is_task_issue: bool,
+    pub is_task_discussion: bool,
     pub has_other_humans: bool,
     pub addresses_someone_else: bool,
 }
@@ -66,9 +67,10 @@ pub fn decide(facts: &InputFacts) -> Admission {
         return Admission::Wake;
     }
 
-    // The operator's own words on the task's issue are words for the task. Nobody
-    // else's are, which is why this asks about the actor rather than the place.
-    if facts.actor == Actor::Operator && facts.is_task_issue {
+    // The operator's own words on the task's issue, or in the discussion it was asked
+    // in, are words for the task. Nobody else's are, which is why this asks about the
+    // actor rather than the place.
+    if facts.actor == Actor::Operator && (facts.is_task_issue || facts.is_task_discussion) {
         return Admission::Wake;
     }
 

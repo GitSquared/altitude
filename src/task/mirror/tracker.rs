@@ -9,7 +9,7 @@ use crate::{
     isolation::IsolationEngine,
     project::Project,
     tracker::{
-        self, DelegatedSession, IssueCopy, TrackerError, TrackerKind, TrackerProvider,
+        self, DelegatedDiscussion, IssueCopy, TrackerError, TrackerKind, TrackerProvider,
         TrackerStatus,
     },
     vcs::pull_request_from_url,
@@ -185,22 +185,22 @@ where
         Ok(task)
     }
 
-    pub async fn create_from_session_bound(
+    pub async fn create_from_discussion_bound(
         &self,
-        session: DelegatedSession,
+        discussion: DelegatedDiscussion,
         project: Project,
         agent: AgentKind,
         requester: InstallationIdentity,
     ) -> Result<Task, TaskRecorderError> {
-        let mut arrival = vec![TaskHistoryEvent::TrackerSessionBound {
-            session: session.session,
+        let mut arrival = vec![TaskHistoryEvent::TrackerDiscussionBound {
+            discussion: discussion.discussion,
         }];
-        let title = session.title.trim().to_owned();
+        let title = discussion.title.trim().to_owned();
         if !title.is_empty() {
             arrival.push(TaskHistoryEvent::TaskTitleSet { title });
         }
         self.adopt(
-            self.draft(session.intent, project, agent, None, Some(requester)),
+            self.draft(discussion.intent, project, agent, None, Some(requester)),
             None,
             &arrival,
         )

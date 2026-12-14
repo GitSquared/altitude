@@ -9,13 +9,13 @@ use crate::tracker::{HeldAccount, held_accounts};
 
 use super::*;
 
+mod discussions;
 mod mentions;
-mod outside_issues;
 mod sessions;
 
 impl RemoteTracker {
     pub(super) async fn recover_delegations(&self, host: &dyn DelegatedWork) {
-        self.recover_session_delegations(host).await;
+        self.recover_discussions(host).await;
         let delegated = match self.config.automation.delegated_issues().await {
             Ok(delegated) => delegated,
             Err(error) => {
@@ -191,8 +191,8 @@ impl RemoteTracker {
             {
                 continue;
             }
-            // Work asked for outside an issue is reported from the moment it starts, and
-            // there is no issue to open a new session on for a report that ended.
+            // Work asked for in a discussion is reported from the moment it starts, and
+            // there is no issue to open a session on for a report that ended.
             let Some(issue) = task.issue.clone() else {
                 continue;
             };
@@ -233,6 +233,9 @@ impl RemoteTracker {
         event: &SessionEvent,
         host: &dyn DelegatedWork,
     ) -> Result<(), String> {
+        let Some(issue_id) = event.issue_id.as_deref() else {
+            return Ok(());
+        };
         if self.is_terminated(&event.session_id) {
             return Ok(());
         }
@@ -249,10 +252,9 @@ impl RemoteTracker {
             return Ok(());
         };
         let label = event.creator_name.as_deref().unwrap_or(author);
-        if event.issue_id.is_some()
-            && self
-                .mention_beside_task(event, Some(author), event.prompt_body.as_deref(), host)
-                .await?
+        if self
+            .mention_beside_task(event, Some(author), event.prompt_body.as_deref(), host)
+            .await?
         {
             return Ok(());
         }
@@ -297,16 +299,8 @@ impl RemoteTracker {
             );
             return Ok(());
         }
-        match event.issue_id.as_deref() {
-            Some(issue_id) => {
-                self.delegate(issue_id, &event.session_id, author, label, host)
-                    .await
-            }
-            None => {
-                self.delegate_session(&event.session_id, author, label, host)
-                    .await
-            }
-        }
+        self.delegate(issue_id, &event.session_id, author, label, host)
+            .await
     }
 
     // A mention opens a session beside the task that holds the issue: a message into
@@ -492,8 +486,8 @@ impl RemoteTracker {
         self.upsert_report(Cursor {
             issue_id: Some(issue_id.to_owned()),
             issue_identifier: self.issue_reference(issue_id).identifier.clone(),
-            thread_root: None,
-            session: session_id.to_owned(),
+            discussion: None,
+            session: Some(session_id.to_owned()),
             owner,
             tracker_user_id: author.to_owned(),
             task_id: task_id.clone(),

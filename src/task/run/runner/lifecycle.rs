@@ -10,7 +10,7 @@ use crate::{
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorderError,
     },
-    tracker::{DelegatedSession, IssueCopy, TrackerStatus},
+    tracker::{DelegatedDiscussion, IssueCopy, TrackerStatus},
 };
 
 use super::{TaskExecutionUpdate, TaskRunner};
@@ -310,16 +310,16 @@ where
         Ok(task)
     }
 
-    pub async fn create_session_for_operator(
+    pub async fn create_discussion_for_operator(
         &self,
-        session: DelegatedSession,
+        discussion: DelegatedDiscussion,
         project: Project,
         agent: AgentKind,
         operator: InstallationIdentity,
     ) -> Result<Task, TaskRecorderError> {
         let task = self
             .recorder
-            .create_from_session_bound(session, project, agent, operator)
+            .create_from_discussion_bound(discussion, project, agent, operator)
             .await?;
         let _ = self
             .events

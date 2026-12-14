@@ -1,57 +1,12 @@
 use serde_json::{Value, json};
 
 use crate::task::{TaskPlanStatus, TaskPlanStep};
-use crate::tracker::{IssueScope, TrackerError};
+use crate::tracker::TrackerError;
 
 use super::agent_sessions::AgentActivityContent;
 use super::issues::mutation_succeeded;
 use super::queries::*;
 use super::*;
-
-pub struct UnansweredSession {
-    pub id: String,
-    pub created_at_ms: i64,
-    pub creator_id: String,
-    pub creator_name: String,
-}
-
-pub struct SessionRequest {
-    pub thread_root: Option<String>,
-    pub asked: String,
-    pub document: Option<AskedInDocument>,
-}
-
-pub struct AskedInDocument {
-    pub title: String,
-    pub url: String,
-    pub content: String,
-    pub scope: Option<IssueScope>,
-}
-
-impl AskedInDocument {
-    pub fn intent(&self, asked: &str, delegated_by: &str) -> String {
-        let mut prompt = format!(
-            "Work asked for in a comment on the tracker document \"{}\": {}\n",
-            self.title.trim(),
-            self.url
-        );
-        prompt.push_str(&format!(
-            "Delegated by: {delegated_by}, through the tracker. They are away from the \
-             terminal: your updates and questions appear in the thread they asked in, and \
-             altitude answers you here when they reply.\n"
-        ));
-        prompt.push_str("\nWhat they asked:\n");
-        prompt.push_str(asked.trim_end());
-        prompt.push_str("\n\nThe document:\n");
-        if self.content.trim().is_empty() {
-            prompt.push_str("(empty)\n");
-        } else {
-            prompt.push_str(self.content.trim_end());
-            prompt.push('\n');
-        }
-        prompt
-    }
-}
 
 pub struct SessionState {
     pub can_receive: bool,
@@ -157,99 +112,6 @@ impl LinearAutomation {
                         .ok()
                         .map(|at| at.timestamp_millis())
                 }),
-        })
-    }
-
-    // Sessions asked outside an issue that nothing has answered yet. An answer of any
-    // kind — the line that says a task is starting, or the one that says it cannot —
-    // is what Linear records as the agent's last reply, so a session is found here
-    // once and never again, without this machine keeping a list of the ones it saw.
-    pub async fn unanswered_sessions_outside_issues(
-        &self,
-    ) -> Result<Vec<UnansweredSession>, TrackerError> {
-        let data = self.graphql(RECENT_SESSIONS_QUERY, json!({})).await?;
-        let nodes = data
-            .pointer("/agentSessions/nodes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(nodes
-            .iter()
-            .filter(|session| session.get("issue").is_none_or(Value::is_null))
-            .filter(|session| session.get("lastAgentReplyAt").is_none_or(Value::is_null))
-            .filter(|session| {
-                let dismissed = session.get("dismissedAt").is_some_and(|at| !at.is_null());
-                let status = session
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                can_receive(dismissed, status)
-            })
-            .filter_map(|session| {
-                let creator_id = session.pointer("/creator/id").and_then(Value::as_str)?;
-                if creator_id == self.app_user_id {
-                    return None;
-                }
-                Some(UnansweredSession {
-                    id: session.get("id").and_then(Value::as_str)?.to_owned(),
-                    created_at_ms: session
-                        .get("createdAt")
-                        .and_then(Value::as_str)
-                        .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
-                        .map(|at| at.timestamp_millis())?,
-                    creator_id: creator_id.to_owned(),
-                    creator_name: session
-                        .pointer("/creator/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(creator_id)
-                        .to_owned(),
-                })
-            })
-            .collect())
-    }
-
-    pub async fn session_request(&self, session_id: &str) -> Result<SessionRequest, TrackerError> {
-        let data = self
-            .graphql(SESSION_REQUEST_QUERY, json!({ "id": session_id }))
-            .await?;
-        let present = |pointer: &str| data.pointer(pointer).filter(|value| !value.is_null());
-        // The session's comment is the thread it lives in. The comment that asked is the
-        // source when Linear names one, and the thread's comment when it does not.
-        let thread = present("/agentSession/comment");
-        let comment = present("/agentSession/sourceComment").or(thread);
-        let text = |value: Option<&Value>, key: &str| {
-            value
-                .and_then(|value| value.get(key))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let document = [comment, thread].into_iter().flatten().find_map(|comment| {
-            comment
-                .pointer("/documentContent/document")
-                .filter(|document| !document.is_null())
-        });
-        // A reply's thread is its parent's: Linear threads are one level deep.
-        let thread_root = thread.and_then(|comment| {
-            comment
-                .get("parentId")
-                .and_then(Value::as_str)
-                .or_else(|| comment.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
-        });
-        Ok(SessionRequest {
-            thread_root,
-            asked: text(comment, "body"),
-            document: document
-                .map(|document| -> Result<_, TrackerError> {
-                    Ok(AskedInDocument {
-                        title: text(Some(document), "title"),
-                        url: text(Some(document), "url"),
-                        content: text(Some(document), "content"),
-                        scope: scope_of(document)?,
-                    })
-                })
-                .transpose()?,
         })
     }
 

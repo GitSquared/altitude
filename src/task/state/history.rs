@@ -245,10 +245,11 @@ pub enum TaskHistoryEvent {
         #[serde(default)]
         delegation: Option<String>,
     },
-    // Work asked for in a tracker conversation that belongs to no issue. The session
-    // is the delegation, and what was asked in it is the task's intent.
-    TrackerSessionBound {
-        session: String,
+    // Work asked for in a tracker discussion that belongs to no issue: a comment thread
+    // on a document. The discussion is the delegation, and what was asked in it is the
+    // task's intent.
+    TrackerDiscussionBound {
+        discussion: String,
     },
     TrackerSynced {
         event_count: usize,
