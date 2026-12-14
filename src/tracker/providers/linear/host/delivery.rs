@@ -690,8 +690,11 @@ impl RemoteTracker {
                 .ok()
                 .flatten()
                 .is_some();
-            // Work asked for in a document's discussion has no delegation to lapse: it
-            // ends when the operator resolves the discussion it was asked in.
+            if report.discussion.is_some()
+                && let Err(error) = self.follow_discussion(&report, host).await
+            {
+                tracing::warn!(task = %report.task_id, %error, "could not read whether a discussion was resolved");
+            }
             if delegated && let Some(issue_id) = report.issue_id.as_deref() {
                 let delegation = match self.config.automation.issue_delegation(issue_id).await {
                     Ok(delegation) => delegation,

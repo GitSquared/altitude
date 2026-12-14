@@ -392,9 +392,6 @@ impl RemoteTracker {
         event: &CommentResolution,
         host: &dyn DelegatedWork,
     ) -> Result<(), String> {
-        if let Some(report) = self.report_for_discussion(&event.comment_id) {
-            return self.close_discussion(event, &report, host).await;
-        }
         let site = self
             .config
             .automation
@@ -432,18 +429,33 @@ impl RemoteTracker {
 
     // Work asked for in a document's discussion ends where it was asked: the operator
     // resolving that discussion is what moving an issue to Done is, and it accepts the
-    // work the same way. Reopening it asks for nothing, because the task it held is
-    // over; a teammate resolving it is not the operator's decision.
-    async fn close_discussion(
+    // work the same way. Read from the discussion on every pass rather than heard: no
+    // delivery reached altitude when a document's discussion was resolved. A teammate
+    // resolving it is not the operator's decision.
+    pub(super) async fn follow_discussion(
         &self,
-        event: &CommentResolution,
         report: &Cursor,
         host: &dyn DelegatedWork,
     ) -> Result<(), String> {
-        if !event.resolved || event.actor_id.as_deref() != Some(report.tracker_user_id.as_str()) {
+        let Some(discussion) = &report.discussion else {
+            return Ok(());
+        };
+        let Some(resolution) = self
+            .config
+            .automation
+            .discussion_resolution(&discussion.root_comment_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        if resolution.resolved_by != report.tracker_user_id {
             return Ok(());
         }
-        if let Some(review) = self.waiting_review(report, now_ms(), host).await? {
+        if let Some(review) = self
+            .waiting_review(report, resolution.resolved_at_ms, host)
+            .await?
+        {
             host.accept(report.task_id.clone(), review.id.clone())
                 .await?;
             let events = host.events(report.task_id.clone()).await?;

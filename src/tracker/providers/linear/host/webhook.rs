@@ -243,7 +243,6 @@ impl CommentEvent {
             return Some(StoredEvent::CommentResolved(CommentResolution {
                 comment_id: self.data.id,
                 resolved: resolved_at.is_some(),
-                actor_id: Some(actor.id),
             }));
         }
         if self.action != "create" {

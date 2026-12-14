@@ -292,8 +292,6 @@ pub(super) struct IssueStateChanged {
 pub(super) struct CommentResolution {
     pub(super) comment_id: String,
     pub(super) resolved: bool,
-    #[serde(default)]
-    pub(super) actor_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -40,6 +40,11 @@ impl AskedInDocument {
     }
 }
 
+pub struct DiscussionResolution {
+    pub resolved_by: String,
+    pub resolved_at_ms: i64,
+}
+
 pub struct UnansweredMention {
     pub comment_id: String,
     pub author_id: String,
@@ -86,6 +91,32 @@ impl LinearAutomation {
             content: text("content"),
             scope,
         }))
+    }
+
+    pub async fn discussion_resolution(
+        &self,
+        root_comment_id: &str,
+    ) -> Result<Option<DiscussionResolution>, TrackerError> {
+        let data = self
+            .graphql(
+                DISCUSSION_RESOLUTION_QUERY,
+                json!({ "id": root_comment_id }),
+            )
+            .await?;
+        let resolved_at_ms = data
+            .pointer("/comment/resolvedAt")
+            .and_then(Value::as_str)
+            .and_then(|resolved| chrono::DateTime::parse_from_rfc3339(resolved).ok())
+            .map(|at| at.timestamp_millis());
+        let resolved_by = data
+            .pointer("/comment/resolvingUser/id")
+            .and_then(Value::as_str);
+        Ok(resolved_at_ms
+            .zip(resolved_by)
+            .map(|(resolved_at_ms, resolved_by)| DiscussionResolution {
+                resolved_by: resolved_by.to_owned(),
+                resolved_at_ms,
+            }))
     }
 
     // Mentions of this app on documents that it never acknowledged. Taking one up

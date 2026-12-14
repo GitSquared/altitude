@@ -101,3 +101,6 @@ pub(super) const RECENT_DOCUMENT_COMMENTS_QUERY: &str = "query RecentDocumentCom
     comments(first: 100, orderBy: createdAt, \
     filter: { documentContent: { null: false }, createdAt: { gt: $since } }) { \
     nodes { id createdAt resolvedAt bodyData user { id } reactions { user { id } } } } }";
+
+pub(super) const DISCUSSION_RESOLUTION_QUERY: &str = "query DiscussionResolution($id: String!) { \
+    comment(id: $id) { resolvedAt resolvingUser { id } } }";
