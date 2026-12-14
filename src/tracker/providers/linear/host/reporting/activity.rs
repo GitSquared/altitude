@@ -74,6 +74,11 @@ impl RemoteTracker {
         activity_id: &str,
         content: AgentActivityContent,
     ) -> Result<(), TrackerError> {
+        if report.session.is_none() {
+            return self
+                .say_system_in_discussion(report, activity_id, content)
+                .await;
+        }
         let Some(held) = self.held_message(&report.task_id) else {
             return self
                 .write_activity(report, activity_id, content.system())
@@ -95,6 +100,38 @@ impl RemoteTracker {
         Ok(())
     }
 
+    // A discussion hears from the agent, not from altitude: where the task stands is
+    // what a session shows and a reply cannot. A line that ends a turn brings the
+    // agent's last words with it, and says nothing of its own; only a failure is
+    // altitude's to say there.
+    async fn say_system_in_discussion(
+        &self,
+        report: &Cursor,
+        activity_id: &str,
+        content: AgentActivityContent,
+    ) -> Result<(), TrackerError> {
+        match content {
+            AgentActivityContent::Error { .. } => {
+                self.write_activity(report, activity_id, content.system())
+                    .await
+            }
+            AgentActivityContent::Thought { .. } => Ok(()),
+            AgentActivityContent::Response { .. } => {
+                let Some(held) = self.held_message(&report.task_id) else {
+                    return Ok(());
+                };
+                self.write_activity(
+                    report,
+                    &stable_id(&held.activity_id, "said"),
+                    AgentActivityContent::Response { body: held.text },
+                )
+                .await?;
+                self.forget_held_message(report);
+                Ok(())
+            }
+        }
+    }
+
     // Named from the held message's own id rather than this process's start, so a
     // restart between saying it and recording that it was said says it once.
     async fn say_held_message(
@@ -112,7 +149,7 @@ impl RemoteTracker {
         Ok(())
     }
 
-    fn forget_held_message(&self, report: &Cursor) {
+    pub(in crate::tracker::providers::linear::host) fn forget_held_message(&self, report: &Cursor) {
         if let Err(error) = self.forget_held(&report.task_id) {
             tracing::warn!(task = %report.task_id, %error, "could not record that a held message was said");
         }

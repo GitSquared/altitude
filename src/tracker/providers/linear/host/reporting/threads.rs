@@ -13,6 +13,22 @@ impl RemoteTracker {
     ) -> Result<Option<TrackerStatus>, String> {
         let marker = thread_marker(&report.task_id, thread_id);
         let body = self.hosted_body(body).await;
+        // A discussion was asked in plain words, and the ask is answered the same way:
+        // what the agent wrote, with the pull requests it is about. The words it said on
+        // the way there were its run-up to this, and the ask replaces them.
+        if report.discussion.is_some() {
+            let mut body = body.trim().to_owned();
+            append_pull_requests(&mut body, pull_requests);
+            self.forget_held_message(report);
+            self.say_agent(
+                report,
+                &stable_id(&marker, &body),
+                AgentActivityContent::Response { body },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(None);
+        }
         let (body, status) = match kind {
             ThreadKind::BlockingQuestion => {
                 // A question is not a review: the work is still in progress, and
@@ -39,17 +55,7 @@ impl RemoteTracker {
                 (body, Some(TrackerStatus::InReview))
             }
         };
-        // Work asked for in a document's discussion has no issue to open another
-        // discussion on. The one it was asked in is the conversation, and a reply there
-        // answers the ask that is waiting.
         let Some(issue) = self.report_issue(report) else {
-            self.say_system(
-                report,
-                &stable_id(&marker, &body),
-                AgentActivityContent::Response { body },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
             return Ok(status);
         };
         self.config
