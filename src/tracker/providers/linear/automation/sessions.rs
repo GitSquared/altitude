@@ -212,9 +212,11 @@ impl LinearAutomation {
         let data = self
             .graphql(SESSION_REQUEST_QUERY, json!({ "id": session_id }))
             .await?;
-        let comment = data
-            .pointer("/agentSession/comment")
-            .filter(|comment| !comment.is_null());
+        let present = |pointer: &str| data.pointer(pointer).filter(|value| !value.is_null());
+        // The session's comment is the thread it lives in. The comment that asked is the
+        // source when Linear names one, and the thread's comment when it does not.
+        let thread = present("/agentSession/comment");
+        let comment = present("/agentSession/sourceComment").or(thread);
         let text = |value: Option<&Value>, key: &str| {
             value
                 .and_then(|value| value.get(key))
@@ -222,11 +224,13 @@ impl LinearAutomation {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let document = comment
-            .and_then(|comment| comment.pointer("/documentContent/document"))
-            .filter(|document| !document.is_null());
+        let document = [comment, thread].into_iter().flatten().find_map(|comment| {
+            comment
+                .pointer("/documentContent/document")
+                .filter(|document| !document.is_null())
+        });
         // A reply's thread is its parent's: Linear threads are one level deep.
-        let thread_root = comment.and_then(|comment| {
+        let thread_root = thread.and_then(|comment| {
             comment
                 .get("parentId")
                 .and_then(Value::as_str)

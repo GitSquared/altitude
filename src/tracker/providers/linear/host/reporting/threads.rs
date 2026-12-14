@@ -45,7 +45,7 @@ impl RemoteTracker {
         let Some(issue) = self.report_issue(report) else {
             self.say_system(
                 report,
-                &stable_id(&marker, "ask"),
+                &stable_id(&marker, &body),
                 AgentActivityContent::Elicitation { body },
             )
             .await
@@ -77,7 +77,18 @@ impl RemoteTracker {
         thread_id: &str,
         body: &str,
     ) {
+        // The id comes from the body as the task recorded it: a hosted picture's address
+        // is new on every upload, and resolving the thread derives the same id from the
+        // recorded body.
+        let id = thread_reply_id(&report.task_id, thread_id, body);
         let Some(issue) = self.report_issue(report) else {
+            let hosted = self.hosted_body(body).await;
+            if let Err(error) = self
+                .say_agent(report, &id, AgentActivityContent::Response { body: hosted })
+                .await
+            {
+                tracing::warn!(task = %report.task_id, thread = thread_id, %error, "could not post the agent's reply in the session");
+            }
             return;
         };
         let marker = thread_marker(&report.task_id, thread_id);
@@ -90,10 +101,6 @@ impl RemoteTracker {
                 return;
             }
         }
-        // The id comes from the body as the task recorded it: a hosted picture's address
-        // is new on every upload, and resolving the thread derives the same id from the
-        // recorded body.
-        let id = thread_reply_id(&report.task_id, thread_id, body);
         let hosted = self.hosted_body(body).await;
         if let Err(error) = self
             .config

@@ -42,8 +42,10 @@ pub(super) const SESSION_STATE_QUERY: &str = "query SessionState($id: String!) {
 // it is in, and the document that thread is on. The document's team is what names the
 // project, the same way an issue's team does.
 pub(super) const SESSION_REQUEST_QUERY: &str = "query SessionRequest($id: String!) { \
-    agentSession(id: $id) { comment { id parentId body \
-    documentContent { document { id title url content \
+    agentSession(id: $id) { \
+    comment { id parentId body documentContent { document { id title url content \
+    team { id key name organization { id } } } } } \
+    sourceComment { id parentId body documentContent { document { id title url content \
     team { id key name organization { id } } } } } } }";
 
 // The app's newest sessions, newest first. A session asked outside an issue that
