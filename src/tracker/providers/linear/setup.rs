@@ -51,16 +51,18 @@ static LINEAR: Guide = Guide {
                 Item::Detail("Inbox notifications (required for mentions)"),
                 Item::Detail("Permission changes"),
                 Item::Bullet(
-                    "Data change events: select Issues, Comments and Emoji reactions if this \
-                     remote should hear what people do on the issue.",
+                    "Data change events: select these three. Linear sends none of them \
+                     unless they are ticked, and nothing tells you they are missing.",
                 ),
                 Item::Detail(
-                    "Issues: without it altitude still reports status out, but does not notice \
-                     an issue being completed or moved",
+                    "Issues (required): an issue moved to Done accepts the work; without it \
+                     altitude reports status out but never notices an issue being completed \
+                     or moved",
                 ),
                 Item::Detail(
-                    "Comments: what the operator writes on the issue, which is the only way \
-                     they can talk to a task without opening the session",
+                    "Comments (required): what people write on an issue outside the session, \
+                     and a thread being resolved, which is how the operator closes a question \
+                     or accepts a review there",
                 ),
                 Item::Detail(
                     "Emoji reactions: an answer given with a symbol, carried to the thread \
