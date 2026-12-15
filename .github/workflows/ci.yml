@@ -110,13 +110,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # No macOS archive: what installs a main build is a Linux remote and its
+        # workers, and a tagged release builds its own. Waiting on a macOS runner
+        # held every main build back whenever GitHub had none to give.
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-15
-            target: aarch64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -155,11 +156,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            strip -x target/release/altitude
-          else
-            strip target/release/altitude
-          fi
+          strip target/release/altitude
 
           version="$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "altitude") | .version')"
