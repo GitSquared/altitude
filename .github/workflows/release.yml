@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Check tag, version, and ancestry
         env:
@@ -90,7 +90,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Build
         env:
@@ -177,7 +177,7 @@ jobs:
             dist/SHA256SUMS
 
       - name: Install oras
-        uses: oras-project/setup-oras@v1
+        uses: oras-project/setup-oras@v2
 
       # So a release installs like a build of main; a pre-release does not move `latest`.
       - name: Push to the container registry
