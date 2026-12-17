@@ -20,7 +20,7 @@ jobs:
       - name: Checkout candidate
         uses: actions/checkout@v7
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
 
       - name: Verify the exact candidate and fixture
@@ -64,21 +64,6 @@ jobs:
           openssl version
           df -h .
 
-      - name: Select a Python with modern SQLite
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.13"
-
-      - name: Check SQLite fixture compatibility
-        run: |
-          python3 - <<'PYTHON'
-          import sqlite3
-          print("Fixture SQLite:", sqlite3.sqlite_version)
-          assert sqlite3.sqlite_version_info >= (3, 38, 0), "fixture needs SQLite JSON operators"
-          with sqlite3.connect(":memory:") as connection:
-              assert connection.execute("""select '{"ok":1}' ->> '$.ok'""").fetchone() == (1,)
-          PYTHON
-
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@1.100.0
 
@@ -90,5 +75,33 @@ jobs:
       - name: Run and recover one ordinary task over HTTPS
         shell: bash
         run: |
+          # Jammy's Python links its system SQLite, even with setup-python.
+          # Reuse the lockfile-pinned source Cargo just built. Scope this
+          # temporary library to the fixture interpreter, not the application.
+          sqlite_source=( "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/libsqlite3-sys-0.37.0/sqlite3/sqlite3.c )
+          test "${#sqlite_source[@]}" -eq 1
+          test -f "${sqlite_source[0]}"
+          fixture_lib="$(mktemp -d "$RUNNER_TEMP/alt102-sqlite.XXXXXX")"
+          trap 'rm -f "$fixture_lib/libsqlite3.so.0"; rmdir "$fixture_lib"' EXIT
+          cc -O1 -fPIC -shared -DSQLITE_THREADSAFE=1 -Wl,-soname,libsqlite3.so.0 \
+            "${sqlite_source[0]}" -ldl -lm -pthread -o "$fixture_lib/libsqlite3.so.0"
+          fixture_python() {
+            env TMPDIR=/tmp LD_LIBRARY_PATH="$fixture_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 "$@"
+          }
+          fixture_python - <<'PYTHON'
+          import sqlite3
+          print("Fixture SQLite:", sqlite3.sqlite_version)
+          assert sqlite3.sqlite_version == "3.51.3"
+          with sqlite3.connect(":memory:") as connection:
+              connection.executescript("""
+                  create table events(payload text,
+                      kind text generated always as (payload ->> '$.type') stored);
+                  create view task_pull_requests as
+                      select payload -> '$.data' as pull_request from events;
+                  insert into events(payload) values ('{"type":"test","data":{}}');
+              """)
+              assert connection.execute("select kind from events").fetchone() == ("test",)
+              assert connection.execute("select pull_request from task_pull_requests").fetchone() == ("{}",)
+          PYTHON
           ./target/debug/altitude --version
-          env TMPDIR=/tmp python3 scripts/alt102-https-smoke.py ./target/debug/altitude
+          fixture_python scripts/alt102-https-smoke.py ./target/debug/altitude
