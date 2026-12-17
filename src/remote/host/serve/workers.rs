@@ -88,6 +88,11 @@ pub(crate) struct WorkerFleet {
 
 impl WorkerFleet {
     pub(crate) fn open(settings: WorkersSettings, data_dir: &Path) -> io::Result<Self> {
+        if settings.https_url.is_some() {
+            return Err(io::Error::other(
+                "HTTPS workers require altitude serve once",
+            ));
+        }
         let secret = load_or_create_secret(&data_dir.join(SECRET_FILE))?;
         Ok(Self {
             settings,
@@ -620,7 +625,7 @@ fn load_or_create_secret(path: &Path) -> io::Result<String> {
     }
 }
 
-async fn run_script(
+pub(super) async fn run_script(
     command: &str,
     env: &[(String, String)],
     limit: Duration,

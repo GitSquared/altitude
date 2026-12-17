@@ -129,6 +129,7 @@ async fn resident_lifecycle_child() {
         // A worker fleet keeps the resident off the microVM host check without growing
         // a host until a task needs one.
         workers: Some(WorkersSettings {
+            https_url: None,
             provision: "/bin/true".to_owned(),
             deprovision: "/bin/true".to_owned(),
             max: 1,

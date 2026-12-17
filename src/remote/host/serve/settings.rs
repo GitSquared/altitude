@@ -86,6 +86,10 @@ pub struct CheckpointSettings {
 // what a worker actually is.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WorkersSettings {
+    // When set, the provisioned host pulls one turn over HTTPS instead of
+    // opening an Iroh link. The existing script contract stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_url: Option<String>,
     pub provision: String,
     pub deprovision: String,
     #[serde(default = "default_worker_max")]

@@ -1,18 +1,32 @@
-use std::{io, time::Duration};
+use std::{io, os::unix::net::UnixListener, path::Path, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
 use tokio::{
+    fs::File,
     signal::unix::{SignalKind, signal},
     time::{self, MissedTickBehavior},
 };
 use uuid::Uuid;
 
-use crate::isolation::{IsolationEngine, TestbedIsolation};
+use crate::{
+    config::Config,
+    instance,
+    isolation::{self, IsolationEngine, TestbedIsolation, private_directory},
+    task::{
+        Delivery, TaskDraft, TaskExecutionStatus, TaskHistoryEvent, TaskState,
+        store::{WorkerOutput, WorkerQuestion},
+    },
+};
 
 use super::super::{
+    once,
+    run::wait_until_ready,
+    settings::ServeSettings,
     worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
+    worker_turn::{Completion, Decision, MAX_CAPSULE, Offer},
     workers::HEARTBEAT_INTERVAL,
 };
 
@@ -26,6 +40,8 @@ fn bad_response() -> io::Error {
 struct Message {
     version: u32,
     status: String,
+    turn: Option<String>,
+    offer: Option<Offer>,
     id: Option<Uuid>,
     coordinator: Option<EndpointId>,
     #[serde(default)]
@@ -40,7 +56,7 @@ fn valid_sandbox_id(id: &str) -> bool {
     valid_name(id)
 }
 
-pub(super) fn endpoint(value: &str) -> io::Result<Url> {
+pub(in crate::remote::host::serve) fn endpoint(value: &str) -> io::Result<Url> {
     let url = Url::parse(value).map_err(|_| io::Error::other("invalid worker HTTPS endpoint"))?;
     if url.scheme() != "https"
         || !url.has_host()
@@ -80,9 +96,16 @@ impl ClientAdmission<'_> {
                 response.status()
             )));
         }
+        let limit = match request {
+            Request::Prove {
+                operation: Operation::Register,
+                ..
+            } => 160 * 1024,
+            _ => MAX_RESPONSE,
+        };
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
-            if chunk.len() > MAX_RESPONSE.saturating_sub(data.len()) {
+            if chunk.len() > limit.saturating_sub(data.len()) {
                 return Err(bad_response());
             }
             data.extend_from_slice(&chunk);
@@ -128,12 +151,130 @@ impl ClientAdmission<'_> {
         .await
     }
 
-    async fn admit(&self, operation: Operation) -> io::Result<bool> {
+    async fn admit(&self, operation: Operation) -> io::Result<Message> {
         let reply = self.prove(operation, None).await?;
         if reply.status != "worker_admitted" {
             return Err(bad_response());
         }
-        Ok(reply.probe_pending)
+        Ok(reply)
+    }
+
+    async fn finish(&self, completion: &Completion, turn: &str) -> io::Result<()> {
+        let challenge = self
+            .request(&Request::Challenge {
+                worker: self.worker.into(),
+                operation: Operation::Finish,
+            })
+            .await?;
+        let (Some(id), Some(audience)) = (challenge.id, challenge.coordinator) else {
+            return Err(bad_response());
+        };
+        if challenge.status != "worker_challenge" || id.is_nil() {
+            return Err(bad_response());
+        }
+        let key = self.key.public();
+        let signature = self
+            .key
+            .sign(&completion.signing_bytes(id, audience, self.worker, key)?);
+        let reply = self
+            .request(&Request::Finish {
+                worker: self.worker.into(),
+                id,
+                key,
+                signature,
+                completion: Box::new(completion.clone()),
+            })
+            .await?;
+        if reply.status != "worker_recorded" || reply.turn.as_deref() != Some(turn) {
+            return Err(bad_response());
+        }
+        Ok(())
+    }
+
+    async fn confirm_decision(&self, offer: &Offer, accept: bool) -> io::Result<()> {
+        for _ in 0..2 {
+            if self.decide(offer, accept).await.is_ok() {
+                return Ok(());
+            }
+            time::sleep(Duration::from_secs(1)).await;
+        }
+        self.decide(offer, accept).await
+    }
+
+    async fn decide(&self, offer: &Offer, accept: bool) -> io::Result<()> {
+        let decision = Decision {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            revision: offer.revision,
+            accept,
+        };
+        let challenge = self
+            .request(&Request::Challenge {
+                worker: self.worker.into(),
+                operation: decision.operation(),
+            })
+            .await?;
+        let (Some(id), Some(audience)) = (challenge.id, challenge.coordinator) else {
+            return Err(bad_response());
+        };
+        if challenge.status != "worker_challenge" || id.is_nil() {
+            return Err(bad_response());
+        }
+        let key = self.key.public();
+        let signature = self
+            .key
+            .sign(&decision.signing_bytes(id, audience, self.worker, key)?);
+        let reply = self
+            .request(&Request::Decide {
+                worker: self.worker.into(),
+                id,
+                key,
+                signature,
+                decision,
+            })
+            .await?;
+        let status = if accept {
+            "worker_turn_started"
+        } else {
+            "worker_turn_declined"
+        };
+        if reply.status != status || reply.turn.as_deref() != Some(&offer.turn) {
+            return Err(bad_response());
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, base: &Config, offer: &Offer) -> io::Result<()> {
+        if !offer.valid_for(self.worker)
+            || !valid_name(&offer.turn)
+            || !self.worker.starts_with("https-")
+        {
+            return Err(bad_response());
+        }
+        let job = run_turn(self, base, offer);
+        tokio::pin!(job);
+        let mut interval = time::interval(HEARTBEAT_INTERVAL);
+        interval.tick().await;
+        let completion = loop {
+            tokio::select! {
+                result=&mut job=>break result?,
+                _=interval.tick()=>{
+                    if self.admit(Operation::Heartbeat).await.is_err(){
+                        tracing::warn!("the worker's heartbeat was not acknowledged");
+                    }
+                }
+            }
+        };
+        for _ in 0..3 {
+            if self.finish(&completion, &offer.turn).await.is_ok() {
+                tracing::info!(task=%offer.task,"HTTPS turn recorded");
+                return Ok(());
+            }
+            time::sleep(Duration::from_secs(1)).await;
+        }
+        Err(io::Error::other(
+            "the result was not acknowledged; the worker retained its checkpoint",
+        ))
     }
 
     async fn probe(&self, engine: &TestbedIsolation) -> io::Result<()> {
@@ -184,6 +325,7 @@ pub(super) async fn run(
     grant: &str,
     key: &SecretKey,
     engine: TestbedIsolation,
+    base: &Config,
 ) -> io::Result<()> {
     if !valid_name(worker) || grant.len() != 64 || blake3::Hash::from_hex(grant).is_err() {
         return Err(io::Error::other("invalid HTTPS worker name or grant"));
@@ -205,7 +347,7 @@ pub(super) async fn run(
     let mut interval = time::interval(HEARTBEAT_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut registered = false;
-    tracing::info!("HTTPS worker started; general task dispatch is not enabled");
+    tracing::info!("HTTPS worker started");
     loop {
         tokio::select! {
             _ = term.recv() => return Ok(()),
@@ -221,12 +363,15 @@ pub(super) async fn run(
             result = admission.admit(operation) => result,
         };
         match result {
-            Ok(probe_pending) => {
+            Ok(reply) => {
                 if !registered {
                     tracing::info!("HTTPS worker enrolled");
                 }
                 registered = true;
-                if probe_pending {
+                if let Some(offer) = reply.offer {
+                    return admission.execute(base, &offer).await;
+                }
+                if reply.probe_pending {
                     let result = tokio::select! {
                         _ = term.recv() => return Ok(()),
                         result = time::timeout(Duration::from_secs(8), admission.probe(&engine)) => result,
@@ -246,9 +391,238 @@ pub(super) async fn run(
     }
 }
 
+// The offer selects an agent and a locally installed project. Remote input
+// cannot supply a setup script, credential bundle, mount or executable.
+async fn run_turn(
+    admission: &ClientAdmission<'_>,
+    base: &Config,
+    offer: &Offer,
+) -> io::Result<Completion> {
+    let config = base
+        .clone()
+        .with_data_dir(base.data_dir().join("turns").join(&offer.turn));
+    if offer.revision.is_none() && !config.database_path().try_exists()? {
+        return Err(io::Error::other(
+            "this worker lost its turn journal; refusing to run the task twice",
+        ));
+    }
+    let _instance = instance::Instance::claim(&config.database_path()).map_err(io::Error::other)?;
+    let prepared = prepare_turn(base, &config, offer).await;
+    let (state, task_id) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) if offer.revision.is_some() => {
+            admission.confirm_decision(offer, false).await?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    if !local_launch_claimed(&state, &task_id).await? {
+        let engine = TestbedIsolation::new(&config).into_worker_host();
+        let ready = async {
+            preflight_channel(&config)?;
+            let mut prepared = isolation::prepare(engine.clone());
+            wait_until_ready(&mut prepared)
+                .await
+                .map_err(io::Error::other)
+        }
+        .await;
+        if let Err(error) = ready {
+            if offer.revision.is_some() {
+                admission.confirm_decision(offer, false).await?;
+            }
+            return Err(error);
+        }
+        admission.confirm_decision(offer, true).await?;
+        // Once the runner records StartClaimed in this locked journal, even
+        // interrupted preparation may have external effects. Only a complete
+        // existing result is eligible for delivery after that boundary.
+        once::work_prepared(&config, &ServeSettings::default(), state.clone(), engine)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .finish()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    let task = state
+        .get(&task_id)
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(bad_response)?;
+    if !task.facts.has_capsule
+        || task.facts.has_sandbox
+        || !matches!(
+            task.facts.execution_status,
+            TaskExecutionStatus::Pending | TaskExecutionStatus::Paused
+        )
+    {
+        return Err(io::Error::other(
+            "the worker turn has no completed portable checkpoint",
+        ));
+    }
+    let mut output = WorkerOutput {
+        model: task.facts.model,
+        usage: task.facts.usage,
+        questions: Vec::new(),
+    };
+    for thread in state.threads(&task.id).await.map_err(io::Error::other)? {
+        if !thread.resolved {
+            if thread.proposal.is_some() || thread.messages.len() != 1 {
+                return Err(io::Error::other(
+                    "this thread cannot be delivered by the worker",
+                ));
+            }
+            output.questions.push(WorkerQuestion {
+                kind: thread.kind,
+                title: thread.title,
+                body: thread.messages[0].body.clone(),
+            });
+        }
+    }
+    if (task.facts.execution_status == TaskExecutionStatus::Paused) == output.questions.is_empty() {
+        return Err(io::Error::other("the turn has an unsupported outcome"));
+    }
+    let path = Path::new(
+        task.facts
+            .capsule_path
+            .as_deref()
+            .ok_or_else(bad_response)?,
+    );
+    if path.parent() != Some(config.capsules_dir().as_path()) {
+        return Err(bad_response());
+    }
+    let mut file = File::open(path).await?;
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    (&mut file)
+        .take((MAX_CAPSULE + 1) as u64)
+        .read_to_end(&mut data)
+        .await?;
+    if data.is_empty() || data.len() > MAX_CAPSULE {
+        return Err(io::Error::other(
+            "the worker retained an oversized or empty checkpoint",
+        ));
+    }
+    Ok(Completion {
+        task: offer.task.clone(),
+        output,
+        capsule_base64: STANDARD.encode(data),
+    })
+}
+
+async fn prepare_turn(
+    base: &Config,
+    config: &Config,
+    offer: &Offer,
+) -> io::Result<(TaskState, String)> {
+    let settings = base
+        .settings_if_written()
+        .ok_or_else(|| io::Error::other("missing worker project settings"))?;
+    let project = settings
+        .project(&offer.project)
+        .cloned()
+        .ok_or_else(|| io::Error::other("the assigned project is not installed on this worker"))?;
+    if project.agent.or_else(|| settings.agent()) != Some(offer.agent) {
+        return Err(io::Error::other(
+            "the assigned agent is not configured for this project",
+        ));
+    }
+    let state = TaskState::open(config, None)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let receipt = state
+        .admit(
+            TaskDraft {
+                intent: offer.intent.clone(),
+                project,
+                operator_id: offer.operator.clone(),
+                operator_label: offer.operator.clone(),
+                host: config.identity()?.label,
+                agent_kind: Some(offer.agent),
+                agent_conversation_id: Some(offer.conversation.clone()),
+            },
+            &Delivery {
+                id: offer.turn.clone(),
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
+    if receipt.created && offer.revision.is_none() {
+        return Err(io::Error::other(
+            "the original turn is missing from this journal; refusing a second launch",
+        ));
+    }
+    Ok((state, receipt.task_id))
+}
+
+async fn local_launch_claimed(state: &TaskState, task_id: &str) -> io::Result<bool> {
+    let events = state.events(task_id).await.map_err(io::Error::other)?;
+    Ok(events
+        .iter()
+        .any(|(_, event)| matches!(event, TaskHistoryEvent::StartClaimed { .. })))
+}
+
+fn preflight_channel(config: &Config) -> io::Result<()> {
+    // Verify the same socket family and directory the real agent channel needs,
+    // before accepting work a restricted host can't start.
+    let path = config.agent_channel_dir();
+    private_directory(&path).map_err(|error| io::Error::other(error.to_string()))?;
+    let temp = tempfile::Builder::new().prefix("ready-").tempdir_in(path)?;
+    let _listener = UnixListener::bind(temp.path().join("agent.sock"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{endpoint, valid_sandbox_id};
+
+    #[tokio::test]
+    async fn an_existing_journal_is_not_itself_a_launch() {
+        use super::{Config, Offer, TaskState, local_launch_claimed, prepare_turn};
+        use crate::agent::AgentKind;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        fs::create_dir_all(base.settings_path().parent().unwrap()).unwrap();
+        fs::write(
+            base.settings_path(),
+            "[defaults]\nagent = \"pi\"\n[[projects]]\nid = \"demo\"\nname = \"demo\"\n",
+        )
+        .unwrap();
+        let mut offer = Offer {
+            task: "task".into(),
+            project: "demo".into(),
+            intent: "Read this workspace".into(),
+            agent: AgentKind::Pi,
+            conversation: "conversation".into(),
+            operator: "operator".into(),
+            worker: "worker".into(),
+            turn: "turn".into(),
+            revision: Some(7),
+        };
+        let config = base.clone().with_data_dir(root.path().join("journal"));
+        let (_, task_id) = prepare_turn(&base, &config, &offer).await.unwrap();
+        offer.revision = None;
+        let (reopened, recovered_id) = prepare_turn(&base, &config, &offer).await.unwrap();
+        assert_eq!(task_id, recovered_id);
+        assert!(!local_launch_claimed(&reopened, &task_id).await.unwrap());
+
+        reopened
+            .claim_start(&task_id, "start", "this-worker")
+            .await
+            .unwrap()
+            .unwrap();
+        reopened
+            .relinquish_start(&task_id, "start")
+            .await
+            .unwrap()
+            .unwrap();
+        let next = TaskState::open(&config, None).await.unwrap();
+        assert!(local_launch_claimed(&next, &task_id).await.unwrap());
+    }
 
     #[test]
     fn sandbox_probe_accepts_only_one_safe_path_component() {

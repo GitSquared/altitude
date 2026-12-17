@@ -18,6 +18,7 @@ use crate::task::{
 };
 
 mod sqlite;
+pub(crate) mod worker_turn;
 
 use super::TaskStore;
 use super::claim::{ClaimBackend, ClaimOutcome, TaskRevision, claim};
@@ -71,6 +72,7 @@ pub struct DueTask {
 pub struct StartRead {
     pub kept: bool,
     pub sandbox_id: Option<String>,
+    pub bound_sandbox_id: Option<String>,
     pub turn_recorded: bool,
     pub revision: TaskRevision,
 }
@@ -224,6 +226,16 @@ pub(super) async fn record_settle<B: JourneyBackend + Sync>(
     turn_id: &str,
     events: &[TaskHistoryEvent],
 ) -> Result<SettleOutcome, TaskError> {
+    record_settle_on(backend, task_id, turn_id, None, events).await
+}
+
+async fn record_settle_on<B: JourneyBackend + Sync>(
+    backend: &B,
+    task_id: &str,
+    turn_id: &str,
+    sandbox: Option<&str>,
+    events: &[TaskHistoryEvent],
+) -> Result<SettleOutcome, TaskError> {
     for _ in 0..JOURNEY_ATTEMPTS {
         let Some(read) = backend.read_settle(task_id, turn_id).await? else {
             return Ok(SettleOutcome::Refused("this task is no longer in play"));
@@ -239,6 +251,17 @@ pub(super) async fn record_settle<B: JourneyBackend + Sync>(
         }
         if read.ended_in_tracker {
             return Ok(SettleOutcome::Refused("the tracker ended this task's work"));
+        }
+        if let Some(sandbox) = sandbox {
+            let Some(current) = backend.read_start(task_id, turn_id).await? else {
+                return Ok(SettleOutcome::Refused("this task is no longer in play"));
+            };
+            if current.revision != read.revision {
+                continue;
+            }
+            if !current.kept || current.bound_sandbox_id.as_deref() != Some(sandbox) {
+                return Ok(SettleOutcome::Refused("the task's sandbox changed"));
+            }
         }
         let mut batch = events.to_vec();
         if has_yielding_pause(&batch)

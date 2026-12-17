@@ -171,6 +171,7 @@ fn settings_for(
         tracker: None,
         pause_delegated_work: false,
         workers: Some(WorkersSettings {
+            https_url: None,
             provision,
             deprovision,
             max: 4,

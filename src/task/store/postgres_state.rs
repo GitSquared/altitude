@@ -148,6 +148,7 @@ impl ReplyBackend for PostgresState {
 struct StateStartRow {
     kept: bool,
     sandbox_id: Option<String>,
+    bound_sandbox_id: Option<String>,
     turn_recorded: bool,
     revision: i64,
 }
@@ -159,6 +160,11 @@ SELECT
      FROM task_event_logs e
      WHERE e.task_id = tasks.id AND e.payload #> '{data,sandbox_id}' IS NOT NULL
      ORDER BY e.sequence DESC LIMIT 1) AS sandbox_id,
+            (SELECT e.payload #>> '{data,sandbox_id}'
+             FROM task_event_logs e
+             WHERE e.task_id = tasks.id AND e.event_type IN
+                 ('sandbox_provisioning', 'sandbox_provisioned', 'sandbox_removed')
+             ORDER BY e.sequence DESC LIMIT 1) AS bound_sandbox_id,
     EXISTS (SELECT 1 FROM task_event_logs e
             WHERE e.task_id = tasks.id AND e.event_type = 'turn_started'
               AND e.payload #>> '{data,turn_id}' = $2) AS turn_recorded,
@@ -284,6 +290,7 @@ impl JourneyBackend for PostgresState {
         Ok(Some(StartRead {
             kept: row.kept,
             sandbox_id: row.sandbox_id,
+            bound_sandbox_id: row.bound_sandbox_id,
             turn_recorded: row.turn_recorded,
             revision: TaskRevision(row.revision),
         }))
