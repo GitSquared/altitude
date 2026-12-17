@@ -85,7 +85,7 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
         }
         Request::Tick {} => Ok(Command::Tick),
         Request::Worker { grant, request } => {
-            if buffer.len() > 4096 {
+            if buffer.len() > 4096 && !matches!(&request, worker_https::Request::Finish { .. }) {
                 return Err("worker envelope is too large");
             }
             Ok(Command::Worker { grant, request })
@@ -187,6 +187,9 @@ fn refused(reason: &'static str) -> (Value, bool) {
 fn report(report: Report) -> (Value, bool) {
     match report {
         Report::Idle => (json!({"status": "idle"}), true),
+        Report::Dispatched { task_id } => {
+            (json!({"status": "dispatched", "task_id": task_id}), true)
+        }
         Report::LocalBusy { .. } | Report::StoreBusy { .. } => {
             (json!({"status": "store_busy"}), false)
         }

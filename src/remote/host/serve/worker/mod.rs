@@ -62,9 +62,16 @@ pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn E
     if args.master.contains("://") {
         let endpoint = https::endpoint(&args.master)?;
         let engine = TestbedIsolation::new(&base).into_worker_host();
-        return https::run(endpoint, &args.name, &args.token, key.secret_key(), engine)
-            .await
-            .map_err(Into::into);
+        return https::run(
+            endpoint,
+            &args.name,
+            &args.token,
+            key.secret_key(),
+            engine,
+            &base,
+        )
+        .await
+        .map_err(Into::into);
     }
     let endpoint = builder()
         .secret_key(key.secret_key().clone())
@@ -309,7 +316,7 @@ impl WorkerService {
 
 mod cache;
 mod files;
-mod https;
+pub(super) mod https;
 mod master_caches;
 mod service;
 

@@ -82,7 +82,11 @@ pub(super) async fn tick(
     // disposable host through the operator's scripts and drives the claimed task on
     // it. The rest of this file is the same either way, because the worker engine is
     // an `IsolationEngine` like the local ones.
-    let report = if settings.workers.is_some() {
+    let report = if let Some(workers) = &settings.workers
+        && let Some(endpoint) = &workers.https_url
+    {
+        super::worker_turn::dispatch(config, &store, workers, endpoint).await
+    } else if settings.workers.is_some() {
         let workers = match once_workers::start(config, settings, listen).await {
             Ok(workers) => workers,
             Err(error) => {
@@ -158,7 +162,7 @@ async fn admit_request(
         other => Err(format!("the Linear intake was refused with HTTP {other}").into()),
     }
 }
-async fn work<E>(
+pub(super) async fn work<E>(
     config: &Config,
     settings: &ServeSettings,
     store: TaskState,
@@ -175,6 +179,18 @@ where
     super::run::wait_until_ready(&mut prepared)
         .await
         .map_err(io::Error::other)?;
+    work_prepared(config, settings, store, isolation).await
+}
+
+pub(super) async fn work_prepared<E>(
+    config: &Config,
+    settings: &ServeSettings,
+    store: TaskState,
+    isolation: E,
+) -> Result<Report, Box<dyn Error>>
+where
+    E: IsolationEngine + Clone + 'static,
+{
     let recorder = TaskRecorder::new(
         store,
         isolation,
@@ -246,6 +262,9 @@ where
 // continuation another invocation owns rather than a rest.
 pub(super) enum Report {
     Idle,
+    Dispatched {
+        task_id: String,
+    },
     LocalBusy {
         error: instance::ClaimError,
     },
@@ -275,6 +294,7 @@ impl Report {
     fn line(&self) -> String {
         match self {
             Report::Idle => "idle".to_owned(),
+            Report::Dispatched { task_id } => format!("dispatched {task_id}"),
             Report::LocalBusy { .. } | Report::StoreBusy { .. } => "store_busy".to_owned(),
             Report::Rested {
                 task_id,
