@@ -39,7 +39,10 @@ pub(crate) use worker_admission::WorkerAdmission;
 pub(crate) use worker_probe::Scope as WorkerProbeScope;
 
 pub use intake::{Delivery, IntakeCommit, IntakeReceipt};
-pub(crate) use journey::init_store;
+pub(crate) use journey::{
+    SettleOutcome, StartOutcome, init_store,
+    worker_turn::{WorkerCheckpointReceipt, WorkerOutput, WorkerQuestion, WorkerTurnBinding},
+};
 pub use journey::{StoreKind, StoreSettings, TaskState};
 pub use owner::StoreOwner;
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};

@@ -1,0 +1,730 @@
+use crate::{agent::TaskUsage, id, vcs::now_ms};
+use std::{
+    error::Error,
+    fs::File,
+    io::{self, ErrorKind, Read},
+};
+use tempfile::NamedTempFile;
+use tokio::task::spawn_blocking;
+use uuid::Uuid;
+
+use crate::task::{
+    NewThread, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
+    TaskHistoryEvent, ThreadKind, TurnOutcome,
+    checkpoint::{CheckpointRef, Checkpoints},
+};
+
+use super::{
+    ClaimBackend, JOURNEY_ATTEMPTS, JourneyBackend, SettleOutcome, StartDraft, StartOutcome,
+    TaskState, record_settle_on,
+};
+
+// The worker identity handed here must come from verified enrollment, not the
+// receipt body. Persist its binding as the identity of the ordinary TurnStarted
+// event so neither the original claim nor a process-local map has to survive.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerTurnBinding<'a> {
+    pub task: &'a str,
+    pub claim: &'a str,
+    pub claim_owner: &'a str,
+    pub coordinator: &'a str,
+    pub worker: &'a str,
+    pub worker_key: &'a str,
+    pub sandbox: &'a str,
+}
+
+// A worker can report these facts, not a local path, a bucket key, or task history.
+// The coordinator constructs the staging file and renders the ordinary outcome.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerCheckpointReceipt {
+    pub digest: blake3::Hash,
+    pub length: u64,
+    pub output_digest: blake3::Hash,
+}
+
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerOutput {
+    pub model: Option<String>,
+    pub usage: TaskUsage,
+    pub questions: Vec<WorkerQuestion>,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerQuestion {
+    pub kind: ThreadKind,
+    pub title: String,
+    pub body: String,
+}
+
+impl WorkerCheckpointReceipt {
+    fn verify(&self, mut file: &File) -> io::Result<bool> {
+        if self.length == 0 || file.metadata()?.len() != self.length {
+            return Ok(false);
+        }
+        let mut hash = blake3::Hasher::new();
+        let copied = io::copy(&mut file.by_ref().take(self.length), &mut hash)?;
+        Ok(copied == self.length && hash.finalize() == self.digest)
+    }
+}
+
+impl WorkerTurnBinding<'_> {
+    pub(crate) fn turn_id(&self) -> String {
+        let mut hash = blake3::Hasher::new_derive_key("altitude worker-owned task turn v1");
+        for value in [
+            self.task,
+            self.claim,
+            self.claim_owner,
+            self.coordinator,
+            self.worker,
+            self.worker_key,
+            self.sandbox,
+        ] {
+            hash.update(&(value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        format!("worker-{}", hash.finalize().to_hex())
+    }
+
+    pub(crate) async fn is_current(&self, state: &TaskState) -> Result<bool, TaskError> {
+        let turn_id = self.turn_id();
+        for _ in 0..JOURNEY_ATTEMPTS {
+            let Some(turn) = state.read_settle(self.task, &turn_id).await? else {
+                return Ok(false);
+            };
+            let Some(sandbox) = state.read_start(self.task, &turn_id).await? else {
+                return Ok(false);
+            };
+            if turn.revision != sandbox.revision {
+                continue;
+            }
+            return Ok(turn.kept
+                && sandbox.kept
+                && turn.newest_turn_id.as_deref() == Some(turn_id.as_str())
+                && !turn.already_ended
+                && !turn.ended_in_tracker
+                && sandbox.bound_sandbox_id.as_deref() == Some(self.sandbox));
+        }
+        Ok(false)
+    }
+
+    // A competing tick may retry the same script by name, but cannot attribute
+    // a provisioning intent to a task whose claim has moved on.
+    pub(crate) async fn launch(
+        state: &TaskState,
+        task: &str,
+        claim_id: &str,
+        name: &str,
+    ) -> Result<bool, TaskError> {
+        let Some(read) = state.read_claim(task, claim_id).await? else {
+            return Ok(false);
+        };
+        if read.facts.accepted
+            || read.facts.borrowed
+            || !read
+                .facts
+                .active_claim()
+                .is_some_and(|claim| claim.id == claim_id && claim.owner == name)
+        {
+            return Ok(false);
+        }
+        JourneyBackend::append_guarded(
+            state,
+            task,
+            read.revision,
+            &[TaskHistoryEvent::SandboxProvisioning {
+                sandbox_id: name.into(),
+            }],
+        )
+        .await
+    }
+
+    // Only the coordinator, while owning the task's start claim, may issue a turn.
+    // The claim and sandbox reads have to match the revision held by the append.
+    // A replay of this operation is not permission to execute a second time.
+    pub(crate) async fn start(
+        &self,
+        state: &TaskState,
+        execution_mode: TaskExecutionMode,
+        answering_thread_id: Option<String>,
+    ) -> Result<StartOutcome, TaskError> {
+        let draft = StartDraft {
+            turn_id: self.turn_id(),
+            sandbox_id: self.sandbox.to_owned(),
+            execution_mode,
+            answering_thread_id,
+        };
+        for _ in 0..JOURNEY_ATTEMPTS {
+            let Some(read) = state.read_start(self.task, &draft.turn_id).await? else {
+                return Ok(StartOutcome::Refused("this task is no longer in play"));
+            };
+            if !read.kept || read.bound_sandbox_id.as_deref() != Some(self.sandbox) {
+                return Ok(StartOutcome::Refused("the task's sandbox changed"));
+            }
+            if read.turn_recorded {
+                return Ok(StartOutcome::Refused("this worker turn was already opened"));
+            }
+            let Some(claim) = state.read_claim(self.task, self.claim).await? else {
+                return Ok(StartOutcome::Refused("this task is no longer in play"));
+            };
+            if read.revision != claim.revision {
+                continue;
+            }
+            if !claim
+                .facts
+                .active_claim()
+                .is_some_and(|claim| claim.id == self.claim && claim.owner == self.claim_owner)
+            {
+                return Ok(StartOutcome::Refused(
+                    "the worker's start claim is no longer held",
+                ));
+            }
+            if JourneyBackend::append_guarded(
+                state,
+                self.task,
+                read.revision,
+                &[
+                    TaskHistoryEvent::SandboxProvisioned {
+                        has_sandbox: true,
+                        sandbox_id: self.sandbox.into(),
+                    },
+                    draft.event(),
+                ],
+            )
+            .await?
+            {
+                return Ok(StartOutcome::Started);
+            }
+        }
+        Ok(StartOutcome::Contended)
+    }
+
+    // Stage and settle under the coordinator's existing store ownership. The
+    // staged file is coordinator-owned, private, closed to network writers, and
+    // not yet named in history. A content-specific key makes retries safe without
+    // overwriting a different checkpoint from this same turn.
+    #[cfg(test)]
+    async fn stage_and_pause(
+        &self,
+        state: &TaskState,
+        checkpoints: &Checkpoints,
+        staged: NamedTempFile,
+        receipt: &WorkerCheckpointReceipt,
+    ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
+        self.stage_and_commit(
+            state,
+            checkpoints,
+            staged,
+            receipt,
+            &WorkerOutput {
+                questions: vec![WorkerQuestion {
+                    kind: ThreadKind::BlockingQuestion,
+                    title: "Next step".into(),
+                    body: "Which change should I make?".into(),
+                }],
+                ..WorkerOutput::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn stage_and_commit(
+        &self,
+        state: &TaskState,
+        checkpoints: &Checkpoints,
+        staged: NamedTempFile,
+        receipt: &WorkerCheckpointReceipt,
+        output: &WorkerOutput,
+    ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
+        let turn_id = self.turn_id();
+        let key = self.checkpoint_key(&turn_id, receipt);
+        if !self.is_current(state).await? {
+            return Ok(if self.checkpoint_committed(state, receipt).await? {
+                SettleOutcome::AlreadySettled
+            } else {
+                SettleOutcome::Refused("the bound worker turn did not commit this checkpoint")
+            });
+        }
+        let directory = checkpoints.staging_dir().to_owned();
+        if staged.path().parent() != Some(directory.as_path()) {
+            return Ok(SettleOutcome::Refused(
+                "the file was not staged by this coordinator",
+            ));
+        }
+        let destination = directory.join(&key);
+        let receipt = *receipt;
+        let artifact = spawn_blocking(move || -> io::Result<Option<_>> {
+            // Reopen at offset zero. The file object used to receive the upload
+            // may still be positioned at its end.
+            let file = staged.reopen()?;
+            if !receipt.verify(&file)? {
+                return Ok(None);
+            }
+            file.sync_all()?;
+            match staged.persist_noclobber(&destination) {
+                Ok(_) => File::open(directory)?.sync_all()?,
+                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                    let existing = File::open(&destination)?;
+                    if !receipt.verify(&existing)? {
+                        return Ok(None);
+                    }
+                }
+                Err(error) => return Err(error.error),
+            }
+            Ok(Some(destination))
+        })
+        .await??;
+        let Some(artifact) = artifact else {
+            return Ok(SettleOutcome::Refused(
+                "checkpoint digest or length mismatch",
+            ));
+        };
+        let reference = checkpoints.put(artifact, &key, true).await?;
+        // Never remove the artifact here after a refused/ambiguous append: an
+        // overlapping exact replay may have committed the same reference.
+        let mut batch = Vec::new();
+        if let Some(model) = &output.model {
+            batch.push(TaskHistoryEvent::AgentModelObserved {
+                model: model.clone(),
+            });
+        }
+        batch.push(TaskHistoryEvent::AgentUsageReported {
+            cost_usd_micros: output.usage.cost_usd_micros,
+            has_provider_cost: output.usage.has_provider_cost,
+            is_charged: output.usage.is_charged,
+        });
+        for question in &output.questions {
+            batch.push(TaskHistoryEvent::ThreadOpened {
+                thread: NewThread {
+                    id: id::thread(),
+                    kind: question.kind,
+                    title: question.title.clone(),
+                    body: question.body.clone(),
+                    raised_at_ms: now_ms(),
+                    proposal: None,
+                },
+            });
+        }
+        let waiting = !output.questions.is_empty();
+        batch.push(TaskHistoryEvent::TurnEnded {
+            turn_id: turn_id.clone(),
+            outcome: if waiting {
+                TurnOutcome::AwaitingOperator
+            } else {
+                TurnOutcome::Continued
+            },
+            exit_code: Some(0),
+        });
+        if waiting {
+            batch.push(TaskHistoryEvent::ExecutionPaused {
+                execution_status: TaskExecutionStatus::Paused,
+                has_sandbox: false,
+                has_capsule: true,
+                execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
+                capsule_path: reference.to_string(),
+            });
+        } else {
+            batch.push(TaskHistoryEvent::CapsuleSaved {
+                has_sandbox: false,
+                has_capsule: true,
+                capsule_path: reference.to_string(),
+            });
+            batch.push(TaskHistoryEvent::ExecutionQueued {
+                execution_status: TaskExecutionStatus::Pending,
+                opening: None,
+            });
+        }
+        batch.push(TaskHistoryEvent::SandboxReleasing {
+            sandbox_id: self.sandbox.into(),
+        });
+        let outcome = self.settle(state, &batch).await?;
+        if matches!(
+            outcome,
+            SettleOutcome::AlreadySettled | SettleOutcome::Refused(_)
+        ) && self.checkpoint_committed(state, &receipt).await?
+        {
+            return Ok(SettleOutcome::AlreadySettled);
+        }
+        Ok(if matches!(outcome, SettleOutcome::AlreadySettled) {
+            SettleOutcome::Refused("a different checkpoint was already committed")
+        } else {
+            outcome
+        })
+    }
+
+    fn checkpoint_key(&self, turn_id: &str, receipt: &WorkerCheckpointReceipt) -> String {
+        let mut key_hash = blake3::Hasher::new_derive_key("altitude worker checkpoint key v1");
+        key_hash.update(turn_id.as_bytes());
+        key_hash.update(receipt.digest.as_bytes());
+        key_hash.update(receipt.output_digest.as_bytes());
+        key_hash.update(&receipt.length.to_le_bytes());
+        let hash = key_hash.finalize();
+        format!(
+            "task-{}-{}",
+            self.task,
+            Uuid::from_bytes(
+                hash.as_bytes()[..16]
+                    .try_into()
+                    .expect("fixed length digest")
+            )
+        )
+    }
+
+    // A worker can check whether its exact receipt committed before uploading
+    // again. This only reads history, even if a newer turn has since started.
+    // The transport must authenticate the complete binding and receipt first.
+    pub(crate) async fn checkpoint_committed(
+        &self,
+        state: &TaskState,
+        receipt: &WorkerCheckpointReceipt,
+    ) -> Result<bool, TaskError> {
+        if receipt.length == 0 {
+            return Ok(false);
+        }
+        let turn_id = self.turn_id();
+        let key = self.checkpoint_key(&turn_id, receipt);
+        let events = state.events(self.task).await?;
+        Ok(events.windows(2).any(|pair| {
+            matches!(
+                &pair[0].1,
+                TaskHistoryEvent::TurnEnded {
+                    turn_id: ended,
+                    outcome: TurnOutcome::AwaitingOperator | TurnOutcome::Continued,
+                    exit_code: Some(0),
+                } if ended == &turn_id
+            ) && matches!(
+                &pair[1].1,
+                TaskHistoryEvent::ExecutionPaused {
+                    execution_status: TaskExecutionStatus::Paused,
+                    has_sandbox: false,
+                    has_capsule: true,
+                    execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
+                    capsule_path,
+                } | TaskHistoryEvent::CapsuleSaved {has_sandbox:false,has_capsule:true,capsule_path} if CheckpointRef::parse(capsule_path).file_name().as_deref() == Some(key.as_str())
+            )
+        }))
+    }
+
+    // Only locally rendered ordinary events are accepted here. The future wire
+    // adapter must verify the sender and stage any capsule before rendering them;
+    // it must not deserialize worker-supplied task history events.
+    pub(crate) async fn settle(
+        &self,
+        state: &TaskState,
+        rendered: &[TaskHistoryEvent],
+    ) -> Result<SettleOutcome, TaskError> {
+        let turn_id = self.turn_id();
+        let mut endings = rendered.iter().filter_map(|event| match event {
+            TaskHistoryEvent::TurnEnded { turn_id, .. } => Some(turn_id.as_str()),
+            _ => None,
+        });
+        if endings.next() != Some(turn_id.as_str()) || endings.next().is_some() {
+            return Ok(SettleOutcome::Refused(
+                "the receipt must settle exactly its own turn",
+            ));
+        }
+        record_settle_on(state, self.task, &turn_id, Some(self.sandbox), rendered).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        config::Config,
+        project::Project,
+        task::{TaskDraft, TurnOutcome},
+    };
+    use std::fs;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_turn_accepts_only_the_current_exact_binding() {
+        check_binding(false).await;
+        check_binding(true).await;
+    }
+
+    async fn check_binding(remove_sandbox: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let state = TaskState::open(&config, None).await.unwrap();
+        let retry = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "run a single task".into(),
+                    project: Project::new("worker-turn"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: None,
+                    agent_conversation_id: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let scope = WorkerTurnBinding {
+            task: &task.id,
+            claim: "current",
+            claim_owner: "owner",
+            coordinator: "coordinator",
+            worker: "worker",
+            worker_key: "key",
+            sandbox: "sandbox",
+        };
+        let old = WorkerTurnBinding {
+            claim: "old",
+            ..scope
+        };
+        state
+            .claim_start(&task.id, "old", scope.claim_owner)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .append_events(
+                &task.id,
+                &[TaskHistoryEvent::SandboxProvisioning {
+                    sandbox_id: scope.sandbox.into(),
+                }],
+            )
+            .await
+            .unwrap();
+        state
+            .relinquish_start(&task.id, "old")
+            .await
+            .unwrap()
+            .unwrap();
+        retry
+            .claim_start(&task.id, scope.claim, scope.claim_owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            old.start(&state, TaskExecutionMode::Autopilot, None)
+                .await
+                .unwrap(),
+            StartOutcome::Refused(_)
+        ));
+        let wrong_worker = WorkerTurnBinding {
+            worker_key: "other-key",
+            ..scope
+        };
+        let wrong_sandbox = WorkerTurnBinding {
+            sandbox: "elsewhere",
+            ..scope
+        };
+        let wrong_owner = WorkerTurnBinding {
+            claim_owner: "other-owner",
+            ..scope
+        };
+        assert!(matches!(
+            wrong_owner
+                .start(&state, TaskExecutionMode::Autopilot, None)
+                .await
+                .unwrap(),
+            StartOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            wrong_sandbox
+                .start(&state, TaskExecutionMode::Autopilot, None)
+                .await
+                .unwrap(),
+            StartOutcome::Refused(_)
+        ));
+        let (one, two) = tokio::join!(
+            scope.start(&state, TaskExecutionMode::Autopilot, None),
+            scope.start(&retry, TaskExecutionMode::Autopilot, None),
+        );
+        assert!(matches!(
+            (one.unwrap(), two.unwrap()),
+            (StartOutcome::Started, StartOutcome::Refused(_))
+                | (StartOutcome::Refused(_), StartOutcome::Started)
+        ));
+        let ending = |scope: &WorkerTurnBinding| {
+            [TaskHistoryEvent::TurnEnded {
+                turn_id: scope.turn_id(),
+                outcome: TurnOutcome::Continued,
+                exit_code: Some(0),
+            }]
+        };
+        assert!(matches!(
+            wrong_worker
+                .settle(&retry, &ending(&wrong_worker))
+                .await
+                .unwrap(),
+            SettleOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            wrong_worker.settle(&retry, &ending(&scope)).await.unwrap(),
+            SettleOutcome::Refused(_)
+        ));
+        assert!(matches!(
+            old.settle(&state, &ending(&old)).await.unwrap(),
+            SettleOutcome::Refused(_)
+        ));
+        if remove_sandbox {
+            state
+                .append_events(
+                    &task.id,
+                    &[TaskHistoryEvent::SandboxRemoved { has_sandbox: false }],
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                scope.settle(&retry, &ending(&scope)).await.unwrap(),
+                SettleOutcome::Refused(_)
+            ));
+            assert!(
+                !state
+                    .events(&task.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, event)| { matches!(event, TaskHistoryEvent::TurnEnded { .. }) })
+            );
+            return;
+        }
+        use std::io::Write;
+        let checkpoint_dir = tempfile::tempdir().unwrap();
+        let checkpoints = Checkpoints::local(checkpoint_dir.path().to_owned());
+        let contents = b"checkpoint of this specific turn";
+        let stage = || {
+            let mut file = NamedTempFile::new_in(checkpoint_dir.path()).unwrap();
+            file.write_all(contents).unwrap();
+            file
+        };
+        let receipt = WorkerCheckpointReceipt {
+            digest: blake3::hash(contents),
+            output_digest: blake3::hash(b"result"),
+            length: contents.len() as u64,
+        };
+        let wrong_digest = WorkerCheckpointReceipt {
+            digest: blake3::hash(b"preceding checkpoint"),
+            ..receipt
+        };
+        assert!(matches!(
+            scope
+                .stage_and_pause(&retry, &checkpoints, stage(), &wrong_digest)
+                .await
+                .unwrap(),
+            SettleOutcome::Refused(_)
+        ));
+        assert_eq!(fs::read_dir(checkpoint_dir.path()).unwrap().count(), 0);
+        let TaskState::Sqlite(sqlite) = &state else {
+            unreachable!()
+        };
+        sqlx::query(
+            "CREATE TRIGGER refuse_checkpoint_receipt BEFORE INSERT ON task_event_logs
+            WHEN json_extract(NEW.payload, '$.type') = 'turn_ended'
+            BEGIN SELECT RAISE(ABORT, 'fixture append refusal'); END",
+        )
+        .execute(&sqlite.pool)
+        .await
+        .unwrap();
+        // Confirm the real event representation below; the database trigger
+        // rejects the commit after the store has accepted the staged artifact.
+        let interrupted = scope
+            .stage_and_pause(&retry, &checkpoints, stage(), &receipt)
+            .await;
+        sqlx::query("DROP TRIGGER refuse_checkpoint_receipt")
+            .execute(&sqlite.pool)
+            .await
+            .unwrap();
+        assert!(interrupted.is_err());
+        assert!(scope.is_current(&state).await.unwrap());
+        assert_eq!(fs::read_dir(checkpoint_dir.path()).unwrap().count(), 1);
+        let competing_contents = b"another independently valid capture for the same turn";
+        let competing = WorkerCheckpointReceipt {
+            digest: blake3::hash(competing_contents),
+            output_digest: blake3::hash(b"result"),
+            length: competing_contents.len() as u64,
+        };
+        let mut competing_stage = NamedTempFile::new_in(checkpoint_dir.path()).unwrap();
+        competing_stage.write_all(competing_contents).unwrap();
+        let (one, two) = tokio::join!(
+            scope.stage_and_pause(&retry, &checkpoints, stage(), &receipt),
+            scope.stage_and_pause(&state, &checkpoints, competing_stage, &competing),
+        );
+        let one_won = matches!(one.unwrap(), SettleOutcome::Settled);
+        assert_ne!(one_won, matches!(two.unwrap(), SettleOutcome::Settled));
+
+        let reopened = TaskState::open(&config, None).await.unwrap();
+        let kept = reopened.get(&task.id).await.unwrap().unwrap();
+        assert_eq!(kept.facts.execution_status, TaskExecutionStatus::Paused);
+        let path = kept.facts.capsule_path.unwrap();
+        let expected = if one_won {
+            contents.as_slice()
+        } else {
+            competing_contents.as_slice()
+        };
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let after_commit = fs::read_dir(checkpoint_dir.path()).unwrap().count();
+        let winner = if one_won { receipt } else { competing };
+        let loser = if one_won { competing } else { receipt };
+        assert!(
+            scope
+                .checkpoint_committed(&reopened, &winner)
+                .await
+                .unwrap()
+        );
+        assert!(!scope.checkpoint_committed(&reopened, &loser).await.unwrap());
+        assert!(
+            !wrong_worker
+                .checkpoint_committed(&reopened, &winner)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !wrong_sandbox
+                .checkpoint_committed(&reopened, &winner)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            scope
+                .stage_and_pause(&reopened, &checkpoints, stage(), &winner)
+                .await
+                .unwrap(),
+            SettleOutcome::AlreadySettled
+        ));
+        assert!(matches!(
+            scope
+                .stage_and_pause(&reopened, &checkpoints, stage(), &loser)
+                .await
+                .unwrap(),
+            SettleOutcome::Refused(_)
+        ));
+        assert_eq!(
+            fs::read_dir(checkpoint_dir.path()).unwrap().count(),
+            after_commit
+        );
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert!(matches!(
+            scope.settle(&state, &ending(&scope)).await.unwrap(),
+            SettleOutcome::AlreadySettled
+        ));
+        let history = state.events(&task.id).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnEnded { .. }))
+                .count(),
+            1
+        );
+    }
+}

@@ -1,0 +1,78 @@
+name: ALT-102 HTTPS worker smoke
+
+on:
+  push:
+    branches:
+      - proof/alt102-https-worker
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the exact candidate and fixture
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = 214e07682e607325b2ccee27fda728ecd8eadf04
+          git diff --raw --abbrev=40 --no-renames HEAD^ HEAD -- . \
+            ':(exclude).github/workflows/alt102-https-smoke.yml' \
+            ':(exclude)scripts/alt102-https-smoke.py' |
+            sha256sum --check <(printf '%s  -\n' 2926bcd252831f1e2eaca89b9970e8a0a4856630110d6daa8847b5785b791f3c)
+          printf '%s  %s\n' 8d88d976cf4eebbc05e6c43941b9ff3c5f4888e04602fdd8541c89d789dd99df scripts/alt102-https-smoke.py |
+            sha256sum --check
+
+      - name: Preflight the unprivileged worker
+        shell: bash
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" -ne 0
+          test -x /usr/bin/unshare
+          test -x /usr/sbin/chroot
+          test -x /usr/bin/mount
+          python3 - <<'PY'
+          import socket
+          import tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory(dir="/tmp") as work:
+              with socket.socket(socket.AF_UNIX) as listener:
+                  listener.bind(str(Path(work) / "probe.sock"))
+                  listener.listen()
+          PY
+          /usr/bin/unshare --user --map-root-user --mount true
+          root="$(mktemp -d /tmp/alt102-worker-preflight.XXXXXX)"
+          trap 'rmdir "$root/dir" "$root"' EXIT
+          mkdir "$root/dir"
+          /usr/bin/unshare --user --map-root-user --mount --propagation private /bin/bash -eu -c '
+            mount -t tmpfs -o size=1m tmpfs "$1"
+            printf probe > "$1/smoke"
+            test "$(cat "$1/smoke")" = probe
+          ' bash "$root/dir"
+          openssl version
+          df -h .
+
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Build the locked native CLI
+        env:
+          MSB_HOME: ${{ runner.temp }}/msb
+        run: cargo build --locked --bin altitude
+
+      - name: Run and recover one ordinary task over HTTPS
+        shell: bash
+        run: |
+          ./target/debug/altitude --version
+          env TMPDIR=/tmp python3 scripts/alt102-https-smoke.py ./target/debug/altitude

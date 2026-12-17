@@ -9,7 +9,7 @@ use crate::{
     config::Config,
     task::{
         TaskState,
-        store::{WorkerAdmission, WorkerProbeScope},
+        store::{WorkerAdmission, WorkerProbeScope, WorkerTurnBinding},
     },
     vcs::now_ms,
 };
@@ -23,6 +23,8 @@ pub(super) enum Operation {
     Heartbeat,
     ProbePoll,
     ProbeFinish,
+    TurnStatus,
+    Finish,
 }
 
 impl Operation {
@@ -32,6 +34,8 @@ impl Operation {
             Self::Heartbeat => "heartbeat",
             Self::ProbePoll => "probe_poll",
             Self::ProbeFinish => "probe_finish",
+            Self::TurnStatus => "turn_status",
+            Self::Finish => "finish",
         }
     }
 }
@@ -51,6 +55,20 @@ pub(super) enum Request {
         signature: Signature,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<ProbeReceipt>,
+    },
+    Finish {
+        worker: String,
+        id: Uuid,
+        key: EndpointId,
+        signature: Signature,
+        completion: Box<super::worker_turn::Completion>,
+    },
+    TurnStatusProof {
+        worker: String,
+        id: Uuid,
+        key: EndpointId,
+        signature: Signature,
+        subject: TurnSubject,
     },
 }
 
@@ -75,6 +93,37 @@ impl ProbeReceipt {
         bytes.extend(self.probe_id.as_bytes());
         bytes.extend(self.delivery_id.as_bytes());
         bytes.push(u8::from(self.present));
+        bytes
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TurnSubject {
+    task: String,
+    claim: Uuid,
+    claim_owner: String,
+    sandbox: String,
+}
+
+impl TurnSubject {
+    fn signing_bytes(
+        &self,
+        id: Uuid,
+        audience: EndpointId,
+        worker: &str,
+        key: EndpointId,
+    ) -> Vec<u8> {
+        let mut bytes = signing_bytes(id, audience, worker, Operation::TurnStatus, key);
+        for value in [
+            &self.task,
+            &self.claim.to_string(),
+            &self.claim_owner,
+            &self.sandbox,
+        ] {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
         bytes
     }
 }
@@ -138,6 +187,8 @@ pub(super) async fn execute(
         | Request::Prove {
             worker, operation, ..
         } => (worker, *operation),
+        Request::Finish { worker, .. } => (worker, Operation::Finish),
+        Request::TurnStatusProof { worker, .. } => (worker, Operation::TurnStatus),
     };
     let refused = || (json!({"status": "worker_refused"}), false);
     if !valid_name(worker) || grant.len() != 64 {
@@ -172,6 +223,90 @@ pub(super) async fn execute(
                 None => refused(),
             }
         }
+        Request::Finish {
+            id,
+            key,
+            signature,
+            completion,
+            ..
+        } => {
+            if id.is_nil()
+                || settings
+                    .workers
+                    .as_ref()
+                    .and_then(|w| w.https_url.as_ref())
+                    .is_none()
+                || key
+                    .verify(
+                        &completion.signing_bytes(*id, coordinator, worker, *key)?,
+                        signature,
+                    )
+                    .is_err()
+            {
+                return Ok(refused());
+            }
+            let state = TaskState::open(config, settings.store.as_ref()).await?;
+            let endpoint = key.to_string();
+            if !state
+                .prove_worker_challenge(&scope, &id.to_string(), &endpoint)
+                .await?
+            {
+                return Ok(refused());
+            }
+            match super::worker_turn::finish(
+                config, settings, &state, worker, &audience, &endpoint, completion,
+            )
+            .await?
+            {
+                Some(turn) => (json!({"status":"worker_recorded","turn":turn}), true),
+                None => refused(),
+            }
+        }
+        Request::TurnStatusProof {
+            id,
+            key,
+            signature,
+            subject,
+            ..
+        } => {
+            if id.is_nil()
+                || subject.claim.is_nil()
+                || !valid_name(&subject.task)
+                || !valid_name(&subject.claim_owner)
+                || !valid_name(&subject.sandbox)
+                || key
+                    .verify(
+                        &subject.signing_bytes(*id, coordinator, worker, *key),
+                        signature,
+                    )
+                    .is_err()
+            {
+                return Ok(refused());
+            }
+
+            let state = TaskState::open(config, settings.store.as_ref()).await?;
+            let endpoint = key.to_string();
+            if !state
+                .prove_worker_challenge(&scope, &id.to_string(), &endpoint)
+                .await?
+            {
+                return Ok(refused());
+            }
+            let binding = WorkerTurnBinding {
+                task: &subject.task,
+                claim: &subject.claim.to_string(),
+                claim_owner: &subject.claim_owner,
+                coordinator: &audience,
+                worker,
+                worker_key: &endpoint,
+                sandbox: &subject.sandbox,
+            };
+            if binding.is_current(&state).await? {
+                (json!({"status": "worker_turn_current"}), true)
+            } else {
+                refused()
+            }
+        }
         Request::Prove {
             id,
             key,
@@ -179,7 +314,7 @@ pub(super) async fn execute(
             receipt,
             ..
         } => {
-            if id.is_nil() {
+            if id.is_nil() || matches!(operation, Operation::TurnStatus | Operation::Finish) {
                 return Ok(refused());
             }
             let signed = match (operation, receipt) {
@@ -236,10 +371,19 @@ pub(super) async fn execute(
                 }
                 (Operation::Register | Operation::Heartbeat, None) => {
                     let pending = state.worker_probe_pending(&probe_scope).await?;
-                    (
-                        json!({"status": "worker_admitted", "probe_pending": pending}),
-                        true,
-                    )
+                    let mut reply = json!({"status":"worker_admitted","probe_pending":pending});
+                    if matches!(operation, Operation::Register)
+                        && settings
+                            .workers
+                            .as_ref()
+                            .and_then(|w| w.https_url.as_ref())
+                            .is_some()
+                        && let Some(offer) =
+                            super::worker_turn::offer(&state, worker, &audience, &endpoint).await?
+                    {
+                        reply["offer"] = serde_json::to_value(offer)?;
+                    }
+                    (reply, true)
                 }
                 _ => refused(),
             }
@@ -260,6 +404,153 @@ mod tests {
     use iroh::{EndpointId, SecretKey};
     use serde_json::{Value, json};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn signed_turn_status_requires_current_bound_turn() {
+        use super::{Request, TurnSubject, WorkerTurnBinding, execute, mint_grant};
+        use crate::{
+            config::Config,
+            project::Project,
+            task::{TaskDraft, TaskExecutionMode, TaskHistoryEvent, TaskState},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        )
+        .serve();
+        let settings = super::ServeSettings::default();
+        let grant = mint_grant(config.data_dir(), "fixture").unwrap();
+        let key = SecretKey::generate();
+        let worker = "fixture".to_owned();
+        let state = TaskState::open(&config, None).await.unwrap();
+
+        let challenge = |operation| {
+            execute(
+                &config,
+                &settings,
+                &grant,
+                Request::Challenge {
+                    worker: worker.clone(),
+                    operation,
+                },
+            )
+        };
+        let (response, ok) = challenge(Operation::Register).await.unwrap();
+        assert!(ok);
+        let id = Uuid::parse_str(response["id"].as_str().unwrap()).unwrap();
+        let audience: EndpointId = response["coordinator"].as_str().unwrap().parse().unwrap();
+        let signature = key.sign(&signing_bytes(
+            id,
+            audience,
+            &worker,
+            Operation::Register,
+            key.public(),
+        ));
+        assert!(
+            execute(
+                &config,
+                &settings,
+                &grant,
+                Request::Prove {
+                    worker: worker.clone(),
+                    operation: Operation::Register,
+                    id,
+                    key: key.public(),
+                    signature,
+                    receipt: None,
+                }
+            )
+            .await
+            .unwrap()
+            .1
+        );
+
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "scoped turn".into(),
+                    project: Project::new("scope"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: None,
+                    agent_conversation_id: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let claim = Uuid::new_v4();
+        let subject = TurnSubject {
+            task: task.id.clone(),
+            claim,
+            claim_owner: "invocation".into(),
+            sandbox: "sandbox".into(),
+        };
+        state
+            .claim_start(&task.id, &claim.to_string(), &subject.claim_owner)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .append_events(
+                &task.id,
+                &[TaskHistoryEvent::SandboxProvisioning {
+                    sandbox_id: subject.sandbox.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        WorkerTurnBinding {
+            task: &task.id,
+            claim: &claim.to_string(),
+            claim_owner: &subject.claim_owner,
+            coordinator: &audience.to_string(),
+            worker: &worker,
+            worker_key: &key.public().to_string(),
+            sandbox: &subject.sandbox,
+        }
+        .start(&state, TaskExecutionMode::Autopilot, None)
+        .await
+        .unwrap();
+
+        for (tamper, replay, expected) in [(true, false, false), (false, true, true)] {
+            let (response, accepted) = challenge(Operation::TurnStatus).await.unwrap();
+            assert!(accepted);
+            let id = Uuid::parse_str(response["id"].as_str().unwrap()).unwrap();
+            let signature = key.sign(&subject.signing_bytes(id, audience, &worker, key.public()));
+            let check = || {
+                execute(
+                    &config,
+                    &settings,
+                    &grant,
+                    Request::TurnStatusProof {
+                        worker: worker.clone(),
+                        id,
+                        key: key.public(),
+                        signature,
+                        subject: TurnSubject {
+                            task: subject.task.clone(),
+                            claim,
+                            claim_owner: subject.claim_owner.clone(),
+                            sandbox: if tamper {
+                                "other".into()
+                            } else {
+                                subject.sandbox.clone()
+                            },
+                        },
+                    },
+                )
+            };
+            assert_eq!(check().await.unwrap().1, expected);
+            if replay {
+                assert!(!check().await.unwrap().1);
+            }
+        }
+    }
 
     #[test]
     fn probe_receipt_signature_binds_the_delivery_and_result() {

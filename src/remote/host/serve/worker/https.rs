@@ -1,18 +1,31 @@
-use std::{io, time::Duration};
+use std::{io, path::Path, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
 use tokio::{
+    fs::File,
     signal::unix::{SignalKind, signal},
     time::{self, MissedTickBehavior},
 };
 use uuid::Uuid;
 
-use crate::isolation::{IsolationEngine, TestbedIsolation};
+use crate::{
+    config::Config,
+    instance,
+    isolation::{IsolationEngine, TestbedIsolation},
+    task::{
+        Delivery, TaskDraft, TaskExecutionStatus, TaskState,
+        store::{WorkerOutput, WorkerQuestion},
+    },
+};
 
 use super::super::{
+    once,
+    settings::ServeSettings,
     worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
+    worker_turn::{Completion, MAX_CAPSULE, Offer},
     workers::HEARTBEAT_INTERVAL,
 };
 
@@ -26,6 +39,8 @@ fn bad_response() -> io::Error {
 struct Message {
     version: u32,
     status: String,
+    turn: Option<String>,
+    offer: Option<Offer>,
     id: Option<Uuid>,
     coordinator: Option<EndpointId>,
     #[serde(default)]
@@ -40,7 +55,7 @@ fn valid_sandbox_id(id: &str) -> bool {
     valid_name(id)
 }
 
-pub(super) fn endpoint(value: &str) -> io::Result<Url> {
+pub(in crate::remote::host::serve) fn endpoint(value: &str) -> io::Result<Url> {
     let url = Url::parse(value).map_err(|_| io::Error::other("invalid worker HTTPS endpoint"))?;
     if url.scheme() != "https"
         || !url.has_host()
@@ -80,9 +95,16 @@ impl ClientAdmission<'_> {
                 response.status()
             )));
         }
+        let limit = match request {
+            Request::Prove {
+                operation: Operation::Register,
+                ..
+            } => 160 * 1024,
+            _ => MAX_RESPONSE,
+        };
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
-            if chunk.len() > MAX_RESPONSE.saturating_sub(data.len()) {
+            if chunk.len() > limit.saturating_sub(data.len()) {
                 return Err(bad_response());
             }
             data.extend_from_slice(&chunk);
@@ -128,12 +150,77 @@ impl ClientAdmission<'_> {
         .await
     }
 
-    async fn admit(&self, operation: Operation) -> io::Result<bool> {
+    async fn admit(&self, operation: Operation) -> io::Result<Message> {
         let reply = self.prove(operation, None).await?;
         if reply.status != "worker_admitted" {
             return Err(bad_response());
         }
-        Ok(reply.probe_pending)
+        Ok(reply)
+    }
+
+    async fn finish(&self, completion: &Completion, turn: &str) -> io::Result<()> {
+        let challenge = self
+            .request(&Request::Challenge {
+                worker: self.worker.into(),
+                operation: Operation::Finish,
+            })
+            .await?;
+        let (Some(id), Some(audience)) = (challenge.id, challenge.coordinator) else {
+            return Err(bad_response());
+        };
+        if challenge.status != "worker_challenge" || id.is_nil() {
+            return Err(bad_response());
+        }
+        let key = self.key.public();
+        let signature = self
+            .key
+            .sign(&completion.signing_bytes(id, audience, self.worker, key)?);
+        let reply = self
+            .request(&Request::Finish {
+                worker: self.worker.into(),
+                id,
+                key,
+                signature,
+                completion: Box::new(completion.clone()),
+            })
+            .await?;
+        if reply.status != "worker_recorded" || reply.turn.as_deref() != Some(turn) {
+            return Err(bad_response());
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, base: &Config, offer: &Offer) -> io::Result<()> {
+        if !offer.valid_for(self.worker)
+            || !valid_name(&offer.turn)
+            || !self.worker.starts_with("https-")
+        {
+            return Err(bad_response());
+        }
+        let job = run_turn(base, offer);
+        tokio::pin!(job);
+        let mut interval = time::interval(HEARTBEAT_INTERVAL);
+        interval.tick().await;
+        let completion = loop {
+            tokio::select! {
+                result=&mut job=>break result?,
+                _=interval.tick()=>{
+                    if self.admit(Operation::Heartbeat).await.is_err(){
+                        tracing::warn!("the worker's heartbeat was not acknowledged");
+                    }
+                }
+            }
+        };
+        for _ in 0..3 {
+            if self.finish(&completion, &offer.turn).await.is_ok() {
+                tracing::info!(task=%offer.task,"HTTPS turn recorded");
+                return Ok(());
+            }
+            time::sleep(Duration::from_secs(1)).await;
+        }
+        Err(io::Error::other(
+            "the result was not acknowledged; the worker retained its checkpoint",
+        ))
     }
 
     async fn probe(&self, engine: &TestbedIsolation) -> io::Result<()> {
@@ -184,6 +271,7 @@ pub(super) async fn run(
     grant: &str,
     key: &SecretKey,
     engine: TestbedIsolation,
+    base: &Config,
 ) -> io::Result<()> {
     if !valid_name(worker) || grant.len() != 64 || blake3::Hash::from_hex(grant).is_err() {
         return Err(io::Error::other("invalid HTTPS worker name or grant"));
@@ -205,7 +293,7 @@ pub(super) async fn run(
     let mut interval = time::interval(HEARTBEAT_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut registered = false;
-    tracing::info!("HTTPS worker started; general task dispatch is not enabled");
+    tracing::info!("HTTPS worker started");
     loop {
         tokio::select! {
             _ = term.recv() => return Ok(()),
@@ -221,12 +309,15 @@ pub(super) async fn run(
             result = admission.admit(operation) => result,
         };
         match result {
-            Ok(probe_pending) => {
+            Ok(reply) => {
                 if !registered {
                     tracing::info!("HTTPS worker enrolled");
                 }
                 registered = true;
-                if probe_pending {
+                if let Some(offer) = reply.offer {
+                    return admission.execute(base, &offer).await;
+                }
+                if reply.probe_pending {
                     let result = tokio::select! {
                         _ = term.recv() => return Ok(()),
                         result = time::timeout(Duration::from_secs(8), admission.probe(&engine)) => result,
@@ -244,6 +335,131 @@ pub(super) async fn run(
             }
         }
     }
+}
+
+// The offer selects an agent and a locally installed project. Remote input
+// cannot supply a setup script, credential bundle, mount or executable.
+async fn run_turn(base: &Config, offer: &Offer) -> io::Result<Completion> {
+    let settings = base
+        .settings_if_written()
+        .ok_or_else(|| io::Error::other("missing worker project settings"))?;
+    let project = settings
+        .project(&offer.project)
+        .cloned()
+        .ok_or_else(|| io::Error::other("the assigned project is not installed on this worker"))?;
+    if project.agent.or_else(|| settings.agent()) != Some(offer.agent) {
+        return Err(io::Error::other(
+            "the assigned agent is not configured for this project",
+        ));
+    }
+    let config = base
+        .clone()
+        .with_data_dir(base.data_dir().join("turns").join(&offer.turn));
+    if offer.redelivery && !config.database_path().try_exists()? {
+        return Err(io::Error::other(
+            "this worker lost its turn journal; refusing to run the task twice",
+        ));
+    }
+    let _instance = instance::Instance::claim(&config.database_path()).map_err(io::Error::other)?;
+    let state = TaskState::open(&config, None)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let receipt = state
+        .admit(
+            TaskDraft {
+                intent: offer.intent.clone(),
+                project,
+                operator_id: offer.operator.clone(),
+                operator_label: offer.operator.clone(),
+                host: config.identity()?.label,
+                agent_kind: Some(offer.agent),
+                agent_conversation_id: Some(offer.conversation.clone()),
+            },
+            &Delivery {
+                id: offer.turn.clone(),
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
+    // A replay can redeliver a durable checkpoint but must not boot a second
+    // workspace for a turn whose first execution may still be alive.
+    if receipt.created && offer.redelivery {
+        return Err(io::Error::other(
+            "the original turn is missing from this journal; refusing a second launch",
+        ));
+    }
+    if receipt.created {
+        let engine = TestbedIsolation::new(&config).into_worker_host();
+        once::work(&config, &ServeSettings::default(), state.clone(), engine)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .finish()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    let task = state
+        .get(&receipt.task_id)
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(bad_response)?;
+    if !task.facts.has_capsule
+        || task.facts.has_sandbox
+        || !matches!(
+            task.facts.execution_status,
+            TaskExecutionStatus::Pending | TaskExecutionStatus::Paused
+        )
+    {
+        return Err(io::Error::other(
+            "the worker turn has no completed portable checkpoint",
+        ));
+    }
+    let mut output = WorkerOutput {
+        model: task.facts.model,
+        usage: task.facts.usage,
+        questions: Vec::new(),
+    };
+    for thread in state.threads(&task.id).await.map_err(io::Error::other)? {
+        if !thread.resolved {
+            if thread.proposal.is_some() || thread.messages.len() != 1 {
+                return Err(io::Error::other(
+                    "this thread cannot be delivered by the worker",
+                ));
+            }
+            output.questions.push(WorkerQuestion {
+                kind: thread.kind,
+                title: thread.title,
+                body: thread.messages[0].body.clone(),
+            });
+        }
+    }
+    if (task.facts.execution_status == TaskExecutionStatus::Paused) == output.questions.is_empty() {
+        return Err(io::Error::other("the turn has an unsupported outcome"));
+    }
+    let path = Path::new(
+        task.facts
+            .capsule_path
+            .as_deref()
+            .ok_or_else(bad_response)?,
+    );
+    if path.parent() != Some(config.capsules_dir().as_path()) {
+        return Err(bad_response());
+    }
+    let mut file = File::open(path).await?;
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    (&mut file)
+        .take((MAX_CAPSULE + 1) as u64)
+        .read_to_end(&mut data)
+        .await?;
+    if data.is_empty() || data.len() > MAX_CAPSULE {
+        return Err(io::Error::other(
+            "the worker retained an oversized or empty checkpoint",
+        ));
+    }
+    Ok(Completion {
+        task: offer.task.clone(),
+        output,
+        capsule_base64: STANDARD.encode(data),
+    })
 }
 
 #[cfg(test)]
