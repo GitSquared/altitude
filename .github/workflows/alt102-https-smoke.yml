@@ -20,14 +20,15 @@ jobs:
       - name: Checkout candidate
         uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Verify the exact candidate and fixture
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = 214e07682e607325b2ccee27fda728ecd8eadf04
-          git diff --raw --abbrev=40 --no-renames HEAD^ HEAD -- . \
+          base=214e07682e607325b2ccee27fda728ecd8eadf04
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --raw --abbrev=40 --no-renames "$base" HEAD -- . \
             ':(exclude).github/workflows/alt102-https-smoke.yml' \
             ':(exclude)scripts/alt102-https-smoke.py' |
             sha256sum --check <(printf '%s  -\n' 2926bcd252831f1e2eaca89b9970e8a0a4856630110d6daa8847b5785b791f3c)
@@ -62,6 +63,21 @@ jobs:
           ' bash "$root/dir"
           openssl version
           df -h .
+
+      - name: Select a Python with modern SQLite
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Check SQLite fixture compatibility
+        run: |
+          python3 - <<'PYTHON'
+          import sqlite3
+          print("Fixture SQLite:", sqlite3.sqlite_version)
+          assert sqlite3.sqlite_version_info >= (3, 38, 0), "fixture needs SQLite JSON operators"
+          with sqlite3.connect(":memory:") as connection:
+              assert connection.execute("""select '{"ok":1}' ->> '$.ok'""").fetchone() == (1,)
+          PYTHON
 
       - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@1.100.0
