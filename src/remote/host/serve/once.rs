@@ -179,6 +179,18 @@ where
     super::run::wait_until_ready(&mut prepared)
         .await
         .map_err(io::Error::other)?;
+    work_prepared(config, settings, store, isolation).await
+}
+
+pub(super) async fn work_prepared<E>(
+    config: &Config,
+    settings: &ServeSettings,
+    store: TaskState,
+    isolation: E,
+) -> Result<Report, Box<dyn Error>>
+where
+    E: IsolationEngine + Clone + 'static,
+{
     let recorder = TaskRecorder::new(
         store,
         isolation,

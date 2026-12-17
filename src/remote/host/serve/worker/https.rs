@@ -1,4 +1,4 @@
-use std::{io, path::Path, time::Duration};
+use std::{io, os::unix::net::UnixListener, path::Path, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
@@ -14,18 +14,19 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     instance,
-    isolation::{IsolationEngine, TestbedIsolation},
+    isolation::{self, IsolationEngine, TestbedIsolation, private_directory},
     task::{
-        Delivery, TaskDraft, TaskExecutionStatus, TaskState,
+        Delivery, TaskDraft, TaskExecutionStatus, TaskHistoryEvent, TaskState,
         store::{WorkerOutput, WorkerQuestion},
     },
 };
 
 use super::super::{
     once,
+    run::wait_until_ready,
     settings::ServeSettings,
     worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
-    worker_turn::{Completion, MAX_CAPSULE, Offer},
+    worker_turn::{Completion, Decision, MAX_CAPSULE, Offer},
     workers::HEARTBEAT_INTERVAL,
 };
 
@@ -190,6 +191,59 @@ impl ClientAdmission<'_> {
         Ok(())
     }
 
+    async fn confirm_decision(&self, offer: &Offer, accept: bool) -> io::Result<()> {
+        for _ in 0..2 {
+            if self.decide(offer, accept).await.is_ok() {
+                return Ok(());
+            }
+            time::sleep(Duration::from_secs(1)).await;
+        }
+        self.decide(offer, accept).await
+    }
+
+    async fn decide(&self, offer: &Offer, accept: bool) -> io::Result<()> {
+        let decision = Decision {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            revision: offer.revision,
+            accept,
+        };
+        let challenge = self
+            .request(&Request::Challenge {
+                worker: self.worker.into(),
+                operation: decision.operation(),
+            })
+            .await?;
+        let (Some(id), Some(audience)) = (challenge.id, challenge.coordinator) else {
+            return Err(bad_response());
+        };
+        if challenge.status != "worker_challenge" || id.is_nil() {
+            return Err(bad_response());
+        }
+        let key = self.key.public();
+        let signature = self
+            .key
+            .sign(&decision.signing_bytes(id, audience, self.worker, key)?);
+        let reply = self
+            .request(&Request::Decide {
+                worker: self.worker.into(),
+                id,
+                key,
+                signature,
+                decision,
+            })
+            .await?;
+        let status = if accept {
+            "worker_turn_started"
+        } else {
+            "worker_turn_declined"
+        };
+        if reply.status != status || reply.turn.as_deref() != Some(&offer.turn) {
+            return Err(bad_response());
+        }
+        Ok(())
+    }
+
     async fn execute(&self, base: &Config, offer: &Offer) -> io::Result<()> {
         if !offer.valid_for(self.worker)
             || !valid_name(&offer.turn)
@@ -197,7 +251,7 @@ impl ClientAdmission<'_> {
         {
             return Err(bad_response());
         }
-        let job = run_turn(base, offer);
+        let job = run_turn(self, base, offer);
         tokio::pin!(job);
         let mut interval = time::interval(HEARTBEAT_INTERVAL);
         interval.tick().await;
@@ -339,65 +393,57 @@ pub(super) async fn run(
 
 // The offer selects an agent and a locally installed project. Remote input
 // cannot supply a setup script, credential bundle, mount or executable.
-async fn run_turn(base: &Config, offer: &Offer) -> io::Result<Completion> {
-    let settings = base
-        .settings_if_written()
-        .ok_or_else(|| io::Error::other("missing worker project settings"))?;
-    let project = settings
-        .project(&offer.project)
-        .cloned()
-        .ok_or_else(|| io::Error::other("the assigned project is not installed on this worker"))?;
-    if project.agent.or_else(|| settings.agent()) != Some(offer.agent) {
-        return Err(io::Error::other(
-            "the assigned agent is not configured for this project",
-        ));
-    }
+async fn run_turn(
+    admission: &ClientAdmission<'_>,
+    base: &Config,
+    offer: &Offer,
+) -> io::Result<Completion> {
     let config = base
         .clone()
         .with_data_dir(base.data_dir().join("turns").join(&offer.turn));
-    if offer.redelivery && !config.database_path().try_exists()? {
+    if offer.revision.is_none() && !config.database_path().try_exists()? {
         return Err(io::Error::other(
             "this worker lost its turn journal; refusing to run the task twice",
         ));
     }
     let _instance = instance::Instance::claim(&config.database_path()).map_err(io::Error::other)?;
-    let state = TaskState::open(&config, None)
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let receipt = state
-        .admit(
-            TaskDraft {
-                intent: offer.intent.clone(),
-                project,
-                operator_id: offer.operator.clone(),
-                operator_label: offer.operator.clone(),
-                host: config.identity()?.label,
-                agent_kind: Some(offer.agent),
-                agent_conversation_id: Some(offer.conversation.clone()),
-            },
-            &Delivery {
-                id: offer.turn.clone(),
-            },
-        )
-        .await
-        .map_err(io::Error::other)?;
-    // A replay can redeliver a durable checkpoint but must not boot a second
-    // workspace for a turn whose first execution may still be alive.
-    if receipt.created && offer.redelivery {
-        return Err(io::Error::other(
-            "the original turn is missing from this journal; refusing a second launch",
-        ));
-    }
-    if receipt.created {
+    let prepared = prepare_turn(base, &config, offer).await;
+    let (state, task_id) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) if offer.revision.is_some() => {
+            admission.confirm_decision(offer, false).await?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    if !local_launch_claimed(&state, &task_id).await? {
         let engine = TestbedIsolation::new(&config).into_worker_host();
-        once::work(&config, &ServeSettings::default(), state.clone(), engine)
+        let ready = async {
+            preflight_channel(&config)?;
+            let mut prepared = isolation::prepare(engine.clone());
+            wait_until_ready(&mut prepared)
+                .await
+                .map_err(io::Error::other)
+        }
+        .await;
+        if let Err(error) = ready {
+            if offer.revision.is_some() {
+                admission.confirm_decision(offer, false).await?;
+            }
+            return Err(error);
+        }
+        admission.confirm_decision(offer, true).await?;
+        // Once the runner records StartClaimed in this locked journal, even
+        // interrupted preparation may have external effects. Only a complete
+        // existing result is eligible for delivery after that boundary.
+        once::work_prepared(&config, &ServeSettings::default(), state.clone(), engine)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
             .finish()
             .map_err(|e| io::Error::other(e.to_string()))?;
     }
     let task = state
-        .get(&receipt.task_id)
+        .get(&task_id)
         .await
         .map_err(io::Error::other)?
         .ok_or_else(bad_response)?;
@@ -462,9 +508,121 @@ async fn run_turn(base: &Config, offer: &Offer) -> io::Result<Completion> {
     })
 }
 
+async fn prepare_turn(
+    base: &Config,
+    config: &Config,
+    offer: &Offer,
+) -> io::Result<(TaskState, String)> {
+    let settings = base
+        .settings_if_written()
+        .ok_or_else(|| io::Error::other("missing worker project settings"))?;
+    let project = settings
+        .project(&offer.project)
+        .cloned()
+        .ok_or_else(|| io::Error::other("the assigned project is not installed on this worker"))?;
+    if project.agent.or_else(|| settings.agent()) != Some(offer.agent) {
+        return Err(io::Error::other(
+            "the assigned agent is not configured for this project",
+        ));
+    }
+    let state = TaskState::open(config, None)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let receipt = state
+        .admit(
+            TaskDraft {
+                intent: offer.intent.clone(),
+                project,
+                operator_id: offer.operator.clone(),
+                operator_label: offer.operator.clone(),
+                host: config.identity()?.label,
+                agent_kind: Some(offer.agent),
+                agent_conversation_id: Some(offer.conversation.clone()),
+            },
+            &Delivery {
+                id: offer.turn.clone(),
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
+    if receipt.created && offer.revision.is_none() {
+        return Err(io::Error::other(
+            "the original turn is missing from this journal; refusing a second launch",
+        ));
+    }
+    Ok((state, receipt.task_id))
+}
+
+async fn local_launch_claimed(state: &TaskState, task_id: &str) -> io::Result<bool> {
+    let events = state.events(task_id).await.map_err(io::Error::other)?;
+    Ok(events
+        .iter()
+        .any(|(_, event)| matches!(event, TaskHistoryEvent::StartClaimed { .. })))
+}
+
+fn preflight_channel(config: &Config) -> io::Result<()> {
+    // Verify the same socket family and directory the real agent channel needs,
+    // before accepting work a restricted host can't start.
+    let path = config.agent_channel_dir();
+    private_directory(&path).map_err(|error| io::Error::other(error.to_string()))?;
+    let temp = tempfile::Builder::new().prefix("ready-").tempdir_in(path)?;
+    let _listener = UnixListener::bind(temp.path().join("agent.sock"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{endpoint, valid_sandbox_id};
+
+    #[tokio::test]
+    async fn an_existing_journal_is_not_itself_a_launch() {
+        use super::{Config, Offer, TaskState, local_launch_claimed, prepare_turn};
+        use crate::agent::AgentKind;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        fs::create_dir_all(base.settings_path().parent().unwrap()).unwrap();
+        fs::write(
+            base.settings_path(),
+            "[defaults]\nagent = \"pi\"\n[[projects]]\nid = \"demo\"\nname = \"demo\"\n",
+        )
+        .unwrap();
+        let mut offer = Offer {
+            task: "task".into(),
+            project: "demo".into(),
+            intent: "Read this workspace".into(),
+            agent: AgentKind::Pi,
+            conversation: "conversation".into(),
+            operator: "operator".into(),
+            worker: "worker".into(),
+            turn: "turn".into(),
+            revision: Some(7),
+        };
+        let config = base.clone().with_data_dir(root.path().join("journal"));
+        let (_, task_id) = prepare_turn(&base, &config, &offer).await.unwrap();
+        offer.revision = None;
+        let (reopened, recovered_id) = prepare_turn(&base, &config, &offer).await.unwrap();
+        assert_eq!(task_id, recovered_id);
+        assert!(!local_launch_claimed(&reopened, &task_id).await.unwrap());
+
+        reopened
+            .claim_start(&task_id, "start", "this-worker")
+            .await
+            .unwrap()
+            .unwrap();
+        reopened
+            .relinquish_start(&task_id, "start")
+            .await
+            .unwrap()
+            .unwrap();
+        let next = TaskState::open(&config, None).await.unwrap();
+        assert!(local_launch_claimed(&next, &task_id).await.unwrap());
+    }
 
     #[test]
     fn sandbox_probe_accepts_only_one_safe_path_component() {

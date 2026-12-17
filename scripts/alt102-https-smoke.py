@@ -56,6 +56,10 @@ with tempfile.TemporaryDirectory(prefix="altitude-worker-smoke-") as directory:
     committed=[]
     saved=[]
     disconnected = True
+    drop_register = True
+    drop_accept = True
+    register_drops = 0
+    accept_drops = 0
     def once(request):
         proc=invoke([*host,"once","--json"],json.dumps({"version":1,"request":request}))
         try: return json.loads(proc.stdout)
@@ -63,6 +67,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-worker-smoke-") as directory:
     class Shim(BaseHTTPRequestHandler):
         def log_message(self,*a): pass
         def do_POST(self):
+            global register_drops, accept_drops
             self.connection.settimeout(15)
             try:
                 assert self.path=="/worker"
@@ -86,6 +91,18 @@ with tempfile.TemporaryDirectory(prefix="altitude-worker-smoke-") as directory:
                 doc=once(req)
                 statuses.append((body["action"],body.get("operation"),doc["status"]))
                 assert token not in str(doc)
+                if doc["status"]=="worker_admitted" and doc.get("offer") and drop_register:
+                    if not register_drops:
+                        pending=json.loads(invoke([*host,"state","--task",doc["offer"]["task"]]).stdout)
+                        assert pending["execution_status"]=="pending" and pending["start_claim"]
+                        assert doc["offer"]["revision"] is not None
+                        register_drops += 1
+                        self.close_connection=True
+                        return
+                if doc["status"]=="worker_turn_started" and drop_accept:
+                    accept_drops += 1
+                    self.close_connection=True
+                    return
                 if doc["status"]=="worker_recorded":
                     committed.append((doc["turn"],body["id"]))
                     if len(committed)==1:
@@ -159,8 +176,14 @@ printf '%s\n' "$ALTITUDE_WORKER_NAME" "$ALTITUDE_WORKER_TOKEN" "$ALTITUDE_MASTER
             return [x[0] for x in db.execute("select event_type from task_event_logs order by sequence")]
     try:
         code,output=run_worker(worker)
-        assert code!=0 and not errors and not committed
+        assert code!=0 and not errors and not committed and register_drops==1 and accept_drops==3
         journal,=worker.glob("turns/*/altitude.db")
+        assert history(journal)==["intent_expressed"], "ran before acknowledged acceptance"
+        print("lost initial offer left the claim pending; lost all Accept replies left worker journal unstarted",flush=True)
+        drop_register=False
+        drop_accept=False
+        code,output=run_worker(worker)
+        assert code!=0 and not errors and not committed
         before=history(journal)
         print("worker history",before,flush=True)
         if not ns.failed_restart:
@@ -206,6 +229,16 @@ printf '%s\n' "$ALTITUDE_WORKER_NAME" "$ALTITUDE_WORKER_TOKEN" "$ALTITUDE_MASTER
         assert next_id!=task_id
         assert once({"type":"tick"})=={"version":1,"status":"dispatched","task_id":next_id}
         assert history(coordinator/"serve"/"altitude.db").count("sandbox_released")==1
-        print("PASS: normal CLI intake, repeat tick, HTTPS worker, isolated scripted Pi, worker restart, missing journal refused, tamper refused, dropped ACK, one result across fresh coordinators and next task scheduled")
+        worker_name,token,endpoint=ticket.read_text().splitlines()
+        ticket.unlink()
+        (worker_cfg/"config.toml").write_text('[defaults]\nagent = "pi"\n')
+        code,output=run_worker(worker)
+        assert code!=0 and ("decide",None,"worker_turn_declined") in statuses
+        rejected=json.loads(invoke([*host,"state","--task",next_id]).stdout)
+        assert rejected["execution_status"]=="failed" and not rejected["has_sandbox"]
+        assert not rejected["start_claim"] and not rejected["launching_sandbox_id"]
+        assert rejected["releasing_sandbox_id"]==worker_name
+        assert not errors
+        print("PASS: lost offer/Accept replies, crash-safe single execution and exact result replay, signed prelaunch decline released capacity")
     finally:
         server.shutdown();server.server_close();thread.join(timeout=3)

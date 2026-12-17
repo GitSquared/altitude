@@ -23,10 +23,8 @@ use crate::{
     agent::AgentKind,
     config::Config,
     task::{
-        Task, TaskExecutionMode, TaskExecutionStatus, TaskHistoryEvent, TaskState,
-        store::{
-            SettleOutcome, StartOutcome, WorkerCheckpointReceipt, WorkerOutput, WorkerTurnBinding,
-        },
+        Task, TaskExecutionMode, TaskHistoryEvent, TaskState,
+        store::{SettleOutcome, WorkerCheckpointReceipt, WorkerOutput, WorkerTurnBinding},
         tasks_waiting_for_room,
     },
 };
@@ -45,17 +43,18 @@ pub(super) struct Offer {
     pub operator: String,
     pub worker: String,
     pub turn: String,
-    pub redelivery: bool,
+    pub revision: Option<i64>,
 }
 impl Offer {
-    fn new(task: &Task, worker: &str) -> Option<Self> {
+    fn new(task: &Task, worker: &str, fresh: bool) -> Option<Self> {
         let facts = &task.facts;
-        if facts.has_capsule
-            || facts.execution_mode != TaskExecutionMode::Autopilot
-            || !facts.pending_inputs.is_empty()
-            || !facts.pending_replies.is_empty()
-            || facts.opening.is_some()
-            || facts.leading_thread.is_some()
+        if fresh
+            && (facts.has_capsule
+                || facts.execution_mode != TaskExecutionMode::Autopilot
+                || !facts.pending_inputs.is_empty()
+                || !facts.pending_replies.is_empty()
+                || facts.opening.is_some()
+                || facts.leading_thread.is_some())
         {
             return None;
         }
@@ -68,7 +67,7 @@ impl Offer {
             operator: facts.operator_id.clone()?,
             worker: worker.into(),
             turn: String::new(),
-            redelivery: false,
+            revision: None,
         };
         offer.valid_for(worker).then_some(offer)
     }
@@ -162,7 +161,7 @@ pub(super) async fn dispatch(
         let Some(task) = waiting.iter().find(|t| {
             t.facts.active_start_claim().is_none()
                 && t.facts.launching_sandbox_id.is_none()
-                && Offer::new(t, &name).is_some()
+                && Offer::new(t, &name, true).is_some()
         }) else {
             if waiting
                 .iter()
@@ -223,9 +222,6 @@ pub(super) async fn offer(
     else {
         return Ok(None);
     };
-    let Some(mut offer) = Offer::new(&task, worker) else {
-        return Ok(None);
-    };
     let binding = WorkerTurnBinding {
         task: &task.id,
         claim,
@@ -235,26 +231,82 @@ pub(super) async fn offer(
         worker_key: key,
         sandbox: worker,
     };
-    match task.facts.execution_status {
-        TaskExecutionStatus::Pending
-            if task.facts.launching_sandbox_id.as_deref() == Some(worker) =>
-        {
-            if !matches!(
-                binding
-                    .start(state, TaskExecutionMode::Autopilot, None)
-                    .await?,
-                StartOutcome::Started
-            ) {
-                return Ok(None);
-            }
-        }
-        TaskExecutionStatus::Running if binding.is_current(state).await? => {
-            offer.redelivery = true;
-        }
+    let revision = binding.prelaunch_revision(state).await?;
+    let Some(current) = state.get(&task.id).await? else {
+        return Ok(None);
+    };
+    match revision {
+        Some(_) if binding.prelaunch_revision(state).await? == revision => {}
+        None if binding.is_current(state).await? => {}
         _ => return Ok(None),
     }
+    let Some(mut offer) = Offer::new(&current, worker, revision.is_some()) else {
+        return Ok(None);
+    };
+    offer.revision = revision;
     offer.turn = binding.turn_id();
     Ok(Some(offer))
+}
+
+pub(super) async fn decide(
+    state: &TaskState,
+    worker: &str,
+    audience: &str,
+    key: &str,
+    decision: &Decision,
+) -> Result<bool, Box<dyn Error>> {
+    let Some(claim) = claim_id(worker) else {
+        return Ok(false);
+    };
+    let binding = WorkerTurnBinding {
+        task: &decision.task,
+        claim,
+        claim_owner: worker,
+        coordinator: audience,
+        worker,
+        worker_key: key,
+        sandbox: worker,
+    };
+    if !valid_name(&decision.task) || binding.turn_id() != decision.turn {
+        return Ok(false);
+    }
+    Ok(if decision.accept {
+        binding.accept(state, decision.revision).await?
+    } else if let Some(revision) = decision.revision {
+        binding.decline(state, revision).await?
+    } else {
+        false
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Decision {
+    pub task: String,
+    pub turn: String,
+    pub revision: Option<i64>,
+    pub accept: bool,
+}
+
+impl Decision {
+    pub(super) fn operation(&self) -> Operation {
+        if self.accept {
+            Operation::Accept
+        } else {
+            Operation::Decline
+        }
+    }
+    pub(super) fn signing_bytes(
+        &self,
+        id: Uuid,
+        audience: EndpointId,
+        worker: &str,
+        key: EndpointId,
+    ) -> io::Result<Vec<u8>> {
+        let mut bytes = worker_https::signing_bytes(id, audience, worker, self.operation(), key);
+        bytes.extend_from_slice(blake3::hash(&serde_json::to_vec(self)?).as_bytes());
+        Ok(bytes)
+    }
 }
 
 pub(super) async fn finish(
@@ -315,4 +367,125 @@ pub(super) async fn finish(
         SettleOutcome::Settled | SettleOutcome::AlreadySettled
     )
     .then(|| binding.turn_id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        project::Project,
+        task::{TaskDraft, TaskExecutionStatus},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lost_offer_or_acceptance_does_not_spend_a_second_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        );
+        let state = TaskState::open(&config, None).await.unwrap();
+        let restarted = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "check the workspace".into(),
+                    project: Project::new("fixture"),
+                    operator_id: "fixture-operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "test".into(),
+                    agent_kind: Some(AgentKind::Pi),
+                    agent_conversation_id: Some("fixture-conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let claim = Uuid::new_v4().to_string();
+        let worker = format!("https-{claim}");
+        state
+            .claim_start(&task.id, &claim, &worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
+                .await
+                .unwrap()
+        );
+        let first = offer(&state, &worker, "audience", "key")
+            .await
+            .unwrap()
+            .unwrap();
+        let retry = offer(&restarted, &worker, "audience", "key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.revision, retry.revision);
+        assert_eq!(first.turn, retry.turn);
+        assert!(first.revision.is_some());
+        assert_eq!(
+            state
+                .get(&task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts
+                .execution_status,
+            TaskExecutionStatus::Pending
+        );
+        let mut decision = Decision {
+            task: retry.task,
+            turn: retry.turn,
+            revision: retry.revision,
+            accept: true,
+        };
+        assert!(
+            decide(&state, &worker, "audience", "key", &decision)
+                .await
+                .unwrap()
+        );
+        let redelivery = offer(&restarted, &worker, "audience", "key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(redelivery.turn, decision.turn);
+        assert_eq!(redelivery.revision, None);
+        assert!(
+            decide(&restarted, &worker, "audience", "key", &decision)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !decide(&restarted, &worker, "audience", "wrong-key", &decision)
+                .await
+                .unwrap()
+        );
+        decision.accept = false;
+        assert!(
+            !decide(&restarted, &worker, "audience", "key", &decision)
+                .await
+                .unwrap()
+        );
+        let events = restarted.events(&task.id).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            state
+                .get(&task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts
+                .has_sandbox
+        );
+    }
 }

@@ -25,6 +25,8 @@ pub(super) enum Operation {
     ProbeFinish,
     TurnStatus,
     Finish,
+    Accept,
+    Decline,
 }
 
 impl Operation {
@@ -36,6 +38,8 @@ impl Operation {
             Self::ProbeFinish => "probe_finish",
             Self::TurnStatus => "turn_status",
             Self::Finish => "finish",
+            Self::Accept => "accept",
+            Self::Decline => "decline",
         }
     }
 }
@@ -62,6 +66,13 @@ pub(super) enum Request {
         key: EndpointId,
         signature: Signature,
         completion: Box<super::worker_turn::Completion>,
+    },
+    Decide {
+        worker: String,
+        id: Uuid,
+        key: EndpointId,
+        signature: Signature,
+        decision: super::worker_turn::Decision,
     },
     TurnStatusProof {
         worker: String,
@@ -188,6 +199,9 @@ pub(super) async fn execute(
             worker, operation, ..
         } => (worker, *operation),
         Request::Finish { worker, .. } => (worker, Operation::Finish),
+        Request::Decide {
+            worker, decision, ..
+        } => (worker, decision.operation()),
         Request::TurnStatusProof { worker, .. } => (worker, Operation::TurnStatus),
     };
     let refused = || (json!({"status": "worker_refused"}), false);
@@ -221,6 +235,47 @@ pub(super) async fn execute(
                     true,
                 ),
                 None => refused(),
+            }
+        }
+        Request::Decide {
+            id,
+            key,
+            signature,
+            decision,
+            ..
+        } => {
+            if id.is_nil()
+                || settings
+                    .workers
+                    .as_ref()
+                    .and_then(|w| w.https_url.as_ref())
+                    .is_none()
+                || key
+                    .verify(
+                        &decision.signing_bytes(*id, coordinator, worker, *key)?,
+                        signature,
+                    )
+                    .is_err()
+            {
+                return Ok(refused());
+            }
+            let state = TaskState::open(config, settings.store.as_ref()).await?;
+            let endpoint = key.to_string();
+            if state
+                .prove_worker_challenge(&scope, &id.to_string(), &endpoint)
+                .await?
+                && super::worker_turn::decide(&state, worker, &audience, &endpoint, decision)
+                    .await?
+            {
+                (
+                    json!({
+                        "status": if decision.accept {"worker_turn_started"} else {"worker_turn_declined"},
+                        "turn": decision.turn,
+                    }),
+                    true,
+                )
+            } else {
+                refused()
             }
         }
         Request::Finish {
@@ -314,7 +369,15 @@ pub(super) async fn execute(
             receipt,
             ..
         } => {
-            if id.is_nil() || matches!(operation, Operation::TurnStatus | Operation::Finish) {
+            if id.is_nil()
+                || matches!(
+                    operation,
+                    Operation::TurnStatus
+                        | Operation::Finish
+                        | Operation::Accept
+                        | Operation::Decline
+                )
+            {
                 return Ok(refused());
             }
             let signed = match (operation, receipt) {
@@ -411,7 +474,7 @@ mod tests {
         use crate::{
             config::Config,
             project::Project,
-            task::{TaskDraft, TaskExecutionMode, TaskHistoryEvent, TaskState},
+            task::{TaskDraft, TaskHistoryEvent, TaskState},
         };
         let root = tempfile::tempdir().unwrap();
         let config = Config::at(
@@ -504,7 +567,7 @@ mod tests {
             )
             .await
             .unwrap();
-        WorkerTurnBinding {
+        let binding = WorkerTurnBinding {
             task: &task.id,
             claim: &claim.to_string(),
             claim_owner: &subject.claim_owner,
@@ -512,10 +575,10 @@ mod tests {
             worker: &worker,
             worker_key: &key.public().to_string(),
             sandbox: &subject.sandbox,
-        }
-        .start(&state, TaskExecutionMode::Autopilot, None)
-        .await
-        .unwrap();
+        };
+        let revision = binding.prelaunch_revision(&state).await.unwrap();
+        assert!(revision.is_some());
+        assert!(binding.accept(&state, revision).await.unwrap());
 
         for (tamper, replay, expected) in [(true, false, false), (false, true, true)] {
             let (response, accepted) = challenge(Operation::TurnStatus).await.unwrap();

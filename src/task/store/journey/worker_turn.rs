@@ -15,7 +15,7 @@ use crate::task::{
 };
 
 use super::{
-    ClaimBackend, JOURNEY_ATTEMPTS, JourneyBackend, SettleOutcome, StartDraft, StartOutcome,
+    ClaimBackend, JOURNEY_ATTEMPTS, JourneyBackend, SettleOutcome, StartDraft, TaskRevision,
     TaskState, record_settle_on,
 };
 
@@ -140,50 +140,58 @@ impl WorkerTurnBinding<'_> {
         .await
     }
 
-    // Only the coordinator, while owning the task's start claim, may issue a turn.
-    // The claim and sandbox reads have to match the revision held by the append.
-    // A replay of this operation is not permission to execute a second time.
-    pub(crate) async fn start(
+    // Read the launch identity and claim at one revision. Schedule discovery
+    // is not permission to accept or release a task that has since moved on.
+    pub(crate) async fn prelaunch_revision(
         &self,
         state: &TaskState,
-        execution_mode: TaskExecutionMode,
-        answering_thread_id: Option<String>,
-    ) -> Result<StartOutcome, TaskError> {
-        let draft = StartDraft {
-            turn_id: self.turn_id(),
-            sandbox_id: self.sandbox.to_owned(),
-            execution_mode,
-            answering_thread_id,
+    ) -> Result<Option<i64>, TaskError> {
+        let Some(read) = state.read_start(self.task, &self.turn_id()).await? else {
+            return Ok(None);
         };
-        for _ in 0..JOURNEY_ATTEMPTS {
-            let Some(read) = state.read_start(self.task, &draft.turn_id).await? else {
-                return Ok(StartOutcome::Refused("this task is no longer in play"));
-            };
-            if !read.kept || read.bound_sandbox_id.as_deref() != Some(self.sandbox) {
-                return Ok(StartOutcome::Refused("the task's sandbox changed"));
-            }
-            if read.turn_recorded {
-                return Ok(StartOutcome::Refused("this worker turn was already opened"));
-            }
-            let Some(claim) = state.read_claim(self.task, self.claim).await? else {
-                return Ok(StartOutcome::Refused("this task is no longer in play"));
-            };
-            if read.revision != claim.revision {
-                continue;
-            }
-            if !claim
+        if !read.kept
+            || read.turn_recorded
+            || read.bound_sandbox_id.as_deref() != Some(self.sandbox)
+        {
+            return Ok(None);
+        }
+        let Some(task) = state.read_task(self.task).await? else {
+            return Ok(None);
+        };
+        if task.has_sandbox || task.launching_sandbox_id.as_deref() != Some(self.sandbox) {
+            return Ok(None);
+        }
+        let Some(claim) = state.read_claim(self.task, self.claim).await? else {
+            return Ok(None);
+        };
+        Ok((read.revision == claim.revision
+            && !claim.facts.accepted
+            && !claim.facts.borrowed
+            && claim
                 .facts
                 .active_claim()
-                .is_some_and(|claim| claim.id == self.claim && claim.owner == self.claim_owner)
-            {
-                return Ok(StartOutcome::Refused(
-                    "the worker's start claim is no longer held",
-                ));
-            }
+                .is_some_and(|claim| claim.id == self.claim && claim.owner == self.claim_owner))
+        .then_some(read.revision.0))
+    }
+
+    pub(crate) async fn accept(
+        &self,
+        state: &TaskState,
+        revision: Option<i64>,
+    ) -> Result<bool, TaskError> {
+        if let Some(revision) = revision
+            && self.prelaunch_revision(state).await? == Some(revision)
+        {
+            let draft = StartDraft {
+                turn_id: self.turn_id(),
+                sandbox_id: self.sandbox.into(),
+                execution_mode: TaskExecutionMode::Autopilot,
+                answering_thread_id: None,
+            };
             if JourneyBackend::append_guarded(
                 state,
                 self.task,
-                read.revision,
+                TaskRevision(revision),
                 &[
                     TaskHistoryEvent::SandboxProvisioned {
                         has_sandbox: true,
@@ -194,10 +202,41 @@ impl WorkerTurnBinding<'_> {
             )
             .await?
             {
-                return Ok(StartOutcome::Started);
+                return Ok(true);
             }
         }
-        Ok(StartOutcome::Contended)
+        // An authenticated retry may attest an already accepted turn; only
+        // the worker's own locked journal can authorize local execution.
+        self.is_current(state).await
+    }
+
+    pub(crate) async fn decline(
+        &self,
+        state: &TaskState,
+        revision: i64,
+    ) -> Result<bool, TaskError> {
+        if self.prelaunch_revision(state).await? != Some(revision) {
+            return Ok(false);
+        }
+        JourneyBackend::append_guarded(
+            state,
+            self.task,
+            TaskRevision(revision),
+            &[
+                TaskHistoryEvent::StartRelinquished {
+                    claim_id: self.claim.into(),
+                },
+                TaskHistoryEvent::SandboxRemoved { has_sandbox: false },
+                TaskHistoryEvent::ExecutionFailed {
+                    execution_status: TaskExecutionStatus::Failed,
+                    error: "the HTTPS worker could not prepare this task".into(),
+                },
+                TaskHistoryEvent::SandboxReleasing {
+                    sandbox_id: self.sandbox.into(),
+                },
+            ],
+        )
+        .await
     }
 
     // Stage and settle under the coordinator's existing store ownership. The
@@ -507,12 +546,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            old.start(&state, TaskExecutionMode::Autopilot, None)
-                .await
-                .unwrap(),
-            StartOutcome::Refused(_)
-        ));
+        let revision = scope.prelaunch_revision(&state).await.unwrap().unwrap();
+        assert_eq!(old.prelaunch_revision(&state).await.unwrap(), None);
+        assert!(!old.accept(&state, Some(revision)).await.unwrap());
+        assert!(!old.decline(&state, revision).await.unwrap());
         let wrong_worker = WorkerTurnBinding {
             worker_key: "other-key",
             ..scope
@@ -525,29 +562,86 @@ mod tests {
             claim_owner: "other-owner",
             ..scope
         };
-        assert!(matches!(
-            wrong_owner
-                .start(&state, TaskExecutionMode::Autopilot, None)
-                .await
-                .unwrap(),
-            StartOutcome::Refused(_)
-        ));
-        assert!(matches!(
-            wrong_sandbox
-                .start(&state, TaskExecutionMode::Autopilot, None)
-                .await
-                .unwrap(),
-            StartOutcome::Refused(_)
-        ));
+        assert!(!wrong_owner.accept(&state, Some(revision)).await.unwrap());
+        assert!(!wrong_sandbox.accept(&state, Some(revision)).await.unwrap());
         let (one, two) = tokio::join!(
-            scope.start(&state, TaskExecutionMode::Autopilot, None),
-            scope.start(&retry, TaskExecutionMode::Autopilot, None),
+            scope.accept(&state, Some(revision)),
+            scope.accept(&retry, Some(revision)),
         );
-        assert!(matches!(
-            (one.unwrap(), two.unwrap()),
-            (StartOutcome::Started, StartOutcome::Refused(_))
-                | (StartOutcome::Refused(_), StartOutcome::Started)
-        ));
+        assert!(one.unwrap() && two.unwrap());
+        assert_eq!(
+            state
+                .events(&task.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|(_, event)| { matches!(event, TaskHistoryEvent::TurnStarted { .. }) })
+                .count(),
+            1,
+        );
+        assert!(scope.accept(&retry, None).await.unwrap());
+        assert!(!scope.decline(&retry, revision).await.unwrap());
+        let declined = state
+            .create(
+                TaskDraft {
+                    intent: "task with an unavailable worker runtime".into(),
+                    project: Project::new("worker-turn"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: None,
+                    agent_conversation_id: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let rejected = WorkerTurnBinding {
+            task: &declined.id,
+            claim: "rejected-claim",
+            claim_owner: "rejected-worker",
+            worker: "rejected-worker",
+            sandbox: "rejected-worker",
+            ..scope
+        };
+        state
+            .claim_start(&declined.id, rejected.claim, rejected.claim_owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            WorkerTurnBinding::launch(&state, &declined.id, rejected.claim, rejected.sandbox)
+                .await
+                .unwrap()
+        );
+        // These are the facts after either of two identical offers: getting or
+        // losing a Register response must not yet spend the claim.
+        let revision = rejected.prelaunch_revision(&state).await.unwrap().unwrap();
+        assert_eq!(
+            rejected.prelaunch_revision(&retry).await.unwrap(),
+            Some(revision)
+        );
+        assert_eq!(
+            state
+                .get(&declined.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts
+                .execution_status,
+            TaskExecutionStatus::Pending
+        );
+        assert!(rejected.decline(&retry, revision).await.unwrap());
+        assert!(!rejected.accept(&state, Some(revision)).await.unwrap());
+        assert!(!rejected.decline(&state, revision).await.unwrap());
+        let facts = state.get(&declined.id).await.unwrap().unwrap().facts;
+        assert_eq!(facts.execution_status, TaskExecutionStatus::Failed);
+        assert!(!facts.has_sandbox && facts.active_start_claim().is_none());
+        assert_eq!(
+            facts.releasing_sandbox_id.as_deref(),
+            Some(rejected.sandbox)
+        );
         let ending = |scope: &WorkerTurnBinding| {
             [TaskHistoryEvent::TurnEnded {
                 turn_id: scope.turn_id(),

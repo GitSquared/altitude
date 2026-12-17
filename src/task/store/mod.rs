@@ -40,7 +40,7 @@ pub(crate) use worker_probe::Scope as WorkerProbeScope;
 
 pub use intake::{Delivery, IntakeCommit, IntakeReceipt};
 pub(crate) use journey::{
-    SettleOutcome, StartOutcome, init_store,
+    SettleOutcome, init_store,
     worker_turn::{WorkerCheckpointReceipt, WorkerOutput, WorkerQuestion, WorkerTurnBinding},
 };
 pub use journey::{StoreKind, StoreSettings, TaskState};
