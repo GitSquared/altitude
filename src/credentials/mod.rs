@@ -418,6 +418,16 @@ where
                 // read, so the answer falls back to what they are.
                 _ => self.saved_credential(&profile),
             };
+            // A status check reads whether a sign-in is there, not whether it still works.
+            let answer = if answer.signed_in && self.sign_in_has_ended(&profile) {
+                CredentialAnswer {
+                    signed_in: false,
+                    output: "the sign-in has ended; sign in again".to_owned(),
+                    is_verified: true,
+                }
+            } else {
+                answer
+            };
             answers.push((profile, answer));
         }
         Ok(answers)
@@ -478,11 +488,12 @@ fn expiry_of(credentials: &Credentials<impl IsolationEngine>, profile: &str) -> 
     credentials
         .sign_in_expiry(profile)
         .map(freshness::Expiry::new)
-        .map(|expiry| expiry.describe(can_renew(profile, credentials.agents())))
-}
-
-pub fn can_renew(profile: &str, agents: &AgentEngines) -> bool {
-    profile_recipe(profile, agents).is_ok_and(|recipe| recipe.sign_in_renewal.is_some())
+        .map(|expiry| {
+            expiry.describe(
+                credentials.can_renew(profile),
+                credentials.sign_in_renewable_until(profile),
+            )
+        })
 }
 
 impl<E: IsolationEngine> Credentials<E> {
@@ -494,22 +505,38 @@ impl<E: IsolationEngine> Credentials<E> {
         profile_recipe(profile, &self.agents)
     }
 
+    // Whether using the sign-in can still extend it: the provider has a way, and the
+    // sign-in has not passed the last moment that way works.
     pub fn can_renew(&self, profile: &str) -> bool {
         self.recipe(profile)
             .is_ok_and(|recipe| recipe.sign_in_renewal.is_some())
+            && self
+                .sign_in_renewable_until(profile)
+                .is_none_or(|until| until > freshness::now_ms())
     }
 
-    pub(crate) fn agents(&self) -> &AgentEngines {
-        &self.agents
+    // Spent, and nothing this machine can do brings it back: only signing in again does.
+    pub fn sign_in_has_ended(&self, profile: &str) -> bool {
+        self.sign_in_expiry(profile)
+            .is_some_and(|expires_at| expires_at <= freshness::now_ms())
+            && !self.can_renew(profile)
     }
 
     // What this profile's own provider says about the sign-in in it: the file it keeps, and
     // the deadline inside it. The credential layer carries the answer and nothing else.
     pub fn sign_in_expiry(&self, profile: &str) -> Option<i64> {
         let recipe = self.recipe(profile).ok()?;
+        (recipe.read_sign_in_expiry?)(&self.sign_in_contents(&recipe, profile)?)
+    }
+
+    pub fn sign_in_renewable_until(&self, profile: &str) -> Option<i64> {
+        let recipe = self.recipe(profile).ok()?;
+        (recipe.read_sign_in_renewable_until?)(&self.sign_in_contents(&recipe, profile)?)
+    }
+
+    fn sign_in_contents(&self, recipe: &ProfileRecipe, profile: &str) -> Option<String> {
         let name = recipe.sign_in_file?;
-        let contents = fs::read_to_string(self.config.profile_dir(profile).join(name)).ok()?;
-        (recipe.read_sign_in_expiry?)(&contents)
+        fs::read_to_string(self.config.profile_dir(profile).join(name)).ok()
     }
 }
 

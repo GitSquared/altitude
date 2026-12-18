@@ -28,6 +28,9 @@ pub struct ProfileRecipe {
     // the files that hold it. A provider with no sign-in says so with `None`s.
     pub sign_in_file: Option<&'static str>,
     pub read_sign_in_expiry: Option<fn(&str) -> Option<i64>>,
+    // The last moment using the sign-in can still renew it, for a provider whose sign-in
+    // has one: past it, only signing in again brings the profile back.
+    pub read_sign_in_renewable_until: Option<fn(&str) -> Option<i64>>,
     pub sign_in_renewal: Option<&'static str>,
     pub sign_in_files: &'static [&'static str],
     // A sandbox that keeps its own copy is given the sign-in without what renews it, so

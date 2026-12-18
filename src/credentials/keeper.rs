@@ -289,7 +289,14 @@ where
 {
     match credentials.renew_if_due(profile).await {
         Ok(Renewal::Renewed) => tracing::info!(profile, "the sign-in is renewed"),
-        Ok(Renewal::NotDue | Renewal::NothingToRenew) => {}
+        Ok(Renewal::NotDue | Renewal::NothingToRenew) => {
+            if credentials.sign_in_has_ended(profile) {
+                tracing::warn!(
+                    profile,
+                    "a sign-in about to be used has ended; it needs a new sign-in"
+                );
+            }
+        }
         Ok(Renewal::NoSignIn) => {
             tracing::warn!(profile, "a sign-in that is due has no file to renew")
         }

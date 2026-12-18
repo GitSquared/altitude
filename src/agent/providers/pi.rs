@@ -279,6 +279,7 @@ impl AgentEngine for PiCode {
         ProfileRecipe {
             sign_in_file: None,
             read_sign_in_expiry: None,
+            read_sign_in_renewable_until: None,
             sign_in_renewal: None,
             sign_in_files: &[],
             sign_in_without_renewal: None,

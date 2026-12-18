@@ -53,6 +53,7 @@ pub fn scripted_vcs_recipe() -> ProfileRecipe {
         status_command: "true",
         sign_in_file: None,
         read_sign_in_expiry: None,
+        read_sign_in_renewable_until: None,
         sign_in_renewal: None,
         sign_in_files: &[],
         sign_in_without_renewal: None,
@@ -79,6 +80,7 @@ impl AgentEngine for ScriptedAgent {
             status_command: "true",
             sign_in_file: None,
             read_sign_in_expiry: None,
+            read_sign_in_renewable_until: None,
             sign_in_renewal: None,
             sign_in_files: &[],
             sign_in_without_renewal: None,
@@ -231,7 +233,7 @@ pub fn is_scripted() -> bool {
 // lines are the evidence.
 pub async fn credential_renewal_fixture() -> Result<(), String> {
     use crate::{
-        credentials::{Credentials, freshness, keeper::Keeper},
+        credentials::{Credentials, Renewal, freshness, keeper::Keeper},
         isolation::{PortRelays, TestbedIsolation},
     };
     use tokio::time::Instant;
@@ -245,6 +247,8 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     const RENEW_COMMAND: &str = r#"printf '%s' '{"expiresAt":4102444800000}' > /altitude/fixture/fixture-sign-in.json; echo x >> /altitude/fixture/fixture-attempts"#;
     const REFUSE_COMMAND: &str = r#"echo x >> /altitude/fixture/fixture-attempts; exit 1"#;
     const UNCHANGED_COMMAND: &str = r#"echo x >> /altitude/fixture/fixture-attempts"#;
+    // What Claude leaves behind when its refresh is refused: a deadline of zero.
+    const ZEROED_COMMAND: &str = r#"printf '%s' '{"expiresAt":0}' > /altitude/fixture/fixture-sign-in.json; echo x >> /altitude/fixture/fixture-attempts; exit 1"#;
 
     // The keeper's own lines are the evidence that only profile, deadline and attempt
     // are logged, so a fixture run shows them.
@@ -258,6 +262,11 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
         value.get("expiresAt")?.as_i64()
     }
 
+    fn renewable_until(contents: &str) -> Option<i64> {
+        let value: serde_json::Value = serde_json::from_str(contents).ok()?;
+        value.get("renewableUntil")?.as_i64()
+    }
+
     fn recipe(renew: &'static str) -> ProfileRecipe {
         ProfileRecipe {
             profile: PROFILE.to_owned(),
@@ -267,6 +276,7 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
             status_command: "true",
             sign_in_file: Some(SIGN_IN_FILE),
             read_sign_in_expiry: Some(deadline),
+            read_sign_in_renewable_until: Some(renewable_until),
             sign_in_renewal: Some(renew),
             sign_in_files: &[SIGN_IN_FILE],
             sign_in_without_renewal: None,
@@ -376,6 +386,66 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
         ));
     }
     println!("unchanged: {made} attempt, retry in {retry_in_s}s, before the deadline");
+
+    // A harness that zeroes the deadline when it is refused has not renewed anything,
+    // however much the deadline moved.
+    credentials.override_recipe(PROFILE, recipe(ZEROED_COMMAND));
+    write_sign_in(&sign_in, due)?;
+    match credentials.renew_if_due(PROFILE).await {
+        Ok(Renewal::Refused(_)) => println!("zeroed deadline: refused, not renewed"),
+        other => return Err(format!("a zeroed deadline was taken as {other:?}")),
+    }
+
+    // Past the last moment renewing works, nothing is attempted and the sign-in reads
+    // as ended rather than signed in.
+    credentials.override_recipe(PROFILE, recipe(RENEW_COMMAND));
+    let ended_at = freshness::now_ms() - 60 * 60_000;
+    fs::write(
+        &sign_in,
+        format!("{{\"expiresAt\":0,\"renewableUntil\":{ended_at}}}"),
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = fs::remove_file(&attempts);
+    let mut keeper = Keeper::new(credentials.clone());
+    let _ = keeper.poll().await;
+    let made = attempts_made(&attempts)?;
+    let expires = credentials
+        .summary(PROFILE)
+        .and_then(|summary| summary.expires)
+        .unwrap_or_default();
+    let answers = credentials
+        .answers(vec![PROFILE.to_owned()])
+        .await
+        .map_err(|error| error.to_string())?;
+    let is_signed_in = answers.iter().any(|(_, answer)| answer.signed_in);
+    if made != 0 || is_signed_in || !expires.starts_with("ended 1h ago") {
+        return Err(format!(
+            "an ended sign-in made {made} attempts, reads {expires:?}, signed in: {is_signed_in}"
+        ));
+    }
+    println!("ended: {made} attempts, not signed in, reads {expires:?}");
+
+    // Before that moment the reader is told how long the sign-in has left. Half past
+    // the hour, so the whole hours read the same however long the lines above took.
+    let ends_at = freshness::now_ms() + 330 * 60_000;
+    fs::write(
+        &sign_in,
+        format!(
+            "{{\"expiresAt\":{},\"renewableUntil\":{ends_at}}}",
+            freshness::now_ms() + 150 * 60_000
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    let expires = credentials
+        .summary(PROFILE)
+        .and_then(|summary| summary.expires)
+        .unwrap_or_default();
+    if credentials.sign_in_has_ended(PROFILE)
+        || expires != "expires in 2h; needs a new sign-in in 5h"
+    {
+        return Err(format!("a sign-in ending in 5h reads {expires:?}"));
+    }
+    println!("ending: reads {expires:?}");
 
     println!("credential renewal fixture passed");
     Ok(())

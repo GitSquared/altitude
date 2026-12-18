@@ -26,6 +26,15 @@ fn claude_deadline_ms(contents: &str) -> Option<i64> {
     file.get("claudeAiOauth")?.get("expiresAt")?.as_i64()
 }
 
+// A refresh token has an end of its own that renewing does not move: an organisation's
+// session lasts so long, and after it Claude needs a new sign-in.
+fn claude_refresh_deadline_ms(contents: &str) -> Option<i64> {
+    let file: serde_json::Value = serde_json::from_str(contents).ok()?;
+    file.get("claudeAiOauth")?
+        .get("refreshTokenExpiresAt")?
+        .as_i64()
+}
+
 // Without a refresh token Claude Code uses the access token it has and never refreshes,
 // and it rereads the file when it changes, so a copy handed in later takes over. A copy
 // with nothing to remove comes back as it was, which is how a caller tells the two apart.
@@ -499,6 +508,7 @@ impl AgentEngine for ClaudeCode {
             status_command: "test -s .credentials.json && echo a credential is here",
             sign_in_file: Some(".credentials.json"),
             read_sign_in_expiry: Some(claude_deadline_ms),
+            read_sign_in_renewable_until: Some(claude_refresh_deadline_ms),
             sign_in_renewal: Some(RENEW_COMMAND),
             sign_in_files: &[".credentials.json", ".claude.json"],
             sign_in_without_renewal: Some(claude_sign_in_without_renewal),

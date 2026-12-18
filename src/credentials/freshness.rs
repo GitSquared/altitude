@@ -30,16 +30,31 @@ impl Expiry {
     }
 
     // Said in the terms the reader needs. Whether a spent sign-in can come back is the
-    // provider's answer, not this one's: `renewable` is passed in by whoever asked it.
-    pub fn describe(self, renewable: bool) -> String {
-        let left = self.expires_at_ms - now_ms();
-        match (left >= 0, renewable) {
+    // provider's answer, not this one's: `renewable` and the last moment renewing works
+    // are passed in by whoever asked it.
+    pub fn describe(self, renewable: bool, renewable_until_ms: Option<i64>) -> String {
+        let now = now_ms();
+        let left = self.expires_at_ms - now;
+        let access = match (left >= 0, renewable) {
             (true, _) => format!("expires in {}", span(left)),
             (false, true) => format!(
                 "spent {} ago; renews when a sandbox next uses it",
                 span(-left)
             ),
             (false, false) => format!("expired {} ago and cannot renew itself", span(-left)),
+        };
+        match renewable_until_ms {
+            Some(until) if until > now => {
+                format!("{access}; needs a new sign-in in {}", span(until - now))
+            }
+            // A harness that failed to refresh may write a deadline of its own, so the
+            // end the reader can act on is the later of the two.
+            Some(until) if left < 0 => format!(
+                "ended {} ago; sign in again",
+                span(now - until.max(self.expires_at_ms))
+            ),
+            Some(_) => format!("{access} and cannot renew; sign in again before then"),
+            None => access,
         }
     }
 }
