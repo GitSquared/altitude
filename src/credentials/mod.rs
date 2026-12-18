@@ -332,8 +332,14 @@ where
         .map_err(CredentialsError::Isolation)?;
         self.adopt_renewed_sign_in(profile, &recipe);
         // What the command said about itself is not the question. The profile's own file
-        // is: a renewal that leaves the deadline where it was has not renewed anything.
-        if self.sign_in_expiry(profile) == before {
+        // is: a renewal that does not push the deadline later has not renewed anything.
+        // Claude writes a deadline of zero into a sign-in it failed to refresh, and on a
+        // machine that mounts the profile that lands in the operator's own copy.
+        let is_later = matches!(
+            (self.sign_in_expiry(profile), before),
+            (Some(after), Some(before)) if after > before
+        );
+        if !is_later {
             return Ok(match harness_run {
                 HarnessRun::Exited(0) => Renewal::Unchanged,
                 HarnessRun::Exited(_) => {
