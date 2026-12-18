@@ -194,15 +194,22 @@ where
         // as of the previous turn.
         let task = self.refresh_pull_requests(task).await;
         let engine = self.engine(&task)?;
-        let conversation_id = self.agent_conversation(&task, true).await?;
+        let conversation_id = self.agent_conversation(&task, false).await?;
+        let has_begun = self.conversation_has_begun(&task, &conversation_id).await?;
+        // A conversation that never began has not heard the intent.
+        let prompt = if has_begun {
+            prompt.to_owned()
+        } else {
+            format!("{}\n\n{prompt}", task.facts.intent)
+        };
         self.launch(
             task,
             |recorded| {
                 engine.autopilot_command(
                     &conversation_id,
-                    prompt,
+                    &prompt,
                     &self.turn_context(recorded, TaskExecutionMode::Autopilot),
-                    true,
+                    has_begun,
                 )
             },
             TaskExecutionMode::Autopilot,

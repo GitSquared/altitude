@@ -29,6 +29,28 @@ where
         if !require_transcript {
             return Ok(conversation_id.to_owned());
         }
+        if self.conversation_has_begun(task, conversation_id).await? {
+            Ok(conversation_id.to_owned())
+        } else {
+            self.conversation_failure(
+                task,
+                format!(
+                    "{kind} conversation transcript is missing; the task cannot resume without it"
+                ),
+            )
+            .await
+        }
+    }
+
+    // A first turn the agent refused before it began leaves a workspace worth keeping
+    // and no transcript, so whether there is a conversation to go back to is read from
+    // the transcript rather than from the task having run before.
+    pub(crate) async fn conversation_has_begun(
+        &self,
+        task: &Task,
+        conversation_id: &str,
+    ) -> Result<bool, TaskRecorderError> {
+        let kind = self.agent_kind(task)?;
         let transcript_path = self
             .agents
             .engine(kind)
@@ -38,10 +60,25 @@ where
             .sandbox_id
             .clone()
             .ok_or(TaskRecorderError::Task(TaskError::MissingSandbox))?;
-        match self.isolation.guest_regular_file_exists(sandbox_id, transcript_path).await {
-            Ok(true) => Ok(conversation_id.to_owned()),
-            Ok(false) => self.conversation_failure(task, format!("{kind} conversation transcript is missing; the task cannot resume without it")).await,
-            Err(error) => self.conversation_failure(task, format!("could not read {kind} conversation transcript: {error}")).await,
+        match self
+            .isolation
+            .guest_regular_file_exists(sandbox_id, transcript_path)
+            .await
+        {
+            Ok(true) => Ok(true),
+            // A transcript lost after the conversation began reads the same, and the task
+            // then starts over from its intent in the workspace it kept.
+            Ok(false) => {
+                tracing::warn!(task = %task.id, "the agent's conversation has no transcript; it starts again from the intent");
+                Ok(false)
+            }
+            Err(error) => {
+                self.conversation_failure(
+                    task,
+                    format!("could not read {kind} conversation transcript: {error}"),
+                )
+                .await
+            }
         }
     }
     // What a turn is told about this task. The account belongs to the project's

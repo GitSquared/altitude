@@ -176,13 +176,15 @@ where
         &self,
         task: Task,
     ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
-        let resume = task.facts.has_capsule;
+        let has_capsule = task.facts.has_capsule;
         let task = self.provision(task).await?;
         match task.agent_kind {
             Some(kind) => {
                 let engine = self.agents.engine(kind);
                 let asking = Instant::now();
-                let conversation_id = self.agent_conversation(&task, resume).await?;
+                let conversation_id = self.agent_conversation(&task, false).await?;
+                let resume =
+                    has_capsule && self.conversation_has_begun(&task, &conversation_id).await?;
                 tracing::info!(
                     task = %task.id,
                     elapsed_ms = asking.elapsed().as_millis() as u64,
@@ -196,17 +198,19 @@ where
                         // else is a paused task coming back from its capsule, whose last
                         // turn may be days old, so the agent is told what happened to it
                         // rather than asked to resume.
-                        let prompt = recorded.facts.opening.clone().unwrap_or_else(|| {
-                            if resume {
-                                "altitude paused this task and restored its sandbox from its capsule. You \
+                        let prompt = match recorded.facts.opening.clone() {
+                            // A conversation that never began has not heard the intent.
+                            Some(opening) if has_capsule && !resume => {
+                                format!("{}\n\n{opening}", recorded.facts.intent)
+                            }
+                            Some(opening) => opening,
+                            None if resume => "altitude paused this task and restored its sandbox from its capsule. You \
                                  are continuing the same conversation, and the current time is in the \
                                  context below. Review the conversation and workspace state, then continue \
                                  the task where it left off."
-                                    .to_owned()
-                            } else {
-                                recorded.facts.intent.clone()
-                            }
-                        });
+                                .to_owned(),
+                            None => recorded.facts.intent.clone(),
+                        };
                         engine.autopilot_command(
                             &conversation_id,
                             &prompt,
