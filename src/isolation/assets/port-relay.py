@@ -18,7 +18,7 @@ The channel is host CID 2 on ``ALTITUDE_PORTS_PORT``. A listener is announced wi
 """
 
 import os
-import thread
+import signal
 import socket
 import threading
 import time
@@ -28,9 +28,9 @@ import time
 HOST_CID = 2
 PORT = int(os.environ.get("ALTITUDE_PORTS_PORT", "5001"))
 
-# The terminal's own threads belong to the program the operator is signing in to.
-thread.thread(thread.SIGINT, thread.SIG_IGN)
-thread.thread(thread.SIGHUP, thread.SIG_IGN)
+# The terminal's own signals belong to the program the operator is signing in to.
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 # How often the sandbox's listeners are read, and how long a port that could not
 # be announced waits before trying again. The wait covers a host port that is in
@@ -111,15 +111,15 @@ def orders(port, control, retry_at, stop, closing):
     """One listener: one client per byte altitude sends, until the host hangs up."""
     try:
         while True:
-            thread = control.recv(1)
-            if thread == b"1":
+            order = control.recv(1)
+            if order == b"1":
                 threading.Thread(target=carry, args=(port,), daemon=True).start()
-            elif thread == b"R":
+            elif order == b"R":
                 # No free number on the host for this port yet. The listener is
                 # still here either way, so trying again later is the retry policy.
                 retry_at[port] = time.monotonic() + RETRY_SECONDS
                 break
-            elif thread:
+            elif order:
                 continue
             else:
                 # altitude let go of the relay: this helper has nothing left to
