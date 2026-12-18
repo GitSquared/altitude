@@ -159,6 +159,9 @@ impl WorkersIsolation {
     // this sandbox. A host that is not connected may join again with the sandbox
     // still on it, so the question is left open rather than answered for it.
     async fn sandbox_liveness_of(&self, id: &str) -> SandboxLiveness {
+        if self.fleet.was_removed(id) {
+            return SandboxLiveness::Exited;
+        }
         if !self.control.is_connected(id) {
             return SandboxLiveness::Unknown;
         }

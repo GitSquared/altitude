@@ -25,6 +25,11 @@ pub(crate) const WORKER_NAME_ENV: &str = "ALTITUDE_WORKER_NAME";
 // What every host's token is made from. It never leaves this machine.
 const SECRET_FILE: &str = "workers.secret";
 
+// Part of the infra contract: the hosts something outside altitude removed, one name a
+// line, written by whatever removed them. An unanswered host is otherwise never gone, so
+// a task whose host was deleted under it would wait for that host for ever.
+const REMOVED_FILE: &str = "workers.removed";
+
 // The cadence the worker says it is alive at, and the silence that means it is
 // not: three missed beats. The worker role and this master have to agree on the
 // first, which is why it lives here.
@@ -81,6 +86,7 @@ struct FleetState {
 pub(crate) struct WorkerFleet {
     settings: WorkersSettings,
     secret: String,
+    removed: HashSet<String>,
     ticket: Mutex<Option<String>>,
     state: Mutex<FleetState>,
     changed: Notify,
@@ -94,9 +100,11 @@ impl WorkerFleet {
             ));
         }
         let secret = load_or_create_secret(&data_dir.join(SECRET_FILE))?;
+        let removed = read_removed_hosts(&data_dir.join(REMOVED_FILE))?;
         Ok(Self {
             settings,
             secret,
+            removed,
             ticket: Mutex::new(None),
             state: Mutex::new(FleetState::default()),
             changed: Notify::new(),
@@ -165,6 +173,10 @@ impl WorkerFleet {
             .entry(name.to_owned())
             .or_default()
             .extend(sockets);
+    }
+
+    pub(crate) fn was_removed(&self, name: &str) -> bool {
+        self.removed.contains(name)
     }
 
     pub(crate) fn peer(&self, name: &str) -> Option<EndpointAddr> {
@@ -602,6 +614,19 @@ pub(super) fn https_worker_secret(data_dir: &Path, mint: bool) -> io::Result<Str
         return Err(io::Error::other("the worker secret file is empty"));
     }
     Ok(secret)
+}
+
+fn read_removed_hosts(path: &Path) -> io::Result<HashSet<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(error) => Err(error),
+    }
 }
 
 // The secret every host's per-name token is made from. It is read from disk when it
