@@ -176,18 +176,42 @@ impl ClaudeStream {
                 // operator gets it rather than a sentence about an exit code. A sign-in
                 // that has lapsed is the one case worth naming, because the fix is a
                 // command.
+                // A turn Claude refused before it began carries no `result`: its words
+                // are in `errors`, and that is how an organisation's expired session
+                // arrives.
+                let errors = message
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|errors| {
+                        errors
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
                 let said = message
                     .get("result")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .unwrap_or_default();
+                    .filter(|said| !said.is_empty())
+                    .unwrap_or(&errors);
                 self.sign_in_refused = said.contains("Failed to authenticate")
                     || said.contains("OAuth token revoked")
-                    || said.contains("OAuth token has expired");
+                    || said.contains("OAuth token has expired")
+                    || said.contains("session has expired");
                 self.error = Some(if said.contains("Not logged in") {
                     "Claude is not logged in in its sandbox profile; open an attached \
                      Claude shell and run /login"
                         .to_owned()
+                } else if self.sign_in_refused {
+                    // Claude's own advice names its CLI, which the operator never runs:
+                    // the sign-in a sandbox uses is the one altitude keeps.
+                    format!(
+                        "Claude's sign-in has lapsed; sign in to Claude again from Settings → \
+                         Agents, then reply to this task. Claude said: {said}"
+                    )
                 } else if said.is_empty() {
                     "Claude rejected the turn".to_owned()
                 } else {
