@@ -16,7 +16,7 @@ use crate::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
         LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
-        SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, private_directory,
+        SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, private_directory,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -66,7 +66,7 @@ fn attach_task_agent_socket(
             "invalid testbed task agent socket route",
         ));
     }
-    options.mounts.push(crate::isolation::SandboxMount {
+    options.mounts.push(SandboxMount {
         host_path: source.clone(),
         guest_path: AGENT_SOCKET_GUEST.into(),
         readonly: true,
