@@ -23,10 +23,15 @@ PORT = int(os.environ.get("ALTITUDE_MCP_PORT", "5000"))
 # A host-engine host has no nested microVM to make a vsock to, so its altitude
 # offers the same channel on the host's loopback, which the sandbox shares.
 HOST = os.environ.get("ALTITUDE_MCP_HOST", "127.0.0.1")
+UNIX_SOCKET = os.environ.get("ALTITUDE_MCP_UNIX_SOCKET")
 
 
 def connect():
-    """The channel, over vsock where there is one and TCP on the host otherwise."""
+    """Use the task's mounted Unix socket, or the existing VM transport."""
+    if UNIX_SOCKET is not None:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.connect(UNIX_SOCKET)
+        return connection
     try:
         connection = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         connection.connect((HOST_CID, PORT))

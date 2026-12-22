@@ -1,6 +1,5 @@
 use std::{io, os::unix::net::UnixListener, path::Path, time::Duration};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
@@ -26,7 +25,7 @@ use super::super::{
     run::wait_until_ready,
     settings::ServeSettings,
     worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
-    worker_turn::{Completion, Decision, MAX_CAPSULE, Offer},
+    worker_turn::{Completion, Decision, Offer, encode_capsule},
     workers::HEARTBEAT_INTERVAL,
 };
 
@@ -489,22 +488,12 @@ async fn run_turn(
     if path.parent() != Some(config.capsules_dir().as_path()) {
         return Err(bad_response());
     }
-    let mut file = File::open(path).await?;
-    use tokio::io::AsyncReadExt;
-    let mut data = Vec::new();
-    (&mut file)
-        .take((MAX_CAPSULE + 1) as u64)
-        .read_to_end(&mut data)
-        .await?;
-    if data.is_empty() || data.len() > MAX_CAPSULE {
-        return Err(io::Error::other(
-            "the worker retained an oversized or empty checkpoint",
-        ));
-    }
+    let (capsule_base64, capsule_zstd) = encode_capsule(File::open(path).await?).await?;
     Ok(Completion {
         task: offer.task.clone(),
         output,
-        capsule_base64: STANDARD.encode(data),
+        capsule_base64,
+        capsule_zstd,
     })
 }
 

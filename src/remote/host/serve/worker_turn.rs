@@ -5,10 +5,16 @@ use std::{
     time::Duration,
 };
 
+use async_compression::{
+    Level,
+    tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
+    zstd::{CParameter, DParameter},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use super::{
@@ -29,7 +35,10 @@ use crate::{
     },
 };
 
-pub(super) const MAX_CAPSULE: usize = 900 * 1024;
+// Preserve the HTTP body budget after base64 and the signed JSON envelope.
+const MAX_CAPSULE_WIRE: usize = 900 * 1024;
+const MAX_CAPSULE_EXPANDED: usize = 16 * 1024 * 1024;
+const CAPSULE_WINDOW_LOG: u32 = 23;
 const MAX_PROMPT: usize = 24 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +97,8 @@ pub(super) struct Completion {
     pub task: String,
     pub output: WorkerOutput,
     pub capsule_base64: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capsule_zstd: bool,
 }
 impl Completion {
     pub(super) fn signing_bytes(
@@ -101,6 +112,66 @@ impl Completion {
         bytes.extend_from_slice(blake3::hash(&serde_json::to_vec(self)?).as_bytes());
         Ok(bytes)
     }
+}
+
+// Compression is only a transport encoding. The coordinator persists the original
+// checkpoint bytes and keeps the same receipt and restore paths as legacy workers.
+pub(super) async fn encode_capsule(source: impl AsyncRead + Unpin) -> io::Result<(String, bool)> {
+    let mut raw = Vec::new();
+    source
+        .take((MAX_CAPSULE_EXPANDED + 1) as u64)
+        .read_to_end(&mut raw)
+        .await?;
+    if raw.is_empty() || raw.len() > MAX_CAPSULE_EXPANDED {
+        return Err(io::Error::other(
+            "the worker retained an oversized or empty checkpoint",
+        ));
+    }
+    if raw.len() <= MAX_CAPSULE_WIRE {
+        return Ok((STANDARD.encode(raw), false));
+    }
+    let mut encoder = ZstdEncoder::with_quality_and_params(
+        Vec::new(),
+        Level::Default,
+        &[
+            CParameter::window_log(CAPSULE_WINDOW_LOG),
+            CParameter::checksum_flag(true),
+        ],
+    );
+    encoder.write_all(&raw).await?;
+    encoder.shutdown().await?;
+    let packed = encoder.into_inner();
+    if packed.len() > MAX_CAPSULE_WIRE {
+        return Err(io::Error::other(
+            "compressed worker checkpoint exceeds the HTTPS size limit",
+        ));
+    }
+    Ok((STANDARD.encode(packed), true))
+}
+
+async fn decode_capsule(encoded: &str, compressed: bool) -> Option<Vec<u8>> {
+    if encoded.len() > MAX_CAPSULE_WIRE.div_ceil(3) * 4 {
+        return None;
+    }
+    let wire = STANDARD.decode(encoded).ok()?;
+    if wire.is_empty() || wire.len() > MAX_CAPSULE_WIRE {
+        return None;
+    }
+    if !compressed {
+        return Some(wire);
+    }
+    if !wire.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return None;
+    }
+    let decoder = ZstdDecoder::with_params(
+        wire.as_slice(),
+        &[DParameter::window_log_max(CAPSULE_WINDOW_LOG)],
+    );
+    let mut bounded = decoder.take((MAX_CAPSULE_EXPANDED + 1) as u64);
+    let mut raw = Vec::new();
+    bounded.read_to_end(&mut raw).await.ok()?;
+    let trailing = bounded.into_inner().into_inner();
+    (!raw.is_empty() && raw.len() <= MAX_CAPSULE_EXPANDED && trailing.is_empty()).then_some(raw)
 }
 
 fn claim_id(name: &str) -> Option<&str> {
@@ -337,12 +408,10 @@ pub(super) async fn finish(
         worker_key: key,
         sandbox: worker,
     };
-    let Ok(data) = STANDARD.decode(&completion.capsule_base64) else {
+    let Some(data) = decode_capsule(&completion.capsule_base64, completion.capsule_zstd).await
+    else {
         return Ok(None);
     };
-    if data.is_empty() || data.len() > MAX_CAPSULE {
-        return Ok(None);
-    }
     let receipt = WorkerCheckpointReceipt {
         digest: blake3::hash(&data),
         length: data.len() as u64,
@@ -377,6 +446,45 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_transport_preserves_legacy_bytes_and_bounds_large_checkpoints() {
+        let small = b"legacy archive";
+        let (encoded, compressed) = encode_capsule(&small[..]).await.unwrap();
+        assert!(!compressed);
+        assert_eq!(decode_capsule(&encoded, compressed).await.unwrap(), small);
+        let raw = vec![b'x'; 2_963_456];
+        let (encoded, compressed) = encode_capsule(&raw[..]).await.unwrap();
+        assert!(compressed);
+        assert_eq!(decode_capsule(&encoded, compressed).await.unwrap(), raw);
+        let frame = STANDARD.decode(encoded).unwrap();
+        assert!(
+            decode_capsule(&STANDARD.encode(&frame[..frame.len() - 1]), true)
+                .await
+                .is_none()
+        );
+        let joined = [frame.as_slice(), frame.as_slice()].concat();
+        assert!(
+            decode_capsule(&STANDARD.encode(joined), true)
+                .await
+                .is_none()
+        );
+        assert!(
+            decode_capsule(&STANDARD.encode(&raw), false)
+                .await
+                .is_none()
+        );
+        let too_large = vec![b'x'; MAX_CAPSULE_EXPANDED + 1];
+        assert!(encode_capsule(&too_large[..]).await.is_err());
+        let mut encoder = ZstdEncoder::new(Vec::new());
+        encoder.write_all(&too_large).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        assert!(
+            decode_capsule(&STANDARD.encode(encoder.into_inner()), true)
+                .await
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn a_lost_offer_or_acceptance_does_not_spend_a_second_start() {
@@ -487,5 +595,53 @@ mod tests {
                 .facts
                 .has_sandbox
         );
+        let archive = vec![b'x'; 2_963_456];
+        let (capsule_base64, capsule_zstd) = encode_capsule(&archive[..]).await.unwrap();
+        assert!(capsule_zstd);
+        let completion = Completion {
+            task: task.id.clone(),
+            output: WorkerOutput::default(),
+            capsule_base64,
+            capsule_zstd,
+        };
+        let settings = ServeSettings::default();
+        assert_eq!(
+            finish(
+                &config,
+                &settings,
+                &state,
+                &worker,
+                "audience",
+                "key",
+                &completion
+            )
+            .await
+            .unwrap(),
+            Some(decision.turn.clone())
+        );
+        drop(restarted);
+        drop(state);
+        let reopened = TaskState::open(&config, None).await.unwrap();
+        let recovered = reopened.get(&task.id).await.unwrap().unwrap();
+        assert_eq!(
+            fs::read(recovered.facts.capsule_path.unwrap()).unwrap(),
+            archive
+        );
+        let events = reopened.events(&task.id).await.unwrap().len();
+        assert_eq!(
+            finish(
+                &config,
+                &settings,
+                &reopened,
+                &worker,
+                "audience",
+                "key",
+                &completion
+            )
+            .await
+            .unwrap(),
+            Some(decision.turn)
+        );
+        assert_eq!(reopened.events(&task.id).await.unwrap().len(), events);
     }
 }
