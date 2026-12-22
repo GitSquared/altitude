@@ -1,6 +1,7 @@
 use std::{
     fs, io,
     io::ErrorKind,
+    os::unix::fs::FileTypeExt,
     path::{Component, Path, PathBuf},
     process,
     time::Duration,
@@ -10,6 +11,7 @@ use tempfile::NamedTempFile;
 use tokio::{sync::watch, task::spawn_blocking, time::sleep};
 
 use crate::{
+    agent::mcp::AGENT_CHANNEL_PORT,
     isolation::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
@@ -27,6 +29,55 @@ use super::{MountRecord, SandboxRecord, TestbedIsolation, check_environment, fil
 const TERM_ATTEMPTS: usize = 20;
 const TERM_STEP: Duration = Duration::from_millis(100);
 const KILL_SETTLE: Duration = Duration::from_millis(200);
+
+const AGENT_SOCKET_GUEST: &str = "/run/altitude-task-mcp.sock";
+const AGENT_SOCKET_ENV: &str = "ALTITUDE_MCP_UNIX_SOCKET";
+
+fn attach_task_agent_socket(
+    options: &mut SandboxOptions,
+    channel_dir: &Path,
+) -> Result<(), IsolationError> {
+    let mut routes = options
+        .vsock
+        .iter()
+        .filter(|route| route.guest_port == AGENT_CHANNEL_PORT);
+    let Some(route) = routes.next() else {
+        return Ok(());
+    };
+    let source = &route.host_socket;
+    if routes.next().is_some()
+        || source.parent() != Some(channel_dir)
+        || source.extension().and_then(|ext| ext.to_str()) != Some("sock")
+        || !fs::symlink_metadata(source).is_ok_and(|entry| entry.file_type().is_socket())
+        || options
+            .env_vars
+            .iter()
+            .any(|(key, _)| key == AGENT_SOCKET_ENV)
+        || options
+            .mounts
+            .iter()
+            .any(|mount| mount.guest_path == AGENT_SOCKET_GUEST)
+        || options
+            .binds
+            .iter()
+            .any(|bind| bind.target == AGENT_SOCKET_GUEST)
+    {
+        return Err(IsolationError::new(
+            "invalid testbed task agent socket route",
+        ));
+    }
+    options.mounts.push(crate::isolation::SandboxMount {
+        host_path: source.clone(),
+        guest_path: AGENT_SOCKET_GUEST.into(),
+        readonly: true,
+        noexec: true,
+        quota_mib: 0,
+    });
+    options
+        .env_vars
+        .push((AGENT_SOCKET_ENV.into(), AGENT_SOCKET_GUEST.into()));
+    Ok(())
+}
 
 impl IsolationEngine for TestbedIsolation {
     fn pressure(&self) -> Option<Pressure> {
@@ -79,9 +130,15 @@ impl IsolationEngine for TestbedIsolation {
     async fn create(
         &self,
         id: String,
-        options: SandboxOptions,
-        _kind: SandboxKind,
+        mut options: SandboxOptions,
+        kind: SandboxKind,
     ) -> Result<(), IsolationError> {
+        // A disposable HTTPS worker owns its native tool handler in this
+        // process. Expose one socket inode, never a socket directory or a TCP
+        // listener. Other routes still belong to their own isolation engines.
+        if self.is_worker_host && kind == SandboxKind::Task {
+            attach_task_agent_socket(&mut options, &self.config.agent_channel_dir())?;
+        }
         let directory = self.sandbox_dir(&id);
         private_directory(&directory)?;
         let root = self.sandbox_root(&id);
@@ -463,5 +520,81 @@ impl TestbedIsolation {
         })
         .await
         .map_err(|error| IsolationError::new(format!("signalling a sandbox failed: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod agent_socket_tests {
+    use super::*;
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    fn options(routes: Vec<VsockRoute>) -> SandboxOptions {
+        SandboxOptions {
+            restore_from: None,
+            network_enabled: false,
+            mounts: Vec::new(),
+            binds: Vec::new(),
+            caches: Vec::new(),
+            env_vars: Vec::new(),
+            vsock: routes,
+        }
+    }
+
+    fn route(host_socket: PathBuf, guest_port: u32) -> VsockRoute {
+        VsockRoute {
+            host_socket,
+            guest_port,
+        }
+    }
+
+    #[test]
+    fn only_task_agent_socket_is_mounted() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("task.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let mut options = options(vec![
+            route(path.clone(), AGENT_CHANNEL_PORT),
+            route(path.clone(), AGENT_CHANNEL_PORT + 1),
+        ]);
+        attach_task_agent_socket(&mut options, temp.path()).unwrap();
+        assert_eq!(options.mounts.len(), 1);
+        assert_eq!(options.mounts[0].host_path, path);
+        assert_eq!(options.mounts[0].guest_path, AGENT_SOCKET_GUEST);
+        assert!(options.mounts[0].readonly);
+        assert!(!options.network_enabled);
+        assert_eq!(
+            options.env_vars,
+            [(AGENT_SOCKET_ENV.into(), AGENT_SOCKET_GUEST.into())]
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_or_misdirected_agent_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("task.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let alias = temp.path().join("alias.sock");
+        symlink(&path, &alias).unwrap();
+        let plain = temp.path().join("plain.sock");
+        fs::write(&plain, b"not a socket").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other_socket = elsewhere.path().join("other.sock");
+        let _other_listener = UnixListener::bind(&other_socket).unwrap();
+        for sockets in [
+            vec![alias],
+            vec![plain],
+            vec![other_socket],
+            vec![path.clone(), path],
+        ] {
+            let mut options = options(
+                sockets
+                    .into_iter()
+                    .map(|socket| route(socket, AGENT_CHANNEL_PORT))
+                    .collect(),
+            );
+            assert!(attach_task_agent_socket(&mut options, temp.path()).is_err());
+            assert!(options.mounts.is_empty());
+            assert!(options.env_vars.is_empty());
+        }
     }
 }
