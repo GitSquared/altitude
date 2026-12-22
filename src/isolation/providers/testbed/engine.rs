@@ -1,10 +1,11 @@
 use std::{
+    collections::HashSet,
     fs, io,
     io::ErrorKind,
     os::unix::fs::FileTypeExt,
     path::{Component, Path, PathBuf},
     process,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use tempfile::NamedTempFile;
@@ -16,7 +17,8 @@ use crate::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
         LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
-        SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, private_directory,
+        SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, cache_project_of,
+        private_directory, reclaim,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -105,6 +107,29 @@ impl IsolationEngine for TestbedIsolation {
         self.config.project_memory_dir(project_id)
     }
 
+    // Every sandbox keeps its mounts in its record, so a task host can say which
+    // project caches are held without keeping a second list in memory. A record that
+    // will not read is a sandbox whose mounts cannot be named, so the whole answer is
+    // withheld rather than reported as nothing held.
+    fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
+        let entries = fs::read_dir(self.sandboxes_dir()).ok()?;
+        let mut projects = HashSet::new();
+        for entry in entries.flatten() {
+            let Ok(text) = fs::read(entry.path().join("sandbox.json")) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<SandboxRecord>(&text) else {
+                continue;
+            };
+            for mount in &record.mounts {
+                if let Some(project) = cache_project_of(&self.config, &mount.host_path) {
+                    projects.insert(project);
+                }
+            }
+        }
+        Some(projects)
+    }
+
     // The capture is one tar this host writes, so a blob store can hold it and another
     // host can restore it.
     fn capsule_is_portable(&self) -> bool {
@@ -121,6 +146,9 @@ impl IsolationEngine for TestbedIsolation {
         // Nothing was running before `prepare`, so every sandbox directory is a
         // previous process's and can go.
         self.remove_leftover_sandboxes().await;
+        // No sandbox survives a restart, but the same is not yet known of the caches
+        // they left, so only one idle long enough to be nobody's is dropped.
+        reclaim(&self.config, None, SystemTime::now());
         tracing::warn!(
             "testbed isolation is active: sandboxes are chroots over this machine, not microVMs"
         );

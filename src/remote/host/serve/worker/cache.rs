@@ -8,6 +8,7 @@ use tar::{Archive, Builder};
 use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time};
 
+use crate::isolation::{IsolationEngine, reclaim};
 use crate::remote::caches::{CACHE_MAX_BYTES, CACHE_PATIENCE};
 
 use super::WorkerService;
@@ -25,6 +26,25 @@ pub(super) struct CacheLease {
 }
 
 impl WorkerService {
+    // Enforce the absolute cache budget on this host. A disposable host is swept
+    // before it restores a cache and after it hands one back, so a project whose build
+    // grows without bound is cold-started on the turn after it breaks its ceiling
+    // instead of carrying the excess into the next one.
+    pub(super) async fn reclaim_caches(&self) {
+        let active = self.engine.mounted_cache_projects();
+        let config = self.config.clone();
+        let report = spawn_blocking(move || reclaim(&config, active.as_ref(), SystemTime::now()))
+            .await
+            .unwrap_or_default();
+        if report.dropped_anything() {
+            tracing::info!(
+                dropped = report.dropped.len(),
+                freed_bytes = report.freed_bytes,
+                "reclaimed project caches on this host"
+            );
+        }
+    }
+
     pub(super) async fn restore_cache(&self, project: &str) {
         let directory = self.config.project_cache_dir(project);
         let Some(archive) = self.master_caches.fetch(project).await else {
@@ -81,6 +101,9 @@ impl WorkerService {
         {
             tracing::warn!(?bound, %project, "leaving this project's cache took too long; giving up");
         }
+        // The sandbox is gone and the cache, if it was worth keeping, is on the master,
+        // so what this host still holds is only a copy it can afford to lose.
+        self.reclaim_caches().await;
     }
 
     async fn upload_cache(&self, lease: CacheLease, deadline: Instant) {

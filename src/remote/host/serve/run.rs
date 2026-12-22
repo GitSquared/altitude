@@ -5,13 +5,14 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::brand;
 use crate::version::VERSION;
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::task::spawn_blocking;
 
 use crate::remote::send::IncomingTransfers;
 
@@ -26,7 +27,10 @@ use crate::{
     cli::{ServeArgs, ServeCommand, StoreCommand, TaskCommand, Tracker},
     config::{Config, DEFAULT_PORT},
     instance,
-    isolation::{self, IsolationStatus, MicrosandboxIsolation, Unwatched},
+    isolation::{
+        self, CacheBudgets, IsolationEngine, IsolationStatus, MicrosandboxIsolation, Unwatched,
+        reclaim,
+    },
     logging,
     project::Project,
     remote::protocol::TaskSummary,
@@ -58,6 +62,11 @@ use crate::remote::host::{admin, install};
 // Announcing the stop, parking every task and closing the links have to fit inside
 // that, so parking gets most of it and the rest is left to close the links.
 const PARKING_BUDGET: Duration = Duration::from_secs(45);
+
+// How often a running remote checks its persistent project caches against the
+// absolute budget. Rare enough not to walk a tree while a task builds in it, frequent
+// enough that a cache over budget is dropped the same morning it grew.
+const CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 pub(super) fn base_config(args: &ServeArgs) -> io::Result<Config> {
     let base = Config::load()?;
@@ -231,6 +240,9 @@ pub(super) async fn serve_open_store(
     listen_override: Option<&str>,
     store: TaskState,
 ) -> Result<(), Box<dyn Error>> {
+    // How much persistent cache this machine may hold, before any sandbox is made.
+    // A worker sets it from the environment; a remote from serve.toml.
+    CacheBudgets::install(settings.cache_budgets());
     let listen = settings.listen_address(listen_override)?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -336,6 +348,7 @@ pub(super) async fn serve_open_store(
         None => ServeIsolation::Microsandbox(MicrosandboxIsolation::new(config)),
     };
     let isolation = serve_isolation.clone();
+    let cache_sweeper = serve_isolation;
     let prepared = isolation::prepare(isolation.clone());
     // This machine's own answer to "can you be given work", which is not the same
     // question as "is the runtime up": it is ready once its runtime can make
@@ -538,6 +551,36 @@ pub(super) async fn serve_open_store(
     } else {
         Some(listen.to_string())
     };
+
+    // A remote that runs for weeks grows caches across turns. The engine sweeps once
+    // when it starts; this keeps the absolute budget true while it runs, off the
+    // runtime's thread because a sweep walks a tree.
+    {
+        let sweeper = cache_sweeper;
+        let sweep_config = config.clone();
+        tokio::spawn(async move {
+            let mut ticker = time::interval(CACHE_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let active = sweeper.mounted_cache_projects();
+                let config = sweep_config.clone();
+                let Ok(report) =
+                    spawn_blocking(move || reclaim(&config, active.as_ref(), SystemTime::now()))
+                        .await
+                else {
+                    continue;
+                };
+                if report.dropped_anything() {
+                    tracing::info!(
+                        dropped = report.dropped.len(),
+                        freed_bytes = report.freed_bytes,
+                        "reclaimed project caches over the absolute budget"
+                    );
+                }
+            }
+        });
+    }
 
     tracing::info!(address = %listen, "Listening · TCP discovery and UDP task connections · preparing sandboxes");
     tracing::debug!(identity = %server.id(), %ticket, "Remote connection details");

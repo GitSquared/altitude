@@ -1,11 +1,12 @@
 use std::path::Path;
+use std::time::SystemTime;
 
 use tokio::task::spawn_blocking;
 use tokio::time;
 
 use super::guest::{opener_script, project_scripts, project_setup, run_setup, run_to_end};
 use super::*;
-use crate::isolation::{SandboxBind, install_script, with_port_relay};
+use crate::isolation::{SandboxBind, install_script, reclaim, with_port_relay};
 
 use crate::{
     config::Config,
@@ -167,9 +168,21 @@ pub(crate) async fn create(
     // The sandbox's own files include the mounts it will see, and one of those can be a
     // filesystem this machine answers for over the link: a write to it is a network call
     // that needs this runtime to be free, so it cannot be made from the runtime's thread.
+    // The budget is enforced in the same blocking step, before any directory the sandbox
+    // mounts is prepared: the moment before a cache is mounted is the one moment it is
+    // provably this sandbox's alone, so it is where an over-budget cache is dropped and
+    // the sandbox starts cold rather than growing one that is already too big. A sandbox
+    // with no cache — a credential shell, a base layer — reclaims nothing.
+    let reclaim_caches = !plan.options.caches.is_empty();
+    let active = reclaim_caches
+        .then(|| engine.mounted_cache_projects())
+        .flatten();
     let prepared = config.clone();
     let mut prepared_plan = plan;
     plan = spawn_blocking(move || {
+        if reclaim_caches {
+            reclaim(&prepared, active.as_ref(), SystemTime::now());
+        }
         prepared_plan.initialize(&prepared)?;
         Ok::<_, IsolationError>(prepared_plan)
     })

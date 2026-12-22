@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf};
+use std::{collections::HashSet, future::Future, path::PathBuf};
 
 use tokio::sync::watch;
 
@@ -59,6 +59,13 @@ impl IsolationEngine for ServeIsolation {
         match self {
             Self::Microsandbox(engine) => engine.project_memory_dir(project_id),
             Self::Workers(engine) => engine.project_memory_dir(project_id),
+        }
+    }
+
+    fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
+        match self {
+            Self::Microsandbox(engine) => engine.mounted_cache_projects(),
+            Self::Workers(engine) => engine.mounted_cache_projects(),
         }
     }
 

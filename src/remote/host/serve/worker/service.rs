@@ -326,6 +326,9 @@ impl WorkerService {
         let caches = !project.caches.is_empty();
         let project_id = project.id.clone();
         if caches {
+            // Make room before this project's cache is restored, so an over-budget
+            // cache starts cold rather than being grown further on this host.
+            self.reclaim_caches().await;
             progress.say("restoring this project's cache");
             self.restore_cache(&project_id).await;
         }

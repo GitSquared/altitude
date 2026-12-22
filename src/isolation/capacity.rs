@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -149,6 +149,9 @@ pub struct HostPressure {
     // Empty after a restart is empty correctly: every guest is in this machine's own
     // unit, so none outlives the process that counted it.
     promises: HashMap<String, u32>,
+    // The project caches each promised sandbox mounts. A reclaim reads this to leave
+    // a cache a running sandbox holds alone.
+    mounted_caches: HashMap<String, HashSet<String>>,
 }
 
 impl HostPressure {
@@ -168,6 +171,7 @@ impl HostPressure {
             data_dir: data_dir.to_owned(),
             held: None,
             promises: HashMap::new(),
+            mounted_caches: HashMap::new(),
         }
     }
 
@@ -264,6 +268,24 @@ impl HostPressure {
 
     pub fn release(&mut self, id: &str) {
         self.promises.remove(id);
+        self.mounted_caches.remove(id);
+    }
+
+    // Recorded with the promise, because a cache is held for as long as the sandbox
+    // that promised the ceiling. A sandbox with no project cache records nothing.
+    pub fn hold_caches(&mut self, id: &str, projects: HashSet<String>) {
+        if projects.is_empty() {
+            self.mounted_caches.remove(id);
+        } else {
+            self.mounted_caches.insert(id.to_owned(), projects);
+        }
+    }
+
+    pub fn mounted_cache_projects(&self) -> HashSet<String> {
+        self.mounted_caches
+            .values()
+            .flat_map(|projects| projects.iter().cloned())
+            .collect()
     }
 
     pub fn promised_mib(&self) -> u64 {
