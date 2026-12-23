@@ -21,8 +21,8 @@ pub(crate) mod capacity;
 pub use capacity::{PROJECT_CACHE_QUOTA_MIB, Pressure, STORE_QUOTA_MIB, SandboxRoom, landings};
 mod budget;
 pub(crate) use budget::{
-    CacheBudgets, admit, cache_project_of, cache_projects_of, enforcement, hold, may_replace,
-    physical_bytes, reclaim, release,
+    CacheBudgets, admit, adopt_staged, cache_project_of, cache_projects_of, hold, physical_bytes,
+    reclaim, release,
 };
 mod git_cache;
 pub(crate) mod mounts;
@@ -521,6 +521,15 @@ pub trait IsolationEngine: Send + Sync {
     // so it comes from the engine rather than from the caller's config.
     fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
         None
+    }
+
+    // Whether this engine can mount a project's cache read-write and hold it to the
+    // budget. An engine whose mount has no enforceable quota returns false, and the
+    // sandbox is given no persistent cache at all: the project's cache paths fall
+    // inside the sandbox's own disposable tree, cold rather than shared. A shared
+    // cache that cannot be bounded is worse than no cache.
+    fn mounts_project_caches(&self) -> bool {
+        true
     }
 
     fn provision(

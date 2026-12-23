@@ -69,6 +69,13 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
+    fn mounts_project_caches(&self) -> bool {
+        match self {
+            Self::Microsandbox(engine) => engine.mounts_project_caches(),
+            Self::Workers(engine) => engine.mounts_project_caches(),
+        }
+    }
+
     fn provision(
         &self,
         id: String,

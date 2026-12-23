@@ -9,11 +9,7 @@ use std::{
 };
 
 use tempfile::NamedTempFile;
-use tokio::{
-    sync::watch,
-    task::spawn_blocking,
-    time::{self, MissedTickBehavior, sleep},
-};
+use tokio::{sync::watch, task::spawn_blocking, time::sleep};
 
 use crate::{
     agent::mcp::AGENT_CHANNEL_PORT,
@@ -22,8 +18,7 @@ use crate::{
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
         LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
         SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, cache_project_of,
-        capacity::{DISK_FLOOR_MIB, available_bytes},
-        enforcement, physical_bytes, private_directory, reclaim, release,
+        private_directory, reclaim, release,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -36,11 +31,6 @@ use super::{MountRecord, SandboxRecord, TestbedIsolation, check_environment, fil
 const TERM_ATTEMPTS: usize = 20;
 const TERM_STEP: Duration = Duration::from_millis(100);
 const KILL_SETTLE: Duration = Duration::from_millis(200);
-
-// How often the host engine samples a mounted cache while a command runs. Short
-// enough that a runaway build is stopped after a few hundred megabytes rather than a
-// disk; the runtime quota on a provider that has one is exact and needs no sampling.
-const CACHE_WATCH: Duration = Duration::from_millis(500);
 
 const AGENT_SOCKET_GUEST: &str = "/run/altitude-task-mcp.sock";
 const AGENT_SOCKET_ENV: &str = "ALTITUDE_MCP_UNIX_SOCKET";
@@ -115,6 +105,14 @@ impl IsolationEngine for TestbedIsolation {
 
     fn project_memory_dir(&self, project_id: &str) -> PathBuf {
         self.config.project_memory_dir(project_id)
+    }
+
+    // A testbed sandbox is a chroot over this machine and its bind mounts carry no
+    // quota, so a writable project cache here could not be held to the budget. The
+    // sandbox is given none: the project's cache paths fall inside its own tree,
+    // cold and disposable, rather than a shared cache that can grow unbounded.
+    fn mounts_project_caches(&self) -> bool {
+        false
     }
 
     // Every sandbox keeps its mounts in its record, so a task host can say which
@@ -226,9 +224,7 @@ impl IsolationEngine for TestbedIsolation {
             )));
         }
         let record = self.read_record(&id)?;
-        let running = machine::run_command(root.clone(), record, command, self.home.clone())?;
-        self.watch_cache(&id, root);
-        Ok(running)
+        machine::run_command(root, record, command, self.home.clone())
     }
 
     async fn ensure_project(
@@ -569,79 +565,12 @@ impl TestbedIsolation {
         .await
         .map_err(|error| IsolationError::new(format!("signalling a sandbox failed: {error}")))
     }
-
-    // A host engine binds a cache straight onto the machine, and a bind mount is given
-    // no quota by the runtime. So the bound is kept by watching: while a command runs, a
-    // cache that passes what admission granted it — or one that cannot be measured, or a
-    // disk past its floor — stops the sandbox, which fails the turn rather than filling
-    // the machine. The check is sampled, so it bounds growth to the grant plus one
-    // interval's writes; a provider with a runtime quota needs none of this.
-    fn watch_cache(&self, id: &str, root: PathBuf) {
-        let Some((project, allowed)) = enforcement(id) else {
-            return;
-        };
-        let engine = self.clone();
-        let cache = self.config.project_cache_dir(&project);
-        let data_dir = self.config.data_dir().to_path_buf();
-        let sandbox = id.to_owned();
-        tokio::spawn(async move {
-            let mut ticker = time::interval(CACHE_WATCH);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut seen = false;
-            let mut idle = 0u32;
-            loop {
-                ticker.tick().await;
-                if !engine.exists(&sandbox) {
-                    return;
-                }
-                let processes = engine
-                    .sandbox_processes(root.clone())
-                    .await
-                    .unwrap_or_default();
-                if processes.is_empty() {
-                    if seen {
-                        return;
-                    }
-                    // A command that never showed a process is one that failed to
-                    // start; a minute of waiting is more than it needs.
-                    idle += 1;
-                    if idle > 120 {
-                        return;
-                    }
-                    continue;
-                }
-                seen = true;
-                let (cache, data_dir) = (cache.clone(), data_dir.clone());
-                let measured =
-                    spawn_blocking(move || (physical_bytes(&cache), available_bytes(&data_dir)))
-                        .await
-                        .ok();
-                let over = match measured {
-                    Some((Some(bytes), Some(free))) => {
-                        bytes > allowed || free < DISK_FLOOR_MIB * 1024 * 1024
-                    }
-                    // A cache or a disk that cannot be read is over budget: the
-                    // machine cannot vouch for the bound, so the sandbox stops.
-                    _ => true,
-                };
-                if over {
-                    tracing::error!(
-                        sandbox = %sandbox,
-                        project = %project,
-                        allowed,
-                        "a sandbox's cache passed its budget; stopping it"
-                    );
-                    let _ = engine.stop_sandbox_processes(root.clone()).await;
-                    return;
-                }
-            }
-        });
-    }
 }
 
 #[cfg(test)]
 mod agent_socket_tests {
     use super::*;
+    use crate::config::Config;
     use std::os::unix::{fs::symlink, net::UnixListener};
 
     fn options(routes: Vec<VsockRoute>) -> SandboxOptions {
@@ -712,5 +641,21 @@ mod agent_socket_tests {
             assert!(options.mounts.is_empty());
             assert!(options.env_vars.is_empty());
         }
+    }
+
+    // The host engine's bind mounts carry no quota, so it declares no persistent
+    // caches: the sandbox is given none rather than a cache it cannot bound.
+    #[test]
+    fn the_host_engine_mounts_no_persistent_caches() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let config = Config::at(
+            directory.path().join("config"),
+            data,
+            directory.path().join("cache"),
+        );
+        let engine = TestbedIsolation::new(&config);
+        assert!(!engine.mounts_project_caches());
     }
 }

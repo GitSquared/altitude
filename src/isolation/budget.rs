@@ -85,10 +85,6 @@ fn env_u64(name: &str, fallback: u64) -> u64 {
 struct Lease {
     project: String,
     reserved_bytes: u64,
-    // The cache's size when the lease was taken, and whether a host engine that can
-    // only watch a mount should enforce against it.
-    baseline_bytes: u64,
-    enforcing: bool,
 }
 
 #[derive(Default)]
@@ -133,8 +129,6 @@ pub(crate) fn hold(name: &str, project: &str, reserved_bytes: u64) {
         Lease {
             project: project.to_owned(),
             reserved_bytes,
-            baseline_bytes: 0,
-            enforcing: false,
         },
     );
 }
@@ -222,33 +216,13 @@ fn admit_with(
         Lease {
             project: project.to_owned(),
             reserved_bytes: per_mount.saturating_mul(mounts),
-            baseline_bytes: cache_bytes(cache_root),
-            enforcing: true,
         },
     );
     per_mount
 }
 
-// The project and the byte ceiling a host engine should hold a mount to: what the
-// cache held when the sandbox opened plus what it was granted. An engine that can
-// only watch a mount reads this and stops the sandbox when it is passed.
-pub(crate) fn enforcement(name: &str) -> Option<(String, u64)> {
-    let ledger = ledger();
-    let lease = ledger.leases.get(name)?;
-    lease.enforcing.then(|| {
-        (
-            lease.project.clone(),
-            lease.baseline_bytes.saturating_add(lease.reserved_bytes),
-        )
-    })
-}
-
 // Whether `name` still holds `project` and no one else does, so a restore may replace
 // the cache rather than write through a running sandbox's mount.
-pub(crate) fn may_replace(name: &str, project: &str) -> bool {
-    may_replace_with(&ledger(), name, project)
-}
-
 fn may_replace_with(ledger: &Ledger, name: &str, project: &str) -> bool {
     let ours = ledger
         .leases
@@ -259,6 +233,28 @@ fn may_replace_with(ledger: &Ledger, name: &str, project: &str) -> bool {
         .iter()
         .any(|(id, lease)| id != name && lease.project == project);
     ours && !others
+}
+
+// Put a staged cache in place of the persistent one, all under the ledger lock, and
+// only while `name` still holds `project` and no one else does. Holding the lock across
+// the rename is what makes it atomic: a mount admitted in the meantime would have added
+// a lease, and this refuses rather than deleting a cache a sandbox is reading.
+pub(crate) fn adopt_staged(name: &str, project: &str, staging: &Path, destination: &Path) -> bool {
+    adopt_staged_with(&ledger(), name, project, staging, destination)
+}
+
+fn adopt_staged_with(
+    ledger: &Ledger,
+    name: &str,
+    project: &str,
+    staging: &Path,
+    destination: &Path,
+) -> bool {
+    if !may_replace_with(ledger, name, project) {
+        return false;
+    }
+    let _ = fs::remove_dir_all(destination);
+    fs::rename(staging, destination).is_ok()
 }
 
 // Enforce the absolute budget on this machine's persistent project caches. Only a
@@ -731,15 +727,7 @@ mod tests {
         let (_directory, config) = scratch();
         grow(&config, "project", 2 * MIB, now());
         let mut ledger = Ledger::default();
-        ledger.leases.insert(
-            "restore".to_owned(),
-            Lease {
-                project: "project".to_owned(),
-                reserved_bytes: 0,
-                baseline_bytes: 0,
-                enforcing: false,
-            },
-        );
+        ledger.leases.insert("restore".to_owned(), lease("project"));
 
         let report = reclaim_with(&budgets(1, 64, 0), &config, Some(&nothing_held()), &ledger);
 
@@ -1059,8 +1047,6 @@ mod tests {
         Lease {
             project: project.to_owned(),
             reserved_bytes: 0,
-            baseline_bytes: 0,
-            enforcing: false,
         }
     }
 
@@ -1143,5 +1129,50 @@ mod tests {
 
         assert!(report.dropped.is_empty(), "an upload must not race a sweep");
         assert!(config.project_cache_dir("project").exists());
+    }
+
+    // Adoption is one ledger-locked step: a mount that arrived while the archive was
+    // unpacking turns it into a refusal, and the live cache is left untouched.
+    #[test]
+    fn an_adoption_yields_to_a_mount_that_arrived_first() {
+        let (_directory, config) = scratch();
+        let destination = config.project_cache_dir("project");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("old"), b"old").unwrap();
+        let staging = config.data_dir().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let mut alone = Ledger::default();
+        alone.leases.insert("restore".to_owned(), lease("project"));
+        assert!(adopt_staged_with(
+            &alone,
+            "restore",
+            "project",
+            &staging,
+            &destination
+        ));
+        assert!(!staging.exists());
+
+        // A second restore, with a mount now holding the project, is refused and the
+        // live cache survives.
+        let live = destination.join("live");
+        fs::write(&live, b"live").unwrap();
+        let staging = config.data_dir().join("staging-again");
+        fs::create_dir_all(&staging).unwrap();
+        let mut held = Ledger::default();
+        held.leases.insert("restore".to_owned(), lease("project"));
+        held.leases.insert("mount".to_owned(), lease("project"));
+        assert!(!adopt_staged_with(
+            &held,
+            "restore",
+            "project",
+            &staging,
+            &destination
+        ));
+        assert!(live.exists(), "a live cache must not be replaced");
+        assert!(
+            staging.exists(),
+            "a refused staging tree is the caller's to drop"
+        );
     }
 }

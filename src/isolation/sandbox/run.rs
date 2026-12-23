@@ -167,6 +167,12 @@ pub(crate) async fn create(
     origin: Option<SandboxOrigin>,
     progress: &dyn EnvironmentProgressSink,
 ) -> Result<(), IsolationError> {
+    // A backend that cannot hold a writable cache mount to the budget is given none:
+    // the project's cache paths fall inside the sandbox's own disposable tree, cold
+    // rather than a shared cache that could grow unbounded.
+    if !engine.mounts_project_caches() {
+        drop_persistent_cache_mounts(&mut plan, config);
+    }
     // The sandbox's own files include the mounts it will see, and one of those can be a
     // filesystem this machine answers for over the link: a write to it is a network call
     // that needs this runtime to be free, so it cannot be made from the runtime's thread.
@@ -270,6 +276,18 @@ pub(crate) async fn create(
     Ok(())
 }
 
+// Take the project cache mounts out of a plan whose backend cannot hold them to the
+// budget. Their guest list and their READMEs go with them, so nothing else in the
+// sandbox claims a cache that is not there.
+fn drop_persistent_cache_mounts(plan: &mut SandboxPlan, config: &Config) {
+    plan.options
+        .mounts
+        .retain(|mount| cache_project_of(config, &mount.host_path).is_none());
+    plan.managed_files
+        .retain(|(path, _)| cache_project_of(config, path).is_none());
+    plan.options.caches.clear();
+}
+
 // Hand each cache mount only what is left of the absolute budget after every other
 // mount and reservation. A project with several caches splits its one allowance
 // between them, so the total a guest may add is the project's, not a per-mount
@@ -359,5 +377,52 @@ pub(crate) fn add_git_identity_env(
             format!("GIT_CONFIG_VALUE_{}", offset + index),
             value.to_owned(),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    // A backend that cannot hold a writable cache mount to the budget is given no
+    // persistent cache at all: the cache paths fall inside the sandbox's own tree.
+    #[test]
+    fn a_backend_without_a_cache_quota_gets_no_cache_mounts() {
+        let directory = TempDir::new().unwrap();
+        let data = directory.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let config = Config::at(
+            directory.path().join("config"),
+            data,
+            directory.path().join("cache"),
+        );
+        let mut project = Project::new("project");
+        project.caches = vec!["~/target".to_owned()];
+        let mut plan = SandboxPlan::compose(&config, project, Vec::new()).unwrap();
+
+        assert!(!plan.options.caches.is_empty());
+        assert!(
+            plan.options
+                .mounts
+                .iter()
+                .any(|mount| cache_project_of(&config, &mount.host_path).is_some())
+        );
+
+        drop_persistent_cache_mounts(&mut plan, &config);
+
+        assert!(plan.options.caches.is_empty());
+        assert!(
+            plan.options
+                .mounts
+                .iter()
+                .all(|mount| cache_project_of(&config, &mount.host_path).is_none())
+        );
+        assert!(
+            plan.managed_files
+                .iter()
+                .all(|(path, _)| cache_project_of(&config, path).is_none())
+        );
     }
 }

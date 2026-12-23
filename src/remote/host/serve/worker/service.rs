@@ -328,7 +328,9 @@ impl WorkerService {
             ),
             Err(error) => return WorkerReply::Failed(error),
         }
-        let caches = !project.caches.is_empty();
+        // A backend that cannot bound a writable cache mount is given no persistent
+        // cache at all, so there is nothing to restore or hand back.
+        let caches = !project.caches.is_empty() && self.engine.mounts_project_caches();
         let project_id = project.id.clone();
         if caches {
             // Make room, then admit the restore itself: the unpack is capped at what

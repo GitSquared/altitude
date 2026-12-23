@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
 };
@@ -8,7 +8,10 @@ use tar::{Archive, Builder};
 use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time};
 
-use crate::isolation::{IsolationEngine, admit, hold, may_replace, reclaim, release};
+use crate::isolation::capacity::available_bytes;
+use crate::isolation::{
+    IsolationEngine, admit, adopt_staged, hold, physical_bytes, reclaim, release,
+};
 use crate::remote::caches::{CACHE_MAX_BYTES, CACHE_PATIENCE};
 
 use super::WorkerService;
@@ -57,6 +60,14 @@ impl WorkerService {
 
     pub(super) async fn restore_cache(&self, sandbox: &str, project: &str) {
         let directory = self.config.project_cache_dir(project);
+        // The archive itself is written to the temp directory before it is ever a
+        // cache, so a restore is not begun where even the largest one it could carry
+        // would not fit. A disk that cannot be read is not a disk to write to.
+        let temp = env::temp_dir();
+        if !available_bytes(&temp).is_some_and(|free| free >= CACHE_MAX_BYTES) {
+            tracing::warn!(project, "no room for a cache archive; starting cold");
+            return;
+        }
         let Some(archive) = self.master_caches.fetch(project).await else {
             return;
         };
@@ -89,6 +100,24 @@ impl WorkerService {
             );
             return;
         }
+        // Refuse before writing anything if the archive's worst case — every entry's
+        // size plus a block of overhead for each — cannot fit the grant. The write is
+        // never left for a sample to catch after it has already happened.
+        let bound = {
+            let archive = archive.clone();
+            spawn_blocking(move || unpack_bound(&archive))
+                .await
+                .unwrap_or(None)
+        };
+        if !bound.is_some_and(|bound| bound <= grant) {
+            let _ = fs::remove_file(&archive);
+            tracing::warn!(
+                project,
+                grant,
+                "a stored cache could not be bounded to its grant; starting cold"
+            );
+            return;
+        }
         let began = Instant::now();
         let unpacked = {
             let (archive, staging) = (archive.clone(), staging.clone());
@@ -98,49 +127,51 @@ impl WorkerService {
                 .and_then(|result| result)
         };
         let _ = fs::remove_file(&archive);
-        match unpacked {
+        let measured = match unpacked {
             Ok(()) => {
-                // Adopt only while this sandbox is still the holder: a restore must
-                // never write through another sandbox's mount.
-                let ours = sandbox.to_owned();
-                let checked = project.to_owned();
-                let adopt = spawn_blocking(move || may_replace(&ours, &checked))
+                let staging = staging.clone();
+                spawn_blocking(move || physical_bytes(&staging))
                     .await
-                    .unwrap_or(false);
-                if !adopt {
-                    tracing::info!(project, "another sandbox holds this cache; starting cold");
-                    let _ = fs::remove_dir_all(&staging);
-                    return;
-                }
-                let directory = directory.clone();
-                let staged = staging.clone();
-                match spawn_blocking(move || {
-                    let _ = fs::remove_dir_all(&directory);
-                    fs::rename(&staged, &directory)
-                })
-                .await
-                {
-                    Ok(Ok(())) => tracing::info!(
-                        project,
-                        elapsed_ms = began.elapsed().as_millis() as u64,
-                        "restored this project's cache from the master"
-                    ),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, project, "a restored cache could not be put in place");
-                        let _ = fs::remove_dir_all(&staging);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, project, "a restored cache could not be put in place");
-                        let _ = fs::remove_dir_all(&staging);
-                    }
-                }
+                    .unwrap_or(None)
             }
-            // Half a cache is worse than none, so the partial staging tree is dropped
-            // and whatever cache was already there is left as it stood.
             Err(error) => {
                 tracing::warn!(%error, project, "a stored project cache would not restore");
-                let _ = fs::remove_dir_all(&staging);
+                None
             }
+        };
+        // Fail closed: a staging tree that cannot be measured, or that is larger than
+        // the grant once its blocks are counted, is discarded untouched rather than
+        // put in place of a cache that fits.
+        if !measured.is_some_and(|bytes| bytes <= grant) {
+            let _ = fs::remove_dir_all(&staging);
+            tracing::warn!(
+                project,
+                "a restored cache did not fit its grant; starting cold"
+            );
+            return;
+        }
+        // One ledger-locked step: a mount admitted while the archive was unpacking
+        // turns this into a refusal, so a live cache is never deleted from under it.
+        let adopted = {
+            let (ours, checked, staging, directory) = (
+                sandbox.to_owned(),
+                project.to_owned(),
+                staging.clone(),
+                directory.clone(),
+            );
+            spawn_blocking(move || adopt_staged(&ours, &checked, &staging, &directory))
+                .await
+                .unwrap_or(false)
+        };
+        if adopted {
+            tracing::info!(
+                project,
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "restored this project's cache from the master"
+            );
+        } else {
+            tracing::info!(project, "another sandbox holds this cache; starting cold");
+            let _ = fs::remove_dir_all(&staging);
         }
     }
 
@@ -273,6 +304,20 @@ fn pack_if_changed(
     }
     builder.finish().map_err(|error| error.to_string())?;
     Ok(Some(archive))
+}
+
+// A conservative ceiling on what unpacking an archive can cost on disk: every entry's
+// logical size plus a block of overhead each for the file or directory it makes. None
+// when the archive cannot be read, which is not a bound at all.
+fn unpack_bound(archive: &Path) -> Option<u64> {
+    let file = fs::File::open(archive).ok()?;
+    let mut archive = Archive::new(file);
+    let mut bound = 0u64;
+    for entry in archive.entries().ok()? {
+        let entry = entry.ok()?;
+        bound = bound.checked_add(entry.size())?.checked_add(4096)?;
+    }
+    Some(bound)
 }
 
 // Unpack a stored cache into `staging`, refusing the moment the entries would add up
