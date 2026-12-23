@@ -494,8 +494,6 @@ impl IsolationEngine for MicrosandboxIsolation {
 
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
         tracing::debug!(sandbox_id = %id, "removing sandbox");
-        // The cache lease lives exactly as long as the sandbox does.
-        release(&id);
         let sandbox = match Sandbox::get(&id).await {
             Ok(sandbox) => sandbox,
             // Removing what is not there has already done what it was for. A record
@@ -504,6 +502,7 @@ impl IsolationEngine for MicrosandboxIsolation {
             // and reporting it would fail a task for being tidier than expected.
             Err(microsandbox::MicrosandboxError::SandboxNotFound(_)) => {
                 self.release_ceiling(&id);
+                release(&id);
                 return Ok(());
             }
             Err(error) => return Err(IsolationError::new(error.to_string())),
@@ -518,7 +517,10 @@ impl IsolationEngine for MicrosandboxIsolation {
             .remove()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
+        // Only once the sandbox is gone: a removal that failed may have left it
+        // holding its cache, and a sweep must not drop what it is still writing.
         self.release_ceiling(&id);
+        release(&id);
         Ok(())
     }
 

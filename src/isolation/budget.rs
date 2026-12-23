@@ -85,6 +85,10 @@ fn env_u64(name: &str, fallback: u64) -> u64 {
 struct Lease {
     project: String,
     reserved_bytes: u64,
+    // The cache's size when the lease was taken, and whether a host engine that can
+    // only watch a mount should enforce against it.
+    baseline_bytes: u64,
+    enforcing: bool,
 }
 
 #[derive(Default)]
@@ -129,6 +133,8 @@ pub(crate) fn hold(name: &str, project: &str, reserved_bytes: u64) {
         Lease {
             project: project.to_owned(),
             reserved_bytes,
+            baseline_bytes: 0,
+            enforcing: false,
         },
     );
 }
@@ -208,16 +214,51 @@ fn admit_with(
     }
     let mounts = mount_count.max(1) as u64;
     let per_mount = (grant / mounts) & !(MIB - 1);
-    if per_mount > 0 {
-        ledger.leases.insert(
-            sandbox.to_owned(),
-            Lease {
-                project: project.to_owned(),
-                reserved_bytes: per_mount.saturating_mul(mounts),
-            },
-        );
-    }
+    // A mount keeps a lease even when it may add nothing: a reader's cache is still
+    // held against a sweep, and a host engine that must watch a mount knows where the
+    // line is.
+    ledger.leases.insert(
+        sandbox.to_owned(),
+        Lease {
+            project: project.to_owned(),
+            reserved_bytes: per_mount.saturating_mul(mounts),
+            baseline_bytes: cache_bytes(cache_root),
+            enforcing: true,
+        },
+    );
     per_mount
+}
+
+// The project and the byte ceiling a host engine should hold a mount to: what the
+// cache held when the sandbox opened plus what it was granted. An engine that can
+// only watch a mount reads this and stops the sandbox when it is passed.
+pub(crate) fn enforcement(name: &str) -> Option<(String, u64)> {
+    let ledger = ledger();
+    let lease = ledger.leases.get(name)?;
+    lease.enforcing.then(|| {
+        (
+            lease.project.clone(),
+            lease.baseline_bytes.saturating_add(lease.reserved_bytes),
+        )
+    })
+}
+
+// Whether `name` still holds `project` and no one else does, so a restore may replace
+// the cache rather than write through a running sandbox's mount.
+pub(crate) fn may_replace(name: &str, project: &str) -> bool {
+    may_replace_with(&ledger(), name, project)
+}
+
+fn may_replace_with(ledger: &Ledger, name: &str, project: &str) -> bool {
+    let ours = ledger
+        .leases
+        .get(name)
+        .is_some_and(|lease| lease.project == project);
+    let others = ledger
+        .leases
+        .iter()
+        .any(|(id, lease)| id != name && lease.project == project);
+    ours && !others
 }
 
 // Enforce the absolute budget on this machine's persistent project caches. Only a
@@ -332,6 +373,29 @@ fn grant_for(
     ledger: &Ledger,
     active: Option<&HashSet<String>>,
 ) -> u64 {
+    grant_for_free(
+        budgets,
+        config,
+        project,
+        ledger,
+        active,
+        available_bytes(config.data_dir()),
+    )
+}
+
+// Unknown free space is no room at all: a machine that cannot say how much disk is
+// left does not get to hand out an allowance against it.
+fn grant_for_free(
+    budgets: &CacheBudgets,
+    config: &Config,
+    project: &str,
+    ledger: &Ledger,
+    active: Option<&HashSet<String>>,
+    free: Option<u64>,
+) -> u64 {
+    let Some(free) = free else {
+        return 0;
+    };
     let caches = all_caches(config);
     let total: u64 = caches.iter().map(|cache| cache.bytes).sum();
     let project_current: u64 = caches
@@ -358,7 +422,6 @@ fn grant_for(
         .host_bytes
         .saturating_sub(total)
         .saturating_sub(reserved_total);
-    let free = available_bytes(config.data_dir()).unwrap_or(u64::MAX);
     let disk_available = free
         .saturating_sub(budgets.disk_floor_bytes)
         .saturating_sub(reserved_total);
@@ -500,6 +563,16 @@ fn cache_bytes(path: &Path) -> u64 {
     measure(path).0
 }
 
+// The physical bytes a cache tree holds, or none when it cannot be read. A host
+// engine that watches a mount treats an unreadable tree as over budget.
+pub(crate) fn physical_bytes(path: &Path) -> Option<u64> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+        Ok(_) => Some(measure(path).0),
+    }
+}
+
 // What a tree actually occupies on disk, rather than the sum of its files' lengths: a
 // sparse or preallocated file costs its blocks, and counting its apparent size either
 // overstates a sparse cache or understates a preallocated one. The newest moment any
@@ -569,9 +642,13 @@ mod tests {
 
     fn scratch() -> (TempDir, Config) {
         let directory = TempDir::new().unwrap();
+        let data = directory.path().join("data");
+        // Real, so free space can be read: admission fails closed on a path it cannot
+        // measure.
+        fs::create_dir_all(&data).unwrap();
         let config = Config::at(
             directory.path().join("config"),
-            directory.path().join("data"),
+            data,
             directory.path().join("cache"),
         );
         (directory, config)
@@ -659,6 +736,8 @@ mod tests {
             Lease {
                 project: "project".to_owned(),
                 reserved_bytes: 0,
+                baseline_bytes: 0,
+                enforcing: false,
             },
         );
 
@@ -974,5 +1053,95 @@ mod tests {
         );
 
         assert_eq!(grant, 4 * MIB);
+    }
+
+    fn lease(project: &str) -> Lease {
+        Lease {
+            project: project.to_owned(),
+            reserved_bytes: 0,
+            baseline_bytes: 0,
+            enforcing: false,
+        }
+    }
+
+    // A machine that cannot read its free space hands out no allowance against it.
+    #[test]
+    fn unknown_free_space_grants_nothing() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+
+        let grant = grant_for_free(
+            &budgets(24, 48, 0),
+            &config,
+            "project",
+            &Ledger::default(),
+            Some(&nothing_held()),
+            None,
+        );
+
+        assert_eq!(grant, 0);
+        assert!(!root.exists());
+    }
+
+    // A restore does not replace a cache another sandbox is holding.
+    #[test]
+    fn a_restore_refuses_to_replace_a_held_cache() {
+        let mut ledger = Ledger::default();
+        ledger.leases.insert("restore".to_owned(), lease("project"));
+        ledger.leases.insert("mount".to_owned(), lease("project"));
+
+        assert!(!may_replace_with(&ledger, "restore", "project"));
+        // With no one else holding it, the restore may adopt.
+        let mut alone = Ledger::default();
+        alone.leases.insert("restore".to_owned(), lease("project"));
+        assert!(may_replace_with(&alone, "restore", "project"));
+    }
+
+    // A mount granted nothing is still a holder: a reader's cache is not swept out
+    // from under it.
+    #[test]
+    fn a_zero_grant_reader_still_holds_its_cache() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+        grow(&config, "project", MIB, now());
+        let mut ledger = Ledger::default();
+        ledger.leases.insert("other".to_owned(), lease("project"));
+
+        let grant = admit_with(
+            &budgets(1, 64, 0),
+            &MountRequest {
+                sandbox: "reader",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut ledger,
+        );
+
+        assert_eq!(grant, 0);
+        let report = reclaim_with(&budgets(1, 64, 0), &config, Some(&nothing_held()), &ledger);
+        assert!(
+            report.dropped.is_empty(),
+            "a reader's cache must survive a sweep"
+        );
+        assert!(root.exists());
+    }
+
+    // The transfer lease covers the gap between a sandbox's removal and its upload.
+    #[test]
+    fn a_transfer_lease_covers_the_gap_a_mount_lease_leaves() {
+        let (_directory, config) = scratch();
+        grow(&config, "project", 2 * MIB, now());
+        let mut ledger = Ledger::default();
+        ledger
+            .leases
+            .insert("sandbox:transfer".to_owned(), lease("project"));
+
+        let report = reclaim_with(&budgets(1, 64, 0), &config, Some(&nothing_held()), &ledger);
+
+        assert!(report.dropped.is_empty(), "an upload must not race a sweep");
+        assert!(config.project_cache_dir("project").exists());
     }
 }

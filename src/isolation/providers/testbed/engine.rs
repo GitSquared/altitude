@@ -9,7 +9,11 @@ use std::{
 };
 
 use tempfile::NamedTempFile;
-use tokio::{sync::watch, task::spawn_blocking, time::sleep};
+use tokio::{
+    sync::watch,
+    task::spawn_blocking,
+    time::{self, MissedTickBehavior, sleep},
+};
 
 use crate::{
     agent::mcp::AGENT_CHANNEL_PORT,
@@ -18,7 +22,8 @@ use crate::{
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
         LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
         SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, cache_project_of,
-        private_directory, reclaim, release,
+        capacity::{DISK_FLOOR_MIB, available_bytes},
+        enforcement, physical_bytes, private_directory, reclaim, release,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -31,6 +36,11 @@ use super::{MountRecord, SandboxRecord, TestbedIsolation, check_environment, fil
 const TERM_ATTEMPTS: usize = 20;
 const TERM_STEP: Duration = Duration::from_millis(100);
 const KILL_SETTLE: Duration = Duration::from_millis(200);
+
+// How often the host engine samples a mounted cache while a command runs. Short
+// enough that a runaway build is stopped after a few hundred megabytes rather than a
+// disk; the runtime quota on a provider that has one is exact and needs no sampling.
+const CACHE_WATCH: Duration = Duration::from_millis(500);
 
 const AGENT_SOCKET_GUEST: &str = "/run/altitude-task-mcp.sock";
 const AGENT_SOCKET_ENV: &str = "ALTITUDE_MCP_UNIX_SOCKET";
@@ -216,7 +226,9 @@ impl IsolationEngine for TestbedIsolation {
             )));
         }
         let record = self.read_record(&id)?;
-        machine::run_command(root, record, command, self.home.clone())
+        let running = machine::run_command(root.clone(), record, command, self.home.clone())?;
+        self.watch_cache(&id, root);
+        Ok(running)
     }
 
     async fn ensure_project(
@@ -337,12 +349,19 @@ impl IsolationEngine for TestbedIsolation {
     }
 
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
-        // The cache lease lives exactly as long as the sandbox does.
-        release(&id);
         let directory = self.sandbox_dir(&id);
+        // The cache lease lives until the sandbox is confirmed gone: a removal that
+        // failed may have left the sandbox holding its cache, so releasing first would
+        // let a sweep drop what it is still writing.
         match fs::remove_dir_all(&directory) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(()) => {
+                release(&id);
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                release(&id);
+                Ok(())
+            }
             Err(error) => Err(io_error(error)),
         }
     }
@@ -549,6 +568,74 @@ impl TestbedIsolation {
         })
         .await
         .map_err(|error| IsolationError::new(format!("signalling a sandbox failed: {error}")))
+    }
+
+    // A host engine binds a cache straight onto the machine, and a bind mount is given
+    // no quota by the runtime. So the bound is kept by watching: while a command runs, a
+    // cache that passes what admission granted it — or one that cannot be measured, or a
+    // disk past its floor — stops the sandbox, which fails the turn rather than filling
+    // the machine. The check is sampled, so it bounds growth to the grant plus one
+    // interval's writes; a provider with a runtime quota needs none of this.
+    fn watch_cache(&self, id: &str, root: PathBuf) {
+        let Some((project, allowed)) = enforcement(id) else {
+            return;
+        };
+        let engine = self.clone();
+        let cache = self.config.project_cache_dir(&project);
+        let data_dir = self.config.data_dir().to_path_buf();
+        let sandbox = id.to_owned();
+        tokio::spawn(async move {
+            let mut ticker = time::interval(CACHE_WATCH);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut seen = false;
+            let mut idle = 0u32;
+            loop {
+                ticker.tick().await;
+                if !engine.exists(&sandbox) {
+                    return;
+                }
+                let processes = engine
+                    .sandbox_processes(root.clone())
+                    .await
+                    .unwrap_or_default();
+                if processes.is_empty() {
+                    if seen {
+                        return;
+                    }
+                    // A command that never showed a process is one that failed to
+                    // start; a minute of waiting is more than it needs.
+                    idle += 1;
+                    if idle > 120 {
+                        return;
+                    }
+                    continue;
+                }
+                seen = true;
+                let (cache, data_dir) = (cache.clone(), data_dir.clone());
+                let measured =
+                    spawn_blocking(move || (physical_bytes(&cache), available_bytes(&data_dir)))
+                        .await
+                        .ok();
+                let over = match measured {
+                    Some((Some(bytes), Some(free))) => {
+                        bytes > allowed || free < DISK_FLOOR_MIB * 1024 * 1024
+                    }
+                    // A cache or a disk that cannot be read is over budget: the
+                    // machine cannot vouch for the bound, so the sandbox stops.
+                    _ => true,
+                };
+                if over {
+                    tracing::error!(
+                        sandbox = %sandbox,
+                        project = %project,
+                        allowed,
+                        "a sandbox's cache passed its budget; stopping it"
+                    );
+                    let _ = engine.stop_sandbox_processes(root.clone()).await;
+                    return;
+                }
+            }
+        });
     }
 }
 

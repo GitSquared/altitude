@@ -21,7 +21,8 @@ pub(crate) mod capacity;
 pub use capacity::{PROJECT_CACHE_QUOTA_MIB, Pressure, STORE_QUOTA_MIB, SandboxRoom, landings};
 mod budget;
 pub(crate) use budget::{
-    CacheBudgets, admit, cache_project_of, cache_projects_of, hold, reclaim, release,
+    CacheBudgets, admit, cache_project_of, cache_projects_of, enforcement, hold, may_replace,
+    physical_bytes, reclaim, release,
 };
 mod git_cache;
 pub(crate) mod mounts;

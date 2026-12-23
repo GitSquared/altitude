@@ -21,15 +21,12 @@ use crate::{
     credentials::profile_recipe,
     isolation::{
         CommandEvent, CredentialSandbox, EnvironmentProgress, EnvironmentProgressSink,
-        IsolationEngine, ProfileRecipe, SignInCopy, Unwatched, VsockRoute, hold, private_directory,
+        IsolationEngine, ProfileRecipe, SignInCopy, Unwatched, VsockRoute, private_directory,
         release,
         worker_protocol::{CommandFrame, WorkerCall, WorkerProfile, WorkerReply},
     },
     logging,
-    remote::{
-        caches::CACHE_MAX_BYTES,
-        protocol::{MAX_BLOB_BYTES, read_frame, write_frame},
-    },
+    remote::protocol::{MAX_BLOB_BYTES, read_frame, write_frame},
 };
 
 use super::{WorkerService, cache::CacheLease};
@@ -194,14 +191,18 @@ impl WorkerService {
             }
             WorkerCall::Remove { id } => {
                 self.stop_channel(&id);
-                // Only once the sandbox is gone does nothing write the cache any more. The
-                // master destroys this host as soon as it answers, so the upload is done, or
-                // given up on, before it does.
-                let removed = self.engine.remove(id.clone()).await;
-                self.leave_cache(&id).await;
-                match removed {
-                    Ok(()) => WorkerReply::Ok,
-                    Err(error) => WorkerReply::Failed(error.to_string()),
+                // The cache stays leased across removal and upload, and a removal that
+                // failed leaves it untouched rather than uploading what may be mid-write.
+                self.begin_cache_transfer(&id);
+                match self.engine.remove(id.clone()).await {
+                    Ok(()) => {
+                        self.leave_cache(&id).await;
+                        WorkerReply::Ok
+                    }
+                    Err(error) => {
+                        self.end_cache_transfer(&id);
+                        WorkerReply::Failed(error.to_string())
+                    }
                 }
             }
             WorkerCall::Stop { id } => match self.engine.stop_work(id).await {
@@ -330,14 +331,12 @@ impl WorkerService {
         let caches = !project.caches.is_empty();
         let project_id = project.id.clone();
         if caches {
-            // Make room before this project's cache is restored, so an over-budget
-            // cache starts cold rather than being grown further on this host. A restore
-            // then writes the cache, and a sweep must not touch it until the mount's own
-            // admission supersedes this hold, so the hold covers the restore itself.
+            // Make room, then admit the restore itself: the unpack is capped at what
+            // admission grants and holds it, so the window from restore to mount is
+            // protected and the restore cannot outgrow the budget.
             self.reclaim_caches().await;
-            hold(&id, &project_id, CACHE_MAX_BYTES);
             progress.say("restoring this project's cache");
-            self.restore_cache(&project_id).await;
+            self.restore_cache(&id, &project_id).await;
         }
         // Taken before the sandbox's setup runs, so what setup installs into a cache that
         // was cold counts as the task's own writing and is left for the next host.
