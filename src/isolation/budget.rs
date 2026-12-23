@@ -197,8 +197,12 @@ fn admit_with(
     let mut grant = grant_for(budgets, config, project, ledger, active);
     // A cache already past its ceiling would give this sandbox an allowance that has
     // nowhere to go. Drop it and let the sandbox start cold, unless a running sandbox
-    // holds it or its holder is unknown.
-    if active.is_some() && grant < MIB && cache_bytes(cache_root) > 0 && !held.contains(project) {
+    // holds it, its size cannot be read, or its holder is unknown.
+    if active.is_some()
+        && grant < MIB
+        && physical_bytes(cache_root).is_some_and(|bytes| bytes > 0)
+        && !held.contains(project)
+    {
         tracing::info!(
             project,
             "starting a sandbox with a cold cache to hold the budget"
@@ -209,8 +213,7 @@ fn admit_with(
     let mounts = mount_count.max(1) as u64;
     let per_mount = (grant / mounts) & !(MIB - 1);
     // A mount keeps a lease even when it may add nothing: a reader's cache is still
-    // held against a sweep, and a host engine that must watch a mount knows where the
-    // line is.
+    // held against a sweep.
     ledger.leases.insert(
         sandbox.to_owned(),
         Lease {
@@ -297,7 +300,10 @@ fn reclaim_held(
     held: &HashSet<String>,
     ledger: &Ledger,
 ) -> Reclaim {
-    let caches = all_caches(config);
+    let Some(caches) = all_caches(config) else {
+        tracing::warn!("a project cache could not be measured; leaving every cache in place");
+        return Reclaim::default();
+    };
     let reserved_total = ledger.reserved_total();
     let mut report = Reclaim::default();
 
@@ -392,7 +398,12 @@ fn grant_for_free(
     let Some(free) = free else {
         return 0;
     };
-    let caches = all_caches(config);
+    // A cache that cannot be measured is not a cache that fits: nothing is granted
+    // while any part of the tree is unknown.
+    let Some(caches) = all_caches(config) else {
+        tracing::warn!("a project cache could not be measured; granting no writable quota");
+        return 0;
+    };
     let total: u64 = caches.iter().map(|cache| cache.bytes).sum();
     let project_current: u64 = caches
         .iter()
@@ -508,26 +519,31 @@ fn cache_roots(config: &Config) -> Vec<PathBuf> {
     roots
 }
 
-fn all_caches(config: &Config) -> Vec<HeldCache> {
+fn all_caches(config: &Config) -> Option<Vec<HeldCache>> {
     let mut caches = Vec::new();
     for root in cache_roots(config) {
-        caches.extend(held_caches(&root));
+        caches.extend(held_caches(&root)?);
     }
-    caches
+    Some(caches)
 }
 
 // Every project directory that has a cache. A project directory without one is not
 // this module's business, which is also why a memory or checkpoint directory can
-// never be reached: they are not named `cache`.
-fn held_caches(root: &Path) -> Vec<HeldCache> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+// never be reached: they are not named `cache`. None when any part of the tree cannot
+// be read, so a caller can tell a partial scan from a complete one.
+fn held_caches(root: &Path) -> Option<Vec<HeldCache>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(path = %root.display(), %error, "a cache root could not be read");
+            return None;
+        }
     };
     let mut caches = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+    for entry in entries {
+        let entry = entry.ok()?;
+        let file_type = entry.file_type().ok()?;
         if !file_type.is_dir() {
             continue;
         }
@@ -538,10 +554,16 @@ fn held_caches(root: &Path) -> Vec<HeldCache> {
             continue;
         }
         let path = entry.path().join("cache");
-        if !path.is_dir() {
-            continue;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a project cache could not be read");
+                return None;
+            }
+            Ok(metadata) if !metadata.is_dir() => continue,
+            Ok(_) => {}
         }
-        let (bytes, last_written) = measure(&path);
+        let (bytes, last_written) = measure(&path)?;
         caches.push(HeldCache {
             project,
             path,
@@ -549,57 +571,67 @@ fn held_caches(root: &Path) -> Vec<HeldCache> {
             last_written,
         });
     }
-    caches
+    Some(caches)
 }
 
-fn cache_bytes(path: &Path) -> u64 {
-    if !path.is_dir() {
-        return 0;
-    }
-    measure(path).0
-}
-
-// The physical bytes a cache tree holds, or none when it cannot be read. A host
-// engine that watches a mount treats an unreadable tree as over budget.
+// The physical bytes a cache tree holds, or none when it cannot be read. A restore
+// treats an unreadable tree as over budget, and admission grants nothing for it.
 pub(crate) fn physical_bytes(path: &Path) -> Option<u64> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
-        Err(_) => None,
-        Ok(_) => Some(measure(path).0),
-    }
+    measure(path).map(|(bytes, _)| bytes)
 }
 
 // What a tree actually occupies on disk, rather than the sum of its files' lengths: a
 // sparse or preallocated file costs its blocks, and counting its apparent size either
-// overstates a sparse cache or understates a preallocated one. The newest moment any
-// entry was written is what says whether the tree is still in use.
-fn measure(path: &Path) -> (u64, SystemTime) {
-    let mut bytes: u64 = 0;
-    let mut last_written = modified(fs::symlink_metadata(path).ok());
+// overstates a sparse cache or understates a preallocated one. Directories are counted
+// too, for their own blocks. `None` when any part of the tree cannot be read, so a
+// partial sum is never mistaken for a complete one. The newest moment an entry was
+// written says whether the tree is still in use.
+fn measure(path: &Path) -> Option<(u64, SystemTime)> {
+    let root = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // A cache that is not there is empty rather than unknown.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Some((0, SystemTime::UNIX_EPOCH));
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "a cache could not be measured");
+            return None;
+        }
+    };
+    let mut bytes = allocated(&root);
+    let mut last_written = root.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let mut pending = vec![path.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(path = %directory.display(), %error, "a cache directory could not be read");
+                return None;
+            }
         };
-        for entry in entries.flatten() {
-            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                continue;
+        for entry in entries {
+            let entry = entry.ok()?;
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    tracing::warn!(path = %entry.path().display(), %error, "a cache entry could not be measured");
+                    return None;
+                }
             };
-            last_written = last_written.max(metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            bytes = bytes.saturating_add(allocated(&metadata));
+            if let Ok(modified) = metadata.modified() {
+                last_written = last_written.max(modified);
+            }
             if metadata.is_dir() {
                 pending.push(entry.path());
-            } else {
-                bytes = bytes.saturating_add(metadata.blocks().saturating_mul(512));
             }
         }
     }
-    (bytes, last_written)
+    Some((bytes, last_written))
 }
 
-fn modified(metadata: Option<fs::Metadata>) -> SystemTime {
-    metadata
-        .and_then(|metadata| metadata.modified().ok())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+fn allocated(metadata: &fs::Metadata) -> u64 {
+    metadata.blocks().saturating_mul(512)
 }
 
 // The project a mount's host path belongs to, when that path is inside this machine's
@@ -1014,10 +1046,9 @@ mod tests {
             &mut Ledger::default(),
         );
 
-        assert_eq!(
-            grant,
-            20 * MIB,
-            "the cache on disk still counts after a restart"
+        assert!(
+            (19 * MIB..=20 * MIB).contains(&grant),
+            "the cache on disk still counts after a restart, allowing for its directory blocks"
         );
     }
 
@@ -1174,5 +1205,39 @@ mod tests {
             staging.exists(),
             "a refused staging tree is the caller's to drop"
         );
+    }
+
+    // A partial scan is unknown, not small: reclaim drops nothing and admission
+    // grants nothing until the whole tree can be read.
+    #[test]
+    fn an_unreadable_cache_scan_fails_closed() {
+        let (_directory, config) = scratch();
+        // A projects directory that is a file cannot be scanned.
+        fs::write(config.projects_dir(), b"not a directory").unwrap();
+
+        assert!(all_caches(&config).is_none());
+        let report = reclaim_with(
+            &budgets(1, 64, 0),
+            &config,
+            Some(&nothing_held()),
+            &Ledger::default(),
+        );
+        assert!(report.dropped.is_empty());
+        let grant = grant_for_free(
+            &budgets(24, 48, 0),
+            &config,
+            "project",
+            &Ledger::default(),
+            Some(&nothing_held()),
+            Some(u64::MAX),
+        );
+        assert_eq!(grant, 0, "an unreadable scan grants nothing");
+    }
+
+    // A cache that is not there is empty rather than unknown.
+    #[test]
+    fn an_absent_cache_measures_as_empty() {
+        let (_directory, config) = scratch();
+        assert_eq!(physical_bytes(&config.project_cache_dir("absent")), Some(0));
     }
 }

@@ -7,7 +7,7 @@ use tokio::time;
 use super::guest::{opener_script, project_scripts, project_setup, run_setup, run_to_end};
 use super::*;
 use crate::isolation::{
-    SandboxBind, admit, cache_project_of, install_script, release, with_port_relay,
+    SandboxBind, SandboxMount, admit, cache_project_of, install_script, release, with_port_relay,
 };
 
 use crate::{
@@ -309,8 +309,18 @@ fn admit_plan_caches(
         let per_mount = admit(sandbox, &project, &root, indices.len(), config, active);
         let quota_mib = u32::try_from(per_mount / (1024 * 1024)).unwrap_or(u32::MAX);
         for index in indices {
-            plan.options.mounts[index].quota_mib = quota_mib;
+            apply_cache_quota(&mut plan.options.mounts[index], quota_mib);
         }
+    }
+}
+
+// A mount granted nothing may only be read: the guest cannot write to a cache the
+// budget has no room for, and a zero grant is made explicit in the mount rather than
+// left to the runtime's reading of a zero quota.
+fn apply_cache_quota(mount: &mut SandboxMount, quota_mib: u32) {
+    mount.quota_mib = quota_mib;
+    if quota_mib == 0 {
+        mount.readonly = true;
     }
 }
 
@@ -424,5 +434,32 @@ mod tests {
                 .iter()
                 .all(|(path, _)| cache_project_of(&config, path).is_none())
         );
+    }
+
+    // A cache mount granted nothing may only be read, so the guest cannot write to a
+    // cache the budget has no room for, whatever the runtime makes of a zero quota.
+    #[test]
+    fn a_zero_grant_mount_is_read_only() {
+        let mut mount = SandboxMount {
+            host_path: PathBuf::from("/tmp/cache"),
+            guest_path: "/root/target".to_owned(),
+            readonly: false,
+            noexec: false,
+            quota_mib: 50 * 1024,
+        };
+        apply_cache_quota(&mut mount, 0);
+        assert!(mount.readonly);
+        assert_eq!(mount.quota_mib, 0);
+
+        let mut live = SandboxMount {
+            host_path: PathBuf::from("/tmp/cache"),
+            guest_path: "/root/target".to_owned(),
+            readonly: false,
+            noexec: false,
+            quota_mib: 0,
+        };
+        apply_cache_quota(&mut live, 1024);
+        assert!(!live.readonly);
+        assert_eq!(live.quota_mib, 1024);
     }
 }
