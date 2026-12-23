@@ -1,8 +1,8 @@
 use microsandbox::{Sandbox, sandbox::PullPolicy};
 
 use crate::isolation::{
-    IsolationEngine, IsolationError, SandboxCeiling, SandboxOptions, mount_git_cache,
-    trust_host_roots,
+    IsolationEngine, IsolationError, SandboxCeiling, SandboxOptions, cache_projects_of,
+    mount_git_cache, trust_host_roots,
 };
 
 use super::base::BASE_IMAGE;
@@ -42,6 +42,14 @@ impl MicrosandboxIsolation {
         let ceiling = self.promise_ceiling(&id, offered)?;
         mount_git_cache(&mut options, &self.config.git_cache_dir());
         let trusted = trust_host_roots(&mut options, self.config.data_dir());
+        let mounted = cache_projects_of(
+            &self.config,
+            options.mounts.iter().map(|mount| &mount.host_path),
+        );
+        self.host_pressure
+            .lock()
+            .expect("pressure lock poisoned")
+            .hold_caches(&id, mounted);
         tracing::debug!(sandbox_id = %id, network_enabled = options.network_enabled, cpus = ceiling.cpus, memory_mib = ceiling.memory_mib, "creating sandbox");
         let result = match options.restore_from {
             Some(restore_from) => {

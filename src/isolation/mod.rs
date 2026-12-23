@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     env,
     error::Error as StdError,
     fmt, fs,
@@ -18,6 +19,11 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod capacity;
 
 pub use capacity::{PROJECT_CACHE_QUOTA_MIB, Pressure, STORE_QUOTA_MIB, SandboxRoom, landings};
+mod budget;
+pub(crate) use budget::{
+    CacheBudgets, admit, adopt_staged, cache_project_of, cache_projects_of, hold, physical_bytes,
+    reclaim, release,
+};
 mod git_cache;
 pub(crate) mod mounts;
 mod providers;
@@ -508,6 +514,23 @@ pub trait IsolationEngine: Send + Sync {
     // whether this machine scopes storage per operator, and the sandbox mount and the
     // sync have to agree on one directory.
     fn project_memory_dir(&self, project_id: &str) -> PathBuf;
+
+    // The projects whose cache a running sandbox on this machine has mounted. A
+    // reclaim leaves them alone; an engine that cannot say returns none, and the
+    // reclaim then trusts only idleness. It is a fact about this machine's sandboxes,
+    // so it comes from the engine rather than from the caller's config.
+    fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
+        None
+    }
+
+    // Whether this engine can mount a project's cache read-write and hold it to the
+    // budget. An engine whose mount has no enforceable quota returns false, and the
+    // sandbox is given no persistent cache at all: the project's cache paths fall
+    // inside the sandbox's own disposable tree, cold rather than shared. A shared
+    // cache that cannot be bounded is worse than no cache.
+    fn mounts_project_caches(&self) -> bool {
+        true
+    }
 
     fn provision(
         &self,

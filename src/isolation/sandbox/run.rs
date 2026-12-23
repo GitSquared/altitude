@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use tokio::task::spawn_blocking;
@@ -5,7 +6,9 @@ use tokio::time;
 
 use super::guest::{opener_script, project_scripts, project_setup, run_setup, run_to_end};
 use super::*;
-use crate::isolation::{SandboxBind, install_script, with_port_relay};
+use crate::isolation::{
+    SandboxBind, SandboxMount, admit, cache_project_of, install_script, release, with_port_relay,
+};
 
 use crate::{
     config::Config,
@@ -164,13 +167,36 @@ pub(crate) async fn create(
     origin: Option<SandboxOrigin>,
     progress: &dyn EnvironmentProgressSink,
 ) -> Result<(), IsolationError> {
+    // A backend that cannot hold a writable cache mount to the budget is given none:
+    // the project's cache paths fall inside the sandbox's own disposable tree, cold
+    // rather than a shared cache that could grow unbounded.
+    if !engine.mounts_project_caches() {
+        drop_persistent_cache_mounts(&mut plan, config);
+    }
     // The sandbox's own files include the mounts it will see, and one of those can be a
     // filesystem this machine answers for over the link: a write to it is a network call
     // that needs this runtime to be free, so it cannot be made from the runtime's thread.
+    // The mounts' incremental allowance is admitted against the absolute budget in the
+    // same blocking step, before any directory the sandbox mounts is prepared: the
+    // runtime would otherwise spend that allowance afresh every turn. A sandbox with no
+    // cache mounts nothing to admit.
+    let admit_caches = !plan.options.caches.is_empty();
+    let active = admit_caches
+        .then(|| engine.mounted_cache_projects())
+        .flatten();
+    let sandbox_id = id.clone();
     let prepared = config.clone();
     let mut prepared_plan = plan;
     plan = spawn_blocking(move || {
-        prepared_plan.initialize(&prepared)?;
+        if admit_caches {
+            admit_plan_caches(&mut prepared_plan, &sandbox_id, &prepared, active.as_ref());
+        }
+        if let Err(error) = prepared_plan.initialize(&prepared) {
+            if admit_caches {
+                release(&sandbox_id);
+            }
+            return Err(error);
+        }
         Ok::<_, IsolationError>(prepared_plan)
     })
     .await
@@ -186,7 +212,15 @@ pub(crate) async fn create(
         Some(SandboxOrigin::AwaitedCapsule) | None => {
             let view = plan.layer_view();
             tracing::info!(sandbox = %id, "ensuring the installs layer");
-            let base = engine.ensure_base(plan.layers, view, progress).await?;
+            let base = match engine.ensure_base(plan.layers, view, progress).await {
+                Ok(base) => base,
+                Err(error) => {
+                    if admit_caches {
+                        release(&id);
+                    }
+                    return Err(error);
+                }
+            };
             tracing::info!(sandbox = %id, "the installs layer is there");
             base.path.to_string_lossy().into_owned()
         }
@@ -216,7 +250,12 @@ pub(crate) async fn create(
         ));
     }
     tracing::info!(sandbox = %id, "opening the sandbox");
-    engine.create(id.clone(), plan.options, kind).await?;
+    if let Err(error) = engine.create(id.clone(), plan.options, kind).await {
+        if admit_caches {
+            release(&id);
+        }
+        return Err(error);
+    }
     tracing::info!(sandbox = %id, "the sandbox is open");
     // Nobody is here to answer anything: a closed stdin ends a prompt at once instead of
     // letting it wait out the setup's patience.
@@ -235,6 +274,54 @@ pub(crate) async fn create(
         return Err(error);
     }
     Ok(())
+}
+
+// Take the project cache mounts out of a plan whose backend cannot hold them to the
+// budget. Their guest list and their READMEs go with them, so nothing else in the
+// sandbox claims a cache that is not there.
+fn drop_persistent_cache_mounts(plan: &mut SandboxPlan, config: &Config) {
+    plan.options
+        .mounts
+        .retain(|mount| cache_project_of(config, &mount.host_path).is_none());
+    plan.managed_files
+        .retain(|(path, _)| cache_project_of(config, path).is_none());
+    plan.options.caches.clear();
+}
+
+// Hand each cache mount only what is left of the absolute budget after every other
+// mount and reservation. A project with several caches splits its one allowance
+// between them, so the total a guest may add is the project's, not a per-mount
+// multiple of the runtime's increment.
+fn admit_plan_caches(
+    plan: &mut SandboxPlan,
+    sandbox: &str,
+    config: &Config,
+    active: Option<&HashSet<String>>,
+) {
+    let mut by_project: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, mount) in plan.options.mounts.iter().enumerate() {
+        if let Some(project) = cache_project_of(config, &mount.host_path) {
+            by_project.entry(project).or_default().push(index);
+        }
+    }
+    for (project, indices) in by_project {
+        let root = config.project_cache_dir(&project);
+        let per_mount = admit(sandbox, &project, &root, indices.len(), config, active);
+        let quota_mib = u32::try_from(per_mount / (1024 * 1024)).unwrap_or(u32::MAX);
+        for index in indices {
+            apply_cache_quota(&mut plan.options.mounts[index], quota_mib);
+        }
+    }
+}
+
+// A mount granted nothing may only be read: the guest cannot write to a cache the
+// budget has no room for, and a zero grant is made explicit in the mount rather than
+// left to the runtime's reading of a zero quota.
+fn apply_cache_quota(mount: &mut SandboxMount, quota_mib: u32) {
+    mount.quota_mib = quota_mib;
+    if quota_mib == 0 {
+        mount.readonly = true;
+    }
 }
 
 // A resume gets the workspace the last turn left, installed dependencies and the
@@ -300,5 +387,79 @@ pub(crate) fn add_git_identity_env(
             format!("GIT_CONFIG_VALUE_{}", offset + index),
             value.to_owned(),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    // A backend that cannot hold a writable cache mount to the budget is given no
+    // persistent cache at all: the cache paths fall inside the sandbox's own tree.
+    #[test]
+    fn a_backend_without_a_cache_quota_gets_no_cache_mounts() {
+        let directory = TempDir::new().unwrap();
+        let data = directory.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let config = Config::at(
+            directory.path().join("config"),
+            data,
+            directory.path().join("cache"),
+        );
+        let mut project = Project::new("project");
+        project.caches = vec!["~/target".to_owned()];
+        let mut plan = SandboxPlan::compose(&config, project, Vec::new()).unwrap();
+
+        assert!(!plan.options.caches.is_empty());
+        assert!(
+            plan.options
+                .mounts
+                .iter()
+                .any(|mount| cache_project_of(&config, &mount.host_path).is_some())
+        );
+
+        drop_persistent_cache_mounts(&mut plan, &config);
+
+        assert!(plan.options.caches.is_empty());
+        assert!(
+            plan.options
+                .mounts
+                .iter()
+                .all(|mount| cache_project_of(&config, &mount.host_path).is_none())
+        );
+        assert!(
+            plan.managed_files
+                .iter()
+                .all(|(path, _)| cache_project_of(&config, path).is_none())
+        );
+    }
+
+    // A cache mount granted nothing may only be read, so the guest cannot write to a
+    // cache the budget has no room for, whatever the runtime makes of a zero quota.
+    #[test]
+    fn a_zero_grant_mount_is_read_only() {
+        let mut mount = SandboxMount {
+            host_path: PathBuf::from("/tmp/cache"),
+            guest_path: "/root/target".to_owned(),
+            readonly: false,
+            noexec: false,
+            quota_mib: 50 * 1024,
+        };
+        apply_cache_quota(&mut mount, 0);
+        assert!(mount.readonly);
+        assert_eq!(mount.quota_mib, 0);
+
+        let mut live = SandboxMount {
+            host_path: PathBuf::from("/tmp/cache"),
+            guest_path: "/root/target".to_owned(),
+            readonly: false,
+            noexec: false,
+            quota_mib: 0,
+        };
+        apply_cache_quota(&mut live, 1024);
+        assert!(!live.readonly);
+        assert_eq!(live.quota_mib, 1024);
     }
 }

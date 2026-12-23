@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -576,6 +577,13 @@ impl IsolationEngine for WorkersIsolation {
         // Memory belongs to the master, which owns the task's history; a host is
         // handed it and returns it.
         self.config.project_memory_dir(project_id)
+    }
+
+    // A host holds its own project caches; this machine holds none of them, so no
+    // project's cache tree here is a running sandbox's. It is an answer rather than a
+    // shrug, because it is exactly true.
+    fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
+        Some(HashSet::new())
     }
 
     async fn prepare(

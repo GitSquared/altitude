@@ -192,6 +192,7 @@ fn settings_for(
             kind: StoreKind::Postgres,
             url_env: Some(DSN_ENV.to_owned()),
         }),
+        caches: None,
     }
 }
 

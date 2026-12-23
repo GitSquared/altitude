@@ -1,4 +1,10 @@
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use microsandbox::{
     LocalBackend, Sandbox,
@@ -15,7 +21,8 @@ use crate::isolation::{
     EnvironmentDescription, EnvironmentProgressSink, FileTally, FileTransferSink, ImagePull,
     IsolationEngine, IsolationError, IsolationStatus, LayerImage, LayerView, OutputStream,
     PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, RunningCommand, SandboxCeiling,
-    SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX,
+    SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX, reclaim,
+    release,
     sandbox::{self, REFRESH_AFTER, private_directory},
 };
 
@@ -62,6 +69,15 @@ impl IsolationEngine for MicrosandboxIsolation {
 
     fn project_memory_dir(&self, project_id: &str) -> PathBuf {
         self.config.project_memory_dir(project_id)
+    }
+
+    fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
+        Some(
+            self.host_pressure
+                .lock()
+                .expect("pressure lock poisoned")
+                .mounted_cache_projects(),
+        )
     }
 
     fn for_operator(&self, owner: &str) -> Result<Self, IsolationError> {
@@ -211,6 +227,10 @@ impl IsolationEngine for MicrosandboxIsolation {
             // using it, and one nothing composes any more belongs to nobody.
             forget_abandoned_stores(&self.config.environment_store_roots(), REFRESH_AFTER).await;
         }
+        // A microVM can outlive the process that made it, so which caches a running
+        // sandbox still holds is not known yet. Nothing is dropped on an unknown
+        // holder; the running remote sweeps once the engine can name them.
+        reclaim(&self.config, None);
 
         status.send_replace(IsolationStatus::PreparingBaseImage(ImagePull::default()));
         let (mut pull, creating) = Sandbox::builder(PREPARATION_SANDBOX)
@@ -482,6 +502,7 @@ impl IsolationEngine for MicrosandboxIsolation {
             // and reporting it would fail a task for being tidier than expected.
             Err(microsandbox::MicrosandboxError::SandboxNotFound(_)) => {
                 self.release_ceiling(&id);
+                release(&id);
                 return Ok(());
             }
             Err(error) => return Err(IsolationError::new(error.to_string())),
@@ -496,7 +517,10 @@ impl IsolationEngine for MicrosandboxIsolation {
             .remove()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
+        // Only once the sandbox is gone: a removal that failed may have left it
+        // holding its cache, and a sweep must not drop what it is still writing.
         self.release_ceiling(&id);
+        release(&id);
         Ok(())
     }
 

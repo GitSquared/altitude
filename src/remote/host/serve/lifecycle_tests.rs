@@ -138,6 +138,7 @@ async fn resident_lifecycle_child() {
         }),
         checkpoints: None,
         store: None,
+        caches: None,
     };
     let store = store_for(&dsn, &schema).await;
     // The production entry takes this lock before opening the store; the fixture owns

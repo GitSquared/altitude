@@ -458,11 +458,15 @@ impl Config {
         }
     }
 
+    // Where every project's directory lives. One project's cache is the only part of
+    // it a reclaim may drop, so a reclaim walks from here rather than from the cache
+    // of a project it already knows the id of.
+    pub(crate) fn projects_dir(&self) -> PathBuf {
+        self.scoped_data_dir().join("projects")
+    }
+
     pub fn project_cache_dir(&self, project_id: &str) -> PathBuf {
-        self.scoped_data_dir()
-            .join("projects")
-            .join(project_id)
-            .join("cache")
+        self.projects_dir().join(project_id).join("cache")
     }
 
     // A project's memory is a directory of markdown files rather than an opaque
@@ -486,7 +490,7 @@ impl Config {
     }
 }
 
-fn is_safe_project_id(id: &str) -> bool {
+pub(crate) fn is_safe_project_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id

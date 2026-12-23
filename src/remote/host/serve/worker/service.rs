@@ -22,6 +22,7 @@ use crate::{
     isolation::{
         CommandEvent, CredentialSandbox, EnvironmentProgress, EnvironmentProgressSink,
         IsolationEngine, ProfileRecipe, SignInCopy, Unwatched, VsockRoute, private_directory,
+        release,
         worker_protocol::{CommandFrame, WorkerCall, WorkerProfile, WorkerReply},
     },
     logging,
@@ -190,14 +191,18 @@ impl WorkerService {
             }
             WorkerCall::Remove { id } => {
                 self.stop_channel(&id);
-                // Only once the sandbox is gone does nothing write the cache any more. The
-                // master destroys this host as soon as it answers, so the upload is done, or
-                // given up on, before it does.
-                let removed = self.engine.remove(id.clone()).await;
-                self.leave_cache(&id).await;
-                match removed {
-                    Ok(()) => WorkerReply::Ok,
-                    Err(error) => WorkerReply::Failed(error.to_string()),
+                // The cache stays leased across removal and upload, and a removal that
+                // failed leaves it untouched rather than uploading what may be mid-write.
+                self.begin_cache_transfer(&id);
+                match self.engine.remove(id.clone()).await {
+                    Ok(()) => {
+                        self.leave_cache(&id).await;
+                        WorkerReply::Ok
+                    }
+                    Err(error) => {
+                        self.end_cache_transfer(&id);
+                        WorkerReply::Failed(error.to_string())
+                    }
                 }
             }
             WorkerCall::Stop { id } => match self.engine.stop_work(id).await {
@@ -323,11 +328,17 @@ impl WorkerService {
             ),
             Err(error) => return WorkerReply::Failed(error),
         }
-        let caches = !project.caches.is_empty();
+        // A backend that cannot bound a writable cache mount is given no persistent
+        // cache at all, so there is nothing to restore or hand back.
+        let caches = !project.caches.is_empty() && self.engine.mounts_project_caches();
         let project_id = project.id.clone();
         if caches {
+            // Make room, then admit the restore itself: the unpack is capped at what
+            // admission grants and holds it, so the window from restore to mount is
+            // protected and the restore cannot outgrow the budget.
+            self.reclaim_caches().await;
             progress.say("restoring this project's cache");
-            self.restore_cache(&project_id).await;
+            self.restore_cache(&id, &project_id).await;
         }
         // Taken before the sandbox's setup runs, so what setup installs into a cache that
         // was cold counts as the task's own writing and is left for the next host.
@@ -341,7 +352,12 @@ impl WorkerService {
         };
         let recipes = match recipes {
             Ok(recipes) => recipes,
-            Err(error) => return WorkerReply::Failed(error.to_string()),
+            Err(error) => {
+                if caches {
+                    release(&id);
+                }
+                return WorkerReply::Failed(error.to_string());
+            }
         };
         let channels = vsock.clone();
         tracing::info!(sandbox = %id, "composing and creating the sandbox");
@@ -368,7 +384,12 @@ impl WorkerService {
                 self.start_channels(&id, &channels);
                 WorkerReply::Ok
             }
-            Err(error) => WorkerReply::Failed(error.to_string()),
+            Err(error) => {
+                if caches {
+                    release(&id);
+                }
+                WorkerReply::Failed(error.to_string())
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs, io,
     io::ErrorKind,
     os::unix::fs::FileTypeExt,
@@ -16,7 +17,8 @@ use crate::{
         BaseSandboxRecipe, CredentialSandbox, EnvironmentDescription, EnvironmentProgressSink,
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
         LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
-        SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, private_directory,
+        SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, cache_project_of,
+        private_directory, reclaim, release,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -105,6 +107,36 @@ impl IsolationEngine for TestbedIsolation {
         self.config.project_memory_dir(project_id)
     }
 
+    // A testbed sandbox is a chroot over this machine and its bind mounts carry no
+    // quota, so a writable project cache here could not be held to the budget. The
+    // sandbox is given none: the project's cache paths fall inside its own tree,
+    // cold and disposable, rather than a shared cache that can grow unbounded.
+    fn mounts_project_caches(&self) -> bool {
+        false
+    }
+
+    // Every sandbox keeps its mounts in its record, so a task host can say which
+    // project caches are held without keeping a second list in memory. A record that
+    // will not read is a sandbox whose mounts cannot be named, and a sweep that cannot
+    // name the holders must not drop anything, so the whole answer is withheld.
+    fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
+        let entries = fs::read_dir(self.sandboxes_dir()).ok()?;
+        let mut projects = HashSet::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().ok()?.is_dir() {
+                continue;
+            }
+            let text = fs::read(entry.path().join("sandbox.json")).ok()?;
+            let record: SandboxRecord = serde_json::from_slice(&text).ok()?;
+            for mount in &record.mounts {
+                if let Some(project) = cache_project_of(&self.config, &mount.host_path) {
+                    projects.insert(project);
+                }
+            }
+        }
+        Some(projects)
+    }
+
     // The capture is one tar this host writes, so a blob store can hold it and another
     // host can restore it.
     fn capsule_is_portable(&self) -> bool {
@@ -121,6 +153,9 @@ impl IsolationEngine for TestbedIsolation {
         // Nothing was running before `prepare`, so every sandbox directory is a
         // previous process's and can go.
         self.remove_leftover_sandboxes().await;
+        // With the leftovers gone, nothing holds a cache: the sweep's holders are
+        // known to be none, so it is safe to reclaim down to the budget.
+        reclaim(&self.config, Some(&HashSet::new()));
         tracing::warn!(
             "testbed isolation is active: sandboxes are chroots over this machine, not microVMs"
         );
@@ -311,9 +346,18 @@ impl IsolationEngine for TestbedIsolation {
 
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
         let directory = self.sandbox_dir(&id);
+        // The cache lease lives until the sandbox is confirmed gone: a removal that
+        // failed may have left the sandbox holding its cache, so releasing first would
+        // let a sweep drop what it is still writing.
         match fs::remove_dir_all(&directory) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(()) => {
+                release(&id);
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                release(&id);
+                Ok(())
+            }
             Err(error) => Err(io_error(error)),
         }
     }
@@ -526,6 +570,7 @@ impl TestbedIsolation {
 #[cfg(test)]
 mod agent_socket_tests {
     use super::*;
+    use crate::config::Config;
     use std::os::unix::{fs::symlink, net::UnixListener};
 
     fn options(routes: Vec<VsockRoute>) -> SandboxOptions {
@@ -596,5 +641,21 @@ mod agent_socket_tests {
             assert!(options.mounts.is_empty());
             assert!(options.env_vars.is_empty());
         }
+    }
+
+    // The host engine's bind mounts carry no quota, so it declares no persistent
+    // caches: the sandbox is given none rather than a cache it cannot bound.
+    #[test]
+    fn the_host_engine_mounts_no_persistent_caches() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let config = Config::at(
+            directory.path().join("config"),
+            data,
+            directory.path().join("cache"),
+        );
+        let engine = TestbedIsolation::new(&config);
+        assert!(!engine.mounts_project_caches());
     }
 }
