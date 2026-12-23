@@ -1,12 +1,14 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::SystemTime;
 
 use tokio::task::spawn_blocking;
 use tokio::time;
 
 use super::guest::{opener_script, project_scripts, project_setup, run_setup, run_to_end};
 use super::*;
-use crate::isolation::{SandboxBind, install_script, reclaim, with_port_relay};
+use crate::isolation::{
+    SandboxBind, admit, cache_project_of, install_script, release, with_port_relay,
+};
 
 use crate::{
     config::Config,
@@ -168,22 +170,27 @@ pub(crate) async fn create(
     // The sandbox's own files include the mounts it will see, and one of those can be a
     // filesystem this machine answers for over the link: a write to it is a network call
     // that needs this runtime to be free, so it cannot be made from the runtime's thread.
-    // The budget is enforced in the same blocking step, before any directory the sandbox
-    // mounts is prepared: the moment before a cache is mounted is the one moment it is
-    // provably this sandbox's alone, so it is where an over-budget cache is dropped and
-    // the sandbox starts cold rather than growing one that is already too big. A sandbox
-    // with no cache — a credential shell, a base layer — reclaims nothing.
-    let reclaim_caches = !plan.options.caches.is_empty();
-    let active = reclaim_caches
+    // The mounts' incremental allowance is admitted against the absolute budget in the
+    // same blocking step, before any directory the sandbox mounts is prepared: the
+    // runtime would otherwise spend that allowance afresh every turn. A sandbox with no
+    // cache mounts nothing to admit.
+    let admit_caches = !plan.options.caches.is_empty();
+    let active = admit_caches
         .then(|| engine.mounted_cache_projects())
         .flatten();
+    let sandbox_id = id.clone();
     let prepared = config.clone();
     let mut prepared_plan = plan;
     plan = spawn_blocking(move || {
-        if reclaim_caches {
-            reclaim(&prepared, active.as_ref(), SystemTime::now());
+        if admit_caches {
+            admit_plan_caches(&mut prepared_plan, &sandbox_id, &prepared, active.as_ref());
         }
-        prepared_plan.initialize(&prepared)?;
+        if let Err(error) = prepared_plan.initialize(&prepared) {
+            if admit_caches {
+                release(&sandbox_id);
+            }
+            return Err(error);
+        }
         Ok::<_, IsolationError>(prepared_plan)
     })
     .await
@@ -199,7 +206,15 @@ pub(crate) async fn create(
         Some(SandboxOrigin::AwaitedCapsule) | None => {
             let view = plan.layer_view();
             tracing::info!(sandbox = %id, "ensuring the installs layer");
-            let base = engine.ensure_base(plan.layers, view, progress).await?;
+            let base = match engine.ensure_base(plan.layers, view, progress).await {
+                Ok(base) => base,
+                Err(error) => {
+                    if admit_caches {
+                        release(&id);
+                    }
+                    return Err(error);
+                }
+            };
             tracing::info!(sandbox = %id, "the installs layer is there");
             base.path.to_string_lossy().into_owned()
         }
@@ -229,7 +244,12 @@ pub(crate) async fn create(
         ));
     }
     tracing::info!(sandbox = %id, "opening the sandbox");
-    engine.create(id.clone(), plan.options, kind).await?;
+    if let Err(error) = engine.create(id.clone(), plan.options, kind).await {
+        if admit_caches {
+            release(&id);
+        }
+        return Err(error);
+    }
     tracing::info!(sandbox = %id, "the sandbox is open");
     // Nobody is here to answer anything: a closed stdin ends a prompt at once instead of
     // letting it wait out the setup's patience.
@@ -248,6 +268,32 @@ pub(crate) async fn create(
         return Err(error);
     }
     Ok(())
+}
+
+// Hand each cache mount only what is left of the absolute budget after every other
+// mount and reservation. A project with several caches splits its one allowance
+// between them, so the total a guest may add is the project's, not a per-mount
+// multiple of the runtime's increment.
+fn admit_plan_caches(
+    plan: &mut SandboxPlan,
+    sandbox: &str,
+    config: &Config,
+    active: Option<&HashSet<String>>,
+) {
+    let mut by_project: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, mount) in plan.options.mounts.iter().enumerate() {
+        if let Some(project) = cache_project_of(config, &mount.host_path) {
+            by_project.entry(project).or_default().push(index);
+        }
+    }
+    for (project, indices) in by_project {
+        let root = config.project_cache_dir(&project);
+        let per_mount = admit(sandbox, &project, &root, indices.len(), config, active);
+        let quota_mib = u32::try_from(per_mount / (1024 * 1024)).unwrap_or(u32::MAX);
+        for index in indices {
+            plan.options.mounts[index].quota_mib = quota_mib;
+        }
+    }
 }
 
 // A resume gets the workspace the last turn left, installed dependencies and the

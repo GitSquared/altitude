@@ -3,7 +3,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use microsandbox::{
@@ -22,6 +22,7 @@ use crate::isolation::{
     IsolationEngine, IsolationError, IsolationStatus, LayerImage, LayerView, OutputStream,
     PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, RunningCommand, SandboxCeiling,
     SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX, reclaim,
+    release,
     sandbox::{self, REFRESH_AFTER, private_directory},
 };
 
@@ -227,9 +228,9 @@ impl IsolationEngine for MicrosandboxIsolation {
             forget_abandoned_stores(&self.config.environment_store_roots(), REFRESH_AFTER).await;
         }
         // A microVM can outlive the process that made it, so which caches a running
-        // sandbox still holds is not known yet: only a cache idle long enough to be
-        // nobody's is dropped.
-        reclaim(&self.config, None, SystemTime::now());
+        // sandbox still holds is not known yet. Nothing is dropped on an unknown
+        // holder; the running remote sweeps once the engine can name them.
+        reclaim(&self.config, None);
 
         status.send_replace(IsolationStatus::PreparingBaseImage(ImagePull::default()));
         let (mut pull, creating) = Sandbox::builder(PREPARATION_SANDBOX)
@@ -493,6 +494,8 @@ impl IsolationEngine for MicrosandboxIsolation {
 
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
         tracing::debug!(sandbox_id = %id, "removing sandbox");
+        // The cache lease lives exactly as long as the sandbox does.
+        release(&id);
         let sandbox = match Sandbox::get(&id).await {
             Ok(sandbox) => sandbox,
             // Removing what is not there has already done what it was for. A record

@@ -21,11 +21,15 @@ use crate::{
     credentials::profile_recipe,
     isolation::{
         CommandEvent, CredentialSandbox, EnvironmentProgress, EnvironmentProgressSink,
-        IsolationEngine, ProfileRecipe, SignInCopy, Unwatched, VsockRoute, private_directory,
+        IsolationEngine, ProfileRecipe, SignInCopy, Unwatched, VsockRoute, hold, private_directory,
+        release,
         worker_protocol::{CommandFrame, WorkerCall, WorkerProfile, WorkerReply},
     },
     logging,
-    remote::protocol::{MAX_BLOB_BYTES, read_frame, write_frame},
+    remote::{
+        caches::CACHE_MAX_BYTES,
+        protocol::{MAX_BLOB_BYTES, read_frame, write_frame},
+    },
 };
 
 use super::{WorkerService, cache::CacheLease};
@@ -327,8 +331,11 @@ impl WorkerService {
         let project_id = project.id.clone();
         if caches {
             // Make room before this project's cache is restored, so an over-budget
-            // cache starts cold rather than being grown further on this host.
+            // cache starts cold rather than being grown further on this host. A restore
+            // then writes the cache, and a sweep must not touch it until the mount's own
+            // admission supersedes this hold, so the hold covers the restore itself.
             self.reclaim_caches().await;
+            hold(&id, &project_id, CACHE_MAX_BYTES);
             progress.say("restoring this project's cache");
             self.restore_cache(&project_id).await;
         }
@@ -344,7 +351,12 @@ impl WorkerService {
         };
         let recipes = match recipes {
             Ok(recipes) => recipes,
-            Err(error) => return WorkerReply::Failed(error.to_string()),
+            Err(error) => {
+                if caches {
+                    release(&id);
+                }
+                return WorkerReply::Failed(error.to_string());
+            }
         };
         let channels = vsock.clone();
         tracing::info!(sandbox = %id, "composing and creating the sandbox");
@@ -371,7 +383,12 @@ impl WorkerService {
                 self.start_channels(&id, &channels);
                 WorkerReply::Ok
             }
-            Err(error) => WorkerReply::Failed(error.to_string()),
+            Err(error) => {
+                if caches {
+                    release(&id);
+                }
+                WorkerReply::Failed(error.to_string())
+            }
         }
     }
 

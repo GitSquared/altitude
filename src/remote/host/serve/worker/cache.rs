@@ -8,7 +8,7 @@ use tar::{Archive, Builder};
 use tempfile::NamedTempFile;
 use tokio::{task::spawn_blocking, time};
 
-use crate::isolation::{IsolationEngine, reclaim};
+use crate::isolation::{IsolationEngine, hold, reclaim, release};
 use crate::remote::caches::{CACHE_MAX_BYTES, CACHE_PATIENCE};
 
 use super::WorkerService;
@@ -33,7 +33,7 @@ impl WorkerService {
     pub(super) async fn reclaim_caches(&self) {
         let active = self.engine.mounted_cache_projects();
         let config = self.config.clone();
-        let report = spawn_blocking(move || reclaim(&config, active.as_ref(), SystemTime::now()))
+        let report = spawn_blocking(move || reclaim(&config, active.as_ref()))
             .await
             .unwrap_or_default();
         if report.dropped_anything() {
@@ -94,6 +94,8 @@ impl WorkerService {
             return;
         };
         let project = lease.project.clone();
+        // Packing reads the cache, so a sweep must not touch it while it happens.
+        hold(sandbox, &project, CACHE_MAX_BYTES);
         let bound = CACHE_PATIENCE;
         if time::timeout(bound, self.upload_cache(lease, Instant::now() + bound))
             .await
@@ -101,6 +103,7 @@ impl WorkerService {
         {
             tracing::warn!(?bound, %project, "leaving this project's cache took too long; giving up");
         }
+        release(sandbox);
         // The sandbox is gone and the cache, if it was worth keeping, is on the master,
         // so what this host still holds is only a copy it can afford to lose.
         self.reclaim_caches().await;

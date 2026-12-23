@@ -30,9 +30,8 @@ fn default_deprovision_timeout_secs() -> u64 {
     5 * 60
 }
 
-// How much a project's cache may hold on this machine, all of them together, what the
-// machine's own filesystem must keep free, and how long a cache nothing has written
-// counts as idle where the engine cannot say which sandboxes hold one.
+// How much a project's cache may hold on this machine, all of them together, and what
+// the machine's own filesystem must keep free.
 fn default_project_cache_budget_mib() -> u64 {
     24 * 1024
 }
@@ -43,10 +42,6 @@ fn default_host_cache_budget_mib() -> u64 {
 
 fn default_cache_disk_floor_mib() -> u64 {
     5 * 1024
-}
-
-fn default_cache_idle_secs() -> u64 {
-    15 * 60
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -81,8 +76,6 @@ pub struct CacheSettings {
     pub host_budget_mib: u64,
     #[serde(default = "default_cache_disk_floor_mib")]
     pub disk_floor_mib: u64,
-    #[serde(default = "default_cache_idle_secs")]
-    pub idle_secs: u64,
 }
 
 // An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
@@ -190,7 +183,6 @@ impl ServeSettings {
                 caches.project_budget_mib,
                 caches.host_budget_mib,
                 caches.disk_floor_mib,
-                caches.idle_secs,
             ),
             None => CacheBudgets::from_environment(),
         }
@@ -256,16 +248,16 @@ listen = "{listen}"
 # kind = "postgres"
 
 # Absolute ceilings on the persistent project caches this machine keeps, so a build
-# that grows across turns cannot fill the disk. A project over project_budget_mib
-# starts cold on its next turn; idle caches are dropped to stay under host_budget_mib;
+# that grows across turns cannot fill the disk. A mount is admitted only the room left
+# after every other mount and reservation; a project over project_budget_mib starts
+# cold on its next turn; idle caches are dropped to stay under host_budget_mib;
 # disk_floor_mib is the free space the machine's own filesystem keeps. A worker reads
-# the same names from ALTITUDE_CACHE_PROJECT_BUDGET_MIB, ALTITUDE_CACHE_HOST_BUDGET_MIB,
-# ALTITUDE_CACHE_DISK_FLOOR_MIB and ALTITUDE_CACHE_IDLE_SECS instead.
+# the same names from ALTITUDE_CACHE_PROJECT_BUDGET_MIB, ALTITUDE_CACHE_HOST_BUDGET_MIB
+# and ALTITUDE_CACHE_DISK_FLOOR_MIB instead.
 # [caches]
 # project_budget_mib = 24576
 # host_budget_mib = 49152
 # disk_floor_mib = 5120
-# idle_secs = 900
 
 # A shared {name} app for work delegated from a task tracker. Install it with
 # altitude serve connect {slug}, which prints the exact addresses to register.

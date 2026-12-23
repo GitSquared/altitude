@@ -5,7 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use crate::brand;
@@ -565,9 +565,7 @@ pub(super) async fn serve_open_store(
                 ticker.tick().await;
                 let active = sweeper.mounted_cache_projects();
                 let config = sweep_config.clone();
-                let Ok(report) =
-                    spawn_blocking(move || reclaim(&config, active.as_ref(), SystemTime::now()))
-                        .await
+                let Ok(report) = spawn_blocking(move || reclaim(&config, active.as_ref())).await
                 else {
                     continue;
                 };

@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::FileTypeExt,
     path::{Component, Path, PathBuf},
     process,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use tempfile::NamedTempFile;
@@ -18,7 +18,7 @@ use crate::{
         FileTally, FileTransferSink, IsolationEngine, IsolationError, IsolationStatus,
         LAYER_MARKER, LayerImage, LayerView, Pressure, ProfileRecipe, RunningCommand, SandboxKind,
         SandboxMount, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, cache_project_of,
-        private_directory, reclaim,
+        private_directory, reclaim, release,
         sandbox::{self, ProvisionRequest},
     },
     project::Project,
@@ -109,18 +109,17 @@ impl IsolationEngine for TestbedIsolation {
 
     // Every sandbox keeps its mounts in its record, so a task host can say which
     // project caches are held without keeping a second list in memory. A record that
-    // will not read is a sandbox whose mounts cannot be named, so the whole answer is
-    // withheld rather than reported as nothing held.
+    // will not read is a sandbox whose mounts cannot be named, and a sweep that cannot
+    // name the holders must not drop anything, so the whole answer is withheld.
     fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
         let entries = fs::read_dir(self.sandboxes_dir()).ok()?;
         let mut projects = HashSet::new();
         for entry in entries.flatten() {
-            let Ok(text) = fs::read(entry.path().join("sandbox.json")) else {
+            if !entry.file_type().ok()?.is_dir() {
                 continue;
-            };
-            let Ok(record) = serde_json::from_slice::<SandboxRecord>(&text) else {
-                continue;
-            };
+            }
+            let text = fs::read(entry.path().join("sandbox.json")).ok()?;
+            let record: SandboxRecord = serde_json::from_slice(&text).ok()?;
             for mount in &record.mounts {
                 if let Some(project) = cache_project_of(&self.config, &mount.host_path) {
                     projects.insert(project);
@@ -146,9 +145,9 @@ impl IsolationEngine for TestbedIsolation {
         // Nothing was running before `prepare`, so every sandbox directory is a
         // previous process's and can go.
         self.remove_leftover_sandboxes().await;
-        // No sandbox survives a restart, but the same is not yet known of the caches
-        // they left, so only one idle long enough to be nobody's is dropped.
-        reclaim(&self.config, None, SystemTime::now());
+        // With the leftovers gone, nothing holds a cache: the sweep's holders are
+        // known to be none, so it is safe to reclaim down to the budget.
+        reclaim(&self.config, Some(&HashSet::new()));
         tracing::warn!(
             "testbed isolation is active: sandboxes are chroots over this machine, not microVMs"
         );
@@ -338,6 +337,8 @@ impl IsolationEngine for TestbedIsolation {
     }
 
     async fn remove(&self, id: String) -> Result<(), IsolationError> {
+        // The cache lease lives exactly as long as the sandbox does.
+        release(&id);
         let directory = self.sandbox_dir(&id);
         match fs::remove_dir_all(&directory) {
             Ok(()) => Ok(()),

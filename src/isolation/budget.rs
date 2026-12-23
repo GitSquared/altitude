@@ -1,13 +1,13 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::OnceLock,
-    time::{Duration, SystemTime},
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::SystemTime,
 };
 
-use super::capacity::{DISK_FLOOR_MIB, available_bytes};
+use super::capacity::{DISK_FLOOR_MIB, PROJECT_CACHE_QUOTA_MIB, available_bytes};
 use crate::config::{Config, is_safe_project_id};
 
 const MIB: u64 = 1024 * 1024;
@@ -21,34 +21,22 @@ const DEFAULT_PROJECT_MIB: u64 = 24 * 1024;
 // a machine that runs many projects reclaims before the last byte rather than after.
 const DEFAULT_HOST_MIB: u64 = 48 * 1024;
 
-// A cache nothing has written for this long is idle even where a machine cannot say
-// which sandboxes are running: a live build touches its tree far more often than this.
-const DEFAULT_IDLE_SECS: u64 = 15 * 60;
-
 // The one absolute budget a persistent cache is held to. The per-project ceiling
 // bounds one project's growth; the host ceiling bounds all of them; the floor keeps
-// the machine's own filesystem from filling; and idleness is what makes a drop safe
-// when the engine cannot name the sandboxes that hold a cache.
+// the machine's own filesystem from filling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CacheBudgets {
     pub project_bytes: u64,
     pub host_bytes: u64,
     pub disk_floor_bytes: u64,
-    pub idle_for: Duration,
 }
 
 impl CacheBudgets {
-    pub(crate) fn from_parts(
-        project_mib: u64,
-        host_mib: u64,
-        disk_floor_mib: u64,
-        idle_secs: u64,
-    ) -> Self {
+    pub(crate) fn from_parts(project_mib: u64, host_mib: u64, disk_floor_mib: u64) -> Self {
         Self {
             project_bytes: project_mib.saturating_mul(MIB),
             host_bytes: host_mib.saturating_mul(MIB),
             disk_floor_bytes: disk_floor_mib.saturating_mul(MIB),
-            idle_for: Duration::from_secs(idle_secs),
         }
     }
 
@@ -59,8 +47,7 @@ impl CacheBudgets {
         let project_mib = env_u64("ALTITUDE_CACHE_PROJECT_BUDGET_MIB", DEFAULT_PROJECT_MIB);
         let host_mib = env_u64("ALTITUDE_CACHE_HOST_BUDGET_MIB", DEFAULT_HOST_MIB);
         let disk_floor_mib = env_u64("ALTITUDE_CACHE_DISK_FLOOR_MIB", DISK_FLOOR_MIB);
-        let idle_secs = env_u64("ALTITUDE_CACHE_IDLE_SECS", DEFAULT_IDLE_SECS);
-        Self::from_parts(project_mib, host_mib, disk_floor_mib, idle_secs)
+        Self::from_parts(project_mib, host_mib, disk_floor_mib)
     }
 
     // One process has one answer to "how much cache may this machine hold", set once
@@ -74,6 +61,12 @@ impl CacheBudgets {
     pub(crate) fn global() -> CacheBudgets {
         *GLOBAL_BUDGETS.get_or_init(Self::from_environment)
     }
+
+    // What one mount may add on top of what the cache already holds, never more than
+    // the runtime's own incremental allowance.
+    fn guest_increment(&self) -> u64 {
+        u64::from(PROJECT_CACHE_QUOTA_MIB).saturating_mul(MIB)
+    }
 }
 
 static GLOBAL_BUDGETS: OnceLock<CacheBudgets> = OnceLock::new();
@@ -83,6 +76,310 @@ fn env_u64(name: &str, fallback: u64) -> u64 {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(fallback)
+}
+
+// One holder of a project's cache: a mounted sandbox, or a restore or upload in
+// flight. `reserved_bytes` is the most it may still add beyond what the cache holds
+// now, so the sum of reservations is what has to stay inside the ceilings — the
+// runtime's per-mount allowance is what would otherwise be spent afresh every turn.
+struct Lease {
+    project: String,
+    reserved_bytes: u64,
+}
+
+#[derive(Default)]
+struct Ledger {
+    leases: HashMap<String, Lease>,
+}
+
+impl Ledger {
+    fn reserved_total(&self) -> u64 {
+        self.leases.values().map(|lease| lease.reserved_bytes).sum()
+    }
+
+    fn reserved_for(&self, project: &str) -> u64 {
+        self.leases
+            .values()
+            .filter(|lease| lease.project == project)
+            .map(|lease| lease.reserved_bytes)
+            .sum()
+    }
+
+    fn projects(&self) -> HashSet<String> {
+        self.leases
+            .values()
+            .map(|lease| lease.project.clone())
+            .collect()
+    }
+}
+
+fn ledger() -> MutexGuard<'static, Ledger> {
+    static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
+    LEDGER
+        .get_or_init(|| Mutex::new(Ledger::default()))
+        .lock()
+        .expect("cache ledger poisoned")
+}
+
+// A restore or upload that must not be evicted while it runs. It is replaced by the
+// mount's own lease when the sandbox opens, and released if the sandbox never does.
+pub(crate) fn hold(name: &str, project: &str, reserved_bytes: u64) {
+    ledger().leases.insert(
+        name.to_owned(),
+        Lease {
+            project: project.to_owned(),
+            reserved_bytes,
+        },
+    );
+}
+
+pub(crate) fn release(name: &str) {
+    ledger().leases.remove(name);
+}
+
+// Admit a sandbox's cache mount. It reclaims idle caches to make room, then hands
+// back the most this mount may add beyond what the cache holds now, bounded by the
+// project's, the host's and the filesystem's remaining budget and by the runtime's
+// own incremental allowance. A cache already at its ceiling starts cold rather than
+// being handed an allowance that would carry it past it; where nothing may be
+// dropped because the holder is unknown, the answer is zero additions, which the
+// runtime turns into a refused write rather than a risky drop.
+pub(crate) fn admit(
+    sandbox: &str,
+    project: &str,
+    cache_root: &Path,
+    mount_count: usize,
+    config: &Config,
+    active: Option<&HashSet<String>>,
+) -> u64 {
+    admit_with(
+        &CacheBudgets::global(),
+        &MountRequest {
+            sandbox,
+            project,
+            cache_root,
+            mount_count,
+        },
+        config,
+        active,
+        &mut ledger(),
+    )
+}
+
+struct MountRequest<'a> {
+    sandbox: &'a str,
+    project: &'a str,
+    cache_root: &'a Path,
+    mount_count: usize,
+}
+
+fn admit_with(
+    budgets: &CacheBudgets,
+    request: &MountRequest,
+    config: &Config,
+    active: Option<&HashSet<String>>,
+    ledger: &mut Ledger,
+) -> u64 {
+    let MountRequest {
+        sandbox,
+        project,
+        cache_root,
+        mount_count,
+    } = *request;
+    // A hold from a restore this sandbox has finished is superseded by the mount.
+    ledger.leases.remove(sandbox);
+    let held = held_projects(active, ledger);
+    // Never drop while a cache's holder is unknown: a machine that cannot say which
+    // sandboxes run does not get to guess, so it only admits by the arithmetic below.
+    if active.is_some() {
+        reclaim_held(budgets, config, &held, ledger);
+    }
+    let mut grant = grant_for(budgets, config, project, ledger, active);
+    // A cache already past its ceiling would give this sandbox an allowance that has
+    // nowhere to go. Drop it and let the sandbox start cold, unless a running sandbox
+    // holds it or its holder is unknown.
+    if active.is_some() && grant < MIB && cache_bytes(cache_root) > 0 && !held.contains(project) {
+        tracing::info!(
+            project,
+            "starting a sandbox with a cold cache to hold the budget"
+        );
+        let _ = fs::remove_dir_all(cache_root);
+        grant = grant_for(budgets, config, project, ledger, active);
+    }
+    let mounts = mount_count.max(1) as u64;
+    let per_mount = (grant / mounts) & !(MIB - 1);
+    if per_mount > 0 {
+        ledger.leases.insert(
+            sandbox.to_owned(),
+            Lease {
+                project: project.to_owned(),
+                reserved_bytes: per_mount.saturating_mul(mounts),
+            },
+        );
+    }
+    per_mount
+}
+
+// Enforce the absolute budget on this machine's persistent project caches. Only a
+// project's `cache` directory is ever removed: its memory sits beside it, and task
+// checkpoints and credentials live elsewhere entirely, so none of them can be
+// touched from here. A cache named by the engine or held by a lease is left alone;
+// when the engine cannot name the running sandboxes, nothing is dropped.
+pub(crate) fn reclaim(config: &Config, active: Option<&HashSet<String>>) -> Reclaim {
+    let Some(active) = active else {
+        tracing::debug!("cache holders are unknown; leaving every project cache in place");
+        return Reclaim::default();
+    };
+    reclaim_with(&CacheBudgets::global(), config, Some(active), &ledger())
+}
+
+fn reclaim_with(
+    budgets: &CacheBudgets,
+    config: &Config,
+    active: Option<&HashSet<String>>,
+    ledger: &Ledger,
+) -> Reclaim {
+    let held = held_projects(active, ledger);
+    reclaim_held(budgets, config, &held, ledger)
+}
+
+// The projects a reclaim must leave alone: the engine's running sandboxes plus every
+// holder with a lease, which is the part the engine cannot see between a make and a
+// mount.
+fn held_projects(active: Option<&HashSet<String>>, ledger: &Ledger) -> HashSet<String> {
+    let mut held = ledger.projects();
+    if let Some(active) = active {
+        held.extend(active.iter().cloned());
+    }
+    held
+}
+
+fn reclaim_held(
+    budgets: &CacheBudgets,
+    config: &Config,
+    held: &HashSet<String>,
+    ledger: &Ledger,
+) -> Reclaim {
+    let caches = all_caches(config);
+    let reserved_total = ledger.reserved_total();
+    let mut report = Reclaim::default();
+
+    let mut total: u64 = caches.iter().map(|cache| cache.bytes).sum();
+    let mut order: Vec<usize> = (0..caches.len()).collect();
+    order.sort_by_key(|&index| caches[index].last_written);
+    let mut gone = vec![false; caches.len()];
+
+    for &index in &order {
+        let cache = &caches[index];
+        if cache.bytes <= budgets.project_bytes {
+            continue;
+        }
+        if held.contains(&cache.project) {
+            report.deferred.push(cache.project.clone());
+            continue;
+        }
+        if drop_cache(cache, &mut report) {
+            total = total.saturating_sub(cache.bytes);
+            gone[index] = true;
+        }
+    }
+
+    // Then the host ceiling — which counts what active mounts may still add — and the
+    // disk floor. Both are read again after the drops above.
+    let mut free = available_bytes(config.data_dir());
+    for &index in &order {
+        if gone[index] {
+            continue;
+        }
+        let cache = &caches[index];
+        let over_host = total.saturating_add(reserved_total) > budgets.host_bytes;
+        let under_floor = free.is_some_and(|free| free < budgets.disk_floor_bytes);
+        if !over_host && !under_floor {
+            break;
+        }
+        if held.contains(&cache.project) {
+            report.deferred.push(cache.project.clone());
+            continue;
+        }
+        if drop_cache(cache, &mut report) {
+            total = total.saturating_sub(cache.bytes);
+            gone[index] = true;
+            free = available_bytes(config.data_dir());
+        }
+    }
+
+    report.held_bytes = total;
+    report.free_bytes = free;
+    if !report.deferred.is_empty() {
+        tracing::debug!(
+            deferred = ?report.deferred,
+            held_bytes = report.held_bytes,
+            free_bytes = report.free_bytes,
+            "project caches stayed over budget because a running sandbox holds them"
+        );
+    }
+    report
+}
+
+// What this project's next mount may still add. The host's and the filesystem's
+// answers subtract everything every holder may add, so two mounts admitted at once
+// cannot both spend the same room; a cache the engine names as held but has no lease
+// for is charged its whole remaining budget, because that is what it could grow by.
+fn grant_for(
+    budgets: &CacheBudgets,
+    config: &Config,
+    project: &str,
+    ledger: &Ledger,
+    active: Option<&HashSet<String>>,
+) -> u64 {
+    let caches = all_caches(config);
+    let total: u64 = caches.iter().map(|cache| cache.bytes).sum();
+    let project_current: u64 = caches
+        .iter()
+        .filter(|cache| cache.project == project)
+        .map(|cache| cache.bytes)
+        .sum();
+    let leased = ledger.projects();
+
+    let mut reserved_total = ledger.reserved_total();
+    for cache in &caches {
+        if cache.project == project || leased.contains(&cache.project) {
+            continue;
+        }
+        // A cache the engine calls held — or every cache when the engine cannot say —
+        // may still grow by its whole remaining budget, so that is what is reserved.
+        let could_grow = active.is_none_or(|active| active.contains(&cache.project));
+        if could_grow {
+            reserved_total += budgets.project_bytes.saturating_sub(cache.bytes);
+        }
+    }
+
+    let host_available = budgets
+        .host_bytes
+        .saturating_sub(total)
+        .saturating_sub(reserved_total);
+    let free = available_bytes(config.data_dir()).unwrap_or(u64::MAX);
+    let disk_available = free
+        .saturating_sub(budgets.disk_floor_bytes)
+        .saturating_sub(reserved_total);
+    // A holder this process does not know about would make the project's own room a
+    // guess, so an unknown holder means this mount adds nothing.
+    let unknown_holder =
+        !leased.contains(project) && active.is_none_or(|active| active.contains(project));
+    let project_available = if unknown_holder {
+        0
+    } else {
+        budgets
+            .project_bytes
+            .saturating_sub(project_current)
+            .saturating_sub(ledger.reserved_for(project))
+    };
+
+    budgets
+        .guest_increment()
+        .min(host_available)
+        .min(disk_available)
+        .min(project_available)
 }
 
 // One project's cache as this machine holds it: what it costs on disk, and the newest
@@ -110,112 +407,6 @@ impl Reclaim {
     pub(crate) fn dropped_anything(&self) -> bool {
         !self.dropped.is_empty()
     }
-}
-
-// Enforce the absolute budgets on this machine's persistent project caches. Only a
-// project's `cache` directory is ever removed: its memory sits beside it, and task
-// checkpoints and credentials live elsewhere entirely, so none of them can be
-// touched from here. A cache named in `active` is a running sandbox's and is left
-// alone; when the engine cannot name them, only a cache nothing has written for
-// `idle_for` is dropped, so a live build is not pulled out from under its reader.
-pub(crate) fn reclaim(
-    config: &Config,
-    active: Option<&HashSet<String>>,
-    now: SystemTime,
-) -> Reclaim {
-    reclaim_with(config, active, now, CacheBudgets::global())
-}
-
-fn reclaim_with(
-    config: &Config,
-    active: Option<&HashSet<String>>,
-    now: SystemTime,
-    budgets: CacheBudgets,
-) -> Reclaim {
-    let mut held = Vec::new();
-    for root in cache_roots(config) {
-        held.extend(held_caches(&root));
-    }
-    let mut report = Reclaim::default();
-
-    let mut total: u64 = held.iter().map(|cache| cache.bytes).sum();
-    // Least recently written first, so the cache nobody has reached for longest is the
-    // one that goes first.
-    let mut order: Vec<usize> = (0..held.len()).collect();
-    order.sort_by_key(|&index| held[index].last_written);
-    let mut gone = vec![false; held.len()];
-
-    for &index in &order {
-        let cache = &held[index];
-        if cache.bytes <= budgets.project_bytes {
-            continue;
-        }
-        if !may_drop(cache, &budgets, active, now) {
-            report.deferred.push(cache.project.clone());
-            continue;
-        }
-        if drop_cache(cache, &mut report) {
-            total = total.saturating_sub(cache.bytes);
-            gone[index] = true;
-        }
-    }
-
-    // Then the host ceiling and the disk floor. Both are read again after the drops
-    // above: an evicted project may already have brought the machine back in bounds.
-    let mut free = available_bytes(config.data_dir());
-    for &index in &order {
-        if gone[index] {
-            continue;
-        }
-        let cache = &held[index];
-        let over_host = total > budgets.host_bytes;
-        let under_floor = free.is_some_and(|free| free < budgets.disk_floor_bytes);
-        if !over_host && !under_floor {
-            break;
-        }
-        if !may_drop(cache, &budgets, active, now) {
-            report.deferred.push(cache.project.clone());
-            continue;
-        }
-        if drop_cache(cache, &mut report) {
-            total = total.saturating_sub(cache.bytes);
-            gone[index] = true;
-            free = available_bytes(config.data_dir());
-        }
-    }
-
-    report.held_bytes = total;
-    report.free_bytes = free;
-    if !report.deferred.is_empty() {
-        tracing::debug!(
-            deferred = ?report.deferred,
-            held_bytes = report.held_bytes,
-            free_bytes = report.free_bytes,
-            "project caches stayed over budget because a running sandbox holds them"
-        );
-    }
-    report
-}
-
-// A drop is safe when no running sandbox holds the cache. Where the engine named the
-// held ones, that answer is enough; where it could not, the cache must also have
-// been idle long enough that nothing is writing it.
-fn may_drop(
-    cache: &HeldCache,
-    budgets: &CacheBudgets,
-    active: Option<&HashSet<String>>,
-    now: SystemTime,
-) -> bool {
-    if let Some(active) = active {
-        // The engine named the caches a running sandbox holds, so anything it did not
-        // name is free to go: no guess about idleness is needed, and a cache that has
-        // just been written is reclaimed rather than left to grow across turns.
-        return !active.contains(&cache.project);
-    }
-    let quiet_since = now
-        .checked_sub(budgets.idle_for)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    cache.last_written <= quiet_since
 }
 
 fn drop_cache(cache: &HeldCache, report: &mut Reclaim) -> bool {
@@ -258,6 +449,14 @@ fn cache_roots(config: &Config) -> Vec<PathBuf> {
     roots
 }
 
+fn all_caches(config: &Config) -> Vec<HeldCache> {
+    let mut caches = Vec::new();
+    for root in cache_roots(config) {
+        caches.extend(held_caches(&root));
+    }
+    caches
+}
+
 // Every project directory that has a cache. A project directory without one is not
 // this module's business, which is also why a memory or checkpoint directory can
 // never be reached: they are not named `cache`.
@@ -292,6 +491,13 @@ fn held_caches(root: &Path) -> Vec<HeldCache> {
         });
     }
     caches
+}
+
+fn cache_bytes(path: &Path) -> u64 {
+    if !path.is_dir() {
+        return 0;
+    }
+    measure(path).0
 }
 
 // What a tree actually occupies on disk, rather than the sum of its files' lengths: a
@@ -357,6 +563,7 @@ mod tests {
     use std::{
         fs::{self, File},
         io::Write,
+        time::Duration,
     };
     use tempfile::TempDir;
 
@@ -370,8 +577,8 @@ mod tests {
         (directory, config)
     }
 
-    fn budgets(project_mib: u64, host_mib: u64, floor_mib: u64, idle_secs: u64) -> CacheBudgets {
-        CacheBudgets::from_parts(project_mib, host_mib, floor_mib, idle_secs)
+    fn budgets(project_mib: u64, host_mib: u64, floor_mib: u64) -> CacheBudgets {
+        CacheBudgets::from_parts(project_mib, host_mib, floor_mib)
     }
 
     // A real file, so the tree costs blocks and carries the moment it was written.
@@ -400,10 +607,28 @@ mod tests {
         let (_directory, config) = scratch();
         grow(&config, "project", 2 * MIB, now());
 
-        let report = reclaim_with(&config, Some(&nothing_held()), now(), budgets(1, 64, 0, 0));
+        let report = reclaim_with(
+            &budgets(1, 64, 0),
+            &config,
+            Some(&nothing_held()),
+            &Ledger::default(),
+        );
 
         assert!(report.dropped.contains(&"project".to_owned()));
         assert!(!config.project_cache_dir("project").exists());
+    }
+
+    // Fail closed: a machine that cannot name the running sandboxes drops nothing,
+    // even a cache well over its ceiling.
+    #[test]
+    fn an_unknown_holder_fails_closed() {
+        let (_directory, config) = scratch();
+        grow(&config, "project", 2 * MIB, now());
+
+        let report = reclaim(&config, None);
+
+        assert!(report.dropped.is_empty());
+        assert!(config.project_cache_dir("project").exists());
     }
 
     // Concurrent leases: a cache a running sandbox holds is never dropped, even when
@@ -415,27 +640,32 @@ mod tests {
         grow(&config, "project", 2 * MIB, now());
         let held: HashSet<String> = ["project".to_owned()].into();
 
-        let report = reclaim_with(&config, Some(&held), now(), budgets(1, 64, 0, 0));
+        let report = reclaim_with(&budgets(1, 64, 0), &config, Some(&held), &Ledger::default());
 
         assert!(report.dropped.is_empty());
         assert!(report.deferred.contains(&"project".to_owned()));
         assert!(config.project_cache_dir("project").exists());
     }
 
-    // Restart: where the engine cannot name the held caches, only one nothing has
-    // written for the idle time is dropped.
+    // A restore or upload lease is a holder too, and blocks eviction just as a mount
+    // does.
     #[test]
-    fn an_unknown_holder_keeps_a_recent_cache_until_it_goes_idle() {
+    fn a_leased_cache_is_not_evicted() {
         let (_directory, config) = scratch();
-        let written = now();
-        grow(&config, "project", 2 * MIB, written);
+        grow(&config, "project", 2 * MIB, now());
+        let mut ledger = Ledger::default();
+        ledger.leases.insert(
+            "restore".to_owned(),
+            Lease {
+                project: "project".to_owned(),
+                reserved_bytes: 0,
+            },
+        );
 
-        let fresh = reclaim_with(&config, None, written, budgets(1, 64, 0, 3_600));
-        assert!(fresh.dropped.is_empty());
+        let report = reclaim_with(&budgets(1, 64, 0), &config, Some(&nothing_held()), &ledger);
 
-        let later = written + Duration::from_secs(7_200);
-        let idle = reclaim_with(&config, None, later, budgets(1, 64, 0, 3_600));
-        assert!(idle.dropped.contains(&"project".to_owned()));
+        assert!(report.dropped.is_empty(), "a lease must block eviction");
+        assert!(config.project_cache_dir("project").exists());
     }
 
     // A sparse file costs its blocks, not the length it appears to have.
@@ -449,7 +679,12 @@ mod tests {
         file.set_len(64 * MIB).unwrap();
         file.set_modified(now()).unwrap();
 
-        let report = reclaim_with(&config, Some(&nothing_held()), now(), budgets(1, 64, 0, 0));
+        let report = reclaim_with(
+            &budgets(1, 64, 0),
+            &config,
+            Some(&nothing_held()),
+            &Ledger::default(),
+        );
 
         assert!(
             report.dropped.is_empty(),
@@ -465,7 +700,12 @@ mod tests {
         grow(&config, "old", 2 * MIB, now() - Duration::from_secs(3_600));
         grow(&config, "new", 2 * MIB, now());
 
-        let report = reclaim_with(&config, Some(&nothing_held()), now(), budgets(64, 3, 0, 0));
+        let report = reclaim_with(
+            &budgets(64, 3, 0),
+            &config,
+            Some(&nothing_held()),
+            &Ledger::default(),
+        );
 
         assert!(report.dropped.contains(&"old".to_owned()));
         assert!(!report.dropped.contains(&"new".to_owned()));
@@ -479,10 +719,10 @@ mod tests {
         grow(&config, "project", MIB, now());
 
         let report = reclaim_with(
+            &budgets(64, 64, u64::MAX / MIB),
             &config,
             Some(&nothing_held()),
-            now(),
-            budgets(64, 64, u64::MAX / MIB, 0),
+            &Ledger::default(),
         );
 
         assert_eq!(report.dropped, vec!["project".to_owned()]);
@@ -500,5 +740,239 @@ mod tests {
             cache_project_of(&config, &cache),
             Some("project".to_owned())
         );
+    }
+
+    // Admission hands a mount only the project's remaining budget, never the whole
+    // fixed increment, so one turn cannot carry a cache past its absolute ceiling.
+    #[test]
+    fn admission_bounds_a_mount_by_the_projects_remaining_budget() {
+        let (_directory, config) = scratch();
+        grow(&config, "project", 20 * MIB, now());
+        let root = config.project_cache_dir("project");
+
+        let grant = admit_with(
+            &budgets(24, 48, 0),
+            &MountRequest {
+                sandbox: "sandbox",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut Ledger::default(),
+        );
+
+        // 24 MiB ceiling, 20 MiB already there: at most 4 MiB may be added.
+        assert!(
+            grant <= 4 * MIB,
+            "grant {grant} exceeded the remaining budget"
+        );
+    }
+
+    // The fixed incremental allowance is the other ceiling: an empty cache does not
+    // get more than the runtime's own increment even with bigger absolute budgets.
+    #[test]
+    fn admission_never_exceeds_the_guest_increment() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+
+        let grant = admit_with(
+            &budgets(200_000, 400_000, 0),
+            &MountRequest {
+                sandbox: "sandbox",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut Ledger::default(),
+        );
+
+        assert!(grant <= budgets(200_000, 400_000, 0).guest_increment());
+        assert!(grant > 0);
+    }
+
+    // Concurrent mounts share the host budget: the second admission sees the first's
+    // reservation and gets only what is left.
+    #[test]
+    fn concurrent_admissions_share_the_remaining_room() {
+        let (_directory, config) = scratch();
+        let one = config.project_cache_dir("one");
+        let two = config.project_cache_dir("two");
+        let mut ledger = Ledger::default();
+
+        let first = admit_with(
+            &budgets(8, 10, 0),
+            &MountRequest {
+                sandbox: "sandbox-one",
+                project: "one",
+                cache_root: &one,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut ledger,
+        );
+        let second = admit_with(
+            &budgets(8, 10, 0),
+            &MountRequest {
+                sandbox: "sandbox-two",
+                project: "two",
+                cache_root: &two,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut ledger,
+        );
+
+        assert_eq!(first, 8 * MIB);
+        // Ten MiB host, eight already reserved by the first mount: two MiB left.
+        assert_eq!(
+            second,
+            2 * MIB,
+            "second admission ignored the first reservation"
+        );
+    }
+
+    // A project's own concurrent mounts cannot both spend its whole budget.
+    #[test]
+    fn a_projects_second_mount_sees_the_first_reservation() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+        let mut ledger = Ledger::default();
+
+        let first = admit_with(
+            &budgets(8, 64, 0),
+            &MountRequest {
+                sandbox: "sandbox-one",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut ledger,
+        );
+        let second = admit_with(
+            &budgets(8, 64, 0),
+            &MountRequest {
+                sandbox: "sandbox-two",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut ledger,
+        );
+
+        assert_eq!(first, 8 * MIB);
+        assert_eq!(
+            second, 0,
+            "a second mount may not add past the project ceiling"
+        );
+    }
+
+    // A nearly-full cache is cold-started so the sandbox has room to work, and the
+    // grant is the project's budget rather than the excess.
+    #[test]
+    fn a_nearly_full_cache_is_cold_started_for_the_new_mount() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+        grow(&config, "project", 24 * MIB, now());
+
+        let grant = admit_with(
+            &budgets(24, 48, 0),
+            &MountRequest {
+                sandbox: "sandbox",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut Ledger::default(),
+        );
+
+        assert!(!root.exists(), "an over-budget cache should start cold");
+        assert_eq!(grant, 24 * MIB);
+    }
+
+    // An unknown holder means this mount adds nothing, which the runtime turns into a
+    // refused write rather than a risky drop.
+    #[test]
+    fn admission_fails_closed_when_the_holder_is_unknown() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+        grow(&config, "project", MIB, now());
+
+        let grant = admit_with(
+            &budgets(24, 48, 0),
+            &MountRequest {
+                sandbox: "sandbox",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            None,
+            &mut Ledger::default(),
+        );
+
+        assert_eq!(grant, 0);
+        assert!(root.exists(), "an unknown holder must not be dropped");
+    }
+
+    // Restart: leases start empty, so the first admission after one has only the
+    // cache on disk to count.
+    #[test]
+    fn admission_after_a_restart_sees_an_empty_ledger() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+        grow(&config, "project", 4 * MIB, now());
+
+        let grant = admit_with(
+            &budgets(24, 48, 0),
+            &MountRequest {
+                sandbox: "sandbox",
+                project: "project",
+                cache_root: &root,
+                mount_count: 1,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut Ledger::default(),
+        );
+
+        assert_eq!(
+            grant,
+            20 * MIB,
+            "the cache on disk still counts after a restart"
+        );
+    }
+
+    // A project with more than one cache mount shares its one allowance between them.
+    #[test]
+    fn a_projects_allowance_is_split_across_its_mounts() {
+        let (_directory, config) = scratch();
+        let root = config.project_cache_dir("project");
+
+        let grant = admit_with(
+            &budgets(8, 64, 0),
+            &MountRequest {
+                sandbox: "sandbox",
+                project: "project",
+                cache_root: &root,
+                mount_count: 2,
+            },
+            &config,
+            Some(&nothing_held()),
+            &mut Ledger::default(),
+        );
+
+        assert_eq!(grant, 4 * MIB);
     }
 }
