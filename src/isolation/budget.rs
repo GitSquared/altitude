@@ -503,25 +503,35 @@ fn drop_cache(cache: &HeldCache, report: &mut Reclaim) -> bool {
 // operator, so one machine's caches are not all under one directory; the base
 // directory and every operator's are. A scoped config reads its own and the rest of
 // the machine's, because the disk the budget protects is the machine's, not one
-// operator's.
-fn cache_roots(config: &Config) -> Vec<PathBuf> {
+// operator's. None when a root exists but cannot be read, so an unreadable operator
+// cannot vanish from the host total.
+fn cache_roots(config: &Config) -> Option<Vec<PathBuf>> {
     let mut roots = vec![config.projects_dir()];
     let operators = config.data_dir().join("operators");
-    if let Ok(entries) = fs::read_dir(&operators) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                roots.push(entry.path().join("projects"));
-            }
+    let entries = match fs::read_dir(&operators) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(roots),
+        Err(error) => {
+            tracing::warn!(path = %operators.display(), %error, "operator cache roots could not be read");
+            return None;
         }
+    };
+    for entry in entries {
+        let entry = entry.ok()?;
+        let file_type = entry.file_type().ok()?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        roots.push(entry.path().join("projects"));
     }
     roots.sort();
     roots.dedup();
-    roots
+    Some(roots)
 }
 
 fn all_caches(config: &Config) -> Option<Vec<HeldCache>> {
     let mut caches = Vec::new();
-    for root in cache_roots(config) {
+    for root in cache_roots(config)? {
         caches.extend(held_caches(&root)?);
     }
     Some(caches)
@@ -1239,5 +1249,16 @@ mod tests {
     fn an_absent_cache_measures_as_empty() {
         let (_directory, config) = scratch();
         assert_eq!(physical_bytes(&config.project_cache_dir("absent")), Some(0));
+    }
+
+    // An operators directory that exists but cannot be read is unknown, not absent: a
+    // root must not vanish from the host total.
+    #[test]
+    fn an_unreadable_operators_root_fails_closed() {
+        let (_directory, config) = scratch();
+        fs::write(config.data_dir().join("operators"), b"not a directory").unwrap();
+
+        assert!(cache_roots(&config).is_none());
+        assert!(all_caches(&config).is_none());
     }
 }
