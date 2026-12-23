@@ -21,6 +21,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
+use super::super::worker_turn::MAX_FINISH_ENVELOPE_BYTES;
 use super::*;
 use crate::{
     instance::Instance,
@@ -564,7 +565,7 @@ fn the_cli_rejects_bad_machine_input_before_touching_state() {
         br#"{"version":1,"request":{"type":"wrong"}}"#,
     );
     assert_eq!(machine_result(&bad, false)["status"], "input_refused");
-    let huge = vec![b'x'; 4 * MAX_BODY_BYTES.div_ceil(3) + 4097];
+    let huge = vec![b'x'; MAX_FINISH_ENVELOPE_BYTES + 1];
     let oversized = once_cli(root, &["--json"], &huge);
     assert_eq!(
         machine_result(&oversized, false)["reason"],
