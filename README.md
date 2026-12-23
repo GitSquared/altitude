@@ -48,6 +48,11 @@ A Linear receiver sends a request of type `linear` instead, with
 `admitted` or `duplicate` result includes the same durable `task_id`;
 admission does not run the task. Schedule a separate tick.
 
+For HTTPS worker completion, the checkpoint transport accepts up to 2.5 MiB
+of encoded binary checkpoint data before base64, and up to 16 MiB after
+decompression. Keep the signed JSON request limit at least 3,560,792 bytes
+while retaining the 4 KiB worker control and 1 MiB Linear body limits.
+
 Exit 0 means the invocation finished, not that a task succeeded. A tick may
 return `idle`, `queued`, `settled`, `paused`, `completed`, `failed` or
 `rested`; inspect its status before taking action. Exit 1 distinguishes

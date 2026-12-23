@@ -16,10 +16,12 @@ use super::{
     run::{base_config, settings_path},
     settings::ServeSettings,
     worker_https,
+    worker_turn::MAX_FINISH_ENVELOPE_BYTES,
 };
 
 const VERSION: u32 = 1;
-const MAX_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
+const MAX_LINEAR_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
+const MAX_ENVELOPE_BYTES: usize = MAX_FINISH_ENVELOPE_BYTES;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,7 +85,12 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
             }
             Ok(Command::OperatorStatus { proof })
         }
-        Request::Tick {} => Ok(Command::Tick),
+        Request::Tick {} => {
+            if buffer.len() > 4096 {
+                return Err("tick envelope is too large");
+            }
+            Ok(Command::Tick)
+        }
         Request::Worker { grant, request } => {
             if buffer.len() > 4096 && !matches!(&request, worker_https::Request::Finish { .. }) {
                 return Err("worker envelope is too large");
@@ -95,6 +102,9 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
             signature,
             delivery_id,
         } => {
+            if buffer.len() > MAX_LINEAR_ENVELOPE_BYTES {
+                return Err("Linear envelope is too large");
+            }
             if signature.len() != 64 || !signature.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err("invalid Linear signature header");
             }
@@ -219,6 +229,8 @@ fn report(report: Report) -> (Value, bool) {
 mod tests {
     use serde_json::json;
 
+    use crate::task::store::WorkerOutput;
+
     use super::*;
 
     #[test]
@@ -247,6 +259,38 @@ mod tests {
         assert_eq!(decoded, body);
         assert_eq!(signature, "a".repeat(64));
         assert_eq!(delivery_id, "test-delivery");
+    }
+
+    #[test]
+    fn larger_worker_finish_does_not_expand_other_request_limits() {
+        let key = iroh::SecretKey::generate();
+        let request = worker_https::Request::Finish {
+            worker: "https-fixture".into(),
+            id: uuid::Uuid::new_v4(),
+            key: key.public(),
+            // Parsing is independent of signature authentication, tested at
+            // the worker endpoint. Use a structurally valid synthetic signature.
+            signature: key.sign(b"not a live grant"),
+            completion: Box::new(super::super::worker_turn::Completion {
+                task: "task_test".into(),
+                output: WorkerOutput::default(),
+                capsule_base64: STANDARD.encode(vec![0u8; 1400 * 1024]),
+                capsule_zstd: true,
+            }),
+        };
+        let input = json!({"version":1,"request":{"type":"worker","grant":"a".repeat(64),"request":request}}).to_string();
+        assert!(input.len() > MAX_LINEAR_ENVELOPE_BYTES);
+        assert!(matches!(read(input.as_bytes()), Ok(Command::Worker { .. })));
+        let linear = json!({"version":1,"request":{"type":"linear","body_base64":STANDARD.encode(vec![0u8; 1400*1024]),"signature":"a".repeat(64),"delivery_id":"oversized"}}).to_string();
+        assert!(matches!(
+            read(linear.as_bytes()),
+            Err("Linear envelope is too large")
+        ));
+        let challenge = json!({"version":1,"request":{"type":"worker","grant":"a".repeat(64),"request":{"action":"challenge","worker":"a".repeat(4096),"operation":"register"}}}).to_string();
+        assert!(matches!(
+            read(challenge.as_bytes()),
+            Err("worker envelope is too large")
+        ));
     }
 
     #[test]

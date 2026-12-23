@@ -36,7 +36,12 @@ use crate::{
 };
 
 // Preserve the HTTP body budget after base64 and the signed JSON envelope.
-const MAX_CAPSULE_WIRE: usize = 900 * 1024;
+// Keep the familiar small uncompressed format, but admit a bounded larger
+// compressed checkpoint. Base64 plus 64 KiB of signed output and metadata
+// stays below a 4.5 MB hosted request body limit.
+const LEGACY_UNCOMPRESSED_WIRE: usize = 900 * 1024;
+const MAX_CAPSULE_WIRE: usize = 5 * 1024 * 1024 / 2;
+pub(super) const MAX_FINISH_ENVELOPE_BYTES: usize = 4 * MAX_CAPSULE_WIRE.div_ceil(3) + 64 * 1024;
 const MAX_CAPSULE_EXPANDED: usize = 16 * 1024 * 1024;
 const CAPSULE_WINDOW_LOG: u32 = 23;
 const MAX_PROMPT: usize = 24 * 1024;
@@ -127,7 +132,7 @@ pub(super) async fn encode_capsule(source: impl AsyncRead + Unpin) -> io::Result
             "the worker retained an oversized or empty checkpoint",
         ));
     }
-    if raw.len() <= MAX_CAPSULE_WIRE {
+    if raw.len() <= LEGACY_UNCOMPRESSED_WIRE {
         return Ok((STANDARD.encode(raw), false));
     }
     let mut encoder = ZstdEncoder::with_quality_and_params(
@@ -484,6 +489,34 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_transport_handles_realistic_mixed_content_above_old_wire_cap() {
+        // A checkout contains compressed git objects as well as ordinary text;
+        // a repeated-byte fixture does not exercise the compressed wire bound.
+        let mut state = 0x1234_5678u32;
+        let mut raw = Vec::with_capacity(5 * 1024 * 1024);
+        for _ in 0..(1400 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            raw.push(state as u8);
+        }
+        raw.resize(5 * 1024 * 1024, b'x');
+        let (encoded, compressed) = encode_capsule(&raw[..]).await.unwrap();
+        assert!(compressed);
+        let packed = STANDARD.decode(&encoded).unwrap();
+        assert!(packed.len() > LEGACY_UNCOMPRESSED_WIRE);
+        assert!(packed.len() <= MAX_CAPSULE_WIRE);
+        assert!(encoded.len() + 32 * 1024 < MAX_FINISH_ENVELOPE_BYTES);
+        assert_eq!(decode_capsule(&encoded, compressed).await.unwrap(), raw);
+        assert!(
+            decode_capsule(&STANDARD.encode(vec![0; MAX_CAPSULE_WIRE + 1]), false)
+                .await
+                .is_none()
+        );
+        const { assert!(MAX_FINISH_ENVELOPE_BYTES < 4_500_000) };
     }
 
     #[tokio::test]
