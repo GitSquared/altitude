@@ -200,6 +200,25 @@ fn remote_config(root: &Path) -> Config {
     Config::at(root.join("config"), root.join("data"), root.join("cache")).serve()
 }
 
+// One signed operator request, addressed to this machine's own installation identity.
+// The fixture's task owner is that identity, so the proof authorizes as the operator
+// the journey seeds.
+fn operator_proof(
+    root: &Path,
+    payload: crate::remote::operator_proof::Payload,
+) -> Result<crate::remote::operator_proof::ActionProof, String> {
+    let config = remote_config(root);
+    let key =
+        crate::remote::InstallationKey::load_or_create(config.data_dir().join("identity.key"))
+            .map_err(|error| error.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    crate::remote::operator_proof::ActionProof::sign(key.secret_key(), key.id(), payload, now)
+        .ok_or_else(|| "the fixture operator proof did not sign".to_owned())
+}
+
 fn settings_path(root: &Path) -> PathBuf {
     root.join("config/serve.toml")
 }
@@ -630,17 +649,8 @@ async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
             let config = remote_config(root);
             let settings = ServeSettings::load_existing(&settings_path(root))
                 .map_err(|error| error.to_string())?;
-            let key = crate::remote::InstallationKey::load_or_create(
-                config.data_dir().join("identity.key"),
-            )
-            .map_err(|error| error.to_string())?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| error.to_string())?
-                .as_secs();
-            let proof = crate::remote::operator_proof::ActionProof::sign(
-                key.secret_key(),
-                key.id(),
+            let proof = operator_proof(
+                root,
                 crate::remote::operator_proof::Payload::Reply(
                     crate::remote::operator_proof::Reply {
                         task_id: task_id.clone(),
@@ -649,9 +659,7 @@ async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
                         body: "carry on".to_owned(),
                     },
                 ),
-                now,
-            )
-            .ok_or_else(|| "the fixture operator reply did not sign".to_owned())?;
+            )?;
             for _ in 0..2 {
                 let (reply, accepted) =
                     super::operator::execute_action(&config, &settings, &operator, &proof)
@@ -680,15 +688,55 @@ async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
             let (_, second) = state
                 .open_thread(
                     &task_id,
-                    ThreadKind::BlockingQuestion,
+                    ThreadKind::ReadyForReview,
                     "and now?",
-                    "the resume must rest here",
+                    "the resume must rest here, then the operator accepts it",
                     None,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
             fs::write(root.join("thread-id"), &second).map_err(|error| error.to_string())?;
-            println!("reply: the reply landed; a second question opened as {second}");
+            println!("reply: the reply landed; a review opened as {second}");
+            Ok(())
+        }
+        "accept" => {
+            let thread = fs::read_to_string(root.join("thread-id"))
+                .map(|id| id.trim().to_owned())
+                .map_err(|error| error.to_string())?;
+            let operator = env::var(OPERATOR_ENV).map_err(|error| error.to_string())?;
+            let config = remote_config(root);
+            let settings = ServeSettings::load_existing(&settings_path(root))
+                .map_err(|error| error.to_string())?;
+            let proof = operator_proof(
+                root,
+                crate::remote::operator_proof::Payload::Accept(
+                    crate::remote::operator_proof::Accept {
+                        task_id: task_id.clone(),
+                        thread_id: thread.clone(),
+                    },
+                ),
+            )?;
+            for (attempt, expected_created) in [(0, true), (1, false)] {
+                let (accept, accepted) =
+                    super::operator::execute_action(&config, &settings, &operator, &proof)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                if !accepted
+                    || accept["status"] != "task_accepted"
+                    || accept["created"] != expected_created
+                {
+                    return Err(format!("acceptance attempt {attempt} answered {accept}"));
+                }
+            }
+            let task = state
+                .get(&task_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the accepted task is gone".to_owned())?;
+            if !task.facts.accepted {
+                return Err("the acceptance did not complete the task".to_owned());
+            }
+            println!("accept: the review was accepted once and completed the task");
             Ok(())
         }
         other => Err(format!("unknown {PHASE_ENV} {other:?}")),
@@ -987,6 +1035,26 @@ async fn run_journey(
         "resume: a fresh worker {new_sandbox} read known=[checkpoint bytes one] from the S3 \
          capsule, left checkpoint bytes two, and the old handle {old_sandbox} was released"
     );
+
+    // The terminal control operation on the review the resumed turn left open, through
+    // the same authenticated surface, once and then idempotently.
+    let accept = run_phase(
+        root,
+        Some(dsn),
+        "accept",
+        &[
+            (TASK_ENV, task_id.as_str()),
+            (OPERATOR_ENV, operator.as_str()),
+        ],
+    );
+    if !accept.status.success() {
+        return Err(format!(
+            "accept failed:\n{}\n{}",
+            String::from_utf8_lossy(&accept.stdout),
+            String::from_utf8_lossy(&accept.stderr)
+        ));
+    }
+    println!("{}", String::from_utf8_lossy(&accept.stdout).trim());
 
     // A clean handoff after the restart too.
     let handoff = state
