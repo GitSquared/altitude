@@ -14,6 +14,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tokio::fs as tokio_fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -30,6 +31,7 @@ use crate::{
     config::Config,
     task::{
         Task, TaskExecutionMode, TaskHistoryEvent, TaskState,
+        checkpoint::CheckpointRef,
         store::{SettleOutcome, WorkerCheckpointReceipt, WorkerOutput, WorkerTurnBinding},
         tasks_waiting_for_room,
     },
@@ -58,11 +60,33 @@ pub(super) struct Offer {
     pub worker: String,
     pub turn: String,
     pub revision: Option<i64>,
+    // A continuation carries the operator's words so the worker's turn opens with them,
+    // and a handle to the checkpoint the worker must restore before it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointHandle>,
+}
+
+// What the worker verifies after fetching a checkpoint: the coordinator names the bytes
+// it is about to send, and the worker refuses a transfer that does not match.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointHandle {
+    // blake3, hex.
+    pub digest: String,
+    pub length: u64,
 }
 impl Offer {
     fn new(task: &Task, worker: &str, fresh: bool) -> Option<Self> {
         let facts = &task.facts;
+        // A task that holds a checkpoint and no sandbox is a continuation: the worker
+        // restores that workspace and runs on the operator's opening. Fresh work still
+        // refuses anything but a clean start, so a task cannot be handed a continuation
+        // it did not ask for.
+        let continuation = facts.has_capsule && facts.capsule_path.is_some();
         if fresh
+            && !continuation
             && (facts.has_capsule
                 || facts.execution_mode != TaskExecutionMode::Autopilot
                 || !facts.pending_inputs.is_empty()
@@ -82,6 +106,8 @@ impl Offer {
             worker: worker.into(),
             turn: String::new(),
             revision: None,
+            opening: continuation.then(|| facts.opening.clone()).flatten(),
+            checkpoint: None,
         };
         offer.valid_for(worker).then_some(offer)
     }
@@ -93,6 +119,10 @@ impl Offer {
             && valid_name(&self.operator)
             && !self.intent.is_empty()
             && self.intent.len() <= MAX_PROMPT
+            && self
+                .opening
+                .as_deref()
+                .is_none_or(|opening| opening.len() <= MAX_PROMPT)
     }
 }
 
@@ -154,7 +184,7 @@ pub(super) async fn encode_capsule(source: impl AsyncRead + Unpin) -> io::Result
     Ok((STANDARD.encode(packed), true))
 }
 
-async fn decode_capsule(encoded: &str, compressed: bool) -> Option<Vec<u8>> {
+pub(super) async fn decode_capsule(encoded: &str, compressed: bool) -> Option<Vec<u8>> {
     if encoded.len() > MAX_CAPSULE_WIRE.div_ceil(3) * 4 {
         return None;
     }
@@ -282,6 +312,8 @@ pub(super) async fn dispatch(
 }
 
 pub(super) async fn offer(
+    config: &Config,
+    settings: &ServeSettings,
     state: &TaskState,
     worker: &str,
     audience: &str,
@@ -321,7 +353,40 @@ pub(super) async fn offer(
     };
     offer.revision = revision;
     offer.turn = binding.turn_id();
+    if current.facts.has_capsule {
+        let Some(reference) = current.facts.capsule_path.as_deref() else {
+            return Ok(None);
+        };
+        // The handle is the checkpoint's identity: the worker fetches the bytes under its
+        // own grant and refuses anything that does not hash and measure to this.
+        let Some(handle) = checkpoint_handle(config, settings, reference).await? else {
+            return Ok(None);
+        };
+        offer.checkpoint = Some(handle);
+    }
     Ok(Some(offer))
+}
+
+// Read one checkpoint from whichever store holds it and name it to the worker, so a
+// continuation can be offered without the coordinator holding a second copy.
+async fn checkpoint_handle(
+    config: &Config,
+    settings: &ServeSettings,
+    reference: &str,
+) -> Result<Option<CheckpointHandle>, Box<dyn Error>> {
+    let stores = checkpoint_stores(config, settings)?;
+    let path = match stores.get(&CheckpointRef::parse(reference)).await {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, %reference, "a checkpoint could not be read for an offer");
+            return Ok(None);
+        }
+    };
+    let data = tokio_fs::read(&path).await?;
+    Ok(Some(CheckpointHandle {
+        digest: blake3::hash(&data).to_hex().to_string(),
+        length: data.len() as u64,
+    }))
 }
 
 pub(super) async fn decide(
@@ -557,14 +622,28 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let first = offer(&state, &worker, "audience", "key")
-            .await
-            .unwrap()
-            .unwrap();
-        let retry = offer(&restarted, &worker, "audience", "key")
-            .await
-            .unwrap()
-            .unwrap();
+        let first = offer(
+            &config,
+            &ServeSettings::default(),
+            &state,
+            &worker,
+            "audience",
+            "key",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let retry = offer(
+            &config,
+            &ServeSettings::default(),
+            &restarted,
+            &worker,
+            "audience",
+            "key",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(first.revision, retry.revision);
         assert_eq!(first.turn, retry.turn);
         assert!(first.revision.is_some());
@@ -589,10 +668,17 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let redelivery = offer(&restarted, &worker, "audience", "key")
-            .await
-            .unwrap()
-            .unwrap();
+        let redelivery = offer(
+            &config,
+            &ServeSettings::default(),
+            &restarted,
+            &worker,
+            "audience",
+            "key",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(redelivery.turn, decision.turn);
         assert_eq!(redelivery.revision, None);
         assert!(
@@ -676,5 +762,101 @@ mod tests {
             Some(decision.turn)
         );
         assert_eq!(reopened.events(&task.id).await.unwrap().len(), events);
+    }
+
+    #[tokio::test]
+    async fn a_task_with_a_checkpoint_and_an_opening_is_offered_as_a_continuation() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+        );
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "carry on".into(),
+                    project: Project::new("fixture"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "test".into(),
+                    agent_kind: Some(AgentKind::Pi),
+                    agent_conversation_id: Some("conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let claim = Uuid::new_v4().to_string();
+        let worker = format!("https-{claim}");
+        state
+            .claim_start(&task.id, &claim, &worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
+                .await
+                .unwrap()
+        );
+        // Fresh work is offered clean: no checkpoint and no opening.
+        let first = offer(
+            &config,
+            &ServeSettings::default(),
+            &state,
+            &worker,
+            "audience",
+            "key",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(first.checkpoint.is_none() && first.opening.is_none());
+
+        // A capsule and an opening turn the same task into a continuation, and the offer
+        // names the checkpoint the worker must fetch and verify.
+        fs::create_dir_all(config.capsules_dir()).unwrap();
+        let capsule = config.capsules_dir().join("one.capsule");
+        fs::write(&capsule, b"workspace bytes").unwrap();
+        state
+            .append_events(
+                &task.id,
+                &[
+                    TaskHistoryEvent::CapsuleSaved {
+                        has_sandbox: false,
+                        has_capsule: true,
+                        capsule_path: capsule.to_string_lossy().into_owned(),
+                    },
+                    TaskHistoryEvent::ExecutionQueued {
+                        execution_status: TaskExecutionStatus::Pending,
+                        opening: Some("the operator replied".into()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let continuation = offer(
+            &config,
+            &ServeSettings::default(),
+            &state,
+            &worker,
+            "audience",
+            "key",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            continuation.opening.as_deref(),
+            Some("the operator replied")
+        );
+        let handle = continuation.checkpoint.expect("a checkpoint handle");
+        assert_eq!(handle.length, 15);
+        assert_eq!(
+            handle.digest,
+            blake3::hash(b"workspace bytes").to_hex().to_string()
+        );
     }
 }

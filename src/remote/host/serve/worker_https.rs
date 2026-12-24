@@ -3,12 +3,14 @@ use std::{error::Error, io, path::Path};
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::fs;
 use uuid::Uuid;
 
 use crate::{
     config::Config,
     task::{
         TaskState,
+        checkpoint::CheckpointRef,
         store::{WorkerAdmission, WorkerProbeScope, WorkerTurnBinding},
     },
     vcs::now_ms,
@@ -23,6 +25,7 @@ pub(super) enum Operation {
     Heartbeat,
     ProbePoll,
     ProbeFinish,
+    Checkpoint,
     TurnStatus,
     Finish,
     Accept,
@@ -36,6 +39,7 @@ impl Operation {
             Self::Heartbeat => "heartbeat",
             Self::ProbePoll => "probe_poll",
             Self::ProbeFinish => "probe_finish",
+            Self::Checkpoint => "checkpoint",
             Self::TurnStatus => "turn_status",
             Self::Finish => "finish",
             Self::Accept => "accept",
@@ -432,6 +436,36 @@ pub(super) async fn execute(
                         refused()
                     }
                 }
+                (Operation::Checkpoint, None) => {
+                    let Some(task) = state
+                        .in_play()
+                        .await?
+                        .into_iter()
+                        .find(|task| task.facts.sandbox_id.as_deref() == Some(worker))
+                    else {
+                        return Ok(refused());
+                    };
+                    let Some(reference) = task.facts.capsule_path.as_deref() else {
+                        return Ok(refused());
+                    };
+                    let stores = super::run::checkpoint_stores(config, settings)?;
+                    let Ok(path) = stores.get(&CheckpointRef::parse(reference)).await else {
+                        return Ok(refused());
+                    };
+                    let data = fs::read(&path).await?;
+                    let (capsule_base64, capsule_zstd) =
+                        super::worker_turn::encode_capsule(&data[..]).await?;
+                    (
+                        json!({
+                            "status": "worker_checkpoint",
+                            "capsule_base64": capsule_base64,
+                            "capsule_zstd": capsule_zstd,
+                            "digest": blake3::hash(&data).to_hex().to_string(),
+                            "length": data.len(),
+                        }),
+                        true,
+                    )
+                }
                 (Operation::Register | Operation::Heartbeat, None) => {
                     let pending = state.worker_probe_pending(&probe_scope).await?;
                     let mut reply = json!({"status":"worker_admitted","probe_pending":pending});
@@ -441,8 +475,10 @@ pub(super) async fn execute(
                             .as_ref()
                             .and_then(|w| w.https_url.as_ref())
                             .is_some()
-                        && let Some(offer) =
-                            super::worker_turn::offer(&state, worker, &audience, &endpoint).await?
+                        && let Some(offer) = super::worker_turn::offer(
+                            config, settings, &state, worker, &audience, &endpoint,
+                        )
+                        .await?
                     {
                         reply["offer"] = serde_json::to_value(offer)?;
                     }
