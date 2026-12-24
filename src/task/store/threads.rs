@@ -183,6 +183,26 @@ impl TaskStore {
             .collect())
     }
 
+    // The one open thread that still waits on the operator, newest first. This reads the
+    // `task_threads` projection instead of replaying the log, so a status read is not
+    // broken by an unrelated event this build cannot deserialize.
+    pub(super) async fn leading_thread(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, ThreadKind)>, TaskError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, kind FROM task_threads \
+             WHERE task_id = ?1 AND resolved = 0 AND wants_a_person = 1 \
+             ORDER BY raised_at_ms DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        row.map(|(id, kind)| decode_thread_kind(id, kind))
+            .transpose()
+    }
+
     pub async fn threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
         let mut threads: Vec<Thread> = Vec::new();
         for (at_ms, event) in self.events(task_id).await? {
@@ -760,4 +780,15 @@ struct Resolution {
     resolved: bool,
     resolved_by: Option<Json<ThreadAuthor>>,
     resolved_at_ms: Option<i64>,
+}
+
+// A thread id and kind as either store's projection returns them: the kind is the same
+// snake_case name the serde representation uses.
+pub(super) fn decode_thread_kind(
+    id: String,
+    kind: String,
+) -> Result<(String, ThreadKind), TaskError> {
+    let kind =
+        serde_json::from_value(serde_json::Value::String(kind)).map_err(TaskError::HistoryData)?;
+    Ok((id, kind))
 }

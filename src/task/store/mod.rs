@@ -4,7 +4,7 @@ use crate::id;
 use crate::project::Project;
 use crate::task::{
     Task, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus, TaskFacts,
-    TaskHistoryEvent,
+    TaskHistoryEvent, ThreadKind,
 };
 use crate::{
     agent::AgentKind,
@@ -610,11 +610,27 @@ pub(crate) struct OperatorStatus {
     task_id: String,
     execution_status: TaskExecutionStatus,
     pause_reason: Option<TaskExecutionPauseReason>,
+    // The one open thread that still waits on the operator, so a client can name the
+    // thread it must reply in rather than read every event to find it. The store's own
+    // `operator_status` projection does not fold threads; the caller adds this from the
+    // shared thread read, which both backends answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_kind: Option<ThreadKind>,
 }
 
 impl OperatorStatus {
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
+    }
+
+    pub(crate) fn with_thread(mut self, thread: Option<(String, ThreadKind)>) -> Self {
+        if let Some((id, kind)) = thread {
+            self.thread_id = Some(id);
+            self.thread_kind = Some(kind);
+        }
+        self
     }
 
     fn decode(
@@ -630,6 +646,8 @@ impl OperatorStatus {
             task_id,
             execution_status,
             pause_reason,
+            thread_id: None,
+            thread_kind: None,
         })
     }
 }

@@ -12,16 +12,21 @@ use crate::{cli::ServeArgs, logging};
 use super::{
     intake::{IntakeOutcome, IntakeRefusal, LinearIntake, MAX_BODY_BYTES},
     once::{self, Report},
-    operator_status,
+    operator,
     run::{base_config, settings_path},
     settings::ServeSettings,
     worker_https,
     worker_turn::MAX_FINISH_ENVELOPE_BYTES,
 };
+use crate::remote::operator_proof::{Action, Proof};
 
 const VERSION: u32 = 1;
 const MAX_LINEAR_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
 const MAX_ENVELOPE_BYTES: usize = MAX_FINISH_ENVELOPE_BYTES;
+// An operator payload carries human text: an intent or a reply body. Sixty-four KiB of
+// text can double under JSON escaping, so the envelope bound is four times that, still
+// far below the worker's one-megabyte-plus data path.
+const MAX_OPERATOR_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +39,13 @@ struct Envelope {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     OperatorStatus {
-        proof: operator_status::Proof,
+        proof: Proof,
+    },
+    OperatorSubmit {
+        proof: Proof,
+    },
+    OperatorReply {
+        proof: Proof,
     },
     Tick {},
     Worker {
@@ -49,8 +60,11 @@ enum Request {
 }
 
 enum Command {
-    OperatorStatus {
-        proof: operator_status::Proof,
+    // The action the route names, checked against the action the signed proof carries,
+    // so a proof for one operator operation cannot be presented on another route.
+    Operator {
+        expected: Action,
+        proof: Proof,
     },
     Tick,
     Worker {
@@ -78,13 +92,28 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
     if envelope.version != VERSION {
         return Err("unsupported stdin envelope version");
     }
+    if matches!(
+        envelope.request,
+        Request::OperatorStatus { .. }
+            | Request::OperatorSubmit { .. }
+            | Request::OperatorReply { .. }
+    ) && buffer.len() > MAX_OPERATOR_BYTES
+    {
+        return Err("operator envelope is too large");
+    }
     match envelope.request {
-        Request::OperatorStatus { proof } => {
-            if buffer.len() > 4096 {
-                return Err("operator envelope is too large");
-            }
-            Ok(Command::OperatorStatus { proof })
-        }
+        Request::OperatorStatus { proof } => Ok(Command::Operator {
+            expected: Action::Status,
+            proof,
+        }),
+        Request::OperatorSubmit { proof } => Ok(Command::Operator {
+            expected: Action::Submit,
+            proof,
+        }),
+        Request::OperatorReply { proof } => Ok(Command::Operator {
+            expected: Action::Reply,
+            proof,
+        }),
         Request::Tick {} => {
             if buffer.len() > 4096 {
                 return Err("tick envelope is too large");
@@ -151,15 +180,27 @@ pub(super) async fn run(args: &ServeArgs) -> Result<(), Box<dyn Error>> {
 async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Box<dyn Error>> {
     let config = base_config(args)?.serve();
     let path = settings_path(args, &config);
-    if let Command::OperatorStatus { proof } = command {
-        let settings = ServeSettings::load_existing(&path)?;
-        return operator_status::execute(&config, &settings, proof).await;
+    if let Command::Operator { expected, proof } = command {
+        // The action is signed into the proof and the route names the one it serves.
+        // They must agree before the settings, the store or the identity key is touched.
+        if proof.payload().action() != expected {
+            return Ok(operator::refused("invalid_proof"));
+        }
+        // A read-only action is served without creating the settings or the store, so
+        // asking for one cannot leave anything behind. A write creates them the same way
+        // the hosted state commands do.
+        let settings = if proof.payload().is_read_only() {
+            ServeSettings::load_existing(&path)?
+        } else {
+            ServeSettings::load_or_create(&path)?
+        };
+        return operator::execute(&config, &settings, proof).await;
     }
     let settings = ServeSettings::load_or_create(&path)?;
     let _log = logging::init(&config).ok();
     Ok(match command {
-        Command::OperatorStatus { .. } => {
-            unreachable!("operator status handled before initialization")
+        Command::Operator { .. } => {
+            unreachable!("operator commands handled before initialization")
         }
         Command::Tick => report(once::tick(&config, &settings, args.listen.as_deref()).await?),
         Command::Worker { grant, request } => {
@@ -307,6 +348,64 @@ mod tests {
         assert!(matches!(
             read(oversized),
             Err("stdin envelope is too large")
+        ));
+    }
+
+    #[test]
+    fn operator_envelopes_carry_their_signed_action() {
+        use crate::remote::operator_proof::{Payload, Submit};
+
+        let key = iroh::SecretKey::generate();
+        let proof = Proof::sign(
+            &key,
+            key.public(),
+            Payload::Submit(Submit {
+                project: "fixture".into(),
+                intent: "do the thing".into(),
+                agent: None,
+                delivery_id: "delivery-1".into(),
+            }),
+            1,
+        )
+        .unwrap();
+        let input =
+            json!({"version":1,"request":{"type":"operator_submit","proof":proof}}).to_string();
+        match read(input.as_bytes()).unwrap() {
+            Command::Operator { expected, proof } => {
+                assert_eq!(expected, Action::Submit);
+                assert_eq!(proof.payload().action(), Action::Submit);
+            }
+            _ => panic!("expected an operator command"),
+        }
+    }
+
+    #[test]
+    fn an_oversized_operator_envelope_is_refused_before_any_work() {
+        use crate::remote::operator_proof::{Payload, Submit};
+
+        let key = iroh::SecretKey::generate();
+        let proof = Proof::sign(
+            &key,
+            key.public(),
+            Payload::Submit(Submit {
+                project: "fixture".into(),
+                intent: "x".into(),
+                agent: None,
+                delivery_id: "delivery-1".into(),
+            }),
+            1,
+        )
+        .unwrap();
+        // Deserialization does not verify the signature, so the format is well formed
+        // while the envelope is deliberately larger than any action may carry.
+        let mut value = serde_json::to_value(proof).unwrap();
+        value["payload"]["intent"] = json!("x".repeat(MAX_OPERATOR_BYTES));
+        let input =
+            json!({"version":1,"request":{"type":"operator_submit","proof":value}}).to_string();
+        assert!(input.len() > MAX_OPERATOR_BYTES);
+        assert!(matches!(
+            read(input.as_bytes()),
+            Err("operator envelope is too large")
         ));
     }
 }

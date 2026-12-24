@@ -1,47 +1,57 @@
-use std::{
-    error::Error,
-    io,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::error::Error;
 
 use serde_json::{Value, json};
 
-pub(super) use crate::remote::operator_proof::Proof;
-use crate::{config::Config, remote::identity::InstallationKey, task::TaskState};
+use crate::{config::Config, remote::operator_proof::Status, task::TaskState};
 
 use super::settings::ServeSettings;
 
-// Read-only signed inputs and their responses must not be logged or shared-cached.
+// Read-only signed inputs and their responses must not be logged or shared-cached. The
+// caller has already authenticated the operator; this names the one task they own and
+// the thread it is waiting on.
+//
+// SQL returns only the runnable facts, so the thread a client needs to reply in is read
+// from the same shared thread projection both stores answer and is added here. The task
+// is not re-projected and nothing is written.
 pub(super) async fn execute(
     config: &Config,
     settings: &ServeSettings,
-    proof: Proof,
+    owner: &str,
+    status: &Status,
 ) -> Result<(Value, bool), Box<dyn Error>> {
-    let key = InstallationKey::load_existing(&config.data_dir().join("identity.key"))
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let Some(operator) = proof.authenticate(key.id(), now) else {
-        return Ok((
-            json!({"status":"input_refused","reason":"invalid_proof"}),
-            false,
-        ));
-    };
     let state = TaskState::open_read_only(config, settings.store.as_ref()).await?;
-    let owner = operator.to_string();
-    let task = state.operator_status(proof.task_id(), &owner).await?;
+    let task = state.operator_status(&status.task_id, owner).await?;
     Ok(match task {
-        Some(task) => (json!({"status":"task_status","task":task}), true),
+        Some(task) => {
+            let thread = state.leading_thread(task.task_id()).await?;
+            (
+                json!({"status":"task_status","task": task.with_thread(thread)}),
+                true,
+            )
+        }
         None => (json!({"status":"not_found"}), true),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::operator;
     use super::*;
-    use crate::{db::Database, project::Project, task::TaskDraft};
+    use crate::remote::InstallationKey;
+    use crate::remote::operator_proof::{Payload, Proof, Status};
+    use crate::{
+        db::Database,
+        project::Project,
+        task::{TaskDraft, ThreadKind},
+    };
     use iroh::{EndpointId, SecretKey};
-    use std::{env, ffi::OsStr, fs, path::Path};
-
+    use std::{
+        env,
+        ffi::OsStr,
+        fs,
+        path::Path,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     fn invoke_native(binary: &OsStr, root: &Path, proof: &Proof) -> (bool, serde_json::Value) {
         invoke_native_in_store(binary, root, proof, None)
     }
@@ -118,6 +128,22 @@ mod tests {
         })
     }
 
+    fn proof(owner: &SecretKey, coordinator: EndpointId, task_id: &str) -> Proof {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Proof::sign(
+            owner,
+            coordinator,
+            Payload::Status(Status {
+                task_id: task_id.to_owned(),
+            }),
+            now,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn operator_status_owner_scope_and_native_contract() {
         let dir = tempfile::tempdir().unwrap();
@@ -128,31 +154,24 @@ mod tests {
         let binary = env::var_os("ALTITUDE_OPERATOR_CLI_PROOF");
         let owner = SecretKey::generate();
         let other = SecretKey::generate();
-        let signed = |key: &SecretKey, audience, task_id: &str| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            Proof::sign(key, audience, task_id, now).unwrap()
-        };
         let invented = other.public();
         if let Some(binary) = &binary {
             assert_eq!(
-                invoke_native(binary, root, &signed(&owner, invented, "missing")),
+                invoke_native(binary, root, &proof(&owner, invented, "missing")),
                 (false, json!({"status":"unavailable","version":1}))
             );
             assert!(!settings_path.exists());
         }
         let settings = ServeSettings::load_or_create(&settings_path).unwrap();
         assert!(
-            execute(&config, &settings, signed(&owner, invented, "missing"))
+            operator::execute(&config, &settings, proof(&owner, invented, "missing"))
                 .await
                 .is_err()
         );
         assert!(!key_path.exists());
         let coordinator = InstallationKey::load_or_create(key_path).unwrap().id();
         assert!(
-            execute(&config, &settings, signed(&owner, coordinator, "missing"))
+            operator::execute(&config, &settings, proof(&owner, coordinator, "missing"))
                 .await
                 .is_err()
         );
@@ -180,26 +199,26 @@ mod tests {
         });
         let missing = json!({"status":"not_found"});
         let rejected = json!({"status":"input_refused","reason":"invalid_proof"});
-        let changed = |field: &str, value: serde_json::Value| {
-            let mut proof = json!(signed(&owner, coordinator, &task.id));
-            proof[field] = value;
-            serde_json::from_value(proof).unwrap()
-        };
-        let tampered = changed("task_id", json!("missing"));
-        let wrong_role = changed(
-            "signature",
-            json!(owner.sign(b"altitude-https-worker:v1\nheartbeat")),
-        );
-        let expired = Proof::sign(&owner, coordinator, &task.id, 0).unwrap();
+        let mut tampered = json!(proof(&owner, coordinator, &task.id));
+        tampered["payload"]["task_id"] = json!("missing");
+        let tampered = serde_json::from_value(tampered).unwrap();
+        let mut wrong_role = json!(proof(&owner, coordinator, &task.id));
+        wrong_role["signature"] = json!(owner.sign(b"altitude-https-worker:v1\nregister"));
+        let wrong_role = serde_json::from_value(wrong_role).unwrap();
+        let expired = Proof::sign(
+            &owner,
+            coordinator,
+            Payload::Status(Status {
+                task_id: task.id.clone(),
+            }),
+            0,
+        )
+        .unwrap();
         let cases = [
-            (signed(&owner, coordinator, &task.id), expected, true),
-            (signed(&other, coordinator, &task.id), missing.clone(), true),
-            (
-                signed(&owner, coordinator, "missing"),
-                missing.clone(),
-                true,
-            ),
-            (signed(&owner, invented, &task.id), rejected.clone(), false),
+            (proof(&owner, coordinator, &task.id), expected, true),
+            (proof(&other, coordinator, &task.id), missing.clone(), true),
+            (proof(&owner, coordinator, "missing"), missing.clone(), true),
+            (proof(&owner, invented, &task.id), rejected.clone(), false),
             (tampered, rejected.clone(), false),
             (wrong_role, rejected.clone(), false),
             (expired, rejected, false),
@@ -211,7 +230,7 @@ mod tests {
                 assert_eq!(invoke_native(binary, root, &proof), (success, wire));
             }
             assert_eq!(
-                execute(&config, &settings, proof).await.unwrap(),
+                operator::execute(&config, &settings, proof).await.unwrap(),
                 (expected, success)
             );
         }
@@ -225,18 +244,18 @@ mod tests {
             } else {
                 json!({"status":"task_status","task":{"task_id":task.id,"execution_status":"pending","pause_reason":null}})
             };
-            let proof = signed(&owner, coordinator, &task.id);
+            let proof = proof(&owner, coordinator, &task.id);
             if let Some(binary) = &binary {
                 let mut wire = expected.clone();
                 wire["version"] = json!(1);
                 assert_eq!(invoke_native(binary, root, &proof), (true, wire));
             }
             assert_eq!(
-                execute(&config, &settings, proof).await.unwrap(),
+                operator::execute(&config, &settings, proof).await.unwrap(),
                 (expected, true)
             );
         }
-        let foreign = signed(&other, coordinator, &task.id);
+        let foreign = proof(&other, coordinator, &task.id);
         if let Some(binary) = &binary {
             assert_eq!(
                 invoke_native(binary, root, &foreign),
@@ -244,17 +263,76 @@ mod tests {
             );
         }
         assert_eq!(
-            execute(&config, &settings, foreign).await.unwrap(),
+            operator::execute(&config, &settings, foreign)
+                .await
+                .unwrap(),
             (missing.clone(), true)
         );
         sqlx::query("DELETE FROM task_event_logs WHERE task_id = ? AND id IN ('fixture-status-paused', 'fixture-status-cleared', 'fixture-status-extra-intent')")
             .bind(&task.id).execute(database.pool()).await.unwrap();
         state.remove(&task.id).await.unwrap();
         assert_eq!(
-            execute(&config, &settings, signed(&owner, coordinator, &task.id))
+            operator::execute(&config, &settings, proof(&owner, coordinator, &task.id))
                 .await
                 .unwrap(),
             (missing, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_status_names_the_thread_the_operator_must_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = Config::at(root.join("config"), root.join("data"), root.join("cache")).serve();
+        let coordinator = InstallationKey::load_or_create(config.data_dir().join("identity.key"))
+            .unwrap()
+            .id();
+        let settings = ServeSettings::load_or_create(&config.serve_settings_path()).unwrap();
+        let owner = SecretKey::generate();
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "answer me".to_owned(),
+                    project: Project::new("operator-thread-fixture"),
+                    operator_id: owner.public().to_string(),
+                    operator_label: "operator".to_owned(),
+                    host: "test-host".to_owned(),
+                    agent_kind: None,
+                    agent_conversation_id: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let (_, thread_id) = state
+            .open_thread(
+                &task.id,
+                ThreadKind::ReadyForReview,
+                "Ready for review",
+                "Look at this",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operator::execute(&config, &settings, proof(&owner, coordinator, &task.id))
+                .await
+                .unwrap(),
+            (
+                json!({
+                    "status":"task_status",
+                    "task":{
+                        "task_id":task.id,
+                        "execution_status":"pending",
+                        "pause_reason":null,
+                        "thread_id":thread_id,
+                        "thread_kind":"ready_for_review"
+                    }
+                }),
+                true
+            )
         );
     }
 
@@ -318,12 +396,12 @@ mod tests {
             .await
             .unwrap();
         let invoke = |key: &SecretKey, task_id: &str| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            let proof = Proof::sign(key, coordinator, task_id, now).unwrap();
-            invoke_native_in_store(&binary, root, &proof, Some(scoped.as_str()))
+            invoke_native_in_store(
+                &binary,
+                root,
+                &proof(key, coordinator, task_id),
+                Some(scoped.as_str()),
+            )
         };
         let permitted = invoke(&owner, &task.id);
         let foreign = invoke(&stranger, &task.id);

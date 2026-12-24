@@ -829,6 +829,38 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         ))
     }
 
+    // The one open thread that still waits on the operator, newest first, over the same
+    // fold the display projection uses. Only the thread's own events are read, so a
+    // status read is not broken by an unrelated event this build cannot deserialize.
+    pub(super) async fn leading_thread(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, ThreadKind)>, TaskError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT recorded_at_ms, payload::text FROM task_event_logs WHERE task_id = $1 \
+             AND event_type IN ('thread_opened', 'thread_message_posted', 'thread_resolved', \
+                                 'thread_reopened', 'review_accepted') \
+             ORDER BY sequence",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        let events: Vec<(i64, TaskHistoryEvent)> = rows
+            .into_iter()
+            .map(|(recorded_at_ms, payload)| {
+                serde_json::from_str(&payload)
+                    .map(|event| (recorded_at_ms, event))
+                    .map_err(TaskError::HistoryData)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(threads_from_events(task_id, &events)
+            .into_iter()
+            .filter(Thread::waits_on_operator)
+            .max_by_key(|thread| thread.last_raised_at_ms)
+            .map(|thread| (thread.id, thread.kind)))
+    }
+
     pub(super) async fn unresolved_threads(&self, task_id: &str) -> Result<Vec<Thread>, TaskError> {
         Ok(self
             .threads(task_id)
