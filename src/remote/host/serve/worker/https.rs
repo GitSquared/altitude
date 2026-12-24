@@ -420,9 +420,7 @@ async fn run_turn(
     base: &Config,
     offer: &Offer,
 ) -> io::Result<Completion> {
-    let config = base
-        .clone()
-        .with_data_dir(base.data_dir().join("turns").join(&offer.turn));
+    let config = turn_config(base, &offer.turn);
     if offer.revision.is_none() && !config.database_path().try_exists()? {
         return Err(io::Error::other(
             "this worker lost its turn journal; refusing to run the task twice",
@@ -539,6 +537,14 @@ async fn run_turn(
         capsule_base64,
         capsule_zstd,
     })
+}
+
+// A turn's journal and workspace are its own; the machine's profiles are not. A fresh
+// worker mounts the profile its provisioning wrote even though this turn has a data
+// directory of its own.
+fn turn_config(base: &Config, turn: &str) -> Config {
+    base.clone()
+        .with_data_dir_keeping_profiles(base.data_dir().join("turns").join(turn))
 }
 
 async fn prepare_turn(
@@ -801,5 +807,73 @@ mod tests {
         assert!(endpoint("https://token@worker.example").is_err());
         assert!(endpoint("https://worker.example/?token=one").is_err());
         assert!(endpoint("https://worker.example/#fragment").is_err());
+    }
+
+    // A fresh HTTPS worker is provisioned once, and every turn gets a data directory of
+    // its own. The machine's agent profile is not task state, so the turn must mount the
+    // profile the worker already has rather than an empty one under its own directory.
+    // The real Pi recipe, with its install skipped, is provisioned over the turn's
+    // config, and the login written to the worker root must be what the sandbox sees.
+    #[tokio::test]
+    async fn a_turn_mounts_the_profile_the_worker_was_provisioned_with() {
+        use super::{Config, turn_config};
+        use crate::agent::{AgentEngines, AgentKind};
+        use crate::isolation::{
+            IsolationEngine, IsolationStatus, TestbedIsolation, Unwatched, prepare,
+        };
+        use crate::project::Project;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let provisioned = base.profile_dir("agents/pi");
+        fs::create_dir_all(&provisioned).unwrap();
+        fs::write(provisioned.join("auth.json"), b"a provider login").unwrap();
+
+        let config = turn_config(&base, "turn-one");
+        assert_ne!(config.data_dir(), base.data_dir());
+        assert_eq!(config.profile_dir("agents/pi"), provisioned);
+
+        let mut recipe = AgentEngines::new().engine(AgentKind::Pi).profile_recipe();
+        recipe.setup_command = "";
+
+        let engine = TestbedIsolation::new(&config).into_worker_host();
+        let mut status = prepare(engine.clone());
+        loop {
+            match &*status.borrow_and_update() {
+                IsolationStatus::Ready => break,
+                IsolationStatus::Failed(error) => {
+                    panic!("the testbed runtime did not prepare: {error}")
+                }
+                _ => {}
+            }
+            status.changed().await.unwrap();
+        }
+        engine
+            .provision(
+                "sandbox".to_owned(),
+                None,
+                Project::new("demo"),
+                vec![recipe],
+                Vec::new(),
+                &Unwatched,
+            )
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .guest_regular_file_exists(
+                    "sandbox".to_owned(),
+                    "/altitude/pi/auth.json".to_owned()
+                )
+                .await
+                .unwrap(),
+            "the profile the worker was provisioned with did not reach the turn's sandbox"
+        );
+        engine.remove("sandbox".to_owned()).await.unwrap();
     }
 }

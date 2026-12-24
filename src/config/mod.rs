@@ -42,6 +42,10 @@ pub fn attachments_dir(data_dir: &Path) -> PathBuf {
 pub struct Config {
     config_dir: PathBuf,
     data_dir: PathBuf,
+    // The profiles a sandbox mounts are the machine's, not a turn's: a worker
+    // provisions them once, and a fresh turn's own data directory must not move
+    // them out from under it. They are their own root so the two can differ.
+    profiles_dir: PathBuf,
     cache_dir: PathBuf,
     scope: ConfigScope,
 }
@@ -65,11 +69,13 @@ impl Config {
         let config_dir = env::var_os("ALTITUDE_CONFIG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| config_home.join("altitude"));
+        let data_dir = env::var_os("ALTITUDE_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| directories.data_dir().to_owned());
         Ok(Self {
             config_dir,
-            data_dir: env::var_os("ALTITUDE_DATA_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| directories.data_dir().to_owned()),
+            profiles_dir: data_dir.clone(),
+            data_dir,
             cache_dir: env::var_os("ALTITUDE_CACHE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| directories.cache_dir().to_owned()),
@@ -87,6 +93,7 @@ impl Config {
     pub fn at(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         Self {
             config_dir,
+            profiles_dir: data_dir.clone(),
             data_dir,
             cache_dir,
             scope: ConfigScope::Personal,
@@ -118,6 +125,7 @@ impl Config {
         Self {
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.join("serve"),
+            profiles_dir: self.profiles_dir.join("serve"),
             cache_dir: self.cache_dir.join("serve"),
             scope: ConfigScope::Remote,
         }
@@ -134,6 +142,7 @@ impl Config {
         Ok(Self {
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
+            profiles_dir: self.profiles_dir.clone(),
             cache_dir: self.cache_dir.clone(),
             scope: ConfigScope::Operator(operator_dir),
         })
@@ -148,6 +157,15 @@ impl Config {
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.profiles_dir = data_dir.clone();
+        self.data_dir = data_dir;
+        self
+    }
+
+    // A turn's own journal and workspace on a machine whose profiles are already
+    // provisioned: the data directory moves, the profiles stay where the machine
+    // keeps them, so a fresh worker still mounts the profile its setup wrote.
+    pub fn with_data_dir_keeping_profiles(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = data_dir;
         self
     }
@@ -262,7 +280,7 @@ impl Config {
         if self.profile_dir(service.id()).is_dir() {
             found.push(Credential::new(service.id(), service.label()));
         }
-        let Ok(entries) = fs::read_dir(self.scoped_data_dir().join(service.id())) else {
+        let Ok(entries) = fs::read_dir(self.scoped_profiles_dir().join(service.id())) else {
             return found;
         };
         for entry in entries.flatten() {
@@ -319,7 +337,14 @@ impl Config {
     }
 
     pub fn profile_dir(&self, profile: &str) -> PathBuf {
-        self.scoped_data_dir().join(profile).join("profile")
+        self.scoped_profiles_dir().join(profile).join("profile")
+    }
+
+    fn scoped_profiles_dir(&self) -> &Path {
+        match &self.scope {
+            ConfigScope::Operator(directory) => directory,
+            ConfigScope::Personal | ConfigScope::Remote => &self.profiles_dir,
+        }
     }
 
     pub fn remove_profile(&self, id: &str) -> io::Result<()> {
@@ -405,7 +430,7 @@ impl Config {
                     format!("{profile:?} is not a profile name"),
                 ));
             }
-            match fs::remove_dir_all(self.scoped_data_dir().join(profile)) {
+            match fs::remove_dir_all(self.scoped_profiles_dir().join(profile)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
