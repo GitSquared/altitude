@@ -42,7 +42,7 @@ pub enum Command {
     Poster,
     #[command(long_about = PROBE_MODE)]
     Probe(ProbeArgs),
-    /// Check the status of an owned task on an HTTPS remote.
+    /// Talk to an HTTPS operator surface: status, submit or reply.
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
@@ -51,15 +51,82 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
-    /// Read one task status as JSON without running work on the remote.
+    /// Read one owned task status as JSON (the v1 status read).
     Status {
         task_id: String,
-        /// HTTPS origin of the task-status adapter.
+        /// HTTPS origin of the operator adapter.
         #[arg(long)]
         endpoint: String,
         /// Expected coordinator installation ID.
         #[arg(long)]
         coordinator: iroh::EndpointId,
+    },
+    /// Read one owned task and the thread it is waiting on, as JSON.
+    Task {
+        task_id: String,
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+    },
+    /// Admit one task for an owned project, keyed by a durable delivery ID.
+    Submit {
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+        /// The project the task runs in; it must exist in your settings on the remote.
+        #[arg(long)]
+        project: String,
+        /// What the task is asked to do.
+        #[arg(long)]
+        intent: String,
+        /// The agent harness, claude or pi; defaults to the project's or the settings'.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Your durable ID for this delivery; a retry under the same ID lands once.
+        #[arg(long)]
+        delivery_id: String,
+    },
+    /// Record your words in an owned task's thread, keyed by a durable reply ID.
+    Reply {
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+        /// The task to reply in.
+        #[arg(long)]
+        task_id: String,
+        /// The thread to reply in; the task status names it.
+        #[arg(long)]
+        thread_id: String,
+        /// What to say; a retry under the same reply ID lands once.
+        #[arg(long)]
+        body: String,
+        /// Your durable ID for this reply; a changed body under the same ID is refused.
+        #[arg(long)]
+        reply_id: String,
+    },
+    /// Accept one of your own review threads: the terminal control operation.
+    Accept {
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+        /// The task whose review is being accepted.
+        #[arg(long)]
+        task_id: String,
+        /// The review thread to accept; the task status names it.
+        #[arg(long)]
+        thread_id: String,
     },
 }
 

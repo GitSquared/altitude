@@ -5,7 +5,7 @@ use crate::agent::AgentKind;
 use crate::cli::CreateTaskArgs;
 use crate::config::Config;
 use crate::task::store::{ReplyContinuation, ReplyOutcome, TaskState, init_store};
-use crate::task::{Delivery, TaskDraft};
+use crate::task::{Delivery, TaskDraft, TaskError};
 
 use super::settings::ServeSettings;
 
@@ -28,21 +28,73 @@ pub(super) async fn reply(
     operator: &str,
 ) -> Result<(), Box<dyn Error>> {
     let state = TaskState::open(config, settings.store.as_ref()).await?;
-    match state.reply(operator, task, thread, reply_id, body).await? {
-        ReplyOutcome::Recorded(receipt) => {
-            let continuation = match receipt.continuation {
+    match record_reply(&state, operator, task, thread, body, reply_id).await {
+        Ok(replied) => {
+            println!("replied {} {}", replied.reply_id, replied.continuation);
+            Ok(())
+        }
+        Err(refusal) => Err(refusal.message().into()),
+    }
+}
+
+// The reply underneath both callers: the hosted `serve reply` command and the
+// authenticated HTTPS operator surface. The same store operation, the same durable id,
+// the same owner check, so the two cannot drift into two orchestration paths.
+#[derive(Debug)]
+pub(super) enum ReplyRefusal {
+    // The task is not this operator's, the thread is not on it, the task is inactive, or
+    // the reply id already names another message.
+    Forbidden(String),
+    // No such task in this store.
+    Missing(String),
+    // The append position moved under every attempt; retry with the same id.
+    Conflict(String),
+    // The store could not be reached or written.
+    Unavailable(String),
+}
+
+impl ReplyRefusal {
+    fn message(&self) -> String {
+        match self {
+            Self::Forbidden(message)
+            | Self::Missing(message)
+            | Self::Conflict(message)
+            | Self::Unavailable(message) => message.clone(),
+        }
+    }
+}
+
+pub(super) struct Replied {
+    pub reply_id: String,
+    // One of `queued`, `steered` or `recorded`: the one thing this reply set moving.
+    pub continuation: &'static str,
+}
+
+pub(super) async fn record_reply(
+    state: &TaskState,
+    operator: &str,
+    task: &str,
+    thread: &str,
+    body: &str,
+    reply_id: &str,
+) -> Result<Replied, ReplyRefusal> {
+    match state.reply(operator, task, thread, reply_id, body).await {
+        Ok(ReplyOutcome::Recorded(receipt)) => Ok(Replied {
+            reply_id: receipt.reply_id,
+            continuation: match receipt.continuation {
                 Some(ReplyContinuation::Queued { .. }) => "queued",
                 Some(ReplyContinuation::Steered) => "steered",
                 None => "recorded",
-            };
-            println!("replied {} {continuation}", receipt.reply_id);
-            Ok(())
-        }
-        ReplyOutcome::Refused(reason) => Err(reason.into()),
-        ReplyOutcome::Contended => {
-            Err("the task changed while the reply was recorded; retry with the same id".into())
-        }
-        ReplyOutcome::Missing => Err("no such task in this task store".into()),
+            },
+        }),
+        Ok(ReplyOutcome::Refused(reason)) => Err(ReplyRefusal::Forbidden(reason.to_owned())),
+        Ok(ReplyOutcome::Contended) => Err(ReplyRefusal::Conflict(
+            "the task changed while the reply was recorded; retry with the same id".into(),
+        )),
+        Ok(ReplyOutcome::Missing) => Err(ReplyRefusal::Missing(
+            "no such task in this task store".into(),
+        )),
+        Err(error) => Err(ReplyRefusal::Unavailable(error.to_string())),
     }
 }
 
@@ -87,60 +139,152 @@ pub(super) async fn create_task(
     settings: &ServeSettings,
     args: &CreateTaskArgs,
 ) -> Result<(), Box<dyn Error>> {
-    let scoped = config.for_operator(&args.operator)?;
+    let submitted = submit_task(
+        config,
+        settings,
+        SubmitRequest {
+            operator: &args.operator,
+            operator_label: args.operator_label.as_deref(),
+            project: &args.project,
+            agent: args.agent.as_deref(),
+            intent: &args.intent,
+            delivery_id: &args.delivery_id,
+        },
+    )
+    .await;
+    match submitted {
+        Ok(submitted) => {
+            println!(
+                "{} {}",
+                if submitted.created {
+                    "created"
+                } else {
+                    "replayed"
+                },
+                submitted.task_id
+            );
+            Ok(())
+        }
+        Err(refusal) => Err(refusal.message().into()),
+    }
+}
+
+// The intake underneath both callers: the hosted `serve task create` command and the
+// authenticated HTTPS operator surface. One admission rule, one delivery key.
+#[derive(Debug)]
+pub(super) enum SubmitRefusal {
+    // The operator has no settings on this machine, no such project, or no agent chosen.
+    Forbidden(String),
+    // The delivery id already names different work.
+    Rejected(String),
+    // The store could not be reached or written.
+    Unavailable(String),
+}
+
+impl SubmitRefusal {
+    fn message(&self) -> String {
+        match self {
+            Self::Forbidden(message) | Self::Rejected(message) | Self::Unavailable(message) => {
+                message.clone()
+            }
+        }
+    }
+}
+
+pub(super) struct Submitted {
+    pub task_id: String,
+    // False when the delivery id was already committed: the same task, nothing written.
+    pub created: bool,
+}
+
+// What one submit names. The operator is the authenticated identity; the label is how
+// they are introduced to the agent, and defaults to the identity.
+pub(super) struct SubmitRequest<'a> {
+    pub operator: &'a str,
+    pub operator_label: Option<&'a str>,
+    pub project: &'a str,
+    pub agent: Option<&'a str>,
+    pub intent: &'a str,
+    pub delivery_id: &'a str,
+}
+
+pub(super) async fn submit_task(
+    config: &Config,
+    settings: &ServeSettings,
+    request: SubmitRequest<'_>,
+) -> Result<Submitted, SubmitRefusal> {
+    let SubmitRequest {
+        operator,
+        operator_label,
+        project: project_name,
+        agent,
+        intent,
+        delivery_id,
+    } = request;
+    let scoped = config
+        .for_operator(operator)
+        .map_err(|error| SubmitRefusal::Forbidden(error.to_string()))?;
     // Read-only: an intake never creates or rewrites the operator's settings, and
     // several callers reading one operator's projects must not contend on the settings
     // lock. A project the operator has not written does not exist for this caller.
-    let operator_settings = scoped
-        .settings_if_written()
-        .ok_or_else(|| format!("operator {} has no settings on this machine", args.operator))?;
+    let operator_settings = scoped.settings_if_written().ok_or_else(|| {
+        SubmitRefusal::Forbidden(format!(
+            "operator {operator} has no settings on this machine"
+        ))
+    })?;
     let project = operator_settings
-        .project(&args.project)
+        .project(project_name)
         .cloned()
-        .ok_or_else(|| format!("operator {} has no project {}", args.operator, args.project))?;
-    let agent = match args.agent.as_deref() {
-        Some(agent) => AgentKind::from_str(agent).map_err(|error| error.to_string())?,
+        .ok_or_else(|| {
+            SubmitRefusal::Forbidden(format!("operator {operator} has no project {project_name}"))
+        })?;
+    let agent = match agent {
+        Some(agent) => {
+            AgentKind::from_str(agent).map_err(|error| SubmitRefusal::Forbidden(error.to_string()))?
+        }
         None => project
             .agent
             .or_else(|| operator_settings.agent())
             .ok_or_else(|| {
-                format!(
-                    "no agent is chosen for project {}; pass --agent claude or --agent pi",
-                    args.project
-                )
+                SubmitRefusal::Forbidden(format!(
+                    "no agent is chosen for project {project_name}; pass --agent claude or --agent pi"
+                ))
             })?,
     };
     let draft = TaskDraft {
-        intent: args.intent.clone(),
+        intent: intent.to_owned(),
         project,
-        operator_id: args.operator.clone(),
-        operator_label: args
-            .operator_label
-            .clone()
-            .unwrap_or_else(|| args.operator.clone()),
-        host: config.identity()?.label.clone(),
+        operator_id: operator.to_owned(),
+        operator_label: operator_label.unwrap_or(operator).to_owned(),
+        host: config
+            .identity()
+            .map_err(|error| SubmitRefusal::Unavailable(error.to_string()))?
+            .label
+            .clone(),
         agent_kind: Some(agent),
         agent_conversation_id: Some(crate::agent_engines().engine(agent).new_conversation_id()),
     };
-    let state = TaskState::open(config, settings.store.as_ref()).await?;
-    let receipt = state
+    let state = TaskState::open(config, settings.store.as_ref())
+        .await
+        .map_err(|error| SubmitRefusal::Unavailable(error.to_string()))?;
+    match state
         .admit(
             draft,
             &Delivery {
-                id: args.delivery_id.clone(),
+                id: delivery_id.to_owned(),
             },
         )
-        .await?;
-    println!(
-        "{} {}",
-        if receipt.created {
-            "created"
-        } else {
-            "replayed"
-        },
-        receipt.task_id
-    );
-    Ok(())
+        .await
+    {
+        Ok(receipt) => Ok(Submitted {
+            task_id: receipt.task_id,
+            created: receipt.created,
+        }),
+        Err(TaskError::OperationRejected(reason)) => {
+            Err(SubmitRefusal::Rejected(reason.to_owned()))
+        }
+        Err(error) => Err(SubmitRefusal::Unavailable(error.to_string())),
+    }
 }
 
 // The schema an external store needs before it can answer a read or a reply. It is

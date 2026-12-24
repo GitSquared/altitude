@@ -51,6 +51,10 @@ pub struct TaskRead {
     pub kept: bool,
     pub created_at_ms: i64,
     pub intent: String,
+    // The operator the task belongs to: the first `intent_expressed` event's id, which is
+    // immutable. An owner-scoped write (an accepted review) decides on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_id: Option<String>,
     pub accepted: bool,
     pub execution_status: TaskExecutionStatus,
     pub execution_pause_reason: Option<TaskExecutionPauseReason>,
@@ -98,6 +102,7 @@ impl TaskRead {
             kept: log.removed_at_ms.is_none(),
             created_at_ms: log.created_at_ms,
             intent: String::new(),
+            operator_id: None,
             accepted: false,
             execution_status: TaskExecutionStatus::Pending,
             execution_pause_reason: None,
@@ -122,8 +127,15 @@ impl TaskRead {
         let mut owed_releases: Vec<String> = Vec::new();
         for (recorded_at_ms, event) in log.events {
             match &event {
-                TaskHistoryEvent::IntentExpressed { intent, .. } => {
+                TaskHistoryEvent::IntentExpressed {
+                    intent,
+                    operator_id,
+                    ..
+                } => {
                     read.intent.clone_from(intent);
+                    if read.operator_id.is_none() {
+                        read.operator_id = Some(operator_id.clone());
+                    }
                 }
                 TaskHistoryEvent::TaskCompleted { .. }
                 | TaskHistoryEvent::ReviewAccepted { .. } => read.accepted = true,

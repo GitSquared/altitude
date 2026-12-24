@@ -252,6 +252,17 @@ impl TaskState {
         }
     }
 
+    // The open thread that waits on the operator, for the owner-scoped status read.
+    pub async fn leading_thread(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, ThreadKind)>, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.leading_thread(task_id).await,
+            Self::Postgres(state) => state.leading_thread(task_id).await,
+        }
+    }
+
     // Everything below is resident work the one-shot journey does not call. An
     // external store answers it by naming the operation, before it can change a task
     // or release a workspace.
