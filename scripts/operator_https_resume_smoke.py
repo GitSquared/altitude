@@ -291,20 +291,29 @@ with tempfile.TemporaryDirectory(prefix="altitude-resume-smoke-") as directory:
         code, log = run_worker(work / "worker-two", "two")
         names = history(task_id)
         assert names.count("turn_started") == 2, names
+        assert names.count("turn_ended") == 2, names
+        assert names.count("capsule_saved") == 2, names
         assert "resumed=true" in log, "the second turn did not restore a checkpoint:\n" + log[-1500:]
         assert any(operation == "checkpoint" for _, operation in operations), operations
-        print("turn two restored the checkpoint", flush=True)
+        print("turn two recorded its completion and restored the checkpoint", flush=True)
 
-        # A repeated reply lands once and does not dispatch a third turn.
+        # A turn that leaves the task queued; stage the operator pause a real worker
+        # reports, then the repeated reply must add nothing and a tick must dispatch
+        # nothing, while the accept still completes the review.
+        seed_pause(task_id, "t2", "2", capsule_path(task_id))
+        before = history(task_id)
         again = remote_json("reply", "--endpoint", endpoint, "--coordinator", coordinator_id,
                             "--task-id", task_id, "--thread-id", "t1", "--body", "Carry on.",
                             "--reply-id", "resume-reply:1")
         assert again == replied, (again, replied)
+        after = history(task_id)
+        assert after.count("execution_queued") == before.count("execution_queued"), (after, before)
+        ticked = once({"type": "tick"})
+        assert ticked.get("status") != "dispatched", ticked
         assert history(task_id).count("turn_started") == 2, history(task_id)
-        print("repeated reply dispatched nothing new", flush=True)
+        print("repeated reply queued nothing and tick dispatched nothing", flush=True)
 
         # The terminal control operation.
-        seed_pause(task_id, "t2", "2", capsule)
         accepted = remote_json("accept", "--endpoint", endpoint, "--coordinator", coordinator_id,
                                "--task-id", task_id, "--thread-id", "t2")
         assert accepted["status"] == "task_accepted" and accepted["created"] is True, accepted

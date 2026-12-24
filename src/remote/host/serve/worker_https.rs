@@ -3,7 +3,6 @@ use std::{error::Error, io, path::Path};
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::fs;
 use uuid::Uuid;
 
 use crate::{
@@ -452,7 +451,7 @@ pub(super) async fn execute(
                     let Ok(path) = stores.get(&CheckpointRef::parse(reference)).await else {
                         return Ok(refused());
                     };
-                    let data = fs::read(&path).await?;
+                    let data = super::worker_turn::read_checkpoint(&path).await?;
                     let (capsule_base64, capsule_zstd) =
                         super::worker_turn::encode_capsule(&data[..]).await?;
                     (

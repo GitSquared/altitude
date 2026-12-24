@@ -440,24 +440,26 @@ async fn run_turn(
     };
     // A continuation restores the coordinator's checkpoint into this fresh worker before
     // it accepts, so a checkpoint that cannot be fetched or verified is a decline rather
-    // than a turn that starts from an empty workspace.
-    if let Some(handle) = &offer.checkpoint
-        && let Err(error) = restore_checkpoint(
-            admission,
-            &config,
-            &state,
-            &task_id,
-            handle,
-            offer.opening.as_deref(),
-        )
-        .await
-    {
-        if offer.revision.is_some() {
-            admission.confirm_decision(offer, false).await?;
-        }
-        return Err(error);
-    }
+    // than a turn that starts from an empty workspace. The restore happens only while the
+    // turn is unlaunched: a redelivery of an already-accepted turn returns the journal's
+    // existing output instead of restaging the input over it.
     if !local_launch_claimed(&state, &task_id).await? {
+        if let Some(handle) = &offer.checkpoint
+            && let Err(error) = restore_checkpoint(
+                admission,
+                &config,
+                &state,
+                &task_id,
+                handle,
+                offer.opening.as_deref(),
+            )
+            .await
+        {
+            if offer.revision.is_some() {
+                admission.confirm_decision(offer, false).await?;
+            }
+            return Err(error);
+        }
         let engine = TestbedIsolation::new(&config).into_worker_host();
         let ready = async {
             preflight_channel(&config)?;
@@ -596,6 +598,12 @@ async fn restore_checkpoint(
     handle: &CheckpointHandle,
     opening: Option<&str>,
 ) -> io::Result<()> {
+    // A retry after a staging that did not reach the launch must not fetch or append a
+    // second time: the journal already names the checkpoint it restored. The turn's
+    // instance lock serializes the deliveries that could race here.
+    if checkpoint_staged(state, task_id).await? {
+        return Ok(());
+    }
     let reply = admission.checkpoint().await?;
     let (Some(encoded), Some(digest), Some(length)) =
         (reply.capsule_base64, reply.digest, reply.length)
@@ -639,6 +647,17 @@ async fn local_launch_claimed(state: &TaskState, task_id: &str) -> io::Result<bo
     Ok(events
         .iter()
         .any(|(_, event)| matches!(event, TaskHistoryEvent::StartClaimed { .. })))
+}
+
+// Whether the turn's journal already names the checkpoint a redelivery would stage. A
+// journal that holds a capsule after a staging but before the launch must not stage the
+// input over it.
+async fn checkpoint_staged(state: &TaskState, task_id: &str) -> io::Result<bool> {
+    Ok(state
+        .get(task_id)
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?
+        .is_some_and(|task| task.facts.has_capsule))
 }
 
 fn preflight_channel(config: &Config) -> io::Result<()> {
@@ -705,6 +724,56 @@ mod tests {
             .unwrap();
         let next = TaskState::open(&config, None).await.unwrap();
         assert!(local_launch_claimed(&next, &task_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_journal_that_already_holds_a_capsule_is_not_staged_again() {
+        use super::{Config, Offer, checkpoint_staged, prepare_turn};
+        use crate::agent::AgentKind;
+        use crate::task::TaskHistoryEvent;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        fs::create_dir_all(base.settings_path().parent().unwrap()).unwrap();
+        fs::write(
+            base.settings_path(),
+            "[defaults]\nagent = \"pi\"\n[[projects]]\nid = \"demo\"\nname = \"demo\"\n",
+        )
+        .unwrap();
+        let config = base.clone().with_data_dir(root.path().join("journal"));
+        let offer = Offer {
+            task: "task".into(),
+            project: "demo".into(),
+            intent: "Read this workspace".into(),
+            agent: AgentKind::Pi,
+            conversation: "conversation".into(),
+            operator: "operator".into(),
+            worker: "worker".into(),
+            turn: "turn".into(),
+            revision: Some(7),
+            opening: Some("the operator replied".into()),
+            checkpoint: None,
+        };
+        let (state, task_id) = prepare_turn(&base, &config, &offer).await.unwrap();
+        assert!(!checkpoint_staged(&state, &task_id).await.unwrap());
+        state
+            .append_events(
+                &task_id,
+                &[TaskHistoryEvent::CapsuleSaved {
+                    has_sandbox: false,
+                    has_capsule: true,
+                    capsule_path: "/tmp/input.capsule".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        // A redelivery that stages again would overwrite the restored input.
+        assert!(checkpoint_staged(&state, &task_id).await.unwrap());
     }
 
     #[test]

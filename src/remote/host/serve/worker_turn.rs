@@ -2,6 +2,7 @@ use std::{
     error::Error,
     fs,
     io::{self, Write},
+    path::Path,
     time::Duration,
 };
 
@@ -80,22 +81,28 @@ pub(super) struct CheckpointHandle {
 impl Offer {
     fn new(task: &Task, worker: &str, fresh: bool) -> Option<Self> {
         let facts = &task.facts;
-        // A task that holds a checkpoint and no sandbox is a continuation: the worker
-        // restores that workspace and runs on the operator's opening. Fresh work still
-        // refuses anything but a clean start, so a task cannot be handed a continuation
-        // it did not ask for.
-        let continuation = facts.has_capsule && facts.capsule_path.is_some();
-        if fresh
-            && !continuation
-            && (facts.has_capsule
-                || facts.execution_mode != TaskExecutionMode::Autopilot
-                || !facts.pending_inputs.is_empty()
-                || !facts.pending_replies.is_empty()
-                || facts.opening.is_some()
-                || facts.leading_thread.is_some())
-        {
-            return None;
+        // Fresh work must be a clean start. A task that holds a checkpoint and no sandbox
+        // is a continuation: the worker restores that workspace and runs on the operator's
+        // opening. A continuation carries only one reply as its opening, so anything else
+        // it could not deliver -- more messages, a plain input, a borrowed mode -- is
+        // refused rather than silently dropped.
+        if fresh {
+            let clean = !facts.has_capsule
+                && facts.execution_mode == TaskExecutionMode::Autopilot
+                && facts.pending_inputs.is_empty()
+                && facts.pending_replies.is_empty()
+                && facts.opening.is_none()
+                && facts.leading_thread.is_none();
+            let continuation = facts.has_capsule
+                && facts.capsule_path.is_some()
+                && facts.execution_mode == TaskExecutionMode::Autopilot
+                && facts.pending_inputs.is_empty()
+                && facts.pending_replies.len() <= 1;
+            if !clean && !continuation {
+                return None;
+            }
         }
+        let continuation = facts.has_capsule && facts.capsule_path.is_some();
         let offer = Self {
             task: task.id.clone(),
             project: facts.project.as_ref()?.id.clone(),
@@ -147,6 +154,20 @@ impl Completion {
         bytes.extend_from_slice(blake3::hash(&serde_json::to_vec(self)?).as_bytes());
         Ok(bytes)
     }
+}
+
+// Read a checkpoint into memory under the same expanded bound the transport uses, so an
+// oversized file is refused before it is encoded, hashed or measured.
+pub(super) async fn read_checkpoint(path: &Path) -> io::Result<Vec<u8>> {
+    let file = tokio_fs::File::open(path).await?;
+    let mut raw = Vec::new();
+    file.take((MAX_CAPSULE_EXPANDED + 1) as u64)
+        .read_to_end(&mut raw)
+        .await?;
+    if raw.is_empty() || raw.len() > MAX_CAPSULE_EXPANDED {
+        return Err(io::Error::other("the checkpoint is oversized or empty"));
+    }
+    Ok(raw)
 }
 
 // Compression is only a transport encoding. The coordinator persists the original
@@ -382,7 +403,7 @@ async fn checkpoint_handle(
             return Ok(None);
         }
     };
-    let data = tokio_fs::read(&path).await?;
+    let data = read_checkpoint(&path).await?;
     Ok(Some(CheckpointHandle {
         digest: blake3::hash(&data).to_hex().to_string(),
         length: data.len() as u64,
