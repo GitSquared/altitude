@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cli::RemoteCommand,
     config::Config,
-    remote::operator_proof::{Payload, Proof, Reply as ReplyPayload, Status, Submit},
+    remote::operator_proof::{
+        Accept, ActionProof, Payload, Reply as ReplyPayload, StatusProof, Submit, Task,
+    },
     task::OperatorStatus,
 };
 
@@ -34,6 +36,11 @@ enum Reply {
         version: u32,
         reply_id: String,
         continuation: Continuation,
+    },
+    TaskAccepted {
+        version: u32,
+        task_id: String,
+        created: bool,
     },
     NotFound {
         version: u32,
@@ -134,7 +141,7 @@ fn decode_submit(status: StatusCode, body: &[u8]) -> io::Result<Reply> {
     }
 }
 
-fn decode_reply(status: StatusCode, body: &[u8]) -> io::Result<Reply> {
+fn decode_reply(status: StatusCode, body: &[u8], sent_reply_id: &str) -> io::Result<Reply> {
     let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-reply"))?;
     match (status, &reply) {
         (
@@ -144,7 +151,7 @@ fn decode_reply(status: StatusCode, body: &[u8]) -> io::Result<Reply> {
                 reply_id,
                 ..
             },
-        ) if !reply_id.is_empty() => Ok(reply),
+        ) if reply_id == sent_reply_id => Ok(reply),
         (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => Err(io::Error::other(
             "coordinator has no such task for this operator",
         )),
@@ -158,12 +165,40 @@ fn decode_reply(status: StatusCode, body: &[u8]) -> io::Result<Reply> {
     }
 }
 
-async fn post(client: &Client, url: Url, proof: &Proof) -> io::Result<(StatusCode, Vec<u8>)> {
+fn decode_accept(status: StatusCode, body: &[u8], task_id: &str) -> io::Result<Reply> {
+    let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-accept"))?;
+    match (status, &reply) {
+        (
+            StatusCode::OK,
+            Reply::TaskAccepted {
+                version: 1,
+                task_id: accepted,
+                ..
+            },
+        ) if accepted == task_id => Ok(reply),
+        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => Err(io::Error::other(
+            "coordinator has no such task or review for this operator",
+        )),
+        (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, _) if refusal(&reply).is_some() => {
+            Err(io::Error::other("coordinator refused the acceptance"))
+        }
+        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+            Err(io::Error::other("coordinator acceptance is unavailable"))
+        }
+        _ => Err(bad_reply("task-accept")),
+    }
+}
+
+async fn post<T: Serialize>(
+    client: &Client,
+    url: Url,
+    body: &T,
+) -> io::Result<(StatusCode, Vec<u8>)> {
     // Don't retain the underlying HTTP error, which may contain request context.
     let mut response = client
         .post(url)
         .header(CACHE_CONTROL, "no-store")
-        .json(proof)
+        .json(body)
         .send()
         .await
         .map_err(|_| io::Error::other("could not contact the HTTPS coordinator"))?;
@@ -207,16 +242,28 @@ fn client() -> io::Result<Client> {
         .map_err(io::Error::other)
 }
 
+fn now() -> io::Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+fn sign_status(
+    key: &InstallationKey,
+    coordinator: iroh::EndpointId,
+    task_id: &str,
+) -> io::Result<StatusProof> {
+    StatusProof::sign(key.secret_key(), coordinator, task_id, now()?)
+        .ok_or_else(|| io::Error::other("invalid operator request"))
+}
+
 fn sign(
     key: &InstallationKey,
     coordinator: iroh::EndpointId,
     payload: Payload,
-) -> io::Result<Proof> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| io::Error::other(error.to_string()))?
-        .as_secs();
-    Proof::sign(key.secret_key(), coordinator, payload, now)
+) -> io::Result<ActionProof> {
+    ActionProof::sign(key.secret_key(), coordinator, payload, now()?)
         .ok_or_else(|| io::Error::other("invalid operator request"))
 }
 
@@ -234,10 +281,21 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
             coordinator,
         } => {
             let url = endpoint(&origin, "/operator/status")?;
+            let proof = sign_status(&key, coordinator, &task_id)?;
+            let (status, body) = post(&client, url, &proof).await?;
+            let reply = decode_status(status, &body, &task_id)?;
+            println!("{}", serde_json::to_string(&reply)?);
+        }
+        RemoteCommand::Task {
+            task_id,
+            endpoint: origin,
+            coordinator,
+        } => {
+            let url = endpoint(&origin, "/operator/task")?;
             let proof = sign(
                 &key,
                 coordinator,
-                Payload::Status(Status {
+                Payload::Task(Task {
                     task_id: task_id.clone(),
                 }),
             )?;
@@ -283,12 +341,31 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                 Payload::Reply(ReplyPayload {
                     task_id,
                     thread_id,
-                    reply_id,
+                    reply_id: reply_id.clone(),
                     body,
                 }),
             )?;
             let (status, body) = post(&client, url, &proof).await?;
-            let reply = decode_reply(status, &body)?;
+            let reply = decode_reply(status, &body, &reply_id)?;
+            println!("{}", serde_json::to_string(&reply)?);
+        }
+        RemoteCommand::Accept {
+            endpoint: origin,
+            coordinator,
+            task_id,
+            thread_id,
+        } => {
+            let url = endpoint(&origin, "/operator/accept")?;
+            let proof = sign(
+                &key,
+                coordinator,
+                Payload::Accept(Accept {
+                    task_id: task_id.clone(),
+                    thread_id,
+                }),
+            )?;
+            let (status, body) = post(&client, url, &proof).await?;
+            let reply = decode_accept(status, &body, &task_id)?;
             println!("{}", serde_json::to_string(&reply)?);
         }
     }
@@ -302,10 +379,10 @@ mod tests {
     #[test]
     fn only_a_bare_https_origin_is_accepted() {
         assert_eq!(
-            endpoint("https://example.test:444", "/operator/status")
+            endpoint("https://example.test:444", "/operator/task")
                 .unwrap()
                 .as_str(),
-            "https://example.test:444/operator/status",
+            "https://example.test:444/operator/task",
         );
         for invalid in [
             "http://example.test",
@@ -314,13 +391,13 @@ mod tests {
             "https://example.test/#other",
             "https://example.test/other",
         ] {
-            assert!(endpoint(invalid, "/operator/status").is_err());
+            assert!(endpoint(invalid, "/operator/task").is_err());
         }
     }
 
     #[test]
     fn enforces_reply_status_version_scope_and_schema() {
-        let reply = br#"{"version":1,"status":"task_status","task":{"task_id":"a","execution_status":"paused","pause_reason":"awaiting_operator"}}"#;
+        let reply = br#"{"version":1,"status":"task_status","task":{"task_id":"a","execution_status":"paused","pause_reason":"awaiting_operator","thread_id":"t1","thread_kind":"ready_for_review"}}"#;
         assert!(decode_status(StatusCode::OK, reply, "a").is_ok());
         assert!(decode_status(StatusCode::OK, reply, "b").is_err());
         assert!(decode_status(StatusCode::NOT_FOUND, reply, "a").is_err());
@@ -337,22 +414,29 @@ mod tests {
     }
 
     #[test]
-    fn submission_and_reply_answers_keep_their_own_shape() {
+    fn submission_reply_and_acceptance_answers_keep_their_own_shape() {
         let submitted =
             br#"{"version":1,"status":"task_submitted","task_id":"task-1","created":true}"#;
         assert!(decode_submit(StatusCode::OK, submitted).is_ok());
         assert!(decode_submit(StatusCode::NOT_FOUND, submitted).is_err());
         let refused = br#"{"version":1,"status":"input_refused","reason":"forbidden"}"#;
         assert!(decode_submit(StatusCode::FORBIDDEN, refused).is_err());
-        assert!(decode_reply(StatusCode::OK, refused).is_err());
+        assert!(decode_reply(StatusCode::OK, refused, "reply-1").is_err());
         let replied = br#"{"version":1,"status":"task_replied","reply_id":"reply-1","continuation":"queued"}"#;
-        assert!(decode_reply(StatusCode::OK, replied).is_ok());
+        assert!(decode_reply(StatusCode::OK, replied, "reply-1").is_ok());
+        // The receipt must name the reply the caller sent, not merely some reply.
+        assert!(decode_reply(StatusCode::OK, replied, "reply-2").is_err());
         assert!(decode_submit(StatusCode::OK, replied).is_err());
+        let accepted =
+            br#"{"version":1,"status":"task_accepted","task_id":"task-1","created":true}"#;
+        assert!(decode_accept(StatusCode::OK, accepted, "task-1").is_ok());
+        assert!(decode_accept(StatusCode::OK, accepted, "task-2").is_err());
+        assert!(decode_reply(StatusCode::OK, accepted, "reply-1").is_err());
         for malformed in [
             &br#"{"version":1,"status":"input_refused","reason":"unknown"}"#[..],
             &br#"{"version":1,"status":"task_replied","reply_id":"","continuation":"queued"}"#[..],
         ] {
-            assert!(decode_reply(StatusCode::OK, malformed).is_err());
+            assert!(decode_reply(StatusCode::OK, malformed, "reply-1").is_err());
         }
     }
 }

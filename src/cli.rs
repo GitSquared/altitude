@@ -51,8 +51,18 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
-    /// Read one owned task status as JSON without running work on the remote.
+    /// Read one owned task status as JSON (the v1 status read).
     Status {
+        task_id: String,
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+    },
+    /// Read one owned task and the thread it is waiting on, as JSON.
+    Task {
         task_id: String,
         /// HTTPS origin of the operator adapter.
         #[arg(long)]
@@ -102,6 +112,21 @@ pub enum RemoteCommand {
         /// Your durable ID for this reply; a changed body under the same ID is refused.
         #[arg(long)]
         reply_id: String,
+    },
+    /// Accept one of your own review threads: the terminal control operation.
+    Accept {
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+        /// The task whose review is being accepted.
+        #[arg(long)]
+        task_id: String,
+        /// The review thread to accept; the task status names it.
+        #[arg(long)]
+        thread_id: String,
     },
 }
 

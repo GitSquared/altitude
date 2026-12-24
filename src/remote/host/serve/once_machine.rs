@@ -12,13 +12,13 @@ use crate::{cli::ServeArgs, logging};
 use super::{
     intake::{IntakeOutcome, IntakeRefusal, LinearIntake, MAX_BODY_BYTES},
     once::{self, Report},
-    operator,
+    operator, operator_status,
     run::{base_config, settings_path},
     settings::ServeSettings,
     worker_https,
     worker_turn::MAX_FINISH_ENVELOPE_BYTES,
 };
-use crate::remote::operator_proof::{Action, Proof};
+use crate::remote::operator_proof::{Action, ActionProof, StatusProof};
 
 const VERSION: u32 = 1;
 const MAX_LINEAR_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
@@ -38,14 +38,23 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    // The v1 status route: the proof and the response are unchanged from v1, and the
+    // bound stays the original 4 KiB.
     OperatorStatus {
-        proof: Proof,
+        proof: StatusProof,
+    },
+    // The v2 operator actions, each on its own route with an action-bound proof.
+    OperatorTask {
+        proof: ActionProof,
     },
     OperatorSubmit {
-        proof: Proof,
+        proof: ActionProof,
     },
     OperatorReply {
-        proof: Proof,
+        proof: ActionProof,
+    },
+    OperatorAccept {
+        proof: ActionProof,
     },
     Tick {},
     Worker {
@@ -60,11 +69,14 @@ enum Request {
 }
 
 enum Command {
+    OperatorStatus {
+        proof: StatusProof,
+    },
     // The action the route names, checked against the action the signed proof carries,
     // so a proof for one operator operation cannot be presented on another route.
     Operator {
         expected: Action,
-        proof: Proof,
+        proof: ActionProof,
     },
     Tick,
     Worker {
@@ -92,28 +104,49 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
     if envelope.version != VERSION {
         return Err("unsupported stdin envelope version");
     }
-    if matches!(
-        envelope.request,
-        Request::OperatorStatus { .. }
-            | Request::OperatorSubmit { .. }
-            | Request::OperatorReply { .. }
-    ) && buffer.len() > MAX_OPERATOR_BYTES
-    {
-        return Err("operator envelope is too large");
-    }
     match envelope.request {
-        Request::OperatorStatus { proof } => Ok(Command::Operator {
-            expected: Action::Status,
-            proof,
-        }),
-        Request::OperatorSubmit { proof } => Ok(Command::Operator {
-            expected: Action::Submit,
-            proof,
-        }),
-        Request::OperatorReply { proof } => Ok(Command::Operator {
-            expected: Action::Reply,
-            proof,
-        }),
+        Request::OperatorStatus { proof } => {
+            if buffer.len() > 4096 {
+                return Err("operator status envelope is too large");
+            }
+            Ok(Command::OperatorStatus { proof })
+        }
+        Request::OperatorTask { proof } => {
+            if buffer.len() > 4096 {
+                return Err("operator task envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::Task,
+                proof,
+            })
+        }
+        Request::OperatorSubmit { proof } => {
+            if buffer.len() > MAX_OPERATOR_BYTES {
+                return Err("operator envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::Submit,
+                proof,
+            })
+        }
+        Request::OperatorReply { proof } => {
+            if buffer.len() > MAX_OPERATOR_BYTES {
+                return Err("operator envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::Reply,
+                proof,
+            })
+        }
+        Request::OperatorAccept { proof } => {
+            if buffer.len() > MAX_OPERATOR_BYTES {
+                return Err("operator envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::Accept,
+                proof,
+            })
+        }
         Request::Tick {} => {
             if buffer.len() > 4096 {
                 return Err("tick envelope is too large");
@@ -180,55 +213,71 @@ pub(super) async fn run(args: &ServeArgs) -> Result<(), Box<dyn Error>> {
 async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Box<dyn Error>> {
     let config = base_config(args)?.serve();
     let path = settings_path(args, &config);
-    if let Command::Operator { expected, proof } = command {
-        // The action is signed into the proof and the route names the one it serves.
-        // They must agree before the settings, the store or the identity key is touched.
-        if proof.payload().action() != expected {
-            return Ok(operator::refused("invalid_proof"));
+    // Operator routes authenticate before anything is loaded or created. The identity
+    // key is read, never written, and the settings must already exist, so a request with
+    // a wrong audience, signature, action or expiry and no configured state leaves no
+    // settings, key or store file behind. Reading is also served against existing state
+    // only, so a network route cannot create it either.
+    match command {
+        Command::OperatorStatus { proof } => {
+            let Some(owner) = operator::authenticate_status(&config, &proof)? else {
+                return Ok(operator::refused("invalid_proof"));
+            };
+            let owner = owner.to_string();
+            let settings = ServeSettings::load_existing(&path)?;
+            return operator_status::execute(&config, &settings, &owner, proof.task_id()).await;
         }
-        // A read-only action is served without creating the settings or the store, so
-        // asking for one cannot leave anything behind. A write creates them the same way
-        // the hosted state commands do.
-        let settings = if proof.payload().is_read_only() {
-            ServeSettings::load_existing(&path)?
-        } else {
-            ServeSettings::load_or_create(&path)?
-        };
-        return operator::execute(&config, &settings, proof).await;
-    }
-    let settings = ServeSettings::load_or_create(&path)?;
-    let _log = logging::init(&config).ok();
-    Ok(match command {
-        Command::Operator { .. } => {
-            unreachable!("operator commands handled before initialization")
-        }
-        Command::Tick => report(once::tick(&config, &settings, args.listen.as_deref()).await?),
-        Command::Worker { grant, request } => {
-            worker_https::execute(&config, &settings, &grant, request).await?
-        }
-        Command::Linear {
-            body,
-            signature,
-            delivery_id,
-        } => {
-            let intake = LinearIntake::open(&config, &settings).await?;
-            match intake.commit(&delivery_id, &signature, &body).await {
-                Ok(IntakeOutcome::Committed { task_id }) => {
-                    (json!({"status": "admitted", "task_id": task_id}), true)
-                }
-                Ok(IntakeOutcome::Replayed { task_id }) => {
-                    (json!({"status": "duplicate", "task_id": task_id}), true)
-                }
-                Ok(IntakeOutcome::Ignored { reason }) => {
-                    (json!({"status": "ignored", "reason": reason}), true)
-                }
-                Err(IntakeRefusal::Unauthorized(_)) => refused("invalid_signature"),
-                Err(IntakeRefusal::Forbidden(_)) => refused("forbidden"),
-                Err(IntakeRefusal::Rejected(_)) => refused("invalid_delivery"),
-                Err(IntakeRefusal::Unavailable(_)) => (json!({"status": "unavailable"}), false),
+        Command::Operator { expected, proof } => {
+            if proof.payload().action() != expected {
+                return Ok(operator::refused("invalid_proof"));
             }
+            let Some(owner) = operator::authenticate_action(&config, &proof)? else {
+                return Ok(operator::refused("invalid_proof"));
+            };
+            let owner = owner.to_string();
+            let settings = ServeSettings::load_existing(&path)?;
+            return operator::execute_action(&config, &settings, &owner, &proof).await;
         }
-    })
+        command => {
+            let settings = ServeSettings::load_or_create(&path)?;
+            let _log = logging::init(&config).ok();
+            Ok(match command {
+                Command::OperatorStatus { .. } | Command::Operator { .. } => {
+                    unreachable!("operator commands handled before initialization")
+                }
+                Command::Tick => {
+                    report(once::tick(&config, &settings, args.listen.as_deref()).await?)
+                }
+                Command::Worker { grant, request } => {
+                    worker_https::execute(&config, &settings, &grant, request).await?
+                }
+                Command::Linear {
+                    body,
+                    signature,
+                    delivery_id,
+                } => {
+                    let intake = LinearIntake::open(&config, &settings).await?;
+                    match intake.commit(&delivery_id, &signature, &body).await {
+                        Ok(IntakeOutcome::Committed { task_id }) => {
+                            (json!({"status": "admitted", "task_id": task_id}), true)
+                        }
+                        Ok(IntakeOutcome::Replayed { task_id }) => {
+                            (json!({"status": "duplicate", "task_id": task_id}), true)
+                        }
+                        Ok(IntakeOutcome::Ignored { reason }) => {
+                            (json!({"status": "ignored", "reason": reason}), true)
+                        }
+                        Err(IntakeRefusal::Unauthorized(_)) => refused("invalid_signature"),
+                        Err(IntakeRefusal::Forbidden(_)) => refused("forbidden"),
+                        Err(IntakeRefusal::Rejected(_)) => refused("invalid_delivery"),
+                        Err(IntakeRefusal::Unavailable(_)) => {
+                            (json!({"status": "unavailable"}), false)
+                        }
+                    }
+                }
+            })
+        }
+    }
 }
 
 fn refused(reason: &'static str) -> (Value, bool) {
@@ -353,10 +402,10 @@ mod tests {
 
     #[test]
     fn operator_envelopes_carry_their_signed_action() {
-        use crate::remote::operator_proof::{Payload, Submit};
+        use crate::remote::operator_proof::{ActionProof, Payload, Submit};
 
         let key = iroh::SecretKey::generate();
-        let proof = Proof::sign(
+        let proof = ActionProof::sign(
             &key,
             key.public(),
             Payload::Submit(Submit {
@@ -380,11 +429,37 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_operator_envelope_is_refused_before_any_work() {
-        use crate::remote::operator_proof::{Payload, Submit};
+    fn the_v1_status_envelope_keeps_its_own_shape_and_bound() {
+        use crate::remote::operator_proof::StatusProof;
 
         let key = iroh::SecretKey::generate();
-        let proof = Proof::sign(
+        let proof = StatusProof::sign(&key, key.public(), "task-1", 1).unwrap();
+        let input =
+            json!({"version":1,"request":{"type":"operator_status","proof":proof}}).to_string();
+        match read(input.as_bytes()).unwrap() {
+            Command::OperatorStatus { proof } => assert_eq!(proof.task_id(), "task-1"),
+            _ => panic!("expected a status command"),
+        }
+        // The v1 status bound stays 4 KiB; a larger status envelope is refused.
+        let mut value =
+            serde_json::to_value(StatusProof::sign(&key, key.public(), "task-1", 1).unwrap())
+                .unwrap();
+        value["task_id"] = json!("x".repeat(4096));
+        let input =
+            json!({"version":1,"request":{"type":"operator_status","proof":value}}).to_string();
+        assert!(input.len() > 4096);
+        assert!(matches!(
+            read(input.as_bytes()),
+            Err("operator status envelope is too large")
+        ));
+    }
+
+    #[test]
+    fn an_oversized_operator_envelope_is_refused_before_any_work() {
+        use crate::remote::operator_proof::{ActionProof, Payload, Submit};
+
+        let key = iroh::SecretKey::generate();
+        let proof = ActionProof::sign(
             &key,
             key.public(),
             Payload::Submit(Submit {
@@ -407,5 +482,63 @@ mod tests {
             read(input.as_bytes()),
             Err("operator envelope is too large")
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unauthenticated_operator_write_creates_no_state() {
+        use crate::cli::{OnceArgs, ServeArgs, ServeCommand};
+        use crate::remote::InstallationKey;
+        use crate::remote::operator_proof::{ActionProof, Payload, Submit};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let args = ServeArgs {
+            config: Some(root.join("serve.toml")),
+            listen: None,
+            data_dir: Some(root.to_owned()),
+            command: Some(ServeCommand::Once(OnceArgs {
+                json: true,
+                linear_request: None,
+                linear_signature: None,
+                linear_delivery: None,
+            })),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let key = iroh::SecretKey::generate();
+        let proof = ActionProof::sign(
+            &key,
+            iroh::SecretKey::generate().public(),
+            Payload::Submit(Submit {
+                project: "fixture".into(),
+                intent: "do the thing".into(),
+                agent: None,
+                delivery_id: "delivery-1".into(),
+            }),
+            now,
+        )
+        .unwrap();
+        let command = || Command::Operator {
+            expected: Action::Submit,
+            proof: proof.clone(),
+        };
+        // No identity key exists, so authentication cannot even be attempted; the
+        // invocation errors and nothing is written.
+        assert!(execute(&args, command()).await.is_err());
+        assert!(!root.join("serve.toml").exists());
+        assert!(!root.join("serve").exists());
+
+        // With an identity key but the wrong audience, the proof is refused before the
+        // settings are loaded, so still nothing is created.
+        InstallationKey::load_or_create(root.join("serve/identity.key")).unwrap();
+        assert_eq!(
+            execute(&args, command()).await.unwrap(),
+            super::operator::refused("invalid_proof")
+        );
+        assert!(!root.join("serve.toml").exists());
+        assert!(!root.join("serve/altitude.db").exists());
     }
 }

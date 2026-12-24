@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::db::Database;
 use crate::task::{
     PendingReply, TaskError, TaskExecutionMode, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
-    TaskInputSource,
+    TaskInputSource, ThreadKind,
 };
 
 mod sqlite;
@@ -105,6 +105,20 @@ pub enum StartOutcome {
     Contended,
 }
 
+// What an owner-scoped review acceptance ended as. `Accepted` and `AlreadyAccepted`
+// both mean the review asks nothing more; only the path to it differs. A retry after
+// the write is `AlreadyAccepted` and writes nothing.
+pub enum AcceptOutcome {
+    Accepted,
+    AlreadyAccepted,
+    // The task exists but is another operator's. A caller must not be able to tell this
+    // apart from `Missing`, so an unauthorized caller learns nothing.
+    Foreign,
+    Refused(&'static str),
+    Missing,
+    Contended,
+}
+
 // What a settle read says: the task's newest run, whether this run already ended or
 // was ended from outside, the operator words a pause must carry into the next turn,
 // and the append position.
@@ -183,6 +197,9 @@ pub(super) trait JourneyBackend: ClaimBackend + ReplyBackend {
 // A guarded write re-reads when the append position moved under it. The bound is the
 // same shape the claim and the reply use.
 const JOURNEY_ATTEMPTS: usize = 4;
+// The same bound for a guarded acceptance: an append position that keeps moving under
+// every attempt is contended, and the caller keeps the id it retries under.
+const ACCEPT_ATTEMPTS: usize = 4;
 
 // The bounded start, written once over any backend. The sandbox equality is the same
 // guard the resident store uses, and the turn id makes a lost acknowledgment idempotent:
@@ -462,6 +479,71 @@ impl TaskState {
             body: body.to_owned(),
         };
         append_reply(self, operator, task_id, &draft).await
+    }
+
+    // The guarded, owner-scoped acceptance of one review thread, over the selected
+    // backend but decided by the shared read and committed under the shared guard. The
+    // task's owner is the first `intent_expressed` id and is immutable, so checking it
+    // before the guarded append authorizes without a second write path. Accepting is
+    // terminal: the review and the task are completed in one guarded batch.
+    pub async fn accept_review_as(
+        &self,
+        operator: &str,
+        task_id: &str,
+        thread_id: &str,
+    ) -> Result<AcceptOutcome, TaskError> {
+        for _ in 0..ACCEPT_ATTEMPTS {
+            let Some(kept) = self.read_kept(task_id).await? else {
+                return Ok(AcceptOutcome::Missing);
+            };
+            if !kept.kept {
+                return Ok(AcceptOutcome::Refused("this task is no longer active"));
+            }
+            let Some(task) = self.read_task(task_id).await? else {
+                return Ok(AcceptOutcome::Missing);
+            };
+            if task.operator_id.as_deref() != Some(operator) {
+                return Ok(AcceptOutcome::Foreign);
+            }
+            if task.accepted {
+                return Ok(AcceptOutcome::AlreadyAccepted);
+            }
+            if task.execution_status != TaskExecutionStatus::Paused {
+                return Ok(AcceptOutcome::Refused(
+                    "wait until the task is stopped before accepting it",
+                ));
+            }
+            let Some(thread) = self
+                .threads(task_id)
+                .await?
+                .into_iter()
+                .find(|thread| thread.id == thread_id)
+            else {
+                return Ok(AcceptOutcome::Refused("no such thread on this task"));
+            };
+            if thread.kind != ThreadKind::ReadyForReview {
+                return Ok(AcceptOutcome::Refused(
+                    "only a review request can be accepted",
+                ));
+            }
+            if thread.is_resolved() {
+                return Ok(AcceptOutcome::Refused(
+                    "only an open review request can be accepted",
+                ));
+            }
+            let events = [
+                TaskHistoryEvent::ReviewAccepted {
+                    thread_id: thread_id.to_owned(),
+                },
+                TaskHistoryEvent::TaskCompleted {
+                    execution_status: TaskExecutionStatus::Completed,
+                },
+            ];
+            if JourneyBackend::append_guarded(self, task_id, kept.revision, &events).await? {
+                return Ok(AcceptOutcome::Accepted);
+            }
+        }
+        Ok(AcceptOutcome::Contended)
     }
 
     // The task as a run reads it, folded from the log by the shared replay. This is

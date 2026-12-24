@@ -137,8 +137,10 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
         def do_POST(self):
             self.connection.settimeout(20)
             route = {"/operator/status": "operator_status",
+                     "/operator/task": "operator_task",
                      "/operator/submit": "operator_submit",
-                     "/operator/reply": "operator_reply"}.get(self.path)
+                     "/operator/reply": "operator_reply",
+                     "/operator/accept": "operator_accept"}.get(self.path)
             if route is None:
                 self.send_error(404)
                 return
@@ -151,6 +153,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
                 doc = once({"type": route, "proof": proof})
                 codes = {
                     "task_status": 200, "task_submitted": 200, "task_replied": 200,
+                    "task_accepted": 200,
                     "not_found": 404, "input_refused": 403, "unavailable": 503,
                 }
                 status = codes.get(doc.get("status"), 500)
@@ -204,35 +207,48 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
 
         # The task reaches its operator pause exactly as the worker turn records one:
         # an open review thread and a paused run. This stands in for the real agent,
-        # which cannot run without a harness.
+        # which cannot run without a harness; it proves the operator surface's own
+        # resume and acceptance writes, not that a worker ran.
         database = coordinator / "serve" / "altitude.db"
-        with sqlite3.connect(database) as db:
-            db.execute(
-                "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) VALUES (?, ?, ?, ?)",
-                ("smoke-thread", task_id, 0,
-                 json.dumps({"type": "thread_opened", "data": {"thread": {
-                     "id": "t1", "kind": "ready_for_review",
-                     "title": "Ready for review", "body": "Look at the work",
-                     "raised_at_ms": 0}}})),
-            )
-            db.execute(
-                "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) VALUES (?, ?, ?, ?)",
-                ("smoke-pause", task_id, 0,
-                 json.dumps({"type": "execution_paused", "data": {
-                     "execution_status": "paused", "has_sandbox": False,
-                     "has_capsule": True, "execution_pause_reason": "awaiting_operator",
-                     "capsule_path": ""}})),
-            )
 
-        status = remote_json(
+        def seed_review(task_id, thread_id, tag):
+            with sqlite3.connect(database) as db:
+                db.execute(
+                    "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) VALUES (?, ?, ?, ?)",
+                    (f"smoke-thread-{tag}", task_id, 0,
+                     json.dumps({"type": "thread_opened", "data": {"thread": {
+                         "id": thread_id, "kind": "ready_for_review",
+                         "title": "Ready for review", "body": "Look at the work",
+                         "raised_at_ms": 0}}})),
+                )
+                db.execute(
+                    "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) VALUES (?, ?, ?, ?)",
+                    (f"smoke-pause-{tag}", task_id, 0,
+                     json.dumps({"type": "execution_paused", "data": {
+                         "execution_status": "paused", "has_sandbox": False,
+                         "has_capsule": True, "execution_pause_reason": "awaiting_operator",
+                         "capsule_path": ""}})),
+                )
+
+        seed_review(task_id, "t1", "1")
+
+        # The v1 status route is untouched: it answers the old shape with no thread.
+        legacy = remote_json(
             "status", task_id, "--endpoint", endpoint, "--coordinator", coordinator_id
         )
-        assert status["status"] == "task_status", status
-        task = status["task"]
-        assert task["execution_status"] == "paused", task
-        assert task["pause_reason"] == "awaiting_operator", task
-        assert task["thread_id"] == "t1" and task["thread_kind"] == "ready_for_review", task
-        print("status named the review thread", task["thread_id"], flush=True)
+        assert legacy["status"] == "task_status", legacy
+        assert legacy["task"]["execution_status"] == "paused", legacy
+        assert "thread_id" not in legacy["task"], legacy
+        print("v1 status kept its old response shape", flush=True)
+
+        task = remote_json(
+            "task", task_id, "--endpoint", endpoint, "--coordinator", coordinator_id
+        )
+        assert task["status"] == "task_status", task
+        facts = task["task"]
+        assert facts["pause_reason"] == "awaiting_operator", facts
+        assert facts["thread_id"] == "t1" and facts["thread_kind"] == "ready_for_review", facts
+        print("task read named the review thread", facts["thread_id"], flush=True)
 
         reply_args = (
             "reply", "--endpoint", endpoint, "--coordinator", coordinator_id,
@@ -242,7 +258,9 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
         replied = remote_json(*reply_args)
         assert replied["status"] == "task_replied", replied
         assert replied["reply_id"] == "operator-reply:1", replied
-        print("reply recorded", replied["continuation"], flush=True)
+        # A stopped task is resumed by the reply, exactly once.
+        assert replied["continuation"] == "queued", replied
+        print("reply resumed the task once", flush=True)
 
         # The same reply id and body lands once; a changed body under it is refused.
         again = remote_json(*reply_args)
@@ -255,9 +273,29 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
         assert changed.returncode != 0, "a changed body under the same reply id was accepted"
         print("reply replay landed once; a changed body was refused", flush=True)
 
+        # The terminal control operation: accept a review, once, idempotently.
+        second = remote_json(
+            "submit", "--endpoint", endpoint, "--coordinator", coordinator_id,
+            "--project", "demo", "--intent", "Review me.", "--delivery-id", "operator:2",
+        )
+        seed_review(second["task_id"], "t2", "2")
+        accept_args = (
+            "accept", "--endpoint", endpoint, "--coordinator", coordinator_id,
+            "--task-id", second["task_id"], "--thread-id", "t2",
+        )
+        accepted = remote_json(*accept_args)
+        assert accepted["status"] == "task_accepted" and accepted["created"] is True, accepted
+        replay_accept = remote_json(*accept_args)
+        assert replay_accept["created"] is False, replay_accept
+        after = remote_json(
+            "task", second["task_id"], "--endpoint", endpoint, "--coordinator", coordinator_id
+        )
+        assert after["task"]["execution_status"] == "completed", after
+        print("acceptance completed the review once", flush=True)
+
         # Another coordinator's audience, and another operator, are refused.
         wrong_audience = remote_call(
-            "status", task_id, "--endpoint", endpoint,
+            "task", task_id, "--endpoint", endpoint,
             "--coordinator", "0" * 64,
         )
         assert wrong_audience.returncode != 0, "a wrong audience was accepted"
@@ -270,23 +308,30 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
             "ALTITUDE_DATA_DIR": str(client / "stranger"),
         }
         stranger = invoke(
-            ["remote", "status", task_id, "--endpoint", endpoint,
+            ["remote", "task", task_id, "--endpoint", endpoint,
              "--coordinator", coordinator_id],
             extra_env=stranger_env,
         )
         assert stranger.returncode == 0, stranger.stderr[-400:]
         assert json.loads(stranger.stdout)["status"] == "not_found", stranger.stdout
+        # The foreign and the absent task answer the same `not_found`.
+        absent = invoke(
+            ["remote", "task", "task-absent", "--endpoint", endpoint,
+             "--coordinator", coordinator_id],
+            extra_env=stranger_env,
+        )
+        assert json.loads(absent.stdout)["status"] == "not_found", absent.stdout
         stranger_submit = invoke(
             ["remote", "submit", "--endpoint", endpoint, "--coordinator", coordinator_id,
              "--project", "demo", "--intent", "do the thing",
-             "--delivery-id", "operator:2"],
+             "--delivery-id", "operator:3"],
             extra_env=stranger_env,
         )
         assert stranger_submit.returncode != 0, "a foreign project was accepted"
-        print("another operator's proof sees neither the task nor the project", flush=True)
+        print("another operator's proof sees neither the tasks nor the project", flush=True)
         print(
-            "PASS: native client over TLS submitted, read the review thread, replied once, "
-            "resumed the task and refused wrong credentials",
+            "PASS: native client over TLS submitted, read the review thread, resumed once, "
+            "accepted once and refused wrong credentials",
             flush=True,
         )
     finally:

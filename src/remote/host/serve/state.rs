@@ -27,7 +27,8 @@ pub(super) async fn reply(
     reply_id: &str,
     operator: &str,
 ) -> Result<(), Box<dyn Error>> {
-    match record_reply(config, settings, operator, task, thread, body, reply_id).await {
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    match record_reply(&state, operator, task, thread, body, reply_id).await {
         Ok(replied) => {
             println!("replied {} {}", replied.reply_id, replied.continuation);
             Ok(())
@@ -70,17 +71,13 @@ pub(super) struct Replied {
 }
 
 pub(super) async fn record_reply(
-    config: &Config,
-    settings: &ServeSettings,
+    state: &TaskState,
     operator: &str,
     task: &str,
     thread: &str,
     body: &str,
     reply_id: &str,
 ) -> Result<Replied, ReplyRefusal> {
-    let state = TaskState::open(config, settings.store.as_ref())
-        .await
-        .map_err(|error| ReplyRefusal::Unavailable(error.to_string()))?;
     match state.reply(operator, task, thread, reply_id, body).await {
         Ok(ReplyOutcome::Recorded(receipt)) => Ok(Replied {
             reply_id: receipt.reply_id,
