@@ -623,10 +623,56 @@ async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
                 .map(|id| id.trim().to_owned())
                 .map_err(|error| error.to_string())?;
             let operator = env::var(OPERATOR_ENV).map_err(|error| error.to_string())?;
-            state
-                .reply(&operator, &task_id, &thread, "altcp-reply-1", "carry on")
+            // The reply goes through the authenticated operator surface, not the raw
+            // store, so the real resume this journey proves is driven by the same HTTPS
+            // operation a client sends. A second delivery of the same reply id lands
+            // once and does not queue a second turn.
+            let config = remote_config(root);
+            let settings = ServeSettings::load_existing(&settings_path(root))
+                .map_err(|error| error.to_string())?;
+            let key = crate::remote::InstallationKey::load_or_create(
+                config.data_dir().join("identity.key"),
+            )
+            .map_err(|error| error.to_string())?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| error.to_string())?
+                .as_secs();
+            let proof = crate::remote::operator_proof::ActionProof::sign(
+                key.secret_key(),
+                key.id(),
+                crate::remote::operator_proof::Payload::Reply(
+                    crate::remote::operator_proof::Reply {
+                        task_id: task_id.clone(),
+                        thread_id: thread.clone(),
+                        reply_id: "altcp-reply-1".to_owned(),
+                        body: "carry on".to_owned(),
+                    },
+                ),
+                now,
+            )
+            .ok_or_else(|| "the fixture operator reply did not sign".to_owned())?;
+            for _ in 0..2 {
+                let (reply, accepted) =
+                    super::operator::execute_action(&config, &settings, &operator, &proof)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                if !accepted || reply["status"] != "task_replied" {
+                    return Err(format!("the operator reply was refused: {reply}"));
+                }
+            }
+            let queued = state
+                .events(&task_id)
                 .await
-                .map_err(|error| format!("the authorized reply: {error}"))?;
+                .map_err(|error| error.to_string())?
+                .iter()
+                .filter(|(_, event)| matches!(event, TaskHistoryEvent::ExecutionQueued { .. }))
+                .count();
+            if queued != 1 {
+                return Err(format!(
+                    "the reply id queued {queued} turns; a replay must land once"
+                ));
+            }
             state
                 .resolve_thread(&task_id, &thread, ThreadAuthor::Operator, None)
                 .await

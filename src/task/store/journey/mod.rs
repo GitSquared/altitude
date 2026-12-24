@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::db::Database;
 use crate::task::{
-    PendingReply, TaskError, TaskExecutionMode, TaskExecutionStatus, TaskHistoryEvent, TaskInput,
-    TaskInputSource, ThreadKind,
+    PendingReply, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
+    TaskHistoryEvent, TaskInput, TaskInputSource, ThreadKind,
 };
 
 mod sqlite;
@@ -496,21 +496,40 @@ impl TaskState {
             let Some(kept) = self.read_kept(task_id).await? else {
                 return Ok(AcceptOutcome::Missing);
             };
-            if !kept.kept {
-                return Ok(AcceptOutcome::Refused("this task is no longer active"));
-            }
             let Some(task) = self.read_task(task_id).await? else {
                 return Ok(AcceptOutcome::Missing);
             };
+            // Ownership is checked before the task's life, so a foreign task and a
+            // removed one answer alike and an unauthorized caller learns nothing.
             if task.operator_id.as_deref() != Some(operator) {
                 return Ok(AcceptOutcome::Foreign);
             }
-            if task.accepted {
-                return Ok(AcceptOutcome::AlreadyAccepted);
+            if !kept.kept {
+                return Ok(AcceptOutcome::Missing);
             }
-            if task.execution_status != TaskExecutionStatus::Paused {
+            // A replay must name the exact review already accepted: a completed task,
+            // or one accepted for another thread, is not this review's acceptance.
+            if task.accepted {
+                let accepted = self.events(task_id).await?.into_iter().any(|(_, event)| {
+                    matches!(
+                        event,
+                        TaskHistoryEvent::ReviewAccepted { thread_id: accepted }
+                            if accepted == thread_id
+                    )
+                });
+                return Ok(if accepted {
+                    AcceptOutcome::AlreadyAccepted
+                } else {
+                    AcceptOutcome::Refused("this task has no such accepted review")
+                });
+            }
+            // The task must be stopped on the operator's review, not on a transfer,
+            // which also holds it Paused but is not the operator's to accept.
+            if task.execution_status != TaskExecutionStatus::Paused
+                || task.execution_pause_reason != Some(TaskExecutionPauseReason::AwaitingOperator)
+            {
                 return Ok(AcceptOutcome::Refused(
-                    "wait until the task is stopped before accepting it",
+                    "wait until the task is stopped on the operator before accepting it",
                 ));
             }
             let Some(thread) = self

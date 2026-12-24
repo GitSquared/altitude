@@ -149,7 +149,9 @@ mod tests {
     use super::*;
     use crate::remote::InstallationKey;
     use crate::remote::operator_proof::{Accept, Action, Reply as ReplyPayload, Submit};
-    use crate::task::{TaskState, ThreadKind};
+    use crate::task::{
+        TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskState, ThreadKind,
+    };
     use iroh::SecretKey;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -458,6 +460,106 @@ mod tests {
             )
             .await,
             refused("forbidden")
+        );
+    }
+
+    #[tokio::test]
+    async fn acceptance_refuses_a_changed_thread_a_transfer_and_a_foreign_removed_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serve_config(dir.path());
+        let coordinator = InstallationKey::load_or_create(config.data_dir().join("identity.key"))
+            .unwrap()
+            .id();
+        let settings = ServeSettings::load_or_create(&config.serve_settings_path()).unwrap();
+        let owner = SecretKey::generate();
+        let stranger = SecretKey::generate();
+        let owner_id = owner.public().to_string();
+        let state = TaskState::open(&config, None).await.unwrap();
+        let accept = |task_id: &str, thread_id: &str, key: &SecretKey| {
+            ActionProof::sign(
+                key,
+                coordinator,
+                Payload::Accept(Accept {
+                    task_id: task_id.into(),
+                    thread_id: thread_id.into(),
+                }),
+                now(),
+            )
+            .unwrap()
+        };
+
+        // A task accepted for one review does not accept a different thread. The task is
+        // already completed, so a replay with another thread must not report success.
+        let task = create_owned_task(&state, &owner_id, "accept-changed").await;
+        let thread = pause_with_review(&state, &task.id, ThreadKind::ReadyForReview).await;
+        let (accepted, ok) = run(&config, &settings, accept(&task.id, &thread, &owner)).await;
+        assert!(ok && accepted["created"] == true, "{accepted}");
+        assert_eq!(
+            run(&config, &settings, accept(&task.id, "t-other", &owner)).await,
+            refused("forbidden")
+        );
+
+        // A task paused for a transfer is not the operator's review to accept.
+        let transfer = create_owned_task(&state, &owner_id, "accept-transfer").await;
+        let (_, transfer_thread) = state
+            .open_thread(
+                &transfer.id,
+                ThreadKind::ReadyForReview,
+                "Ready",
+                "Look",
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .append_events(
+                &transfer.id,
+                &[TaskHistoryEvent::ExecutionPaused {
+                    execution_status: TaskExecutionStatus::Paused,
+                    has_sandbox: false,
+                    has_capsule: true,
+                    execution_pause_reason: TaskExecutionPauseReason::Transfer,
+                    capsule_path: String::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            run(
+                &config,
+                &settings,
+                accept(&transfer.id, &transfer_thread, &owner)
+            )
+            .await,
+            refused("forbidden")
+        );
+
+        // A foreign removed task answers exactly as a foreign present one: `not_found`,
+        // never a refusal that would reveal it existed.
+        let removed = create_owned_task(&state, &owner_id, "accept-removed").await;
+        let removed_thread =
+            pause_with_review(&state, &removed.id, ThreadKind::ReadyForReview).await;
+        state.remove(&removed.id).await.unwrap();
+        assert_eq!(
+            run(
+                &config,
+                &settings,
+                accept(&removed.id, &removed_thread, &stranger)
+            )
+            .await,
+            (json!({"status": "not_found"}), true)
+        );
+        let present = create_owned_task(&state, &owner_id, "accept-present").await;
+        let present_thread =
+            pause_with_review(&state, &present.id, ThreadKind::ReadyForReview).await;
+        assert_eq!(
+            run(
+                &config,
+                &settings,
+                accept(&present.id, &present_thread, &stranger)
+            )
+            .await,
+            (json!({"status": "not_found"}), true)
         );
     }
 }
