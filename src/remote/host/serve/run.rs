@@ -194,6 +194,14 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                     TaskCommand::Create(create) => {
                         state::create_task(&config, &settings, create).await
                     }
+                    TaskCommand::FailStoppedWorker {
+                        task,
+                        turn,
+                        worker,
+                        yes,
+                    } => {
+                        state::fail_stopped_worker(&config, &settings, task, turn, worker, *yes).await
+                    }
                 };
             }
         }
