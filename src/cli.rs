@@ -347,6 +347,18 @@ pub struct TaskArgs {
 pub enum TaskCommand {
     #[command(about = CREATE_TASK_ABOUT)]
     Create(CreateTaskArgs),
+    /// Record the failure of an exact HTTPS worker turn after verifying that it stopped.
+    #[command(hide = true)]
+    FailStoppedWorker {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        turn: String,
+        #[arg(long)]
+        worker: String,
+        #[arg(long, help = "Confirm the exact named worker is stopped and cannot execute again")]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]
