@@ -200,7 +200,8 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
                         worker,
                         yes,
                     } => {
-                        state::fail_stopped_worker(&config, &settings, task, turn, worker, *yes).await
+                        state::fail_stopped_worker(&config, &settings, task, turn, worker, *yes)
+                            .await
                     }
                 };
             }
