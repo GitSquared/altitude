@@ -169,6 +169,31 @@ pub(super) async fn create_task(
     }
 }
 
+// Coordinator-local administrative recovery only. The caller has independently
+// established that the exact named worker cannot execute again. No HTTP client
+// receives this authority.
+pub(super) async fn fail_stopped_worker(
+    config: &Config,
+    settings: &ServeSettings,
+    task: &str,
+    turn: &str,
+    worker: &str,
+    yes: bool,
+) -> Result<(), Box<dyn Error>> {
+    use crate::task::store::SettleOutcome;
+    if !yes {
+        return Err("pass --yes only after establishing the exact named worker is stopped".into());
+    }
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    match state.fail_stopped_https_worker(task, turn, worker).await? {
+        SettleOutcome::Settled => println!("failed {task} {turn}"),
+        SettleOutcome::AlreadySettled => println!("replayed {task} {turn}"),
+        SettleOutcome::Refused(reason) => return Err(reason.into()),
+        SettleOutcome::Contended => return Err("the task changed during recovery".into()),
+    }
+    Ok(())
+}
+
 // The intake underneath both callers: the hosted `serve task create` command and the
 // authenticated HTTPS operator surface. One admission rule, one delivery key.
 #[derive(Debug)]

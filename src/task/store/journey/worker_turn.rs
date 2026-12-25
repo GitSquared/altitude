@@ -484,6 +484,148 @@ mod tests {
         check_binding(true).await;
     }
 
+    #[tokio::test]
+    async fn stopped_https_worker_failure_is_guarded_and_idempotent() {
+        for already_finished in [false, true] {
+            check_stopped_worker(already_finished).await;
+        }
+    }
+
+    async fn check_stopped_worker(already_finished: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "run a single task".into(),
+                    project: Project::new("worker-failure"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: None,
+                    agent_conversation_id: None,
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let claim = Uuid::new_v4().to_string();
+        let worker = format!("https-{claim}");
+        let other = format!("https-{}", Uuid::new_v4());
+        let binding = WorkerTurnBinding {
+            task: &task.id,
+            claim: &claim,
+            claim_owner: &worker,
+            coordinator: "coordinator",
+            worker: &worker,
+            worker_key: "key",
+            sandbox: &worker,
+        };
+        state
+            .claim_start(&task.id, &claim, &worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
+                .await
+                .unwrap()
+        );
+        let revision = binding.prelaunch_revision(&state).await.unwrap().unwrap();
+        assert!(binding.accept(&state, Some(revision)).await.unwrap());
+        let turn = binding.turn_id();
+        let wrong_turn = format!("worker-{}", "0".repeat(64));
+        for (t, w) in [(&turn, &other), (&wrong_turn, &worker)] {
+            assert!(matches!(
+                state
+                    .fail_stopped_https_worker(&task.id, t, w)
+                    .await
+                    .unwrap(),
+                SettleOutcome::Refused(_)
+            ));
+        }
+        assert!(binding.is_current(&state).await.unwrap());
+        let restarted = TaskState::open(&config, None).await.unwrap();
+
+        // A genuine checkpoint won the race. Recovery cannot replace a result with
+        // a failure, even when the caller identifies the old turn exactly.
+        if already_finished {
+            use std::io::Write;
+            let checkpoint_dir = tempfile::tempdir().unwrap();
+            let checkpoints = Checkpoints::local(checkpoint_dir.path().to_owned());
+            let contents = b"checkpoint of this specific turn";
+            let mut staged = NamedTempFile::new_in(checkpoint_dir.path()).unwrap();
+            staged.write_all(contents).unwrap();
+            let receipt = WorkerCheckpointReceipt {
+                digest: blake3::hash(contents),
+                output_digest: blake3::hash(b"result"),
+                length: contents.len() as u64,
+            };
+            assert!(matches!(
+                binding
+                    .stage_and_pause(&state, &checkpoints, staged, &receipt)
+                    .await
+                    .unwrap(),
+                SettleOutcome::Settled
+            ));
+            let before = state.events(&task.id).await.unwrap().len();
+            assert!(matches!(
+                restarted
+                    .fail_stopped_https_worker(&task.id, &turn, &worker)
+                    .await
+                    .unwrap(),
+                SettleOutcome::Refused(_)
+            ));
+            assert_eq!(state.events(&task.id).await.unwrap().len(), before);
+            let facts = state.get(&task.id).await.unwrap().unwrap().facts;
+            assert_eq!(facts.execution_status, TaskExecutionStatus::Paused);
+            assert!(facts.has_capsule);
+            return;
+        }
+        let (one, two) = tokio::join!(
+            state.fail_stopped_https_worker(&task.id, &turn, &worker),
+            restarted.fail_stopped_https_worker(&task.id, &turn, &worker),
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_ne!(
+            matches!(one, SettleOutcome::Settled),
+            matches!(two, SettleOutcome::Settled)
+        );
+        assert!(matches!(
+            restarted
+                .fail_stopped_https_worker(&task.id, &turn, &worker)
+                .await
+                .unwrap(),
+            SettleOutcome::AlreadySettled
+        ));
+        assert!(matches!(
+            restarted
+                .fail_stopped_https_worker(&task.id, &turn, &other)
+                .await
+                .unwrap(),
+            SettleOutcome::Refused(_)
+        ));
+        let facts = restarted.get(&task.id).await.unwrap().unwrap().facts;
+        assert_eq!(facts.execution_status, TaskExecutionStatus::Failed);
+        assert!(!facts.has_sandbox && !facts.has_capsule);
+        assert_eq!(facts.releasing_sandbox_id.as_deref(), Some(worker.as_str()));
+        assert!(!binding.is_current(&restarted).await.unwrap());
+        let history = restarted.events(&task.id).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnEnded { .. }))
+                .count(),
+            1
+        );
+    }
+
     async fn check_binding(remove_sandbox: bool) {
         let root = tempfile::tempdir().unwrap();
         let config = Config::at(
