@@ -462,6 +462,60 @@ impl TaskState {
         record_settle(self, task_id, turn_id, events).await
     }
 
+    // Administrator-only, exact stopped-worker recovery. Record an ordinary failed
+    // turn and release obligation instead of inventing a checkpoint or requeuing.
+    pub(crate) async fn fail_stopped_https_worker(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+        worker: &str,
+    ) -> Result<SettleOutcome, TaskError> {
+        use crate::task::TurnOutcome;
+        const ERROR: &str = "the HTTPS worker stopped without returning a result";
+        let valid_worker = worker.strip_prefix("https-").is_some_and(|id| {
+            uuid::Uuid::parse_str(id).is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == id)
+        });
+        let valid_turn = turn_id.strip_prefix("worker-").is_some_and(|id| {
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if !valid_worker || !valid_turn {
+            return Ok(SettleOutcome::Refused("invalid HTTPS worker or turn"));
+        }
+        let batch = [
+            TaskHistoryEvent::TurnEnded {
+                turn_id: turn_id.into(),
+                outcome: TurnOutcome::Failed,
+                exit_code: None,
+            },
+            TaskHistoryEvent::ExecutionFailed {
+                execution_status: TaskExecutionStatus::Failed,
+                error: ERROR.into(),
+            },
+            TaskHistoryEvent::SandboxRemoved { has_sandbox: false },
+            TaskHistoryEvent::SandboxReleasing {
+                sandbox_id: worker.into(),
+            },
+        ];
+        let result = record_settle_on(self, task_id, turn_id, Some(worker), &batch).await?;
+        // A successful checkpoint or different failure may have won. Generic
+        // already-ended is not proof this recovery was applied.
+        if matches!(result, SettleOutcome::AlreadySettled) {
+            let history = self.events(task_id).await?;
+            let applied = history.windows(4).any(|events| {
+                matches!(&events[0].1, TaskHistoryEvent::TurnEnded {turn_id: id, outcome: TurnOutcome::Failed, exit_code: None} if id == turn_id)
+                    && matches!(&events[1].1, TaskHistoryEvent::ExecutionFailed {execution_status: TaskExecutionStatus::Failed, error} if error == ERROR)
+                    && matches!(&events[2].1, TaskHistoryEvent::SandboxRemoved {has_sandbox: false})
+                    && matches!(&events[3].1, TaskHistoryEvent::SandboxReleasing {sandbox_id} if sandbox_id == worker)
+            });
+            return Ok(if applied {
+                SettleOutcome::AlreadySettled
+            } else {
+                SettleOutcome::Refused("the turn already ended with a different result")
+            });
+        }
+        Ok(result)
+    }
+
     // The guarded reply, over the selected backend but decided by the shared verdict.
     // The reply id is the durable identity a retried caller keeps: the Iroh request id,
     // or a hosted webhook's verified delivery id.
