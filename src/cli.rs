@@ -356,7 +356,10 @@ pub enum TaskCommand {
         turn: String,
         #[arg(long)]
         worker: String,
-        #[arg(long, help = "Confirm the exact named worker is stopped and cannot execute again")]
+        #[arg(
+            long,
+            help = "Confirm the exact named worker is stopped and cannot execute again"
+        )]
         yes: bool,
     },
 }
