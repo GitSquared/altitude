@@ -543,7 +543,10 @@ mod tests {
         let wrong_turn = format!("worker-{}", "0".repeat(64));
         for (t, w) in [(&turn, &other), (&wrong_turn, &worker)] {
             assert!(matches!(
-                state.fail_stopped_https_worker(&task.id, t, w).await.unwrap(),
+                state
+                    .fail_stopped_https_worker(&task.id, t, w)
+                    .await
+                    .unwrap(),
                 SettleOutcome::Refused(_)
             ));
         }
@@ -615,7 +618,10 @@ mod tests {
         assert!(!binding.is_current(&restarted).await.unwrap());
         let history = restarted.events(&task.id).await.unwrap();
         assert_eq!(
-            history.iter().filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnEnded { .. })).count(),
+            history
+                .iter()
+                .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnEnded { .. }))
+                .count(),
             1
         );
     }
