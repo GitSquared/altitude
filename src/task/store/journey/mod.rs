@@ -473,10 +473,14 @@ impl TaskState {
         use crate::task::TurnOutcome;
         const ERROR: &str = "the HTTPS worker stopped without returning a result";
         let valid_worker = worker.strip_prefix("https-").is_some_and(|id| {
-            uuid::Uuid::parse_str(id).is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == id)
+            uuid::Uuid::parse_str(id)
+                .is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == id)
         });
         let valid_turn = turn_id.strip_prefix("worker-").is_some_and(|id| {
-            id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
         if !valid_worker || !valid_turn {
             return Ok(SettleOutcome::Refused("invalid HTTPS worker or turn"));
