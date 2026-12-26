@@ -217,7 +217,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Install oras
-        uses: oras-project/setup-oras@v1
+        uses: oras-project/setup-oras@v2
 
       # No main build is ever deleted. A remote hands the build it booted to every worker
       # host it starts, for as long as it runs, which can be weeks; a host told to install
