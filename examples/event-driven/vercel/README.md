@@ -82,3 +82,50 @@ ALTITUDE_TEST_VERCEL_SDK=@vercel/sandbox node --test examples/event-driven/verce
 ```
 
 Provider API reference: [Vercel Sandbox](https://vercel.com/docs/sandbox).
+
+## Private checkpoints with Vercel Blob
+
+With a private Blob store already linked to the coordinator deployment, use
+`createBlobBridge` from `blob.mjs`. It adapts the native checkpoint transport
+to Vercel Blob's SDK on a **loopback-only** port; no S3 service is created.
+Native state records the durable object reference, not a local file or a
+credential. Keep the port, store ID and prefix stable across cold boots and
+deployments; dedicate a prefix to one coordinator. A changed endpoint or store
+ID changes native checkpoint identity.
+
+```js
+import * as blob from '@vercel/blob';
+import { createBlobBridge } from './blob.mjs';
+
+const bridge = await createBlobBridge(blob); // create once per coordinator instance
+const lease = bridge.issue({
+  storeId: process.env.BLOB_STORE_ID,
+  oidcToken: process.env.VERCEL_OIDC_TOKEN,
+  prefix: 'altitude/your-coordinator',
+});
+try {
+  // Materialize lease.settings in the native [checkpoints] table.
+  // Pass lease.env only to the native coordinator invocation.
+  // Do not forward them to the worker or expose the bridge over HTTP.
+} finally {
+  lease.dispose();
+}
+```
+
+The bridge issues a distinct ephemeral capability for each invocation, with
+a five-minute maximum lifetime. This is a private loopback compatibility
+transport, not an S3 authentication server. It validates each checkpoint key,
+size and upload checksum, and never overwrites a stored checkpoint. If a
+provider acknowledgement is lost, it accepts a replay only when exact bytes
+are present. Native's expanded checkpoint limit is 16 MiB. Keep the bridge
+lease alive through the native invocation; do not renew it in the worker.
+In a deployment, use the same fixed port on every coordinator instance.
+
+```sh
+node --test examples/event-driven/vercel/blob.test.mjs
+```
+
+The test uses the real local HTTP bridge with an in-memory SDK transport:
+it exercises a 12 MiB opaque checkpoint, lost-write acknowledgement, conflicting
+replay, cold restart with unchanged store identity and new lease, and exact
+read/delete. No hosted resources are created.
