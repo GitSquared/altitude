@@ -2,8 +2,8 @@ use std::env;
 
 // The deployment names, on the execution host, which of that host's environment
 // variables a sandbox command may see. Only names are configured here: the values
-// are read from the execution host when a command runs and are never written to
-// settings, a sandbox record, a checkpoint or a log.
+// are read from the execution host when a command runs, and altitude writes them to
+// none of its own settings, a sandbox record, a checkpoint or a log.
 pub(crate) const SANDBOX_ENVIRONMENT_NAMES: &str = "ALTITUDE_SANDBOX_ENV";
 
 // The names every sandbox manages for itself, whatever a provider knows about a
@@ -22,6 +22,7 @@ fn is_name(name: &str) -> bool {
 
 fn parse_names(source: Option<&str>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let mut invalid = 0usize;
     for name in source
         .into_iter()
         .flat_map(|names| names.split([',', ' ', '\t', '\n']))
@@ -31,15 +32,20 @@ fn parse_names(source: Option<&str>) -> Vec<String> {
             continue;
         }
         if !is_name(name) {
-            tracing::warn!(
-                name,
-                "ignoring an invalid name in {SANDBOX_ENVIRONMENT_NAMES}"
-            );
+            invalid += 1;
             continue;
         }
         if !names.iter().any(|known| known == name) {
             names.push(name.to_owned());
         }
+    }
+    if invalid > 0 {
+        // Never the entry itself: a deployer may have written `NAME=value`, and the
+        // value would then be a secret in the log.
+        tracing::warn!(
+            invalid,
+            "ignoring entries in {SANDBOX_ENVIRONMENT_NAMES} that are not variable names"
+        );
     }
     names
 }

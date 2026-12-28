@@ -21,8 +21,11 @@ const SANDBOX_ENVIRONMENT_NOTE: &str = "\
 A sandbox starts from its own PATH, HOME, SHELL and TERM plus the agent and project
 profile values; altitude injects nothing else from the machine running it. To let a
 setup step or an agent see a variable that machine holds, name it in
-ALTITUDE_SANDBOX_ENV (comma- or space-separated); its value is read when a command runs
-and is never written to settings, a checkpoint or a log.";
+ALTITUDE_SANDBOX_ENV (comma- or space-separated); its value is read when a command runs.
+altitude itself does not write that value to settings, a checkpoint or a log, but a
+command that receives it can read it and write it wherever its sandbox reaches: this
+controls what is injected, and the testbed isolation is a chroot, not a security
+boundary against code that chooses to exfiltrate.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -231,9 +234,12 @@ and the agent and project profiles add their own; nothing the execution host hap
 to carry leaks in. To let a setup step or an agent see a variable this host holds —
 SSH_AUTH_SOCK, a registry token — list its name in ALTITUDE_SANDBOX_ENV (comma- or
 space-separated) in the environment the remote or worker runs in. Values are read when
-a command runs and are never written to settings, a checkpoint, a sandbox record or a
-log; a name the guest already defines is ignored. A deployment that used to rely on
-ambient inheritance must name here every variable it needs a step or agent to see.";
+a command runs; altitude itself writes them to none of its settings, checkpoints,
+sandbox records or logs, but a command that receives one can read it and write it
+wherever its sandbox reaches, and the testbed isolation is a chroot rather than a
+security boundary against code that chooses to exfiltrate. A name the guest already
+defines is ignored. A deployment that used to rely on ambient inheritance must name
+here every variable it needs a step or agent to see.";
 
 const CONNECT_AFTER_HELP: &str = "\
 The steps:
@@ -543,10 +549,13 @@ The sandbox's own environment is fixed: PATH, HOME, SHELL and TERM are the guest
 and the agent and project profiles add their own; nothing the execution host happens
 to carry leaks in. To let a setup step or an agent see a variable this host holds —
 SSH_AUTH_SOCK, a registry token — list its name in ALTITUDE_SANDBOX_ENV (comma- or
-space-separated) in the worker's environment. Values are read when a command runs and
-are never written to settings, a checkpoint, a sandbox record or a log; a name the
-guest already defines is ignored. A worker image that used to rely on ambient
-inheritance must name here every variable it needs a step or agent to see.";
+space-separated) in the worker's environment. Values are read when a command runs;
+altitude itself writes them to none of its settings, checkpoints, sandbox records or
+logs, but a command that receives one can read it and write it wherever its sandbox
+reaches, and this host is a chroot rather than a security boundary against code that
+chooses to exfiltrate. A name the guest already defines is ignored. A worker image that
+used to rely on ambient inheritance must name here every variable it needs a step or
+agent to see.";
 
 #[derive(Debug, Args)]
 pub struct WorkerArgs {

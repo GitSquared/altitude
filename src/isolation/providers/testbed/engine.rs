@@ -603,7 +603,7 @@ mod agent_socket_tests {
 mod environment_tests {
     use super::*;
 
-    use std::env;
+    use std::collections::BTreeSet;
 
     use crate::isolation::{CommandEvent, GUEST_PATH, GUEST_TERM};
 
@@ -617,24 +617,6 @@ mod environment_tests {
             ("TERM".into(), GUEST_TERM.into()),
             ("BROWSER".into(), "/usr/local/bin/xdg-open".into()),
         ]
-    }
-
-    // A variable this process really holds, that neither the guest nor the shell
-    // defines, so a child that inherited the host environment would be caught.
-    fn unrelated_host_variable() -> String {
-        const GUEST_AND_SHELL: [&str; 12] = [
-            "PATH", "HOME", "SHELL", "TERM", "BROWSER", "PWD", "SHLVL", "OLDPWD", "PPID", "IFS",
-            "ENV", "_",
-        ];
-        env::vars_os()
-            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-            .find(|(name, value)| {
-                !value.is_empty()
-                    && !name.starts_with("BASH")
-                    && !GUEST_AND_SHELL.contains(&name.as_str())
-            })
-            .map(|(name, _)| name)
-            .expect("this process has an environment to test against")
     }
 
     fn record() -> SandboxRecord {
@@ -651,6 +633,70 @@ mod environment_tests {
             "ALTITUDE_FIXTURE_ALLOWED".to_owned(),
             "fixture-value".to_owned(),
         )]
+    }
+
+    // The probe never prints a value. A child that inherited the host environment
+    // would print the names it carries, never the secrets those names hold, and a
+    // non-shell-safe name is never embedded in the command.
+    fn environment_probe() -> String {
+        format!(
+            "if [ \"${{ALTITUDE_FIXTURE_ALLOWED-}}\" = \"fixture-value\" ]; then printf 'allowed=ok\\n'; else printf 'allowed=bad\\n'; fi\n\
+             if [ \"$TERM\" = '{term}' ]; then printf 'term=ok\\n'; else printf 'term=bad\\n'; fi\n\
+             if [ \"$PATH\" = '{path}' ]; then printf 'path=ok\\n'; else printf 'path=bad\\n'; fi\n\
+             printf 'names: '\n\
+             env | cut -d= -f1 | sort | tr '\\n' ' '\n\
+             printf '\\n'\n",
+            term = GUEST_TERM,
+            path = GUEST_PATH,
+        )
+    }
+
+    fn guest_names(output: &str) -> BTreeSet<String> {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("names: "))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    // The names the guest shell or the provider adds of their own accord, which are
+    // not inherited from the execution host.
+    fn expected_names() -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = managed().into_iter().map(|(name, _)| name).collect();
+        names.insert("ALTITUDE_FIXTURE_ALLOWED".to_owned());
+        for shell in ["PWD", "OLDPWD", "SHLVL", "_", "CI"] {
+            names.insert(shell.to_owned());
+        }
+        names
+    }
+
+    fn assert_policy(output: &str) {
+        for verdict in ["allowed=ok", "term=ok", "path=ok"] {
+            assert!(
+                output.contains(&format!("{verdict}\n")),
+                "missing {verdict}:\n{output}"
+            );
+        }
+        let observed = guest_names(output);
+        for name in [
+            "ALTITUDE_FIXTURE_ALLOWED",
+            "PATH",
+            "HOME",
+            "SHELL",
+            "TERM",
+            "BROWSER",
+        ] {
+            assert!(
+                observed.contains(name),
+                "the guest is missing {name}: {observed:?}"
+            );
+        }
+        assert!(
+            observed.is_subset(&expected_names()),
+            "the guest saw variables beyond the managed set: {observed:?}"
+        );
     }
 
     async fn run_to_end(
@@ -684,28 +730,15 @@ mod environment_tests {
         machine::prepare_root(&root).unwrap();
         fs::create_dir_all(&home).unwrap();
 
-        let hidden = unrelated_host_variable();
         let record = record();
         // The record is what a resume reads back. The deployment's value is resolved
         // when a command runs, so it never reaches the record on disk.
         let encoded = serde_json::to_string(&record).unwrap();
         assert!(!encoded.contains("fixture-value"));
 
-        let command = format!(
-            "printf 'allowed=%s\\n' \"$ALTITUDE_FIXTURE_ALLOWED\"\n\
-             printf 'hidden=%s\\n' \"${{{hidden}-absent}}\"\n\
-             printf 'term=%s\\n' \"$TERM\"\n\
-             printf 'path=%s\\n' \"$PATH\"\n"
-        );
-        let (status, output) = run_to_end(root, record, command, home, allowed()).await;
-        assert_eq!(status, 0, "status={status}\n{output}");
-        assert!(output.contains("allowed=fixture-value\n"), "{output}");
-        assert!(
-            output.contains("hidden=absent\n"),
-            "the host variable {hidden} leaked into the guest: {output}"
-        );
-        assert!(output.contains(&format!("term={GUEST_TERM}\n")), "{output}");
-        assert!(output.contains(&format!("path={GUEST_PATH}\n")), "{output}");
+        let (status, output) = run_to_end(root, record, environment_probe(), home, allowed()).await;
+        assert_eq!(status, 0, "status={status}");
+        assert_policy(&output);
     }
 
     #[tokio::test]
@@ -716,18 +749,12 @@ mod environment_tests {
         machine::prepare_root(&root).unwrap();
         fs::create_dir_all(&home).unwrap();
 
-        let hidden = unrelated_host_variable();
         let record = record();
-        let command = format!(
-            "printf 'allowed=%s hidden=%s term=%s\\n' \
-             \"$ALTITUDE_FIXTURE_ALLOWED\" \"${{{hidden}-absent}}\" \"$TERM\" > /root/step.out"
-        );
+        let command = format!("(\n{}) > /root/step.out", environment_probe());
         machine::run_step(&root, &record, &command, &home, &allowed())
             .await
             .unwrap();
         let written = fs::read_to_string(home.join("step.out")).unwrap();
-        assert!(written.contains("allowed=fixture-value"), "{written}");
-        assert!(written.contains("hidden=absent"), "{written}");
-        assert!(written.contains(&format!("term={GUEST_TERM}")), "{written}");
+        assert_policy(&written);
     }
 }
