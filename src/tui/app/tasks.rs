@@ -247,8 +247,6 @@ impl App {
         self.thread_task_running()
     }
 
-    // How much of an agent's own stream is worth keeping: enough to read back
-    // through, little enough that a task left running for hours stays cheap.
     pub(super) const ACTIVITY_LINES: usize = 200;
 
     pub(in crate::tui) fn thread_activity(&self) -> Option<&Vec<Activity>> {

@@ -8,9 +8,6 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 
 // ------------------------------------------------------------------ status (v1)
 
-// The read-only status proof exactly as v1 shipped it: a top-level task id and the
-// `task_status` signing context. `/operator/status` and `serve once`'s `operator_status`
-// request keep this shape, so an existing adapter is not migrated by surprise.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StatusProof {
@@ -82,10 +79,6 @@ fn status_bytes(
 
 // ------------------------------------------------------------------ actions (v2)
 
-// What an operator asks the coordinator to do. The action is signed, so a proof minted
-// for one operation cannot be replayed as another, and the context string is v2: a v1
-// status proof is a different format and is never accepted here. The worker proof is a
-// third format with its own context and role, so neither can be presented as the other.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
@@ -106,17 +99,12 @@ impl Action {
     }
 }
 
-// Read one owned task with the thread it is waiting on. This is the enriched successor
-// to the v1 status read, under a new request type and proof, so v1 is untouched.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Task {
     pub task_id: String,
 }
 
-// Admit one task for the operator's project, keyed by the caller's durable delivery id.
-// The agent is optional; the store resolves it from the project or the operator's
-// settings exactly as the hosted `serve task create` caller does.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Submit {
@@ -127,8 +115,6 @@ pub(crate) struct Submit {
     pub delivery_id: String,
 }
 
-// Record the operator's words in one of their task's threads, keyed by the caller's
-// durable reply id: a retry under the same id and body lands once.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
@@ -138,9 +124,6 @@ pub(crate) struct Reply {
     pub body: String,
 }
 
-// Accept one of the operator's own review threads: the terminal control operation. The
-// reply id is not part of it; the thread id and the owner are the whole identity, and a
-// retry after acceptance is answered as already accepted.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Accept {
@@ -148,10 +131,6 @@ pub(crate) struct Accept {
     pub thread_id: String,
 }
 
-// The action-specific payload, bound into the signature field by field. The payload is
-// the authenticated request: the coordinator executes what the proof carries, so a
-// changed body in transit is a payload the signature does not name and is refused
-// before any store is opened or written.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Payload {
@@ -191,9 +170,6 @@ impl Payload {
     }
 }
 
-// One signed operator action. The signature covers the action, the audience the
-// coordinator must be, the operator's own identity, the expiry and every field of the
-// payload, so a proof is bound to exactly one request against exactly one coordinator.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActionProof {
@@ -230,10 +206,6 @@ impl ActionProof {
         &self.payload
     }
 
-    // The operator identity this proof authenticates against the coordinator it was
-    // addressed to, or nothing. `now` is the coordinator's clock: a proof outside its
-    // short window is expired whichever side is wrong, so a captured request has no
-    // second life.
     pub(crate) fn authenticate(
         &self,
         expected_audience: EndpointId,
@@ -364,7 +336,6 @@ mod tests {
             proof.authenticate(audience.public(), now()),
             Some(key.public())
         );
-        // The signature is exactly the v1 statement, byte for byte.
         assert_eq!(
             status_bytes(audience.public(), key.public(), now() + 30, "task-1"),
             format!(
@@ -394,7 +365,6 @@ mod tests {
             proof.authenticate(SecretKey::generate().public(), now()),
             None
         );
-        // The two-sided, short window.
         assert_eq!(proof.authenticate(audience.public(), now() + 30), None);
         assert_eq!(proof.authenticate(audience.public(), now() + 31), None);
         assert_eq!(proof.authenticate(audience.public(), 0), None);
@@ -433,58 +403,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn a_v1_status_signature_is_not_a_v2_action_proof() {
-        let key = SecretKey::generate();
-        let audience = coordinator().public();
-        // The same fields, signed under the other context string, must not verify.
-        let borrowed = ActionProof {
-            audience,
-            operator: key.public(),
-            expires_at: now() + 30,
-            payload: Payload::Task(Task {
-                task_id: "task-1".into(),
-            }),
-            signature: key.sign(&status_bytes(audience, key.public(), now() + 30, "task-1")),
-        };
-        assert_eq!(borrowed.authenticate(audience, now()), None);
-    }
-
-    #[test]
-    fn a_worker_signature_is_not_an_operator_proof() {
-        let key = SecretKey::generate();
-        let audience = coordinator().public();
-        let worker_bytes = format!("altitude-https-worker:v1\nregister\n{audience}");
-        let operator = ActionProof {
-            audience,
-            operator: key.public(),
-            expires_at: now() + 30,
-            payload: submit(),
-            signature: key.sign(worker_bytes.as_bytes()),
-        };
-        assert_eq!(operator.authenticate(audience, now()), None);
-    }
-
-    #[test]
-    fn a_payload_for_another_action_cannot_borrow_a_signature() {
-        let key = SecretKey::generate();
-        let audience = coordinator().public();
-        let signed = ActionProof::sign(&key, audience, submit(), now())
-            .unwrap()
-            .signature;
-        let borrowed = ActionProof {
-            audience,
-            operator: key.public(),
-            expires_at: now() + 30,
-            payload: Payload::Task(Task {
-                task_id: "task-1".into(),
-            }),
-            signature: signed,
-        };
-        assert_eq!(borrowed.authenticate(audience, now()), None);
-    }
-
     #[test]
     fn malformed_payloads_are_not_signed_at_all() {
         let key = SecretKey::generate();

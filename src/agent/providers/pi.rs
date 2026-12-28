@@ -11,12 +11,6 @@ use serde_json::Value;
 use std::mem;
 use uuid::Uuid;
 
-// A major is a decision, not a schedule: the 72-hour environment refresh takes the
-// newest 1.x on its own, and moving to 2.x is an edit someone makes here.
-//
-// `--prefix` installs into the home the sandbox gave it rather than into `/usr`:
-// a worker's sandbox is the account the host runs as, which can write its own home
-// and nothing system-wide.
 const INSTALL_COMMAND: &str = concat!(
     ": \"${HOME:?the sandbox did not set HOME}\" && ",
     "npm install -g --prefix \"$HOME/.local\" --ignore-scripts --no-fund --no-audit ",
@@ -156,8 +150,6 @@ impl TaskStreamDecoder for PiStream {
     }
 }
 
-// The turn is `--mode json`, so what the agent does is already arriving; nothing has
-// to be scraped out of a terminal.
 pub struct PiProgress {
     pending: String,
     activity: Option<Activity>,

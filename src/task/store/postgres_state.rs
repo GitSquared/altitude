@@ -1,12 +1,8 @@
-// The Postgres journey backend shares the reduced seam's fixture-only status for now;
-// `serve once`'s scripted turn is the next consumer. See `journey`.
-#![allow(dead_code)]
-
-// The journey over a Postgres task log: the discovery, start, settle and guarded
-// appends the one-shot host needs, each a reduced projection and a conditional batch
-// over the same `tasks.revision` row the claim and reply use. The display projection
-// and the resident's other operations are deliberately not here; the opt-in store
-// cannot perform them yet.
+// The Postgres journey backend: the start, settle and guarded appends the one-shot
+// host needs, each a reduced projection and a conditional batch over the same
+// `tasks.revision` row the claim and reply use. The display projection and the
+// resident's other operations are deliberately not here; the opt-in store cannot
+// perform them yet.
 
 use std::cmp::Ordering;
 use std::env;
@@ -18,8 +14,8 @@ use uuid::Uuid;
 use super::claim::{ClaimBackend, ClaimOutcome, ClaimRead, TaskRevision};
 use super::events::RunStart;
 use super::journey::{
-    DueTask, JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft, StartOutcome,
-    StartRead, record_settle, record_start,
+    JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft, StartOutcome, StartRead,
+    record_settle, record_start,
 };
 use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
@@ -38,19 +34,11 @@ use crate::task::{
 use crate::tracker::IssueReference;
 use crate::vcs::{PullRequest, PullRequestObservation};
 
-// The journey over a Postgres task log: the discovery, start, settle and guarded
-// appends the one-shot host needs, each a reduced projection and a conditional batch
-// over the same `tasks.revision` row the claim and reply use. The display projection
-// and the resident's other operations are deliberately not here; the opt-in store
-// cannot perform them yet.
 #[derive(Clone)]
 pub struct PostgresState {
     pool: sqlx::PgPool,
 }
 
-// A store over a pool the caller holds, so a fixture can point it at its own schema.
-// The production `open` reads a DSN from the environment and targets the default
-// schema instead.
 #[cfg(test)]
 impl super::journey::TaskState {
     pub(crate) fn postgres_for_test(pool: sqlx::PgPool) -> Self {
@@ -79,9 +67,6 @@ impl PostgresState {
         Ok(Self { pool })
     }
 
-    // The schema is the operator's to create, and this is the reproducible way to do
-    // it: the bundled SQL is the same shape the SQLite migrations define, applied
-    // idempotently so running it against a live store changes nothing.
     pub async fn init_schema(settings: &StoreSettings) -> Result<(), Box<dyn Error>> {
         let state = Self::connect(settings).await?;
         sqlx::raw_sql(include_str!("postgres_schema.sql"))
@@ -192,9 +177,6 @@ WHERE task_id = $1 AND event_type = 'execution_paused'
 ORDER BY sequence DESC LIMIT 1
 "#;
 
-// The operator's words the latest run has not seen: a wake or a steer carrying an
-// input, and a message posted to a thread. They are the same events the display
-// projection gathers, read here without the projection.
 const PENDING_INPUTS: &str = r#"
 SELECT e.payload #> '{data,input}'
 FROM task_event_logs e
@@ -215,8 +197,6 @@ WHERE e.task_id = $1 AND e.event_type = 'thread_message_posted'
 ORDER BY e.sequence
 "#;
 
-// Every operator word the log holds, for the wake prompt a yielding pause is queued
-// with; the same events `TaskStore::inputs_in` reads on SQLite.
 const ALL_INPUTS: &str = r#"
 SELECT e.recorded_at_ms, e.payload::text
 FROM task_event_logs e
@@ -245,31 +225,6 @@ SELECT (removed_at_ms IS NULL) AS kept, revision FROM tasks WHERE id = $1
 struct KeptRow {
     kept: bool,
     revision: i64,
-}
-
-impl PostgresState {
-    pub(super) async fn discover_due(&self) -> Result<Vec<DueTask>, TaskError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            r#"
-            SELECT tasks.id
-            FROM tasks
-            WHERE tasks.removed_at_ms IS NULL
-              AND NOT EXISTS (SELECT 1 FROM finished_tasks f WHERE f.task_id = tasks.id)
-              AND COALESCE((SELECT e.payload #>> '{data,execution_status}'
-                            FROM task_event_logs e
-                            WHERE e.task_id = tasks.id
-                              AND e.payload #> '{data,execution_status}' IS NOT NULL
-                            ORDER BY e.sequence DESC LIMIT 1), 'pending') = 'pending'
-              AND NOT EXISTS (SELECT 1 FROM task_event_logs e
-                              WHERE e.task_id = tasks.id AND e.event_type = 'task_arrived_from')
-            ORDER BY tasks.created_at_ms
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(TaskError::Database)?;
-        Ok(rows.into_iter().map(|(id,)| DueTask { id }).collect())
-    }
 }
 
 impl JourneyBackend for PostgresState {
@@ -488,9 +443,6 @@ impl PostgresState {
     }
 }
 
-// A guarded batch over the revision row. `turn_id` adds the settle guard: the newest
-// started run must still be this one and must not already have ended. `None` is the
-// plain append between a start and a settle.
 async fn append_batch(
     pool: sqlx::PgPool,
     task_id: &str,
@@ -620,9 +572,6 @@ impl TaskReadBackend for PostgresState {
 }
 
 impl PostgresState {
-    // The append log as the shared replay reads it: one row per event, in sequence
-    // order, with the payload decoded into the same typed event the SQLite store
-    // writes.
     async fn task_events(&self, task_id: &str) -> Result<Vec<(i64, TaskHistoryEvent)>, TaskError> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT recorded_at_ms, payload::text FROM task_event_logs \
@@ -660,21 +609,11 @@ impl PostgresState {
     }
 }
 
-// The journey's reads and writes over the external log. Every write is a guarded
-// append over `tasks.revision`; every read folds the same events the SQLite replay
-// folds, so the two stores answer the same task. Everything the one-shot journey does
-// not call is refused by name in `dispatch`, never here by a silent fallback.
 impl PostgresState {
-    // An operation this store has not implemented. Naming it is the whole point: a
-    // caller learns which operation an external store cannot yet answer rather than
-    // working a different store by accident.
     pub(super) fn unsupported<T>(&self, operation: &'static str) -> Result<T, TaskError> {
         Err(TaskError::Unsupported(operation))
     }
 
-    // Take the store-wide invocation owner, or answer `None` when another process
-    // holds it. There is no expiry and no takeover: a holder that did not release its
-    // owner is reported to the operator rather than assumed gone.
     pub(super) async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
         let acquired: Option<(String,)> = sqlx::query_as(
             "INSERT INTO store_invocation (id, owner, acquired_at_ms) \
@@ -743,12 +682,6 @@ impl PostgresState {
             .collect())
     }
 
-    // The tasks a pull request watch may look at, newest event first. The query bounds
-    // the read to kept tasks that are not yet accepted; `is_pull_request_watch` then
-    // applies the selector from the typed replay both stores fold, so the rule is not
-    // restated in a second SQL dialect. The resident keeps its own
-    // `Task::watches_pull_requests` filter, which also drops the tasks with no linked
-    // pull request.
     pub(super) async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
         let rows: Vec<TaskLogRow> = sqlx::query_as(
             "SELECT id, agent_kind, host, removed_at_ms, created_at_ms FROM tasks \
@@ -829,9 +762,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         ))
     }
 
-    // The one open thread that still waits on the operator, newest first, over the same
-    // fold the display projection uses. Only the thread's own events are read, so a
-    // status read is not broken by an unrelated event this build cannot deserialize.
     pub(super) async fn leading_thread(
         &self,
         task_id: &str,
@@ -882,12 +812,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
             .find(|thread| thread.id == thread_id))
     }
 
-    // The task a thread belongs to, if the log raised that thread for it. The fold is
-    // the same one `threads` reads and a thread only comes from a `thread_opened`, so a
-    // message or a resolution that names a thread nobody opened is not one — the same
-    // row the SQLite `task_threads` view would have. The task is returned whether or
-    // not it was removed or accepted; proving the operator owns it and that it is still
-    // in play is the caller's.
     pub(super) async fn task_for_thread(
         &self,
         task_id: &str,
@@ -902,14 +826,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         Ok(known.then(|| task_from_log(log)))
     }
 
-    // The newest event about each file of a project's memory, across every task's log:
-    // the state the memory directory is written from. A path whose newest event has no
-    // contents was removed, and it is returned as a tombstone with its original time so
-    // the caller can decide whether a newer file on disk survives it. `written_at_ms`
-    // picks the winner — records that reached this machine out of order still settle on
-    // the newest writing — and the append sequence breaks a tie. The project filter and
-    // the ordering are both in the query, and paths are ordered by their bytes as SQLite's
-    // BINARY collation would, so nothing beyond this project's rows leaves the database.
     pub(super) async fn project_memory_state(
         &self,
         project_id: &str,
@@ -947,10 +863,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
             .collect())
     }
 
-    // The reduced create the one-shot's fixture bootstrap uses: a task's row and its
-    // `intent_expressed`, through the same production path a recorder's create takes.
-    // A handover's recorded history is deliberately not here; that is the transfer
-    // slice, not the journey.
     pub(super) async fn create(
         &self,
         draft: TaskDraft,
@@ -971,11 +883,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
             ))
     }
 
-    // An intake keyed by a delivery id: the caller's durable identity for one request.
-    // The delivery record and the task it commits are one transaction, so a retry finds
-    // the committed task id rather than founding a second task, and a failure leaves no
-    // record. The key is scoped to the operator, and the request it names must match, so
-    // a reused id cannot quietly point at different work.
     pub(super) async fn admit(
         &self,
         draft: TaskDraft,
@@ -985,11 +892,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         self.admit_bound(draft, delivery, &request, &[]).await
     }
 
-    // The same intake, with a caller-supplied request fingerprint and the founding
-    // events a tracker binding needs. An issue already worked by an active task keeps
-    // that task, so intake and the resident `create` found one task per issue. The
-    // advisory lock serializes the binding check before the first task row exists, the
-    // same way `create` must.
     pub(super) async fn admit_bound(
         &self,
         draft: TaskDraft,
@@ -1059,9 +961,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         })
     }
 
-    // The delivery record a replay answers from, scoped to the operator resolved from
-    // the signed request. The key is the delivery id, so a retry finds it without
-    // reading the tracker.
     pub(super) async fn intake_committed(
         &self,
         operator_id: &str,
@@ -1079,9 +978,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         Ok(row.map(|(task_id, request)| IntakeCommit { task_id, request }))
     }
 
-    // The first delivery has no task row to lock yet, so creation is serialized on the
-    // issue's own identity. Without it two deliveries for one issue would both find no
-    // active task and each found one.
     async fn lock_issue_binding(
         connection: &mut sqlx::PgConnection,
         reference: &IssueReference,
@@ -1097,9 +993,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         Ok(())
     }
 
-    // The active task an issue is already being worked by, read in the same transaction
-    // that would found a second one. A task that ended or was taken out of play is a
-    // record, not work: the intake may found its replacement.
     async fn active_bound_task(
         connection: &mut sqlx::PgConnection,
         reference: &IssueReference,
@@ -1262,15 +1155,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         ))
     }
 
-    // The authorized plain message, proven against the task under the same revision
-    // its events are built from. The read that decides the message and the batch that
-    // records it are joined by a compare-and-swap on the task's revision, so a write
-    // landing between them loses and the caller re-reads the log: the message, the
-    // steer or the wake and its queue are built from the task as it still is, and land
-    // together or not at all. The task must be kept and the operator's; both refusals
-    // say the same words, so a caller learns nothing about whether a task it does not
-    // own exists here. A caller that names its delivery is answered with the task when
-    // this store already holds that message, the one write a retry keeps.
     pub(super) async fn express_operator_input_as(
         &self,
         operator: &str,
@@ -1437,9 +1321,9 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
             SettleOutcome::Settled => self.read_task(task_id).await,
             // A newer run owns the task, this run already ended, or the tracker ended
             // it: nothing was written and the caller is told so.
-            SettleOutcome::AlreadySettled
-            | SettleOutcome::Refused(_)
-            | SettleOutcome::Contended => Ok(None),
+            SettleOutcome::AlreadySettled | SettleOutcome::Refused | SettleOutcome::Contended => {
+                Ok(None)
+            }
         }
     }
 
@@ -1467,14 +1351,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         Ok(())
     }
 
-    // Link a pull request to a task, at most once. Identity is the task and the pull
-    // request id, the same key the SQLite store's fixed event id carries. The decision
-    // is made from the replayed log and committed by the same revision CAS every other
-    // append uses, so two concurrent calls over separate connections cannot both
-    // append: the loser re-reads, sees the link the winner recorded, and answers
-    // `false` for the insert. A task that is gone or removed is refused rather than
-    // written, the external store's stricter boundary; SQLite appends to a removed
-    // task and reads it back.
     pub(super) async fn link_pull_request(
         &self,
         task_id: &str,
@@ -1525,15 +1401,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         ))
     }
 
-    // Record the observations a pull request look actually changed. The decision is
-    // made from the replayed log with the same comparison SQLite uses, so an exact
-    // repeat and an unknown merge state over an otherwise unchanged known state write
-    // nothing and the known observation stays; the accepted events are committed
-    // together by the same revision CAS every other append uses. Concurrent equal
-    // observations both read the older log, only one CAS wins, and the loser re-reads
-    // the winner's row and answers `false`, so the same observation is not appended
-    // twice. A task that is gone or removed is refused rather than written, the
-    // external store's stricter boundary, even when the batch would have been a no-op.
     pub(super) async fn record_pull_request_observations(
         &self,
         task_id: &str,
@@ -1584,14 +1451,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         ))
     }
 
-    // Show a stopped task what a look at its pull requests found. The decision is
-    // made from the replayed log under the same revision CAS every other append uses,
-    // and only while the task still watches its pull requests: an operator's reply, a
-    // stop or another look that landed since the caller read the task changes that,
-    // so the decision is re-made from the task as it is now rather than written over
-    // it. `None` is the wait going on: a no-op decision, a task that no longer
-    // watches, and one that is gone or removed all answer nothing, the same three
-    // cases SQLite answers under its own lock.
     pub(super) async fn record_pull_request_look(
         &self,
         task_id: &str,
@@ -1636,11 +1495,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         ))
     }
 
-    // The agent's thread mutations, under the same open-ask rule the SQLite store
-    // applies: a task that is gone or accepted cannot be asked, and only one thread may
-    // be waiting on a person at a time. Each is decided from a read and committed by
-    // the revision CAS, so a concurrent writer makes the append lose and the caller
-    // decide again rather than landing a second ask beside the first.
     pub(super) async fn open_thread(
         &self,
         task_id: &str,
@@ -1809,11 +1663,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
 
 const JOURNEY_ATTEMPTS: usize = 4;
 
-// A task as the recorder reads it: the reduced replay for the runnable facts, plus
-// the project and operator its intent was expressed for, the title the agent last
-// recorded, and the leading ask that decides whether a finished turn waits for a
-// person. All of it comes from the same log, so an external store answers the same
-// task the display projection would.
 pub(super) fn task_from_log(log: TaskLog) -> Task {
     let TaskLog {
         id,
@@ -1931,11 +1780,6 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     }
 }
 
-// Whether a task is one the pull request watch's selector reads: kept, not accepted,
-// and either working or stopped on a pause that still watches the pull requests. It
-// is the same rule the SQLite projection states in its `WHERE`, read from the typed
-// replay both stores fold. The resident's `Task::watches_pull_requests` then narrows
-// it to a task that actually linked a pull request and may still work on it.
 fn is_pull_request_watch(kept: bool, task: &Task) -> bool {
     if !kept || task.facts.accepted {
         return false;
@@ -1953,10 +1797,6 @@ fn is_pull_request_watch(kept: bool, task: &Task) -> bool {
     }
 }
 
-// Whether the log already holds this delivery as an operator input. The steer and the
-// wake both carry the input the message became, so either is the write a retry must
-// recognise. The Postgres twin of the SQLite `has_operator_input_delivery`, over the
-// same events and the same field.
 fn operator_input_delivery_recorded(events: &[(i64, TaskHistoryEvent)], delivery_id: &str) -> bool {
     events.iter().any(|(_, event)| match event {
         TaskHistoryEvent::Steer { cue } | TaskHistoryEvent::Wake { cue } => {
@@ -1966,10 +1806,6 @@ fn operator_input_delivery_recorded(events: &[(i64, TaskHistoryEvent)], delivery
     })
 }
 
-// The one event that records a link this task is still missing, or nothing when its
-// replayed log already carries the pull request. Identity is the task and the pull
-// request id, the same key the SQLite store's fixed event id carries, so a link that
-// was already recorded is never appended a second time.
 fn link_if_missing(task: &Task, pull_request: &PullRequest) -> Vec<TaskHistoryEvent> {
     if task
         .pull_requests
@@ -1983,13 +1819,6 @@ fn link_if_missing(task: &Task, pull_request: &PullRequest) -> Vec<TaskHistoryEv
     }]
 }
 
-// The observations this batch actually changes, in the order they are accepted. The
-// SQLite store decides each observation against the row it just wrote in the same
-// transaction, so a second copy of an id in the batch is measured against the first
-// rather than the log's older state; folding the batch here does the same. Identity
-// for the comparison is the id and the replayed state: an exact repeat and an unknown
-// merge state over an otherwise unchanged known state are skipped and the prior
-// observation stands.
 fn observation_events(
     task: &Task,
     observations: &[PullRequestObservation],
@@ -2021,9 +1850,6 @@ fn remember_observation(
     observations.push(observation.clone());
 }
 
-// The threads a task's log describes, folded in Rust so an external store needs no
-// `task_threads` view. Resolution is the newest transition, which is what the view
-// derives too.
 pub(super) fn threads_from_events(
     task_id: &str,
     events: &[(i64, TaskHistoryEvent)],
@@ -2145,9 +1971,6 @@ fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
         })
 }
 
-// The only appends a task that was logically removed still owes: the events that say a
-// sandbox or a capsule is gone. Everything else is guarded by the task being kept, or a
-// stale lifecycle write could land after the removal.
 fn allow_removed(events: &[TaskHistoryEvent]) -> bool {
     !events.is_empty()
         && events.iter().all(|event| {

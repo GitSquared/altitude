@@ -12,39 +12,21 @@ use super::SandboxCeiling;
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
-// Short on purpose: a sample every ten seconds, read at p75, means a spike of a few
-// samples is not a machine out of room, while a machine that recovered is asked again
-// in a minute rather than after the operator has given up on it.
 pub const WINDOW: Duration = Duration::from_secs(90);
 
-// Where the valve shuts and where it opens again. Two thresholds because one flaps: a
-// machine sitting on the line would take a task, become too busy, refuse the next, and
-// spend the afternoon taking every other one.
 pub const BUSY_CPU_PERCENT: f64 = 75.0;
 pub const CALM_CPU_PERCENT: f64 = 60.0;
 pub const BUSY_MEMORY_PERCENT: f64 = 80.0;
 pub const CALM_MEMORY_PERCENT: f64 = 70.0;
 
-// A disk that fills stops a machine rather than slowing it, and it is the one resource
-// a ceiling can take past the point of no return. Five gigabytes is a machine in
-// trouble, whatever its disk's size.
 pub const DISK_FLOOR_MIB: u64 = 5 * 1_024;
 
 pub const MIN_READINGS: usize = 4;
 
-// What one sandbox's disk may grow to. The runtime enforces a disk ceiling, so nothing
-// here counts it, and it is the one resource whose exhaustion stops a machine mid-build
-// instead of slowing it: it is sized for a Rust workspace with room to spare.
 pub const SANDBOX_DISK_CEILING_MIB: u32 = 30 * 1_024;
 
-// How much a guest may add to a mounted host directory, beyond what the directory
-// already holds, before writes fail. The runtime's own default is four gigabytes, which
-// is a cache that refuses a build rather than a host disk that fills: a cache is build
-// output the operator chose to share, and target/ alone outgrows it in one afternoon.
 pub const PROJECT_CACHE_QUOTA_MIB: u32 = 50 * 1_024;
 
-// Conversation files, tokens and notes, where a real write is kilobytes. This is headroom against
-// an agent that has gone wrong, not a size one that is working should reach.
 pub const STORE_QUOTA_MIB: u32 = 4 * 1_024;
 
 pub const MEMORY_SHARE_OF_HOST: u64 = 80;
@@ -52,9 +34,6 @@ pub const MINIMUM_CEILING_MIB: u64 = 2 * 1_024;
 pub const MAXIMUM_CEILING_MIB: u64 = 8 * 1_024;
 pub const MAXIMUM_CEILING_CPUS: u8 = 4;
 
-// What a machine is too busy with. Three of these are readings and one is a count: a
-// guest fills what it was given minutes later, so a machine can look idle while its
-// sandboxes have been promised more than it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pressure {
@@ -64,9 +43,6 @@ pub enum Pressure {
     Promised,
 }
 
-// How many starts may be landing at once. A start is minutes of boot before it shows
-// up in the machine's own load, so this counts transitions and not capacity: two at a
-// time on a machine with the cores to absorb them, one otherwise.
 pub fn landings() -> usize {
     thread::available_parallelism()
         .map_or(1, |cores| cores.get())
@@ -175,9 +151,6 @@ impl HostPressure {
         }
     }
 
-    // One size per machine, so a task gets the same sandbox however it arrived: a build
-    // that fitted this morning must not fail this afternoon because the machine was
-    // busier when it started. What depends on the moment is whether it runs at all.
     fn sandbox_mib(&self) -> u64 {
         if self.totals.memory_mib == 0 {
             return MINIMUM_CEILING_MIB;
@@ -255,9 +228,6 @@ impl HostPressure {
         self.held
     }
 
-    // Taken in the one call that makes the sandbox and held until it is gone, because
-    // memory is spent when it is handed out. A machine with less room than a sandbox
-    // takes waits rather than making a smaller one.
     pub fn promise(&mut self, id: &str, wanted: SandboxCeiling) -> Option<SandboxCeiling> {
         if u64::from(wanted.memory_mib) > self.room_mib() {
             return None;

@@ -272,8 +272,6 @@ impl BootStatus {
     }
 }
 
-// The pull's own speed, which the status only carries the bytes of: how fast the
-// image is coming down is what says whether the wait is worth watching.
 #[derive(Default)]
 struct Pull {
     sampled: Option<(Instant, u64)>,

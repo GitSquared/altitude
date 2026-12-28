@@ -30,10 +30,6 @@ struct RecordedLabel {
     label: String,
 }
 
-// Pictures a thread carries, by content: the digest in the thread is the whole
-// reference, so the same picture sent twice is one file, and a machine that holds the
-// digest needs nothing else to name it. The layout is named once here for the parts
-// of the system that hold a data directory but no config.
 pub fn attachments_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("attachments")
 }
@@ -162,9 +158,6 @@ impl Config {
         self
     }
 
-    // A turn's own journal and workspace on a machine whose profiles are already
-    // provisioned: the data directory moves, the profiles stay where the machine
-    // keeps them, so a fresh worker still mounts the profile its setup wrote.
     pub fn with_data_dir_keeping_profiles(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = data_dir;
         self
@@ -272,9 +265,6 @@ impl Config {
         SettingsFile::load_or_create(self.settings_path(), &existing)
     }
 
-    // Every credential this installation could have on disk for one service: the
-    // service's own profile, and each credential named under it. Both nest the same
-    // way, so a directory that holds a profile is a credential and nothing else is.
     fn credentials_on_disk(&self, service: Service) -> Vec<Credential> {
         let mut found = Vec::new();
         if self.profile_dir(service.id()).is_dir() {
@@ -321,9 +311,6 @@ impl Config {
         self.cache_dir.join("git")
     }
 
-    // Capsules and layer images were once called snapshots, and their directories on
-    // disk keep that name: a stored capsule path points into them, and moving them
-    // would orphan every capsule already kept.
     pub fn capsules_dir(&self) -> PathBuf {
         self.data_dir.join("snapshots")
     }
@@ -395,9 +382,6 @@ impl Config {
             .join("snapshots")
     }
 
-    // What the agent and provider profiles put in a machine is the same software
-    // whatever project asks for it, so it is kept once for the whole machine
-    // rather than rebuilt inside every project that happens to want it.
     pub fn installs_images_dir(&self) -> PathBuf {
         self.data_dir
             .join("environments")
@@ -405,9 +389,6 @@ impl Config {
             .join("snapshots")
     }
 
-    // One store per set of commands, named after them. A project whose setup command
-    // changes never composes its previous tag again, so nothing that knows the store
-    // exists goes looking for it: only a walk of these roots finds it.
     pub(crate) fn environment_store_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.installs_images_dir()];
         let Ok(projects) = fs::read_dir(self.scoped_data_dir().join("projects")) else {
@@ -483,9 +464,6 @@ impl Config {
         }
     }
 
-    // Where every project's directory lives. One project's cache is the only part of
-    // it a reclaim may drop, so a reclaim walks from here rather than from the cache
-    // of a project it already knows the id of.
     pub(crate) fn projects_dir(&self) -> PathBuf {
         self.scoped_data_dir().join("projects")
     }
@@ -494,10 +472,6 @@ impl Config {
         self.projects_dir().join(project_id).join("cache")
     }
 
-    // A project's memory is a directory of markdown files rather than an opaque
-    // store: the agent reads and edits it as ordinary files, and a machine syncs it
-    // by exchanging the files' contents. It sits beside the cache rather than in it,
-    // because a cache may be cleared at any time and memory may not.
     pub fn project_memory_dir(&self, project_id: &str) -> PathBuf {
         self.scoped_data_dir()
             .join("projects")

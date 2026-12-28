@@ -3,9 +3,6 @@ use crate::project::Project;
 use super::*;
 
 impl App {
-    // A task this machine is holding for someone is not the operator's to schedule
-    // and not theirs to move: it goes back where it came from when the desk stops,
-    // which is not a key.
     pub(super) fn can_send_selected(&self) -> bool {
         let Some(task) = self
             .selected_task()

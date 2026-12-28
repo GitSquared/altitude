@@ -321,9 +321,6 @@ impl App {
             .collect();
     }
 
-    // Adopting a credential the operator already has: the credential is recorded and its
-    // profile is copied into, and the row that offered it is replaced by the one
-    // it became, whose own check says whether the copy signs in.
     pub(in crate::tui) async fn import_host_credential<E>(
         &mut self,
         host_credential: host::HostCredential,
@@ -386,9 +383,6 @@ impl App {
         true
     }
 
-    // The sheet shown before a service picker opens on the card: the credentials
-    // already on this machine for that slot, offered to adopt. Nothing is taken
-    // without a key on a row, so the sheet itself is the consent.
     pub(in crate::tui) fn open_import_credentials(&mut self, slot: Slot) -> bool {
         let found: Vec<host::HostCredential> =
             host::credentials(&self.config, &self.settings_credentials())

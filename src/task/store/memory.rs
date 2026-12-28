@@ -3,10 +3,6 @@ use super::*;
 use crate::task::ProjectMemoryFile;
 
 impl TaskStore {
-    // The newest event about each file of a project's memory: the state the memory
-    // directory is written from. A path whose newest event has no contents was
-    // removed. A path's time decides which of two events wins, so records that
-    // reached this machine out of order still settle on the newest writing.
     pub async fn project_memory_state(
         &self,
         project_id: &str,

@@ -9,18 +9,9 @@ use super::freshness;
 use super::{Credentials, Renewal};
 use crate::{config::Config, isolation::IsolationEngine};
 
-// A profile that failed is not asked again on the next tick: the first retry waits
-// this long, and each failure doubles it up to the cap. An operator fixing a credential
-// is not a race, and a storm of sandboxes helps nobody.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(60 * 30);
-// A keeper wakes at the next deadline, but never sleeps longer than this, so a
-// profile that appears on disk while it sleeps is noticed by the next pass.
 const LONGEST_SLEEP: Duration = Duration::from_secs(60 * 15);
-// A harness decides for itself how close to its deadline a sign-in must be before it
-// refreshes, and that can be later than the keeper's lead: a renewal that comes back
-// unchanged while the sign-in still runs is retried this long before the deadline,
-// once, rather than on a clock that can carry the retry past it.
 const LAST_CHANCE_MS: i64 = 2 * 60 * 1000;
 
 struct Backoff {
@@ -32,10 +23,6 @@ struct Backoff {
     refused_at: Option<Option<i64>>,
 }
 
-// A machine's renewal clock: it holds the profiles one scope owns and renews each
-// before its own deadline, so a sign-in is kept alive on an idle machine instead of
-// only when a task happens to start. The deadlines are read from the profile files,
-// which is what makes a restart recover: the first pass after it is the schedule.
 pub struct Keeper<E> {
     credentials: Credentials<E>,
     backoff: HashMap<String, Backoff>,
@@ -52,9 +39,6 @@ where
         }
     }
 
-    // One pass over the profiles this scope holds: renew what is due, and say when
-    // the next look is worth taking. The profiles are read again each pass, so one
-    // that was added or forgotten is picked up without a restart.
     pub async fn poll(&mut self) -> Instant {
         let profiles = profiles(self.credentials.config());
         for profile in &profiles {
@@ -167,9 +151,6 @@ where
             .collect()
     }
 
-    // The next moment this keeper has anything to do: the earliest deadline, less
-    // the lead that makes renewing worth doing, and never sooner than a retry a
-    // profile that failed is waiting on.
     fn next_wake(&self, profiles: &[String]) -> Instant {
         let now = Instant::now();
         let mut wake = now + LONGEST_SLEEP;
@@ -280,9 +261,6 @@ where
     }
 }
 
-// The same rule as the keeper's, asked once for one profile: the caller is about to
-// use it, which is the reason, and the profile's own deadline is the condition. The
-// single-flight means a renewal already running is the one this waits for.
 pub async fn renew_if_due<E>(credentials: &Credentials<E>, profile: &str)
 where
     E: IsolationEngine + Clone + 'static,
@@ -313,9 +291,6 @@ where
     }
 }
 
-// The profiles this machine can renew: the ones whose directory actually holds a
-// sign-in. Read from the disk rather than from a settings list, so a machine renews
-// what it has whether or not anything remembered to name it.
 pub fn profiles(config: &Config) -> Vec<String> {
     let root = config.scoped_data_dir().to_path_buf();
     let mut found = Vec::new();

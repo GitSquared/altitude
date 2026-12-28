@@ -33,8 +33,6 @@ pub(crate) use run::{
 };
 
 pub(super) const GUEST_HOME: &str = "/root";
-// Where a project's memory is mounted in every task that runs it. The same path is
-// named in the project brief, which is the only thing that tells the agent it exists.
 pub(crate) const MEMORY_GUEST_PATH: &str = "~/.altitude/memory";
 pub(super) const OPENER: &str = "/usr/local/bin/xdg-open";
 pub const REFRESH_AFTER: Duration = Duration::from_secs(72 * 60 * 60);
@@ -56,9 +54,6 @@ pub(super) struct SandboxPlan {
     local_mounts: Vec<(String, String)>,
 }
 
-// The commands are the build: two layers with the same ones are the same layer,
-// whichever project asked for it. The host's own environment is part of that, since
-// what a marker records is that the commands ran on *this* image.
 fn tag_of(steps: &[SetupStep]) -> String {
     let mut layer = steps
         .iter()
@@ -411,9 +406,6 @@ impl SandboxPlan {
     }
 }
 
-// Each managed file is altitude's own, written to the host and mounted into the
-// sandbox. Mounting it again over its guest path, read-only, is what keeps the
-// agent from editing it: the directory mount is writable, the file on top is not.
 fn read_only_managed_files(plan: &SandboxPlan) -> Vec<SandboxMount> {
     let mut mounts = Vec::new();
     for (path, _) in &plan.managed_files {

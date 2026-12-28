@@ -21,9 +21,6 @@ use crate::{
 
 const STATUS_LIMIT: Duration = Duration::from_secs(5);
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
-// A probe is one small request, so this is set to finish an ordinary tailnet in a
-// single round: the scan has no window of its own any more, and a peer that waits
-// its turn behind a queue of unresponsive ones is a peer that may not be reported.
 const MAX_CONCURRENT_PROBES: usize = 16;
 
 #[cfg(target_os = "macos")]

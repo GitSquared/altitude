@@ -8,8 +8,6 @@ use unicode_width::UnicodeWidthStr;
 
 const LONGEST: usize = 2_048;
 
-// Terminal.app is taken not to open an OSC 8 link: what it makes clickable is an
-// address it can read on screen, so there a link keeps its address written out.
 static IGNORES_HYPERLINKS: LazyLock<bool> =
     LazyLock::new(|| env::var("TERM_PROGRAM").is_ok_and(|program| program == "Apple_Terminal"));
 
@@ -48,8 +46,6 @@ fn target_needs_writing(url: &str, words: &str, opens_on_click: bool) -> bool {
     !url.is_empty() && !opens_on_click && words.trim() != url
 }
 
-// A link's cells as a frame drew them: written again once that frame is on screen,
-// this time inside an OSC 8 hyperlink.
 pub struct ShownLink {
     pub x: u16,
     pub y: u16,
@@ -57,11 +53,6 @@ pub struct ShownLink {
     pub link: Link,
 }
 
-// The cells stay plain text, so nothing that draws over them — a modal, the dimming,
-// an effect, a leaving modal's copy — has to know about escape sequences. These bytes
-// write the same symbols in the same style over them once the frame is on screen,
-// only where the finished frame still holds exactly what the link drew, so the next
-// diff finds the screen as ratatui left it.
 pub fn hyperlinks(frame: &Buffer, shown: &[ShownLink]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for link in shown {

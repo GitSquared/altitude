@@ -11,11 +11,6 @@ use tokio::{
 use super::*;
 
 impl LinkClient {
-    // What another host left, fetched by this one: the cache is copied into the sink,
-    // and `false` says the master has nothing for this image and project.
-    // A cache is an optimisation and a host that cannot fetch one does without, so the
-    // fetch is bounded: a conversation that stalls costs this host a cold start, not the
-    // ten minutes a connection's idle window takes to end it.
     pub(crate) async fn cache_fetch(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -79,10 +74,6 @@ impl LinkClient {
         }
     }
 
-    // This host's copy, left for the next one. A failure is the caller's to log and
-    // forget: a cache that cannot be shared is one the next host does without.
-    // Bounded as a whole, dial and upload and answer: nothing else ends a conversation
-    // whose peer stays connected and says nothing, short of the connection's idle window.
     pub(crate) async fn cache_store(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -221,9 +212,6 @@ impl LinkClient {
         }
     }
 
-    // Receive a collected file or tree on the stream the call opened. The sink is the
-    // caller's, so a caller that must not let go of the source before the copy is on
-    // its disk can flush it before this returns.
     pub(crate) async fn worker_collect(
         &self,
         peer: impl Into<EndpointAddr>,

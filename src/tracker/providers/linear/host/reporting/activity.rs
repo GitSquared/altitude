@@ -3,10 +3,6 @@ use super::*;
 use crate::agent::Activity;
 
 impl RemoteTracker {
-    // A write that fails is not a session that has ended: the line is only recorded once
-    // Linear has it, so the next pass says the same thing in the same thread. What is
-    // left is asking on the way up whether a session a previous run left behind can still
-    // receive, which `verify_sessions` does.
     async fn write_activity(
         &self,
         report: &Cursor,
@@ -30,10 +26,6 @@ impl RemoteTracker {
         Ok(())
     }
 
-    // Every reply in a discussion notifies the people in it, so a discussion is told
-    // what there is to read — a turn's ending, an ask, a failure — and not what the
-    // agent is thinking on the way: a session shows that as a status that the next
-    // line replaces, and a comment cannot be replaced.
     async fn reply_in_discussion(
         &self,
         discussion: &Discussion,
@@ -64,10 +56,6 @@ impl RemoteTracker {
         }
     }
 
-    // A response ends the turn, and it is the one line of the turn Linear leaves expanded,
-    // so it carries the agent's held message above altitude's line instead of folding it
-    // away. Any other line would replace the live one and put the agent's words after
-    // it, so they are said first.
     pub(in crate::tracker::providers::linear::host) async fn say_system(
         &self,
         report: &Cursor,
@@ -100,10 +88,6 @@ impl RemoteTracker {
         Ok(())
     }
 
-    // A discussion hears from the agent, not from altitude: where the task stands is
-    // what a session shows and a reply cannot. A line that ends a turn brings the
-    // agent's last words with it, and says nothing of its own; only a failure is
-    // altitude's to say there.
     async fn say_system_in_discussion(
         &self,
         report: &Cursor,
@@ -245,11 +229,6 @@ impl RemoteTracker {
             .await
     }
 
-    // What the agent says and what it is thinking both go to the session as they happen:
-    // the operator watching the issue should not have to take the task over to find out
-    // whether it is still working. They are different things and they are published
-    // differently — what it says is part of the transcript, and what it is thinking is
-    // the state it is in, replaced by the next thing this machine says.
     pub(in crate::tracker::providers::linear::host) async fn report_activity(
         &self,
         host: &dyn DelegatedWork,
@@ -395,11 +374,6 @@ impl RemoteTracker {
         Ok(())
     }
 
-    // Linear decides what a session is from the last thing said in it, and calls a
-    // working session that has been quiet for half an hour stale. A long build, a queue
-    // or checks that take their time can say nothing for that long, so a session whose
-    // task is still working is told so before then. Ephemeral, because it is only where
-    // the task stands: the next real line replaces it. Answers when the next one is due.
     pub(in crate::tracker::providers::linear::host) async fn keep_sessions_working(
         &self,
         host: &dyn DelegatedWork,

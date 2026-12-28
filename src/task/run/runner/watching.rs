@@ -13,7 +13,6 @@ use super::super::lifecycle::notice_event;
 use super::pull_requests::unread_messages;
 use super::{ActiveTurn, TaskExecutionUpdate, TaskRunner};
 
-// What observing a turn leaves behind.
 enum TurnObservation {
     // The store records a durable outcome for the run: a pause, a completion, a
     // failure, or a review wait.
@@ -29,9 +28,6 @@ enum TurnObservation {
     StartFailed(Box<TaskRecorderError>),
 }
 
-// What an awaitable run-to-rest hands its caller: a durable state this operation
-// recorded, or another owner settling the run it was observing. It never reports a
-// task as resting on the strength of an outcome that was not written.
 pub(crate) enum TurnRest {
     Durable(Box<Task>),
     SettledElsewhere,
@@ -41,9 +37,6 @@ fn at_rest(task: Task) -> TurnObservation {
     TurnObservation::Rested(Box::new(task))
 }
 
-// The event channel owns what it carries and `TaskRecorderError` is not cloneable, so
-// a resident notification is told the same sentence through a fresh error while the
-// original stays with the caller that asked for a result. Only the message is read.
 fn restated(error: &TaskRecorderError) -> TaskRecorderError {
     TaskRecorderError::Agent(AgentError::new(error.to_string()))
 }
@@ -52,9 +45,6 @@ impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    // Announce a run and hold its command handle where a control request or a
-    // terminal keystroke can reach it. Every path that starts observing a run goes
-    // through here, so an operator run is only announced once it is registered.
     pub(super) fn begin_turn(&self, task: &Task, run: &Turn, running: &RunningCommand) {
         self.terminal_output
             .lock()
@@ -85,9 +75,6 @@ where
             .send(TaskExecutionUpdate::Started(Err(restated(error))));
     }
 
-    // The resident host's way in: register the run, then pump it and every turn it
-    // starts implicitly in a task of its own. It is the same pump a caller without a
-    // scheduler awaits, so both observe a task exactly alike.
     pub(super) fn watch_turn(
         &self,
         result: Result<(Task, Turn, RunningCommand), TaskRecorderError>,
@@ -108,11 +95,6 @@ where
         });
     }
 
-    // Observe one started run and every run that follows it implicitly, in the
-    // caller's own task, until the task rests. The first run must already be
-    // registered; each successor is registered here. A durable wait, a completion or
-    // a failure is the only thing that ends a continued task, so an operation that
-    // awaits this stops at the task's rest rather than at a harness exit.
     pub(super) async fn run_to_rest(
         &self,
         started: (Task, Turn, RunningCommand),
@@ -151,9 +133,6 @@ where
         }
     }
 
-    // The pump itself: read the run's events into output, activity and the terminal
-    // cache, and settle the run when they end. Settling can hand back the next run;
-    // it is returned rather than started so the same operation owns observing it.
     async fn observe_turn(
         &self,
         (task, run, mut running): (Task, Turn, RunningCommand),
@@ -309,10 +288,6 @@ where
         }
     }
 
-    // Record an ending's own result as the resident notification it is, and hand the
-    // caller the same sentence as a result. Only a written durable outcome is a rest;
-    // an outcome the guard refused because another ending won is `SettledElsewhere`,
-    // and a write that failed is an error.
     fn settled(
         &self,
         task: &Task,

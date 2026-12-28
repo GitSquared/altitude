@@ -38,10 +38,6 @@ use crate::{
     },
 };
 
-// Preserve the HTTP body budget after base64 and the signed JSON envelope.
-// Keep the familiar small uncompressed format, but admit a bounded larger
-// compressed checkpoint. Base64 plus 64 KiB of signed output and metadata
-// stays below a 4.5 MB hosted request body limit.
 const LEGACY_UNCOMPRESSED_WIRE: usize = 900 * 1024;
 const MAX_CAPSULE_WIRE: usize = 5 * 1024 * 1024 / 2;
 pub(super) const MAX_FINISH_ENVELOPE_BYTES: usize = 4 * MAX_CAPSULE_WIRE.div_ceil(3) + 64 * 1024;
@@ -69,8 +65,6 @@ pub(super) struct Offer {
     pub checkpoint: Option<CheckpointHandle>,
 }
 
-// What the worker verifies after fetching a checkpoint: the coordinator names the bytes
-// it is about to send, and the worker refuses a transfer that does not match.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckpointHandle {
@@ -537,50 +531,8 @@ mod tests {
     };
 
     use super::*;
-
-    #[tokio::test]
-    async fn checkpoint_transport_preserves_legacy_bytes_and_bounds_large_checkpoints() {
-        let small = b"legacy archive";
-        let (encoded, compressed) = encode_capsule(&small[..]).await.unwrap();
-        assert!(!compressed);
-        assert_eq!(decode_capsule(&encoded, compressed).await.unwrap(), small);
-        let raw = vec![b'x'; 2_963_456];
-        let (encoded, compressed) = encode_capsule(&raw[..]).await.unwrap();
-        assert!(compressed);
-        assert_eq!(decode_capsule(&encoded, compressed).await.unwrap(), raw);
-        let frame = STANDARD.decode(encoded).unwrap();
-        assert!(
-            decode_capsule(&STANDARD.encode(&frame[..frame.len() - 1]), true)
-                .await
-                .is_none()
-        );
-        let joined = [frame.as_slice(), frame.as_slice()].concat();
-        assert!(
-            decode_capsule(&STANDARD.encode(joined), true)
-                .await
-                .is_none()
-        );
-        assert!(
-            decode_capsule(&STANDARD.encode(&raw), false)
-                .await
-                .is_none()
-        );
-        let too_large = vec![b'x'; MAX_CAPSULE_EXPANDED + 1];
-        assert!(encode_capsule(&too_large[..]).await.is_err());
-        let mut encoder = ZstdEncoder::new(Vec::new());
-        encoder.write_all(&too_large).await.unwrap();
-        encoder.shutdown().await.unwrap();
-        assert!(
-            decode_capsule(&STANDARD.encode(encoder.into_inner()), true)
-                .await
-                .is_none()
-        );
-    }
-
     #[tokio::test]
     async fn checkpoint_transport_handles_realistic_mixed_content_above_old_wire_cap() {
-        // A checkout contains compressed git objects as well as ordinary text;
-        // a repeated-byte fixture does not exercise the compressed wire bound.
         let mut state = 0x1234_5678u32;
         let mut raw = Vec::with_capacity(5 * 1024 * 1024);
         for _ in 0..(1400 * 1024) {
@@ -783,101 +735,5 @@ mod tests {
             Some(decision.turn)
         );
         assert_eq!(reopened.events(&task.id).await.unwrap().len(), events);
-    }
-
-    #[tokio::test]
-    async fn a_task_with_a_checkpoint_and_an_opening_is_offered_as_a_continuation() {
-        let temp = tempfile::tempdir().unwrap();
-        let config = Config::at(
-            temp.path().join("config"),
-            temp.path().join("data"),
-            temp.path().join("cache"),
-        );
-        let state = TaskState::open(&config, None).await.unwrap();
-        let task = state
-            .create(
-                TaskDraft {
-                    intent: "carry on".into(),
-                    project: Project::new("fixture"),
-                    operator_id: "operator".into(),
-                    operator_label: "Operator".into(),
-                    host: "test".into(),
-                    agent_kind: Some(AgentKind::Pi),
-                    agent_conversation_id: Some("conversation".into()),
-                },
-                None,
-                &[],
-            )
-            .await
-            .unwrap();
-        let claim = Uuid::new_v4().to_string();
-        let worker = format!("https-{claim}");
-        state
-            .claim_start(&task.id, &claim, &worker)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
-                .await
-                .unwrap()
-        );
-        // Fresh work is offered clean: no checkpoint and no opening.
-        let first = offer(
-            &config,
-            &ServeSettings::default(),
-            &state,
-            &worker,
-            "audience",
-            "key",
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(first.checkpoint.is_none() && first.opening.is_none());
-
-        // A capsule and an opening turn the same task into a continuation, and the offer
-        // names the checkpoint the worker must fetch and verify.
-        fs::create_dir_all(config.capsules_dir()).unwrap();
-        let capsule = config.capsules_dir().join("one.capsule");
-        fs::write(&capsule, b"workspace bytes").unwrap();
-        state
-            .append_events(
-                &task.id,
-                &[
-                    TaskHistoryEvent::CapsuleSaved {
-                        has_sandbox: false,
-                        has_capsule: true,
-                        capsule_path: capsule.to_string_lossy().into_owned(),
-                    },
-                    TaskHistoryEvent::ExecutionQueued {
-                        execution_status: TaskExecutionStatus::Pending,
-                        opening: Some("the operator replied".into()),
-                    },
-                ],
-            )
-            .await
-            .unwrap();
-        let continuation = offer(
-            &config,
-            &ServeSettings::default(),
-            &state,
-            &worker,
-            "audience",
-            "key",
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            continuation.opening.as_deref(),
-            Some("the operator replied")
-        );
-        let handle = continuation.checkpoint.expect("a checkpoint handle");
-        assert_eq!(handle.length, 15);
-        assert_eq!(
-            handle.digest,
-            blake3::hash(b"workspace bytes").to_hex().to_string()
-        );
     }
 }

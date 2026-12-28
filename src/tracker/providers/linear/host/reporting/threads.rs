@@ -74,9 +74,6 @@ impl RemoteTracker {
             .unwrap_or_default()
     }
 
-    // A reply is posted into the discussion it answers, idempotently: a cursor can
-    // replay an event it never managed to finish, and a second copy of a sentence is
-    // the one thing a conversation cannot recover from.
     pub(in crate::tracker::providers::linear::host) async fn post_thread_reply(
         &self,
         report: &Cursor,
@@ -185,9 +182,6 @@ impl RemoteTracker {
         }
     }
 
-    // A picture in a thread becomes a picture in Linear's storage, which is the only
-    // form an issue comment can show. The bytes were vetted when they entered
-    // altitude, so nothing is checked again here.
     pub(in crate::tracker::providers::linear::host) async fn hosted_body(
         &self,
         body: &str,
@@ -233,12 +227,6 @@ impl RemoteTracker {
         })
     }
 
-    // What the tracker says a task is waiting on is the only record of whether the
-    // question reached the operator. A pass that failed to publish an ask leaves a
-    // thread nobody has seen and a thread that does not exist, which then reads as an
-    // error for as long as the task lives; asking the tracker where each open question
-    // stands is cheaper than keeping a second copy of the answer here. The marker is
-    // the comment's own id, so publishing one twice says the same thing once.
     pub(in crate::tracker::providers::linear::host) async fn ensure_asks_said(
         &self,
         host: &dyn DelegatedWork,

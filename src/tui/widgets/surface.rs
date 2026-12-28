@@ -33,9 +33,6 @@ pub fn horizontal_divider(frame: &mut Frame, area: Rect, y: u16) {
     }
 }
 
-// Which strokes leave a cell. A junction is the union of what was there and what
-// is being drawn through it, which is why a divider joined to a vertical line makes
-// a tee rather than a cross.
 const UP: u8 = 1;
 const DOWN: u8 = 2;
 const LEFT: u8 = 4;

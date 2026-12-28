@@ -34,12 +34,8 @@ use crate::{
     vcs::{MergeState, now_ms},
 };
 
-// One column of air between the list and the pane's frame, on both sides.
 const LIST_PADDING: u16 = 1;
 
-// The order the list reads in: what has broken, then what wants a person, then
-// what wants reading, then the work in flight, then what is only waiting. The
-// order of the variants is the order of the sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RowState {
     Failed,
@@ -127,9 +123,6 @@ impl RowState {
     }
 }
 
-// What the list is allowed to show. `Active` is everything that is still
-// work, which is why done tasks are a filter rather than an absence. `All` is
-// the whole of what the store holds, for reading a project's history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskFilter {
     All,
@@ -160,16 +153,11 @@ impl TaskFilter {
         }
     }
 
-    // A filter of one status has said which section the rows are in, so a heading
-    // would only repeat its pill. The filters that name no section always say which
-    // one each row is in, even when the list holds a single one.
     fn wants_sections(self) -> bool {
         matches!(self, Self::All | Self::Active)
     }
 }
 
-// How rows are ordered inside their section. The sections themselves are the
-// ranking, so there is no "by state" to choose: it is the order they are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskSort {
     Recent,
@@ -177,9 +165,6 @@ pub enum TaskSort {
     Oldest,
 }
 
-// Which task a row is. The order on screen is the ranking's, so a key pressed
-// on the list has to find the task it was pressed on by name rather than by
-// counting the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskRef {
     Local(String),
@@ -193,8 +178,6 @@ pub enum TaskControl {
     Offer(Menu, usize),
 }
 
-// Which menu an offer belongs to, so a click can go back to the pill it came
-// from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     Filter,

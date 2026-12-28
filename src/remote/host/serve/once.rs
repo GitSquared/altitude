@@ -23,11 +23,6 @@ use crate::{
 
 use super::{intake, once_workers, settings::ServeSettings};
 
-// One shot of this remote's own work: take the same single-owner lock the resident
-// client and remote take, recover what a process that is gone left behind, claim at
-// most one due task, and drive one turn to its durable outcome.
-// Ordinary admission is never enabled, so the command starts nothing else. The one
-// line and the status are this command's contract and live here with it.
 pub(super) async fn run(
     config: &Config,
     settings: &ServeSettings,
@@ -117,9 +112,6 @@ pub(super) async fn tick(
     report
 }
 
-// One signed Linear delegation-create: verify it, commit it, acknowledge it, and
-// return. The acknowledgement is what the caller keeps across a retry; the task it
-// commits is pending, so the next request-free `serve once` claims it.
 async fn admit_request(
     config: &Config,
     settings: &ServeSettings,
@@ -256,10 +248,6 @@ where
     }
 }
 
-// The contract this command owns: one line and one status. A successful scan reports
-// the store's own answer; a scan that could not read some tasks reports that instead
-// of pretending nothing was due; and a task whose next turn is already queued is a
-// continuation another invocation owns rather than a rest.
 pub(super) enum Report {
     Idle,
     Dispatched {

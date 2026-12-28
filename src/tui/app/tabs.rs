@@ -33,9 +33,6 @@ impl App {
             .unwrap_or_default()
     }
 
-    // The machines this client is waiting on: one that cannot be given work yet,
-    // or one it still owes something. A machine that is ready and owed nothing is
-    // not asked.
     pub(super) fn remotes_to_refresh(&self) -> Vec<String> {
         self.configured_remotes()
             .into_iter()
@@ -49,11 +46,6 @@ impl App {
             .collect()
     }
 
-    // What a tab holds: its project's work, and the work that has no project, which
-    // has no other tab to be in. One copy of a task that exists twice, too, because a
-    // task taken over here is not also listed under the machine that still holds it.
-    // The list, the counts and the number on the tab are all read from here, so none
-    // of them can name work the others do not.
     pub(in crate::tui) fn tasks_in(&self, project: &str) -> impl Iterator<Item = &Task> {
         self.tasks
             .iter()

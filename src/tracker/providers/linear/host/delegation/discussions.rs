@@ -9,11 +9,6 @@ use super::*;
 const RETRY_IN_DISCUSSION: &str = "mention altitude in this discussion again";
 
 impl RemoteTracker {
-    // Work asked for in a document's discussion that no issue holds. Linear opens agent
-    // sessions on issues only, so the task is bound to the discussion itself: it answers
-    // there, a reply there steers it, and the operator resolving it is their Done. The
-    // project is the one the document's team routes to, the same as an issue's; a
-    // document with no team names no project, and is told so rather than guessed for.
     pub(in crate::tracker::providers::linear::host) async fn delegate_discussion(
         &self,
         comment_id: &str,
@@ -109,10 +104,6 @@ impl RemoteTracker {
         })
     }
 
-    // A mention on a document arrives as a comment, and a comment that arrived while
-    // this machine was not listening is gone for good unless something asks for it. It
-    // is answered the way the delivery would have been, so the document's issue still
-    // takes it when that issue has a task.
     pub(in crate::tracker::providers::linear::host) async fn recover_discussions(
         &self,
         host: &dyn DelegatedWork,

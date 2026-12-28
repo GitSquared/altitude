@@ -47,9 +47,6 @@ pub struct BoundTask {
     pub ask: Option<ThreadKind>,
 }
 
-// What a tracker integration asks of the machine that runs the work. Every method
-// names an act in the tracker's vocabulary and leaves the task's own record to the
-// machine.
 pub trait DelegatedWork: Send + Sync + 'static {
     fn start_issue(
         &self,
@@ -111,9 +108,6 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn current_activity(&self, task_id: String) -> DelegatedWorkFuture<'_, Option<Activity>>;
 }
 
-// A tracker integration running on a remote: the webhook listener and the passes
-// that turn what arrived into work. What it asks of the machine is above; this is
-// what the machine asks of it.
 pub trait TrackerIntegration: Send + Sync + 'static {
     fn workspace_label(&self) -> &str;
     fn webhook_address(&self) -> &str;

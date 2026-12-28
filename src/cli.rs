@@ -259,9 +259,6 @@ pub enum ServeCommand {
 const WORKER_TOKEN_ABOUT: &str =
     "Print the token a host named NAME joins this remote with, for a host made outside it";
 
-// The signed request is one Linear webhook: the raw body, the `linear-signature`
-// header, and the `linear-delivery` header. All three travel together, or none does:
-// a body with no signature is not a request this command can authorize.
 #[derive(Debug, Args)]
 pub struct OnceArgs {
     #[arg(
@@ -443,9 +440,6 @@ pub struct ReplyArgs {
 const WORKER_MODE: &str =
     "Run altitude serve as a disposable host that runs one task's sandbox for a remote.";
 
-// Shown as the worker subcommand's help, and printed by the worker itself when it
-// is launched from a terminal, so that a stray invocation reads this rather than
-// turning the machine it was typed on into a host.
 pub(crate) const WORKER_GUIDE: &str = "\
 A worker is a host a remote spawns for one task: the whole host is the sandbox, so
 nothing inside it needs a nested isolation. The remote does not provision it

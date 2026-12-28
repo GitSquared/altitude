@@ -59,8 +59,6 @@ fn draw_columns(
     targets: &mut Targets<SettingsHit>,
 ) {
     let inner = Surface::new().opaque().draw(frame, area);
-    // The rail picks a list, the list picks a row, and the detail describes it:
-    // the same columns the threads screen uses, one more of them.
     const RAIL: u16 = 32;
     const LIST: u16 = 34;
     let columns = Columns::new(&[RAIL, LIST]).draw(frame, inner);

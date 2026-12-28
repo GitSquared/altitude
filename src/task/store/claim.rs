@@ -9,15 +9,9 @@ use crate::task::{StartClaim, Task, TaskError, TaskExecutionStatus};
 // them is pure, so a second store decides exactly as this one does and no
 // eligibility rule is restated per backend.
 
-// The position a task's append log stood at when it was read: the sequence of its
-// newest event. Adding any event to the task moves it, so it is the compare-and-swap
-// value for the whole log without a second table to keep in step. A backend whose
-// projection cannot compute it directly may mirror it in a column the log maintains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TaskRevision(pub(super) i64);
 
-// The facts a claim decides on. The rule touches only these, so a backend projecting
-// a subset of a task fills them from its own read rather than building a whole Task.
 #[derive(Clone, Debug)]
 pub(super) struct ClaimFacts {
     pub execution_status: TaskExecutionStatus,
@@ -52,17 +46,12 @@ impl From<&Task> for ClaimFacts {
     }
 }
 
-// One coherent read for a claim: the facts the decision touches, the append position
-// they stood at, and whether the claim id is already in the log. The three come from
-// one statement, so an ownership fact and the revision it belongs to cannot disagree
-// because a write landed between two reads.
 pub(super) struct ClaimRead {
     pub facts: ClaimFacts,
     pub revision: TaskRevision,
     pub was_recorded: bool,
 }
 
-// What one read of a task says a claim should do.
 pub(super) enum ClaimVerdict {
     // This caller's own claim is the one the task holds: the write that was retried
     // already landed, so it is recognised rather than written again.
@@ -74,11 +63,6 @@ pub(super) enum ClaimVerdict {
     Refuse,
 }
 
-// The common eligibility rule, asked by every backend from the read it just made and
-// touching no I/O of its own. `was_recorded` is the claim id's presence in the log,
-// which is what tells a retry of an old claim from a fresh one. The active claim is
-// the caller's only when both its id and its owner match, so a replayed id from
-// another owner is not mistaken for ownership.
 pub(super) fn claim_verdict(
     facts: &ClaimFacts,
     claim_id: &str,
@@ -104,9 +88,6 @@ fn is_claimable(facts: &ClaimFacts) -> bool {
     is_due_facts(&facts.execution_status, facts.borrowed) && !facts.accepted
 }
 
-// The two operations a claim needs from a store. Everything else — the bounded
-// retry, the verdict, the ownership rule — is above this line, so a backend owns its
-// projection and its atomic write and nothing of the eligibility policy.
 pub(super) trait ClaimBackend {
     fn read_claim(
         &self,
@@ -123,26 +104,14 @@ pub(super) trait ClaimBackend {
     ) -> impl Future<Output = Result<bool, TaskError>> + Send;
 }
 
-// What a bounded claim ended as. `Held` and `Applied` both mean this caller's claim
-// is the task's active one; only the path to it differs.
 pub(crate) enum ClaimOutcome {
     Applied,
     Held,
     Refused,
 }
 
-// A guarded write re-reads when the append position moved under it, so a start that
-// races ordinary work is retried a bounded number of times before the caller is told
-// there was nothing to claim. The bound is what stops a task that is being written to
-// continuously from holding an admission pass.
 const CLAIM_ATTEMPTS: usize = 4;
 
-// The bounded start, written once over any backend: decide from one read of the
-// task, then append the claim only if the task has not changed under it. A caller
-// that loses the race re-reads and the same rule refuses it, so only one caller
-// records a claim. A retry with the same claim id recognises the write it already
-// made, or refuses if that claim was consumed or replaced; a lost acknowledgment
-// never becomes a second claim.
 pub(super) async fn claim<B: ClaimBackend + Sync>(
     backend: &B,
     task_id: &str,

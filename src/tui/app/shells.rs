@@ -85,9 +85,6 @@ impl App {
         self.hide_shell();
     }
 
-    // The shell ended on its own. It comes off the stack, and if it was the one in
-    // front the agent's terminal is what is under it — never a jump out of wherever
-    // the operator has since gone.
     pub(in crate::tui) fn pop_sandbox_shell(&mut self, task_id: &str) {
         let id = ShellId::TaskShell(task_id.to_owned());
         self.shells.remove(&id);

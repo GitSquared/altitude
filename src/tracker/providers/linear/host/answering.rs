@@ -13,9 +13,6 @@ use crate::{
 use super::ledger::ReactionInput;
 use super::*;
 impl RemoteTracker {
-    // Where a comment in the tracker belongs. A comment can be for no task, and every
-    // kind of comment that arrives says so the same way, so the saying lives here
-    // rather than in each of the three that ask.
     pub(super) async fn task_holding_comment(
         &self,
         site: &CommentSite,
@@ -69,9 +66,6 @@ impl RemoteTracker {
         Ok(Some(task))
     }
 
-    // The question a comment was written under, found by the marker this machine
-    // publishes its asks with: the reply belongs to the thread it is in, and the ids
-    // derive from the task and the thread, so neither side keeps a table.
     pub(super) async fn thread_of_comment(
         &self,
         task_id: &str,
@@ -384,9 +378,6 @@ impl RemoteTracker {
         }
     }
 
-    // Closing a thread in the tracker is the operator saying what they would say in
-    // the interface, and it is read the same way: the question needs nothing more, so
-    // the task stops waiting on it — and, if that was what held it, it works again.
     pub(super) async fn answer_thread_resolution(
         &self,
         event: &CommentResolution,
@@ -427,11 +418,6 @@ impl RemoteTracker {
         Ok(())
     }
 
-    // Work asked for in a document's discussion ends where it was asked: the operator
-    // resolving that discussion is what moving an issue to Done is, and it accepts the
-    // work the same way. Read from the discussion on every pass rather than heard: no
-    // delivery reached altitude when a document's discussion was resolved. A teammate
-    // resolving it is not the operator's decision.
     pub(super) async fn follow_discussion(
         &self,
         report: &Cursor,
@@ -466,9 +452,6 @@ impl RemoteTracker {
         Ok(true)
     }
 
-    // A reaction is the operator answering with a symbol. What it means is theirs and
-    // the agent's to read: this says what happened in the thread the comment belongs
-    // to, and leaves every judgement about it to the one who has the tools to make it.
     pub(super) async fn answer_reaction(
         &self,
         event: &ReactionInput,
@@ -571,11 +554,6 @@ impl RemoteTracker {
             .map(|name| format!("[@{name}](mention://user/{user_id})"))
     }
 
-    // The operator's own name, for the lines that say who a task is waiting on: a
-    // tracker is shared with a team, and "you" is only one of the people reading it.
-    // It comes from the credential this machine already holds. Asking Linear for it made the
-    // name a round trip, and a round trip that failed left a line saying "Waiting for
-    // the operator" under a task that was waiting for one particular person.
     pub(super) fn operator_name(&self, user_id: &str) -> String {
         self.name_for_user(user_id)
             .unwrap_or_else(|| "the operator".to_owned())
@@ -626,10 +604,6 @@ pub(super) fn start_guidance(refusal: &StartRefusal, retry: &str) -> String {
     )
 }
 
-// Whether this task already holds the delivery, as the plain input it steered or
-// woke with or as the reply it posted: whichever it became, a replay names the same
-// id and must not write again. Both are the durable identities a write leaves on the
-// event it recorded, so neither side keeps a table.
 async fn delivery_recorded(
     host: &dyn DelegatedWork,
     task_id: &str,

@@ -74,10 +74,6 @@ impl App {
         self.select_thread_message_at_scroll();
     }
 
-    // Which message the eye is on, given where the conversation is scrolled to: the one
-    // with the most of itself on screen, and the later one when two are level. Scrolling
-    // is by the line — a message taller than the pane can be read from its top — so the
-    // cursor follows the lines rather than deciding where they go.
     pub(super) fn select_thread_message_at_scroll(&mut self) {
         if self.thread_message_rows.is_empty() {
             return;
@@ -155,9 +151,6 @@ impl App {
         (!usage_limits.windows.is_empty()).then_some(usage_limits)
     }
 
-    // The account's limit, when one is holding this task: which of its windows ran
-    // out and when it lets go. The reason is read with the time, never the time
-    // alone, so a task that came back does not keep saying it is waiting.
     pub(in crate::tui) fn thread_task_limit(&self) -> Option<(AgentWindow, i64)> {
         if let Some(task) = self.thread_task() {
             if task.facts.execution_pause_reason != Some(TaskExecutionPauseReason::AwaitingLimit) {
@@ -181,10 +174,6 @@ impl App {
         ))
     }
 
-    // What the task has spent, in the harness's own accounting: the money, marked as
-    // an estimate when the provider did not price it. A subscription's money is not
-    // shown, because a harness prices those at list rates whether or not anyone is
-    // paying.
     pub(in crate::tui) fn thread_task_spend(&self) -> Option<String> {
         let usage = match self.thread_task() {
             Some(task) => &task.facts.usage,
@@ -238,9 +227,6 @@ impl App {
             .unwrap_or_default()
     }
 
-    // What identifies the task in the row it has in the list: its tracker issue and the
-    // pull requests it opened. The list draws them as columns; the screen that has one
-    // task in front of it says them in the same order.
     pub(in crate::tui) fn thread_task_identification(&self) -> Vec<String> {
         let (issue, pulls) = match self.thread_task() {
             Some(task) => (
@@ -328,9 +314,6 @@ impl App {
         })
     }
 
-    // One line at a time, because a message is not the unit a reader moves in: a long
-    // one is taller than the pane, and scrolling it whole hides the end that was being
-    // read.
     pub(super) fn move_thread_message(&mut self, forward: bool) {
         self.scroll_thread(if forward { 1 } else { -1 });
     }
@@ -366,9 +349,6 @@ impl App {
         }
     }
 
-    // The list is the task's history, newest first: every ask it ever made, the open
-    // one at the top where it belongs. There is nothing to filter, because one ask is
-    // open at a time and everything else has already been read.
     pub(in crate::tui) fn apply_thread_view(&mut self) {
         let selected = self.thread().map(|thread| thread.id.clone());
         self.threads = self.all_threads.clone();

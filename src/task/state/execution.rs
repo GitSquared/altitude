@@ -12,10 +12,6 @@ pub struct TaskInput {
 }
 
 impl TaskInput {
-    // Whether this asks the task to carry on: the operator's words, or its pull requests
-    // changing. A notice is altitude explaining itself and a reaction is not an
-    // instruction, so neither queues a turn of its own; the founding intent is what the
-    // task already is.
     pub fn is_instruction(&self) -> bool {
         matches!(
             self.source,
@@ -57,9 +53,6 @@ pub enum TaskInputSource {
     },
 }
 
-// What a pause means, said once. The tracker writes it into a session and the
-// interface writes it into its own stream, and a task that stopped is the same news in
-// both places.
 impl TaskExecutionPauseReason {
     pub fn notice(&self) -> &'static str {
         match self {
@@ -137,11 +130,6 @@ pub struct Turn {
     pub answering_thread_id: Option<String>,
 }
 
-// The durable fact that a start is in flight. It is read from the record rather than
-// remembered in the process, because the process that claimed a task is exactly what
-// a restart takes away. It carries its own identity so a caller can prove the claim
-// it holds is the one still recorded, and its owner so a claim left behind can be
-// attributed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StartClaim {
     pub id: String,

@@ -4,14 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// A picture in a thread body is named by the digest of its bytes, so the body means
-// the same picture on every machine that holds them. This module is the only place
-// that knows that: the interface draws them, the tool layer stores them, a remote
-// fetches them, and a tracker uploads them — all through these calls.
 pub const PREFIX: &str = "altitude-image:";
 
-// A picture is read whole into memory, so there is a ceiling: a thread is not a way to
-// move a video.
 pub const LARGEST: u64 = 8 * 1024 * 1024;
 
 // A digest is the whole name, so nothing else may appear in one: this is also what
@@ -121,9 +115,6 @@ pub fn read(directory: &Path, id: &str) -> io::Result<Vec<u8>> {
     fs::read(path(directory, id))
 }
 
-// Every picture nothing names any more. A store that only grows is a leak with a
-// friendly name, and content addressing makes the question cheap to ask: what is here
-// minus what is named.
 pub fn sweep(directory: &Path, keep: &HashSet<String>) -> io::Result<usize> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Ok(0);

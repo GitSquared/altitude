@@ -3,8 +3,6 @@ use super::*;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(rename_all = "snake_case")]
-// What a thread wants from a person: an answer the work cannot go on without, or work
-// that is ready for them to review.
 pub enum ThreadKind {
     BlockingQuestion,
     ReadyForReview,
@@ -95,12 +93,6 @@ impl Thread {
             .find(|message| message.author == ThreadAuthor::Agent)
     }
 
-    // An open thread wants a person until the operator speaks in it after it was asked.
-    // What a thread says after that is conversation, and an agent that keeps talking in one
-    // the operator is already answering has not handed the work back by doing so: asking
-    // again is raising it again, which moves the question to the end of the thread. The
-    // agent's own messages never count as an answer, or an agent that adds a line after
-    // raising would be taken for one that was replied to and be sent round again.
     pub fn waits_on_operator(&self) -> bool {
         self.is_unresolved()
             && self.messages.iter().all(|message| {
@@ -109,10 +101,6 @@ impl Thread {
     }
 }
 
-// What a task is in the middle of asking, without the thread: enough for a row, a
-// summary and a pause, and no second opinion about whether it is waiting.
-// What the operator wrote in a thread after the agent's latest turn began: words the
-// turn that was running could not see, read from the thread rather than kept twice.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingReply {
     pub thread_id: String,

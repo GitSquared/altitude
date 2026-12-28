@@ -47,9 +47,6 @@ pub struct Message<'a> {
     pub sizes: &'a [Size],
 }
 
-// Where a picture goes, in the frame's own coordinates rather than the card's: a
-// picture is drawn onto the terminal after the card has been copied there, not
-// into the card's scratch buffer.
 pub struct PictureSlot<'a> {
     pub source: &'a str,
     pub x: u16,

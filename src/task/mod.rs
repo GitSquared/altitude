@@ -88,9 +88,6 @@ pub struct TaskRecorder<E> {
     refused_status_syncs: Arc<Mutex<HashMap<String, usize>>>,
 }
 
-// What a task arrives with, filed under its own id until provisioning puts it in a
-// sandbox. Moved rather than copied: this is the only copy of what came off the
-// other machine, and a capsule can be hundreds of megabytes.
 pub(crate) fn file_arrivals(source: &Path, arrivals: &Path) -> io::Result<()> {
     fs::create_dir_all(arrivals)?;
     for name in [WORK_PLAIN_FILE, TRANSCRIPT_FILE] {
@@ -105,10 +102,6 @@ pub(crate) fn file_arrivals(source: &Path, arrivals: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// A task that stopped is stopped, not asking anything: the thread it used to open
-// made a state look like a question, so every resume had to remember to answer it.
-// What an operator needs to know is the error, and the place they read it — the
-// interface, or the session on the tracker — is the place that says it.
 fn failure_events(error: String) -> [TaskHistoryEvent; 1] {
     [TaskHistoryEvent::ExecutionFailed {
         execution_status: TaskExecutionStatus::Failed,
@@ -144,7 +137,6 @@ pub enum TaskError {
     // An operation the configured external store has not implemented. It names the
     // operation rather than falling back to another store, and it is raised before
     // the operation can change task state or release a workspace.
-    #[allow(dead_code)]
     Unsupported(&'static str),
     MissingSandbox,
     MissingAgent,
@@ -289,9 +281,6 @@ where
         self
     }
 
-    // A profile's recipe a test put in place of the installed one, so a task can be
-    // provisioned without a harness or a version-control client being installed on
-    // the machine first.
     #[cfg(any(test, debug_assertions, feature = "testkit"))]
     pub fn override_recipe(&mut self, profile: &str, recipe: ProfileRecipe) {
         self.credentials.override_recipe(profile, recipe);
@@ -335,10 +324,6 @@ where
         tools
     }
 
-    // Pictures are named by the bodies that carry them, so what nothing names is
-    // nothing. Run when the application starts: it is the only moment every body is
-    // known and none is being written. Every recorded body is asked, because a deferred
-    // review holds the same body a thread does, and a picture named by either is live.
     pub async fn sweep_pictures(&self) -> Result<usize, TaskRecorderError> {
         let mut keep = HashSet::new();
         for payload in self
@@ -354,18 +339,6 @@ where
         })
     }
 
-    // A capsule is the task's only while the task names it, and a few endings write one
-    // that nothing goes on to name: a turn that lost to a stop, a write that failed after
-    // the file was whole, a machine that went down between the two. The record says which
-    // capsules are live, so the rest are what is left over.
-    //
-    // Only files altitude named, and only by name: the providers that write a capsule as
-    // one file own it outright, while a microVM snapshot is a directory its runtime
-    // indexes, beside lock files of its own; and a data directory that moved keeps its
-    // names but not its paths. A file written since `written_before` may be a capsule
-    // whose task has not named it yet, and so may one newer than everything its task has
-    // recorded: a machine that stopped between keeping a capsule and recording it leaves
-    // the only copy of that work, which waits until the task moves on.
     pub async fn sweep_capsules(
         &self,
         written_before: SystemTime,

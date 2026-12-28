@@ -9,9 +9,6 @@ use crate::task::{
     TaskInputSource,
 };
 
-// A run's start, and the task as it was read under the lock that wrote it: `before`
-// is the task the turn's command is rendered from, `after` the task once
-// TurnStarted is recorded.
 pub struct RunStart {
     pub before: Task,
     pub after: Task,
@@ -34,13 +31,6 @@ impl TaskStore {
         Ok(task)
     }
 
-    // The read that decides what the turn is given happens under the same lock that
-    // commits TurnStarted: an input cannot fall between the turn it arrived for
-    // and the next turn's pending inputs. The run starts only on the task the command
-    // was prepared for -- still in play and on the same sandbox the caller prepared --
-    // and the command is rendered from `before` after the lock is gone. An accepted
-    // task cannot reach here: `accept_review` requires the task to be
-    // stopped, and `start_operator` resolves its review threads before provisioning.
     pub async fn record_run_start(
         &self,
         task_id: &str,
@@ -83,11 +73,6 @@ impl TaskStore {
         Ok(RunStart { before, after })
     }
 
-    // A run's ending is a fact about one attempt. It is accepted only while the run
-    // is the task's newest and has no ending of its own recorded yet, read and
-    // written under one lock: a callback that arrives after a later attempt began,
-    // or a replay of an ending already consumed, must not pause, fail or continue a
-    // task it no longer owns.
     pub async fn record_run_outcome(
         &self,
         task_id: &str,
@@ -147,9 +132,6 @@ impl TaskStore {
         Ok(Some(task))
     }
 
-    // The same predicate as the write, for a caller that only wants to know before
-    // touching a sandbox: a duplicate or superseded ending can be dropped here
-    // without suspending or releasing anything.
     pub async fn run_can_settle(&self, task_id: &str, turn_id: &str) -> Result<bool, TaskError> {
         let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
         let can_settle = run_can_settle(&mut transaction, task_id, turn_id).await?;
@@ -161,12 +143,6 @@ impl TaskStore {
         read_history(&self.pool, task_id).await
     }
 
-    // A wait on pull requests ends once, on what is read under the write lock: a message
-    // that lands while the provider is being asked is what the next turn opens with, and
-    // a wake, a review or a stop decided from an older read must not be written over it.
-    // `decide` sees the task and its history as they are now, and says whether it is
-    // still the wait it was asked about; nothing is written unless the task is still
-    // stopped on its pull requests.
     pub async fn record_pull_request_look(
         &self,
         task_id: &str,
@@ -193,9 +169,6 @@ impl TaskStore {
         Ok(Some(task))
     }
 
-    // Every body the log holds, as it was written. A picture is named by a body and not
-    // by a field of one, so a caller asking what anything still names reads these rather
-    // than a walk over the kinds of event this module happens to understand.
     pub async fn payloads(&self) -> Result<Vec<String>, TaskError> {
         sqlx::query_scalar("SELECT payload FROM task_event_logs")
             .fetch_all(&self.pool)
@@ -272,10 +245,6 @@ async fn read_history<'e>(
         .collect()
 }
 
-// The predicate an outcome write consumes and a preflight reads: the task's newest
-// started run is this one, it carries no TurnEnded yet, and the tracker has not ended
-// the work since it started. The newest run is read from the same events that record
-// it, and the ended marker is the outcome itself, so nothing new has to be kept in step.
 pub(super) async fn run_can_settle(
     transaction: &mut Transaction<'_, Sqlite>,
     task_id: &str,
@@ -346,10 +315,6 @@ pub(super) async fn run_can_settle(
     Ok(!ended_in_tracker)
 }
 
-// The endings an operator's message already wakes after the fact: an unanswered
-// question, and a wait on pull requests. They are
-// the pauses that stop the task on something the operator can act on, so an input
-// that reached the task mid-turn takes the place of that second action.
 fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
     events.iter().any(|event| {
         matches!(

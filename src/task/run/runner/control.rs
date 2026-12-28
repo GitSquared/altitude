@@ -73,9 +73,6 @@ where
         true
     }
 
-    // Remove the entry only if it is this run's. A callback for a run the task has
-    // moved past must not evict the newer run's entry, or the machine would forget a
-    // run it is still holding.
     pub(super) fn take_active_run(&self, task_id: &str, turn_id: &str) -> Option<ActiveTurn> {
         let mut runs = self.runs.lock().expect("task run lock poisoned");
         match runs.get(task_id) {

@@ -9,10 +9,6 @@ use crate::{
     },
 };
 
-// git and gh are the image's: a setup step runs where the sandbox does, and as often
-// as not the sandbox is an ordinary account on a worker host, where apt has a lock
-// nobody can take and `/usr` is the machine's. The workspace makes the same argument
-// for the packages it carries, and the worker guide says what a host image needs.
 const SETUP_COMMAND: &str = concat!(
     "for tool in git gh; do\n",
     "  command -v \"$tool\" >/dev/null && continue\n",
@@ -526,9 +522,6 @@ impl PullRequestView {
         })
     }
 
-    // A comment on the pull request itself rather than on a line of it. Both kinds
-    // land here: what a reviewer wrote inline is a review, what anyone wrote in the
-    // conversation is a comment.
     fn latest_comment(&self) -> Option<LatestComment> {
         let newest = self
             .comments
@@ -728,11 +721,6 @@ impl PullRequestView {
             .and_then(timestamp_ms)
     }
 
-    // When the head reached GitHub, as near as it says: a commit's date is its
-    // author's, which can be hours before the push or skewed by a sandbox's clock,
-    // and GitHub no longer reports a push time. Every app's check suite is made
-    // when the commit arrives, by GitHub's own clock, so the first of them is the
-    // push.
     fn head_pushed_at(&self) -> Option<i64> {
         self.commits
             .as_ref()?
@@ -852,9 +840,6 @@ impl CheckRollupEntry {
         self.name.as_deref().or(self.context.as_deref())
     }
 
-    // The name alone is not it: a dozen workflows can each have a job called the
-    // same thing, and a workflow that runs on both a push and a pull request is two
-    // checks that may disagree.
     fn which_check(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
         let suite = self.check_suite.as_ref();
         let workflow_run = suite.and_then(|suite| suite.workflow_run.as_ref());
@@ -877,10 +862,6 @@ impl CheckRollupEntry {
     }
 }
 
-// The rollup lists every run on the commit, including the ones a rerun
-// superseded. A run cancelled so its workflow could start again is not a verdict
-// on the pull request: counted, it reported a failure the rerun had already
-// answered, and so does the rollup's own state, which is why that is not read.
 fn latest_runs(entries: &[CheckRollupEntry]) -> Vec<&CheckRollupEntry> {
     let mut latest: HashMap<_, &CheckRollupEntry> = HashMap::new();
     for entry in entries {

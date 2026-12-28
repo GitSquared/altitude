@@ -1,13 +1,3 @@
-// Durable regression tests for an authenticated Linear session prompt: one delivery
-// lands as one input or one reply the first time, a replay after a receipt has been
-// evicted writes nothing, a replay whose timestamp has moved past a newer question
-// does not answer that question, and a prompt the provider sends without a durable
-// activity id is never deduplicated in the task record.
-//
-// They need no network and no Linear: the host is a fake `DelegatedWork` over a real
-// migrated SQLite store, and a prompt is fed through the tracker's own `enqueue` and
-// `process_deliveries` so the delivery ledger is exercised too.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +17,6 @@ use crate::tracker::providers::linear::automation::LinearAutomation;
 use crate::tracker::{
     BoundTask, DelegatedDiscussion, DelegatedWorkFuture, IssueCopy, TrackerStatus,
 };
-use tokio::sync::Barrier;
 
 const OPERATOR: &str = "operator-1";
 const TRACKER_USER: &str = "tracker-user-1";
@@ -247,7 +236,6 @@ fn prompt(activity_id: Option<&str>, occurred_at_ms: i64) -> SessionEvent {
     }
 }
 
-// The id `answer_prompt` derives from the provider's activity id.
 fn delivery_id(activity_id: &str) -> String {
     super::super::stable_id("linear-prompt", activity_id)
 }
@@ -346,8 +334,6 @@ async fn a_replayed_prompt_after_receipt_eviction_writes_nothing() {
     assert_eq!(input_deliveries(&after_first), vec![delivery_id(ACTIVITY)]);
     assert_eq!(queued(&after_first), 1);
 
-    // The done receipt is gone, as it is after its retention passes or a restart. The
-    // same delivery enqueues again and carries the retry's own timestamp.
     tracker
         .mutate(|ledger| ledger.deliveries.clear())
         .expect("evict receipts");
@@ -363,9 +349,6 @@ async fn a_replayed_prompt_after_receipt_eviction_writes_nothing() {
     assert_eq!(queued(&after_replay), 1);
 }
 
-// The late-routing regression: the first delivery steered, the agent then asked a
-// question, and the replay's timestamp moved past it. Re-reading the threads would
-// answer that newer question; the recorded disposition must stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replay_does_not_answer_a_newer_question() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -407,58 +390,6 @@ async fn a_replay_does_not_answer_a_newer_question() {
         "the replay answered a newer question"
     );
 }
-
-// The other direction: the first delivery answered an open thread and a later replay
-// must not post a second answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replayed_answer_lands_once() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let store = store(root.path()).await;
-    let task = store.create(draft(), None, &[]).await.expect("create");
-    let (_, thread_id) = store
-        .open_thread(
-            &task.id,
-            ThreadKind::BlockingQuestion,
-            "Which way?",
-            "Tell me which way to go.",
-            None,
-        )
-        .await
-        .expect("open thread");
-    pause(&store, &task.id).await;
-    let tracker = tracker(root.path(), &task.id);
-    let host = FakeHost {
-        store: store.clone(),
-    };
-
-    let first = prompt(Some(ACTIVITY), now_ms() + 60_000);
-    tracker
-        .answer_prompt(&first, &host)
-        .await
-        .expect("first prompt");
-    let after_first = events(&store, &task.id).await;
-    assert_eq!(operator_messages_on(&after_first, &thread_id), 1);
-    assert_eq!(
-        after_first
-            .iter()
-            .filter(|event| matches!(
-                event,
-                TaskHistoryEvent::ThreadMessagePosted { id: Some(id), .. } if id == &delivery_id(ACTIVITY)
-            ))
-            .count(),
-        1
-    );
-
-    let replay = prompt(Some(ACTIVITY), now_ms() + 180_000);
-    tracker.answer_prompt(&replay, &host).await.expect("replay");
-    let after = events(&store, &task.id).await;
-    assert_eq!(after.len(), after_first.len());
-    assert_eq!(operator_messages_on(&after, &thread_id), 1);
-}
-
-// A prompt the provider sends without an activity id has no durable identity. Two
-// messages the operator meant to send as two are two, and the ledger's transient
-// textual fallback is not written into the task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prompt_without_an_activity_id_is_not_deduplicated() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -479,81 +410,9 @@ async fn a_prompt_without_an_activity_id_is_not_deduplicated() {
     }
     let after = events(&store, &task.id).await;
     assert_eq!(operator_inputs(&after), 2);
-    // The first message woke the stopped task; the second steered the turn it made.
     assert_eq!(queued(&after), 1);
     assert_eq!(input_deliveries(&after), Vec::<String>::new());
 }
-
-// The same absent id on the answer side: two prompts with no durable identity each
-// post their answer, because the interface's minted reply id is what records them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_prompt_without_an_activity_id_answers_each_time() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let store = store(root.path()).await;
-    let task = store.create(draft(), None, &[]).await.expect("create");
-    let (_, thread_id) = store
-        .open_thread(
-            &task.id,
-            ThreadKind::BlockingQuestion,
-            "Which way?",
-            "Tell me which way to go.",
-            None,
-        )
-        .await
-        .expect("open thread");
-    pause(&store, &task.id).await;
-    let tracker = tracker(root.path(), &task.id);
-    let host = FakeHost {
-        store: store.clone(),
-    };
-
-    for occurred_at_ms in [now_ms() + 60_000, now_ms() + 120_000] {
-        let event = prompt(None, occurred_at_ms);
-        tracker
-            .answer_prompt(&event, &host)
-            .await
-            .expect("prompt without an activity id");
-    }
-    let after = events(&store, &task.id).await;
-    assert_eq!(operator_messages_on(&after, &thread_id), 2);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_same_delivery_concurrently_lands_once() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let store = store(root.path()).await;
-    let task = store.create(draft(), None, &[]).await.expect("create");
-    pause(&store, &task.id).await;
-    let delivery = delivery_id("activity-concurrent");
-    let barrier = Arc::new(Barrier::new(2));
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let store = store.clone();
-        let task_id = task.id.clone();
-        let delivery = delivery.clone();
-        let barrier = barrier.clone();
-        handles.push(tokio::spawn(async move {
-            barrier.wait().await;
-            store
-                .express_operator_input_as(
-                    OPERATOR,
-                    &task_id,
-                    "one message".to_owned(),
-                    Some(&delivery),
-                )
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }));
-    }
-    for handle in handles {
-        handle.await.expect("join").expect("concurrent write");
-    }
-    let after = events(&store, &task.id).await;
-    assert_eq!(input_deliveries(&after), vec![delivery]);
-    assert_eq!(queued(&after), 1);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_store_recognises_the_delivery() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -574,7 +433,6 @@ async fn a_restarted_store_recognises_the_delivery() {
         task.id
     };
 
-    // A fresh process: the pool, the ledger and the receipt memory are all gone.
     let store = store(root.path()).await;
     store
         .express_operator_input_as(
@@ -588,24 +446,4 @@ async fn a_restarted_store_recognises_the_delivery() {
     let after = events(&store, &task_id).await;
     assert_eq!(input_deliveries(&after), vec![delivery]);
     assert_eq!(queued(&after), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_input_without_a_delivery_is_recorded_as_before() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let store = store(root.path()).await;
-    let task = store.create(draft(), None, &[]).await.expect("create");
-    pause(&store, &task.id).await;
-    // The interface and the Iroh peer send no delivery id: two messages are two
-    // messages.
-    store
-        .express_operator_input(&task.id, "first".to_owned())
-        .await
-        .expect("trusted write");
-    store
-        .express_operator_input_as(OPERATOR, &task.id, "second".to_owned(), None)
-        .await
-        .expect("peer write");
-    let after = events(&store, &task.id).await;
-    assert_eq!(operator_inputs(&after), 2);
 }

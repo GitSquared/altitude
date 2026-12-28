@@ -21,8 +21,6 @@ use crate::isolation::{
 
 use super::SandboxRecord;
 
-// A step gets long enough for a cold install over a slow link, and no longer: a step
-// that outlives this is one nobody is going to get an answer out of.
 const STEP_PATIENCE: Duration = Duration::from_secs(25 * 60);
 const SAID_LINES: usize = 20;
 
@@ -188,10 +186,6 @@ pub(super) fn run_command(
     })
 }
 
-// Runs one of a layer's steps in the view a sandbox's commands run in: the same
-// mounts, paths and variables as `run_command`, without a terminal. A step that
-// writes its config into `$HOME` has to write it where the task will read it, and a
-// cache it fills is the one the task finds full.
 pub(super) async fn run_step(
     root: &Path,
     record: &SandboxRecord,
@@ -283,12 +277,6 @@ where
     }
 }
 
-// A fresh namespace per command, because the mounts a command needs are what make
-// the guest paths mean the sandbox's files, and a namespace that outlived the
-// command would have to be kept alive by something. The mounts cost nothing to
-// repeat, and a sandbox that is swept leaves nothing mounted.
-// Where the machine's `/etc/resolv.conf` lands in a sandbox's view, when it is a symlink
-// to somewhere the view does not carry.
 fn resolver_guest_path() -> Option<PathBuf> {
     let target = fs::read_link("/etc/resolv.conf").ok()?;
     let absolute = if target.is_absolute() {

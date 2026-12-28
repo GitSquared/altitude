@@ -39,8 +39,6 @@ use plan::draw_activity;
 
 const LIST_WIDTH: u16 = 40;
 const PLAN_PADDING: u16 = 1;
-// Wide enough for the list, the conversation and a side column of the same width as
-// the list: the two halves of the window are meant to look like halves.
 const PLAN_COLUMN_MIN: u16 = 122;
 const PANE_TITLE_ROWS: u16 = 2;
 const LIST_PADDING: u16 = 1;

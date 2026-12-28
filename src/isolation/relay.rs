@@ -19,9 +19,6 @@ use super::{VsockRoute, private_directory};
 
 pub(crate) const PORT_RELAY_GUEST_PORT: u32 = 5001;
 
-// In the guest's own home, not /usr/local/bin: on a host the sandbox is an unprivileged
-// account's home and namespace, so the machine's /usr/local/bin is not the sandbox's to
-// write, and a setup that tried failed before the task had started.
 const HELPER: &str = "/root/.altitude/altitude-port-relay.py";
 
 pub(crate) fn install_script() -> String {

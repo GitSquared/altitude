@@ -454,9 +454,6 @@ where
         Ok(())
     }
 
-    // Only a take over makes a machine the desk a task is being worked at, and only
-    // a desk hands the task back. A task moved to the machine its project runs on has
-    // arrived home, and saying it came from somewhere would make it a second desk.
     pub async fn note_arrived_from(
         &self,
         task_id: &str,

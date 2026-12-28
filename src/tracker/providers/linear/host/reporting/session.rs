@@ -1,7 +1,5 @@
 use super::*;
 
-// Long enough for one request per bound task over a network that is about to go
-// away, short enough to leave the guest's own shutdown most of its minute.
 const SHUTDOWN_NOTICE_BUDGET: Duration = Duration::from_secs(10);
 
 impl RemoteTracker {
@@ -109,11 +107,6 @@ impl RemoteTracker {
         }
     }
 
-    // The machine is going down under this work, and a session that simply stops
-    // reads as a hang to whoever is watching the issue. This says what is happening
-    // before the process goes, and claims nothing about what survives: the stop is
-    // best effort, and what happens to each task is decided by the boot after it.
-    // Bounded, because the guest is shutting down and the tasks matter more.
     pub async fn announce_shutdown(&self, host: &dyn DelegatedWork) {
         let bound = match host.bound_tasks().await {
             Ok(bound) => bound,
@@ -179,11 +172,6 @@ impl RemoteTracker {
             .map_err(|error| error.to_string())
     }
 
-    // A report already in play when this machine starts is checked once, on the way up:
-    // Linear accepts activity for a session it has since finished with and shows it
-    // nowhere, so a report can look healthy and be talking into a thread nobody has.
-    // Checking on every pass would be asking Linear on a clock; asking once is enough
-    // for the session a previous run left behind.
     pub(in crate::tracker::providers::linear::host) async fn verify_sessions(
         &self,
         host: &dyn DelegatedWork,
@@ -223,9 +211,6 @@ impl RemoteTracker {
         }
     }
 
-    // A session with a prompt this machine never answered sits in Linear as "thinking",
-    // which says work is happening when the task may have been paused for hours. One
-    // line says where it actually stands.
     async fn introduce(&self, host: &dyn DelegatedWork, report: &Cursor) {
         let Ok(bound) = host.bound_tasks().await else {
             return;
@@ -280,9 +265,6 @@ impl RemoteTracker {
         }
     }
 
-    // An issue the operator took back from altitude is not one to open a session on:
-    // the delegation sweep stops its task, and a new session would say altitude is
-    // still on it. Unknown reads as not lapsed, so a failed read never loses a session.
     async fn delegation_lapsed(&self, host: &dyn DelegatedWork, report: &Cursor) -> bool {
         let delegated = host
             .delegation_of(report.task_id.clone())
@@ -301,10 +283,6 @@ impl RemoteTracker {
         }
     }
 
-    // A session can go away under a report: dismissed in Linear, or closed once the work
-    // it carried ended. A failure is not how that is known — a line Linear refused is one
-    // the next pass says again — so this is only reached by the paths that ask Linear
-    // whether a session can still receive: the way up, and the start of a task.
     async fn replace_session(&self, host: &dyn DelegatedWork, report: &Cursor) {
         let Some(issue_id) = report.issue_id.as_deref() else {
             return;
@@ -347,10 +325,6 @@ impl RemoteTracker {
         self.introduce(host, &moved).await;
     }
 
-    // A report that begins on a task which was already running says where that task
-    // stands now, rather than replaying the turns it took before this machine was
-    // watching: the operator reads the issue as one conversation, and a transcript of
-    // last week's turn arriving today is this machine talking to itself.
     pub(in crate::tracker::providers::linear::host) async fn project_state(
         &self,
         host: &dyn DelegatedWork,

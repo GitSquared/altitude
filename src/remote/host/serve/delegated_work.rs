@@ -17,10 +17,6 @@ use crate::{
 
 use super::OwnTasks;
 
-// The project a tracker scope is routed to: an exact claim beats a project that claims
-// its whole account, so a workspace that grows a second scope does not start sending
-// both to whichever project was there first. Shared by the resident's start and the
-// hosted Linear intake so the two cannot disagree about whose work an issue is.
 pub(super) fn project_for_scope(projects: &[Project], scope: &IssueScope) -> Option<Project> {
     projects
         .iter()
@@ -230,12 +226,6 @@ impl DelegatedWork for OwnTasks {
         })
     }
 
-    // The same thing the interface does with a message typed into a task: it is
-    // recorded as an operator input and the agent reads it on its next turn. What it
-    // must not do is stop the run to rewrite the intent, which throws away the
-    // sandbox it was working in. A delivery id means the message came from a tracker
-    // that can retry it, so the write proves the owner and records the id, and a
-    // redelivery lands once.
     fn steer(
         &self,
         owner: String,

@@ -7,9 +7,6 @@ pub(crate) mod workers;
 pub use microsandbox::MicrosandboxIsolation;
 pub use testbed::TestbedIsolation;
 
-// Which machine a sandbox is. altitude normally runs one, the microVM, and the
-// testbed is for the case where it cannot: a sandbox has no `/dev/kvm`, so an
-// altitude running inside one has nothing to boot a nested microVM against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsolationBackend {
     Microsandbox,

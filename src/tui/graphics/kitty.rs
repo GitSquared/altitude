@@ -6,19 +6,8 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::layout::Rect;
 
-// One piece of a transmission carries at most 4096 characters of base64, and every
-// piece but the last is followed by another: 3072 raw bytes encode to exactly that.
 const PIECE: usize = 3072;
 
-// Pictures placed by naming their own cells. The other thing the protocol offers is a
-// virtual placement with unicode placeholders, where the terminal works the cell
-// extent out from the image's pixel size and the cell size it believes it has — two
-// guesses that disagree on any terminal that reports its font in logical pixels and
-// lays images out in device pixels. Naming `c=` and `r=` leaves nothing to work out.
-//
-// The placements are written to the terminal after the frame rather than into the
-// cells of it: a graphics command is positioned where the cursor is, so it belongs at
-// a cursor we moved on purpose, not wherever a cell happened to be written.
 pub struct Cells {
     viewport: Rect,
     next_id: u32,
@@ -164,9 +153,6 @@ fn crop_of(height: u32, rows: u16, hidden: u16, shown: u16) -> Option<(u32, u32)
     Some((y, h.max(1)))
 }
 
-// A diagram is mostly flat colour and repeated glyphs, so the PNG it is sent as is a
-// fortieth of the bytes of its pixels: the terminal decodes the one image it is given
-// rather than receiving eight megabytes of them.
 fn transmit(id: u32, png: &[u8]) -> String {
     let pieces = png.len().div_ceil(PIECE).max(1);
     let mut out = String::with_capacity(png.len() / 3 * 4 + 64);
@@ -185,11 +171,6 @@ fn transmit(id: u32, png: &[u8]) -> String {
     out
 }
 
-// The columns are named and the rows are not: a terminal that is told both scales the
-// picture to fill the box, and a box rounded to whole cells stretches a picture by a
-// few percent. Told only the columns, it works the rows out from the image and the
-// cell size it actually has, so the picture keeps its proportions and we are not
-// guessing at its font.
 fn place(id: u32, columns: u16, crop: Option<(u32, u32)>) -> String {
     let crop = crop.map_or_else(String::new, |(y, h)| format!(",y={y},h={h}"));
     format!("\u{1b}_Ga=p,q=2,i={id},c={columns}{crop};\u{1b}\\")

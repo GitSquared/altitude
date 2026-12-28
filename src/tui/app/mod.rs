@@ -151,10 +151,6 @@ impl RemoteStatus {
     }
 }
 
-// What this client still owes a remote. The panel and the pusher read the same
-// answer, so what the panel says is being sent is what being sent means: a
-// machine owed nothing was saying "sending setup…" forever, with nothing in
-// flight and nothing to send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Sync {
     // It holds what this machine would send.
@@ -273,9 +269,6 @@ const CHECK_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const WATCH_RETRY: Duration = Duration::from_secs(1);
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(30);
 const WATCH_SETTLED: Duration = Duration::from_secs(5);
-// How often a client that is waiting on a remote reads its announcement again. A
-// first start is minutes of installing and downloading, and the announcement is
-// where the machine says which part it is on.
 pub(in crate::tui) const ANNOUNCE_REFRESH: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -630,9 +623,6 @@ impl Drop for App {
     }
 }
 
-// Work that ended somewhere else — the issue was closed, the delegation withdrawn —
-// is a record rather than a task to act on, and it is read where it happened. A
-// finished task is not that: it stays, so the list can show it when asked.
 fn is_listed(task: &Task) -> bool {
     !task
         .facts

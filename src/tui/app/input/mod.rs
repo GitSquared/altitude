@@ -18,9 +18,6 @@ impl App {
         }
     }
 
-    // What lies over the screen in front, if anything does. A menu belongs to the
-    // screen that draws it, so a question or a page in front has none of them: it is
-    // asked for every key whole, by the popup that owns it.
     fn open_menu(&mut self) -> Option<&mut dyn Menu> {
         match self.foreground {
             Foreground::Tasks => {
@@ -30,9 +27,6 @@ impl App {
         }
     }
 
-    // A menu is given a key before the screen under it, which is why this is asked
-    // before the foreground is: a screen that reads a key first takes one the
-    // operator aimed at the menu it can see.
     pub(in crate::tui) fn menu_key(&mut self, key: KeyEvent) -> bool {
         let Some(menu) = self.open_menu() else {
             return false;

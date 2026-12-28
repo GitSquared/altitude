@@ -135,9 +135,6 @@ impl App {
         rows
     }
 
-    // A credential the operator already has on this machine is offered after the ones
-    // altitude knows, like a discovered remote: an offer to adopt, not a row of
-    // this installation's yet.
     fn host_credential_rows(&self, section: Section) -> Vec<Row> {
         host::credentials(&self.config, &self.settings_credentials())
             .into_iter()
@@ -360,7 +357,7 @@ impl App {
                     credentials.push(shown);
                 }
                 // A name the credential adopted carries its own workspace —
-                // `gaby@acme` — so it answers the question an account recorded
+                // `ada@acme` — so it answers the question an account recorded
                 // before workspaces were fetched cannot.
                 if workspace.is_none() {
                     workspace = account.and_then(|account| account.workspace).or_else(|| {

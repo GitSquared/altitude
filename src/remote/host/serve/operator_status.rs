@@ -6,12 +6,6 @@ use crate::{config::Config, task::TaskState};
 
 use super::settings::ServeSettings;
 
-// The v1 owner-scoped status: one task the operator owns, read through the store's fast
-// projection and returned in exactly the shape v1 shipped. It is deliberately not
-// enriched with the waiting thread; the `task` action is that successor, under a new
-// proof and a new request type, so this contract is not migrated by surprise.
-//
-// Read-only signed inputs and their responses must not be logged or shared-cached.
 pub(super) async fn execute(
     config: &Config,
     settings: &ServeSettings,

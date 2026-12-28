@@ -52,11 +52,6 @@ where
         }
         Ok(task)
     }
-    // A limit that clears puts a task back without anyone being committed to it: the
-    // same shape as a restart resuming what it was running, on a shorter clock. The
-    // task is Pending again, which is what the queue already knows how to start. A
-    // hold with no clock on it is not a hold, so it comes back rather than staying
-    // stopped with nothing to wake it.
     pub async fn resume_limits_due(&self, tasks: &[Task]) -> Vec<Result<Task, TaskRecorderError>> {
         let due = tasks.iter().filter(|task| {
             task.facts.execution_status == TaskExecutionStatus::Paused
@@ -77,9 +72,6 @@ where
         .await
     }
 
-    // Every source sandbox the record still owes a release, oldest first. A task can
-    // hold more than one when releases failed across a resume; the projection carries
-    // only the newest, so the retry drains the history instead.
     async fn outstanding_releases(&self, task_id: &str) -> Result<Vec<String>, TaskRecorderError> {
         let mut owed: Vec<String> = Vec::new();
         for (_, event) in self.events(task_id).await? {
@@ -94,9 +86,6 @@ where
         Ok(owed)
     }
 
-    // A `SandboxReleasing` the record still carries: remove its sandbox and answer the
-    // obligation. The identity is durable, so the retry names the same source; a
-    // removal that cannot be confirmed leaves the obligation for the next attempt.
     pub(super) async fn release_recorded_source(
         &self,
         task: &Task,
@@ -431,10 +420,6 @@ where
         .await
     }
 
-    // A task stopped by something other than the end of its turn: the tracker said the
-    // work is over, the operator is carrying it somewhere else, or the machine is going
-    // down. It is the same suspension a pause does, and the same rule about what the
-    // record may claim afterwards.
     async fn put_away(
         &self,
         task: &Task,
@@ -480,15 +465,6 @@ where
         Ok(())
     }
 
-    // Work the tracker ended is a record from here on: it is left out of the task lists
-    // and never adopted again, so nothing would resume its workspace. It is released
-    // rather than archived, which is gigabytes a capsule would keep for no one.
-    //
-    // Nothing here fails the task. A sandbox or capsule that will not go is left, and the
-    // record says it is still there; the ending is the tracker's, and a worker that was
-    // slow to answer does not make it a failure. What is recorded follows the task as it
-    // was handed in, as `put_away` does, so a turn's ending that lands meanwhile does not
-    // decide whether the tracker's pause is written.
     pub(crate) async fn retire(
         &self,
         task: &Task,
@@ -555,10 +531,6 @@ where
         Ok(updated)
     }
 
-    // The same write as `record_capsule`, guarded by the run it ends: pausing for a
-    // review, a limit or the operator is a terminal outcome like any other, so it is
-    // refused once the run has ended or the task has moved past it, and no capsule
-    // is left behind for a pause that was not recorded.
     pub(in crate::task::run) async fn record_run_outcome_capsule(
         &self,
         task: &Task,
@@ -575,9 +547,6 @@ where
         Ok(Some(updated))
     }
 
-    // Forgetting a checkpoint a task no longer names. A local capture belongs to the
-    // engine that made it — a microVM snapshot needs the runtime's own removal — so
-    // only a blob goes to the store.
     pub(crate) async fn remove_checkpoint(&self, reference: &str) -> Result<(), TaskRecorderError> {
         let reference = CheckpointRef::parse(reference);
         match &reference {

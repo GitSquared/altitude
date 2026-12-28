@@ -94,9 +94,6 @@ async fn client() -> Result<(), Box<dyn Error>> {
     }
 }
 
-// The harnesses this machine runs turns with. A debug build, or one asked for the
-// testkit, can put a scripted harness in their place, so the interface can be driven
-// end to end without an account, a network or a model.
 fn agent_engines() -> AgentEngines {
     #[cfg(any(debug_assertions, feature = "testkit"))]
     if testkit::is_scripted() {

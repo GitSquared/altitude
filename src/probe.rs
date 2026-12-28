@@ -51,9 +51,6 @@ pub async fn run(args: ProbeArgs) -> Result<(), Boxed> {
     .await
 }
 
-// What it costs an operator to find out whether a remote works: the tracker is not the
-// only way in, and a terminal is not the only way to read what happened. One intent, one
-// project, every change printed with the time it took to arrive.
 pub async fn probe(probe: Probe) -> Result<(), Boxed> {
     let key = InstallationKey::load_or_create(probe.data_dir.join("identity.key"))
         .map_err(|error| error.to_string())?;
@@ -159,11 +156,6 @@ pub async fn probe(probe: Probe) -> Result<(), Boxed> {
     }
 }
 
-// The project this probe runs is one it brings with it: its own settings, its own
-// credentials from the data directory it was given. A remote has to be told about both
-// before it can run anything, and saying so here is what makes a probe worth trusting —
-// it exercises the path an operator's client takes, not a project the remote happened
-// to have already.
 async fn publish(link: &LinkClient, probe: &Probe) -> Result<String, Boxed> {
     let settings = fs::read_to_string(&probe.settings)
         .map_err(|error| format!("{}: {error}", probe.settings.display()))?;

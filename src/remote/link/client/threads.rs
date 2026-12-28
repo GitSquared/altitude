@@ -35,12 +35,6 @@ impl LinkClient {
         }
     }
 
-    // One reply is one action: the id is minted here, and the command is sent once.
-    // This client never resends a reply whose fate it does not know, because an older
-    // host deserializes the command while ignoring the field and would write the reply
-    // twice. A caller that can retry the same action — an external one with its own
-    // event id — supplies that id through `ThreadCommand::Reply` and reuses it, and a
-    // new host recognises what already landed.
     pub async fn reply_in_thread(
         &self,
         peer: impl Into<EndpointAddr>,

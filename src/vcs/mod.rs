@@ -69,9 +69,6 @@ pub trait VcsProvider: Send + Sync {
 
     fn observation_command(&self, pull_requests: &[PullRequest]) -> String;
 
-    // What to ask next when the first answer said there was more to read, so the
-    // usual look stays one request and only a pull request with more checks than a
-    // page holds costs another.
     fn remaining_checks_command(
         &self,
         pull_requests: &[PullRequest],

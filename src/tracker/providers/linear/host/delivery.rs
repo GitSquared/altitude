@@ -742,11 +742,6 @@ impl RemoteTracker {
     }
 }
 
-// What the wake is about to do, said from the record and not from the optimism of a
-// message: a task whose start never got as far as a run has no workspace to resume and
-// nothing archived, so the honest word is that the setup is being tried again; a task
-// that ran and kept a capsule is resumed from it; one that ran and kept nothing starts
-// again from the project's repository.
 fn pull_requests_named(references: &[String]) -> String {
     match references {
         [] => "its pull requests".to_owned(),

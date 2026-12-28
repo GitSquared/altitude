@@ -10,12 +10,6 @@ use super::{
     state::{self, SubmitRefusal, SubmitRequest},
 };
 
-// Admit one task for the authenticated operator through the same rules the hosted
-// `serve task create` caller uses. The operator identity comes from the proof, not from
-// the request body, so a caller cannot create work under another operator's name; the
-// project must exist in that operator's own settings on this machine. The delivery id
-// is the whole idempotency contract: a retry under the same id and request returns the
-// same task and writes nothing.
 pub(super) async fn execute(
     config: &Config,
     settings: &ServeSettings,

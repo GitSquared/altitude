@@ -13,9 +13,6 @@ use tar::{Archive, EntryType};
 
 use crate::isolation::{FileTally, IsolationError};
 
-// What a tree is, whether it was read out of a sandbox or out of an archive. The two
-// are held against each other, so they are the same words: a tree is its directories,
-// its files with the size and permissions they have, and its links with where they go.
 pub(super) struct Tree {
     pub(super) directories: Vec<String>,
     pub(super) files: Vec<TreeFile>,
@@ -38,10 +35,6 @@ pub(super) fn io_error(error: io::Error) -> IsolationError {
     IsolationError::new(error.to_string())
 }
 
-// A guest retires a read as soon as it finishes, and a window refill that arrives
-// after that cancels the whole read as an unknown session. A refill is only due
-// once a stream has spent half of its 8 MiB credit, so a copy asks for less than
-// that at a time and never has one to send.
 pub(super) const COPY_SLICE_BYTES: u64 = 3 * 1024 * 1024;
 
 pub(super) async fn walk(
@@ -183,10 +176,6 @@ pub(super) fn read_archive(source: &Path) -> Result<Tree, IsolationError> {
     Ok(tree)
 }
 
-// The first way the two disagree, if they do. What the sandbox packed is two
-// descriptions of one tree, so either holding more than the other is a
-// disagreement. A transfer that quietly loses a file is the one failure it must
-// never have: it looks like a task that did less.
 pub(super) fn disagreement(carried: &Tree, held: &Tree) -> Result<(), IsolationError> {
     let carried = describe(carried);
     let held = describe(held);
@@ -235,10 +224,6 @@ fn describe(tree: &Tree) -> BTreeMap<String, String> {
     described
 }
 
-// Everything the archive carries, looked for where it should be. A checkout may hold
-// more than the capsule — its clone brought files of its own — never less, and never
-// something else under a name the capsule names. One listing per directory the
-// capsule names, so a cache mounted inside the checkout is never descended into.
 pub(super) async fn confirm_arrival(
     fs: &SandboxFsOps<'_>,
     root: &str,
@@ -459,9 +444,6 @@ async fn open_guest_file(
         .map_err(|error| IsolationError::new(format!("opening {guest}: {error}")))
 }
 
-// Creation goes through the guest's umask, so the bits a task recorded are set
-// explicitly; an executable left non-executable is a real loss. A handle that will
-// not close is worth a line in the log, not a failed transfer: the bytes are in.
 async fn settle_written_file(
     fs: &SandboxFsOps<'_>,
     handle: FsHandle,

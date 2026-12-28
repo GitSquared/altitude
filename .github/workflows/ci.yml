@@ -181,9 +181,9 @@ jobs:
           # The archive is already compressed; a second pass only costs time.
           compression-level: 0
 
-  # A remote that tracks main (the carbonfact one, while it is being tried out) installs
-  # these from the container registry: an Actions artifact needs a token to download,
-  # and a GitHub release per push would leave an immutable release for every commit.
+  # A remote that tracks main installs these from the container registry: an Actions
+  # artifact needs a token to download, and a GitHub release per push would leave an
+  # immutable release for every commit.
   publish-main:
     name: publish main build
     needs: dist

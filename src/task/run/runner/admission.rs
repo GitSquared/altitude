@@ -17,31 +17,13 @@ use crate::task::TaskRunner;
 
 use super::watching::TurnRest;
 
-// What a bounded admission call hands back: the task it claimed, and the claim that
-// authorises starting it. The caller owns the start from here; a successful return
-// means the claim is durable and nothing more, not that a sandbox or an agent started.
-// A caller that cannot dispatch what it was given must give the claim back, and a
-// caller that exits first leaves it to the next startup, whose single-owner recovery
-// releases it.
 pub(crate) struct ClaimedTask {
     pub task: Task,
     pub claim_id: String,
 }
 
-// A start that stops getting further is one nothing is going to finish: provisioning
-// or the runtime has wedged, and the future holding the task at the tip of the queue
-// would never return, so nothing after it on the machine would move either. What the
-// budget measures is progress and not duration, because a cold environment build is
-// minutes of honest work: a start that keeps reaching new stages is a start working.
-// Long enough to outlast the slowest single step a start has, which is an install of a
-// project's dependencies on a host that has to build the image's layer for the first
-// time. That step carries its own patience and reports it; this reads the stage, and a
-// stage cannot change while one step is running. A budget shorter than that step turns a
-// slow first build into a task that never builds the layer everyone after it restores.
 const START_BUDGET: Duration = Duration::from_secs(35 * 60);
 
-// A start is minutes of silence in a log. At debug, saying so every half minute is
-// what tells a slow start from a stopped one, which otherwise read the same.
 const START_HEARTBEAT: Duration = Duration::from_secs(30);
 
 impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
@@ -70,10 +52,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         });
     }
 
-    // A start in flight has nothing to say until it ends, which is why a wedged one
-    // used to look exactly like a working one from the outside. It carries its own
-    // clock: the stage it has reached is read from the record and said at debug, and
-    // a stage that has not moved for the budget is the start that is over.
     async fn start_unless_wedged(
         &self,
         task: &Task,
@@ -110,9 +88,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    // Where a start has got to, read from what is recorded about the task rather than
-    // from the future doing it: the whole point is to say something at a moment when
-    // that future is not saying anything.
     fn starting_stage(&self, task_id: &str, task: Option<&Task>) -> String {
         if self
             .runs
@@ -151,12 +126,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         tokio::spawn(async move { runner.admit_waiting().await });
     }
 
-    // The bounded half of admission: choose the next task the machine may start,
-    // claim it durably, and return before any sandbox is provisioned or a future is
-    // spawned. `None` says neither the queue nor the machine had an offer for this
-    // call. The claim re-checks the queue's own rule under a write lock, so an
-    // overlapping call cannot take the same task and a task that was removed, held,
-    // borrowed or already claimed is refused there.
     pub(crate) async fn claim_due(&self) -> Result<Option<ClaimedTask>, TaskRecorderError> {
         let tasks = self.recorder.list_in_play().await?;
         // The tasks already claimed are being started. The claim is the durable fact
@@ -286,15 +255,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    // Start the task this caller claimed and drive it, and every turn it starts
-    // implicitly, to a durable rest. The claim is released once the start phase is
-    // over, whether or not a run began, so a caller that stops here leaves no claim
-    // behind. The resident host spawns this through `advance`; a caller with no
-    // scheduler awaits it.
-    //
-    // What it hands back is honest about the run: `Durable` only when an ending was
-    // written to the store, `SettledElsewhere` when another owner took the run over,
-    // and an error when a write or a successor start failed.
     pub(crate) async fn run_claimed(
         &self,
         claimed: ClaimedTask,
@@ -352,9 +312,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    // Give the start claim back once the start phase is over, then reopen admission:
-    // a run that began has already spent the claim, and one that did not leaves it
-    // for the next pass to try again.
     async fn relinquish_claim(&self, task_id: &str, claim_id: &str) {
         if let Err(error) = self
             .recorder
@@ -368,12 +325,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         self.admit();
     }
 
-    // The start future was dropped where it stood, so nothing it was doing will
-    // report anything ever again. The task is ended by its record instead: it stops
-    // where an operator can see why, and whatever sandbox the future had already made
-    // is released from the same record rather than from the future that made it. One
-    // a record cannot name — a half-built environment — is removed by the next
-    // attempt at that environment, which starts by clearing its own leftovers.
     async fn give_up_starting(&self, task: Task) -> Result<Option<Task>, TaskRecorderError> {
         let held = match self.recorder.list().await {
             Ok(tasks) => tasks.into_iter().find(|held| held.id == task.id),

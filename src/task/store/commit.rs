@@ -10,9 +10,6 @@ struct ClaimRow {
     claim_was_recorded: bool,
 }
 
-// The projection plus the two facts a claim adds to it — the append position and
-// whether this claim id is recorded — selected in one statement so they share a
-// snapshot. `?1` is the task id and `?2` the claim id.
 const CLAIM_READ: &str = concat!(
     "SELECT claimed.*, EXISTS (\n",
     "    SELECT 1 FROM task_event_logs\n",
@@ -26,10 +23,6 @@ const CLAIM_READ: &str = concat!(
 );
 
 impl TaskStore {
-    // The task as the latest kept snapshot has it, only if this caller still owns the
-    // active claim. The write can land and then be spent or replaced before the caller
-    // reads it back, so ownership is taken from this read rather than assumed from the
-    // write's success.
     pub(super) async fn read_active_claim(
         &self,
         task_id: &str,
@@ -54,9 +47,6 @@ impl TaskStore {
 }
 
 impl ClaimBackend for TaskStore {
-    // The read a claim is decided from: the facts the decision touches, the append
-    // position, and whether this claim id is recorded, all from one statement. A
-    // removed task has no position to hold and is absent.
     async fn read_claim(
         &self,
         task_id: &str,
@@ -79,15 +69,6 @@ impl ClaimBackend for TaskStore {
         }))
     }
 
-    // The one write only a backend can make: append the claim iff the task is still
-    // kept, the log is still at the position the read stood at, and this claim id was
-    // never written. Every guard is a condition on a single write, which is the shape
-    // an external store can serve without an interactive transaction: SQLite runs it
-    // in autocommit, D1 in one batch, and a store that serializes writes per task runs
-    // it as it is. A store that does not serialize still needs the revision advance to
-    // be atomic, because a uniqueness rule on the claim id only stops the same request
-    // twice, not two ids appending against one revision. `false` means nothing was
-    // written, and the caller reads again to decide which condition refused.
     async fn claim_if_current(
         &self,
         task_id: &str,

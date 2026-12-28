@@ -4,10 +4,9 @@ looked at without starting any real work.
 
     scripts/demo.py [--root DIR]
 
-It writes a configuration naming the operator's two projects (so the tabs are
-the real ones), copies the database only to reuse its migrations, throws the
-recorded tasks away, and writes a set of fabricated ones covering every section
-of the task list.
+It writes a configuration with two demo projects, copies the local database only
+to reuse its schema and migration bookkeeping, throws the recorded tasks away,
+and writes a set of fabricated ones covering every section of the task list.
 
 Look at it through the preview, which draws the same list with no task service
 behind it, so nothing is ever started:
@@ -22,17 +21,31 @@ real interface cannot start one. Keep it that way when adding tasks.
 
 import argparse
 import json
+import os
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
-DATABASE = Path.home() / "Library/Application Support/altitude/altitude.db"
+
+def database_path():
+    if os.environ.get("ALTITUDE_DATA_DIR"):
+        return Path(os.environ["ALTITUDE_DATA_DIR"]) / "altitude.db"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/altitude/altitude.db"
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return xdg_data / "altitude/altitude.db"
+
+
+def demo_id(name):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://altitude.invalid/demo/{name}"))
+
 
 PROJECTS = {
-    "altitude": "b777a587-46ba-4713-b65b-6d9d66a6b88d",
-    "webapp": "3f0c5a52-9d1e-4c7b-8a64-2b9e17d4c0aa",
+    "altitude": demo_id("altitude"),
+    "webapp": demo_id("webapp"),
 }
 
 
@@ -231,7 +244,7 @@ def observed(reference, failing, passing, summary):
     )
 
 
-HOST = "gaby@neuromancer.local"
+HOST = "operator@demo.local"
 
 
 def dataset(now_ms):
@@ -457,9 +470,9 @@ def build(root):
         directory.mkdir(parents=True, exist_ok=True)
 
     # Only the projects, by the ids the fabricated tasks name, so the tabs read
-    # as they do in the operator's own window. Nothing else is copied: the
-    # remaining settings name the operator's credentials and remotes, which do
-    # not exist here and are not this script's to write into /tmp.
+    # as a real window would. Nothing else is copied: the remaining settings
+    # name credentials and remotes, which do not exist here and are not this
+    # script's to write into /tmp.
     projects = "\n".join(
         f'[[projects]]\nid = "{project_id}"\nname = "{name}"\n'
         for name, project_id in PROJECTS.items()
@@ -473,10 +486,13 @@ def build(root):
     # does not match the file beside it is a disk error on the next fetch.
     for stale in (database, *database.glob("altitude.db-*")):
         stale.unlink(missing_ok=True)
-    # Do not copy the real tasks: the copy is for the schema and the migration
+    # Do not copy the recorded tasks: the copy is for the schema and the migration
     # bookkeeping sqlx keeps, which is what a hand-made database would get wrong.
+    source = database_path()
+    if not source.exists():
+        raise SystemExit(f"no local altitude database at {source}; run altitude once first")
     subprocess.run(
-        ["sqlite3", str(DATABASE), f".backup '{database}'"], check=True
+        ["sqlite3", str(source), f".backup '{database}'"], check=True
     )
 
     connection = sqlite3.connect(database)

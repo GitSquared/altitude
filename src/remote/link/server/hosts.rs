@@ -20,16 +20,11 @@ pub struct ServerParts {
     pub caches: Option<Arc<CacheStore>>,
 }
 
-// A worker is trusted to carry the connections an agent inside its sandbox makes, to
-// the channels this machine handed that worker and no others.
 #[derive(Clone)]
 pub struct AgentChannelAccess {
     pub directory: PathBuf,
 }
 
-// The other half of the link that is not about tasks: a provisioned worker
-// proving it belongs and saying it is still there. It is a separate contract from
-// `TaskHost` because a worker is compute, not a client with work of its own.
 pub trait WorkerHost: Send + Sync + 'static {
     fn register_worker(
         &self,

@@ -8,8 +8,6 @@ use crate::{agent::AgentKind, config::Config, vcs::VcsProviderKind};
 
 use super::{Credential, Service, files};
 
-// A credential the operator already has on this machine, at the place its tool keeps
-// it, which altitude can copy into a profile of its own.
 #[derive(Clone)]
 pub struct HostCredential {
     pub service: Service,
@@ -17,10 +15,6 @@ pub struct HostCredential {
     relative: &'static str,
 }
 
-// The credentials this machine has that altitude does not: at most one per service,
-// and only while none of that service's profiles is signed in. Nothing is read
-// here — a file's size says whether it holds a credential — so browsing the settings
-// list never opens a secret.
 pub fn credentials(config: &Config, known: &[Credential]) -> Vec<HostCredential> {
     Service::ALL
         .into_iter()

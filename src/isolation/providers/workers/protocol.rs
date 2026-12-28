@@ -5,29 +5,14 @@ use crate::isolation::{
 };
 use crate::project::Project;
 
-// The ALPN a master dials a worker on. It is not the link's: the link is clients
-// talking about their tasks, and this is a master asking an empty host for compute.
 pub(crate) const WORKER_ALPN: &[u8] = b"altitude/worker/2";
 
-// A worker only ever speaks to the master that provisioned it, and the token it
-// was provisioned with is what says so. It travels with each call because a worker
-// holds nothing between calls: a host that restarts is the same host.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct WorkerRequest {
     pub token: String,
     pub call: WorkerCall,
 }
 
-// What the master can ask a host for. The arguments are the sandbox's own
-// vocabulary rather than a path: a host composes its plan from its config, so the
-// wire never carries a host path that only makes sense on the master.
-// A profile's files as the master holds them, base64 so a token that is not text
-// still travels. The host writes them where its plan will mount the profile.
-//
-// They do not travel in the call: a profile is a CLI's whole home, which is
-// megabytes of plugins and caches, and a call is a frame of at most `MAX_FRAME_BYTES`.
-// A call that needs them (`Provision`, `CredentialShell`, `Watcher`) sends them after
-// the frame, as the rest of the stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct WorkerProfile {
     pub profile: String,
@@ -139,7 +124,6 @@ impl WorkerReply {
     }
 }
 
-// What flows on a command's stream in each direction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum CommandFrame {
     Drive(Command),

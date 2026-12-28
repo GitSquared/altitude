@@ -1,12 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// A sign-in with less than this left is worth renewing now rather than mid-task.
 pub const RENEW_WITHIN_MS: i64 = 15 * 60 * 1000;
 
-// Where a sign-in stands, as the two facts its own provider read out of its own files:
-// when it stops working, and whether using it can extend that. Nothing here classifies a
-// sign-in into a named state — every question asked of it is a comparison, so a provider
-// that reports different facts gets sensible answers without this layer learning about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expiry {
     pub expires_at_ms: i64,
@@ -29,9 +24,6 @@ impl Expiry {
         self.expires_at_ms > other.expires_at_ms
     }
 
-    // Said in the terms the reader needs. Whether a spent sign-in can come back is the
-    // provider's answer, not this one's: `renewable` and the last moment renewing works
-    // are passed in by whoever asked it.
     pub fn describe(self, renewable: bool, renewable_until_ms: Option<i64>) -> String {
         let now = now_ms();
         let left = self.expires_at_ms - now;

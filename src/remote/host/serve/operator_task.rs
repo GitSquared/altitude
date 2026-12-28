@@ -6,14 +6,6 @@ use crate::{config::Config, task::TaskState};
 
 use super::settings::ServeSettings;
 
-// The owner-scoped task read that succeeds v1 status: the same task facts plus the one
-// open thread it is waiting on, so a client can name the thread to reply in or accept.
-// It is its own request type and v2 proof, so the v1 `/operator/status` response is
-// untouched.
-//
-// The task is read through the store's fast projection and the thread through the
-// store's own thread projection, not a replay of the whole log, so an unrelated
-// malformed event cannot break the read. Nothing is written.
 pub(super) async fn execute(
     config: &Config,
     settings: &ServeSettings,

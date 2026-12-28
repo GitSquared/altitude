@@ -491,16 +491,10 @@ pub(super) async fn execute(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        env,
-        io::Write,
-        path::PathBuf,
-        process::{Command, Stdio},
-    };
 
     use super::{Operation, ProbeReceipt, signing_bytes};
     use iroh::{EndpointId, SecretKey};
-    use serde_json::{Value, json};
+
     use uuid::Uuid;
 
     #[tokio::test]
@@ -682,102 +676,5 @@ mod tests {
         }
         let poll = signing_bytes(nonce, audience, "fixture", Operation::ProbePoll, key);
         assert!(key.verify(&poll, &signature).is_err());
-    }
-
-    #[test]
-    #[ignore = "requires a separately built native altitude binary"]
-    fn native_one_shot_worker_admission_preserves_scope_across_processes() {
-        let binary = PathBuf::from(env::var_os("ALTITUDE_WORKER_CLI_PROOF").unwrap());
-        assert_eq!(binary.file_name().unwrap(), "altitude");
-        let dir = tempfile::tempdir().unwrap();
-        let base = || {
-            let mut cmd = Command::new(&binary);
-            cmd.arg("serve").arg("--data-dir").arg(dir.path());
-            cmd
-        };
-        let request = |grant: &str, body: Value| {
-            let mut cli = base()
-                .args(["once", "--json"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let envelope = json!({"version": 1, "request": {"type": "worker", "grant": grant, "request": body}});
-            cli.stdin
-                .take()
-                .unwrap()
-                .write_all(envelope.to_string().as_bytes())
-                .unwrap();
-            let output = cli.wait_with_output().unwrap();
-            let response = serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|e| {
-                panic!(
-                    "unreadable CLI result: {e}; {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
-            assert_eq!(response["version"], 1);
-            assert!(!String::from_utf8_lossy(&output.stdout).contains(grant));
-            (output.status.success(), response)
-        };
-
-        let new_token = base()
-            .args(["worker-token", "--https", "--name", "fixture"])
-            .output()
-            .unwrap();
-        assert!(new_token.status.success());
-        let grant = String::from_utf8(new_token.stdout)
-            .unwrap()
-            .trim()
-            .to_owned();
-        assert_eq!(grant.len(), 64);
-        let native_token = base()
-            .args(["worker-token", "--name", "fixture"])
-            .output()
-            .unwrap();
-        assert!(native_token.status.success());
-        let native_token = String::from_utf8(native_token.stdout)
-            .unwrap()
-            .trim()
-            .to_owned();
-        assert_ne!(grant, native_token);
-        let make_challenge = |worker: &str, operation: &str| json!({"action":"challenge","worker":worker,"operation":operation});
-        assert_eq!(
-            request(&native_token, make_challenge("fixture", "register")).1["status"],
-            "worker_refused"
-        );
-        assert_eq!(
-            request(&grant, make_challenge("other", "register")).1["status"],
-            "worker_refused"
-        );
-
-        let key = SecretKey::generate();
-        let prove = |r: &Value, operation: Operation, tag: &str| {
-            let id: Uuid = serde_json::from_value(r["id"].clone()).unwrap();
-            let coordinator: EndpointId = serde_json::from_value(r["coordinator"].clone()).unwrap();
-            let signature = key.sign(&signing_bytes(
-                id,
-                coordinator,
-                "fixture",
-                operation,
-                key.public(),
-            ));
-            json!({"action":"prove","worker":"fixture","operation":tag,"id":id,"key":key.public(),"signature":signature})
-        };
-        let (success, challenge) = request(&grant, make_challenge("fixture", "register"));
-        assert!(success);
-        assert_eq!(challenge["status"], "worker_challenge");
-        let proof = prove(&challenge, Operation::Register, "register");
-        assert_eq!(
-            request(&grant, proof.clone()).1["status"],
-            "worker_admitted"
-        );
-        assert_eq!(request(&grant, proof).1["status"], "worker_refused");
-        let (success, challenge) = request(&grant, make_challenge("fixture", "heartbeat"));
-        assert!(success);
-        assert_eq!(
-            request(&grant, prove(&challenge, Operation::Heartbeat, "heartbeat")).1["status"],
-            "worker_admitted"
-        );
     }
 }

@@ -58,14 +58,8 @@ use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation
 use super::{worker, worker_https, workers, workers::WorkerFleet};
 use crate::remote::host::{admin, install};
 
-// A machine stopped for host maintenance gives its guest a minute to shut down.
-// Announcing the stop, parking every task and closing the links have to fit inside
-// that, so parking gets most of it and the rest is left to close the links.
 const PARKING_BUDGET: Duration = Duration::from_secs(45);
 
-// How often a running remote checks its persistent project caches against the
-// absolute budget. Rare enough not to walk a tree while a task builds in it, frequent
-// enough that a cache over budget is dropped the same morning it grew.
 const CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 pub(super) fn base_config(args: &ServeArgs) -> io::Result<Config> {
@@ -210,11 +204,6 @@ pub async fn run(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     serve_owned(&config, &settings_path, &settings, args.listen.as_deref()).await
 }
 
-// The resident's whole life once its store is chosen: take the data-directory lock and
-// the store-wide owner, grow the fleet, open the link and the tracker, recover
-// everything under that owner, open admission only once recovery is settled, and give
-// the owner back only after a drain that left nothing owed. A fixture that owns the
-// lock and has opened the store itself calls `serve_open_store` instead.
 pub(super) async fn serve_owned(
     config: &Config,
     settings_path: &Path,
@@ -760,9 +749,6 @@ pub(super) async fn serve_open_store(
     Ok(())
 }
 
-// A process name no other process is running under. The owner row carries it, so a
-// refusal names the holder the operator has to reconcile and a replayed reconcile
-// cannot clear a newer one.
 pub(super) fn invocation_id(config: &Config) -> Result<String, Box<dyn Error>> {
     Ok(format!("{}-{}", config.identity()?.id, Uuid::new_v4()))
 }
@@ -801,9 +787,6 @@ pub(super) async fn prepare_projects(
     Ok(())
 }
 
-// The checkpoint stores this remote writes through: the local data directory, plus
-// the external blob store an operator configured for portable captures. A microVM
-// snapshot is not portable, so it is answered by the local store whatever this holds.
 pub(super) fn checkpoint_stores(
     config: &Config,
     settings: &ServeSettings,

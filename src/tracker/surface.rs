@@ -1,9 +1,5 @@
 use crate::tracker::{IssueReference, TrackerFuture};
 
-// A place a task's asks can be put to a person and closed again. A tracker with
-// threaded comments answers with a thread; one with a flat feed answers with a
-// marker in the body; one with neither answers by doing nothing. The host asks in
-// the same words everywhere and maps what it gets back to the task's own threads.
 pub trait ThreadSurface: Send + Sync {
     // `marker` is the discussion's identity, stable across retries, so opening the
     // same ask twice is one discussion rather than two.
@@ -24,10 +20,6 @@ pub trait ThreadSurface: Send + Sync {
         body: &'a str,
     ) -> TrackerFuture<'a, ()>;
 
-    // Closing is the operator's word that the question is over. A surface without
-    // the idea keeps the ask where it is and returns success: there is nothing to
-    // do, not something that failed. `resolving` is the comment that settled it,
-    // when one is known; a surface that shows a close as answered finds its own.
     fn close_thread<'a>(
         &'a self,
         _marker: &'a str,
@@ -37,15 +29,9 @@ pub trait ThreadSurface: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    // Whether this machine ever opened the discussion. A reply into a discussion
-    // that does not exist is not an answer, and a close that finds nothing is not
-    // an error.
     fn has_thread<'a>(&'a self, marker: &'a str) -> TrackerFuture<'a, bool>;
 }
 
-// The one place ask identity is derived. The task and the thread are what both
-// sides know, so a provider that cannot store the marker as an id can write it
-// into the body and a reader can still find the discussion.
 pub fn thread_marker(task_id: &str, thread_id: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(task_id.as_bytes());

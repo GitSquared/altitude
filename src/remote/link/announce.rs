@@ -54,10 +54,6 @@ pub enum RemoteState {
     Ready,
 }
 
-// What a machine is doing while it cannot be given work yet. A first start
-// installs a runtime, pulls the base image every environment sits on, and a
-// configuration it was sent builds one environment per project, all of it
-// minutes of work that no link frame would otherwise show.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {

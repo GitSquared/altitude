@@ -13,16 +13,8 @@ use super::packages::Packages;
 use super::{MicrosandboxIsolation, output_tail};
 use microsandbox::snapshot::Snapshot;
 
-// The official Node image, so Node and npm come prebuilt; the slim one, because the
-// full image is 380 MB against 76 MB, mostly headers and tools no task was promised.
 pub(super) const BASE_IMAGE: &str = "node:22-bookworm-slim";
 
-// No clang or cmake: clang brings LLVM (about 220 MB unpacked), and the few builds
-// that need either install it in their own setup command. Node and npm come from the image
-// rather than a distribution package, so they are not in this list and the
-// description asks them for their versions separately. `gh` is here because the
-// GitHub profile used to install its own tools, which a setup step on a worker host
-// cannot do: there the sandbox is an ordinary account and `/usr` is the machine's.
 const WORKSPACE_PACKAGES: &[&str] = &[
     "bash",
     "ca-certificates",
@@ -76,14 +68,8 @@ fn workspace_setup() -> String {
 
 pub(super) const PREPARATION_SANDBOX: &str = "altitude-base-image-setup";
 
-// A build step installs toolchains — rustup, apt, a package manager — so this is
-// generous on purpose. It is not there to keep a slow build short; it is there so
-// a step that will never return is a failure with its output attached rather than
-// a machine that says it is installing tools forever.
 const BUILD_STEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-// A build sandbox is named for its composition and ends here, so a name with this
-// ending is a build that was in progress and cannot be one that is still going.
 pub(super) const SETUP_SUFFIX: &str = "-setup";
 
 fn description_command() -> String {

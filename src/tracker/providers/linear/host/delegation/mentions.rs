@@ -96,9 +96,6 @@ impl RemoteTracker {
         .map_err(|error| error.to_string())
     }
 
-    // A delegation's comment is the generated session root; a mention's comment is a
-    // human thread beside it. That difference is the only thing that tells the two
-    // kinds of session apart.
     pub(in crate::tracker::providers::linear::host) async fn is_mention_session(
         &self,
         event: &SessionEvent,

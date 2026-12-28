@@ -303,11 +303,6 @@ impl RemoteTracker {
             .await
     }
 
-    // A mention opens a session beside the task that holds the issue: a message into
-    // that task, never a redelegation. The operator asking the agent something in a
-    // new thread has not asked for the conversation to start over, so nothing here
-    // starts work — it says the message where the task can read it.
-    //
     pub(super) async fn delegate(
         &self,
         issue_id: &str,

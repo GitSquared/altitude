@@ -16,13 +16,6 @@ use crate::{
 
 use super::{App, Pictures, screens, widgets};
 
-// Draws the task list over a database of fabricated tasks, with no task recorder
-// behind it: nothing can start, nothing is watched, and the only keys are the
-// ones the list itself answers.
-//
-// It exists so the interface can be looked at — a screen is judged by looking at
-// it, and judging it on real work means asking real agents to run. Debug builds
-// only; a release build has no such mode.
 pub(crate) async fn run() -> io::Result<()> {
     let config = Config::load()?;
     let database = Database::open(&config).await.map_err(io::Error::other)?;

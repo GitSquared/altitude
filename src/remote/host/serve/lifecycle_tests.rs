@@ -1,8 +1,3 @@
-// The resident lifecycle over a real shared store. `serve_open_store` is driven in a
-// child process against a Postgres store the parent seeds, and the parent asserts the
-// store-wide owner is held, released on a clean stop, taken again on restart, and
-// retained when recovery cannot settle. It runs only when `ALTITUDE_TEST_POSTGRES` is
-// set, in a schema this test owns, and skips on a machine with no server.
 #![allow(clippy::absolute_paths)]
 
 use std::{
@@ -32,15 +27,13 @@ fn draft(host: &str) -> TaskDraft {
         intent: "prove the resident owns the store".to_owned(),
         project: Project::new("resident-ownership"),
         operator_id: "operator-1".to_owned(),
-        operator_label: "Gaby".to_owned(),
+        operator_label: "Operator".to_owned(),
         host: host.to_owned(),
         agent_kind: None,
         agent_conversation_id: None,
     }
 }
 
-// A store over a pool pinned to the fixture's own schema, so the proof never touches
-// the default schema of the database the DSN names.
 async fn store_for(dsn: &str, schema: &str) -> TaskState {
     let search_path = schema.to_owned();
     let options: PgConnectOptions = dsn.parse().expect("a postgres DSN");
@@ -102,7 +95,6 @@ fn wait_for_line(log: &Path, needle: &str, budget: Duration) -> bool {
 }
 
 fn stop(child: &mut Child) {
-    // `kill` is a shell builtin here, not a binary, so go through the shell.
     let _ = Command::new("sh")
         .arg("-c")
         .arg(format!("kill -TERM {}", child.id()))
@@ -110,8 +102,6 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-// The child half: the real resident startup and shutdown over the store the parent
-// seeded. The phase only names the log; the store is the same for every phase.
 #[tokio::test(flavor = "multi_thread")]
 async fn resident_lifecycle_child() {
     if env::var_os(PHASE_ENV).is_none() {
@@ -122,12 +112,9 @@ async fn resident_lifecycle_child() {
     let dsn = env::var(DSN_ENV).expect("the fixture DSN");
     let config = Config::at(root.join("config"), root.join("data"), root.join("cache")).serve();
     let settings = ServeSettings {
-        // Port 0 lets the resident bind an ephemeral port; the proof never connects.
         listen: "127.0.0.1:0".to_owned(),
         tracker: None,
         pause_delegated_work: false,
-        // A worker fleet keeps the resident off the microVM host check without growing
-        // a host until a task needs one.
         workers: Some(WorkersSettings {
             https_url: None,
             provision: "/bin/true".to_owned(),
@@ -141,13 +128,10 @@ async fn resident_lifecycle_child() {
         caches: None,
     };
     let store = store_for(&dsn, &schema).await;
-    // The production entry takes this lock before opening the store; the fixture owns
-    // the store itself, so it takes the same lock around `serve_open_store`.
     let _instance = instance::Instance::claim(&config.database_path()).expect("the fixture lock");
     let result =
         super::run::serve_open_store(&config, &root.join("serve.toml"), &settings, None, store)
             .await;
-    // Printed for the parent's wait, and kept in the log as evidence of the outcome.
     eprintln!("resident returned: {result:?}");
 }
 
@@ -167,7 +151,6 @@ async fn the_resident_holds_the_store_for_its_life() {
     let root = tempfile::tempdir().expect("the fixture root").keep();
     let store = store_for(&dsn, &schema).await;
 
-    // A clean stop hands the store back and the next start takes it again.
     let (mut child, clean_log) = spawn_resident(&root, &dsn, &schema, "clean");
     assert!(
         wait_for_line(&clean_log, "Remote ready", Duration::from_secs(30)),
@@ -197,9 +180,6 @@ async fn the_resident_holds_the_store_for_its_life() {
     );
     stop(&mut restarted);
 
-    // A task whose workspace was never released keeps recovery incomplete. The resident
-    // must not reach ready, and it must retain the store so a competitor cannot recover
-    // around the unsettled work.
     let kept = store
         .create(draft("resident-ownership-host"), None, &[])
         .await
@@ -222,8 +202,6 @@ async fn the_resident_holds_the_store_for_its_life() {
         .await
         .expect("a kept workspace");
     let (mut unsettled, unsettled_log) = spawn_resident(&root, &dsn, &schema, "unsettled");
-    // A named sandbox recovery waits out the worker reconnect window before it settles,
-    // so this budget is longer than that window.
     let exited = wait_for_line(&unsettled_log, "resident returned", Duration::from_secs(60));
     if !exited {
         stop(&mut unsettled);

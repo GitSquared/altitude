@@ -15,8 +15,6 @@ use resvg::{
 
 use super::{Drawn, drawn_scale};
 
-// Twice the pixels the terminal will show, so a picture stays sharp on a display
-// that is finer than the cells the font reports.
 const OVERSAMPLE: f32 = 2.0;
 
 // A diagram is rasterized for the column it is drawn in, so what it is drawn at is
@@ -94,12 +92,6 @@ fn tightened(picture: &DynamicImage) -> DynamicImage {
         .into()
 }
 
-// Mermaid lays a diagram out for a page: roomy boxes, wide gaps between ranks, and
-// labels left on one line. A conversation column is narrow and tall, and every pixel
-// of width a diagram takes is a pixel off the size its words are drawn at, so the
-// layout is made for the column it has to fit: boxes close to their text, ranks
-// close together, and labels wrapped early so a node grows downward instead of the
-// whole picture growing sideways.
 fn layout() -> LayoutConfig {
     LayoutConfig {
         node_spacing: 44.0,
@@ -141,9 +133,6 @@ fn fonts() -> Arc<Database> {
     }))
 }
 
-// The renderer gives each end of an edge its own attachment point, and two that miss
-// each other by a few pixels are drawn as a rounded chamfer — a kink on a line meant
-// to be straight, which on a short hop is the whole shape anybody sees.
 fn straighten_edges(svg: &str) -> String {
     let mut out = String::with_capacity(svg.len());
     let mut cursor = 0;
@@ -188,10 +177,6 @@ fn straight_path(path: &str) -> String {
     path.to_owned()
 }
 
-// The renderer places an edge label against its own route and hands back a picture
-// whose nodes are painted over labels, so a label with no room in the gap it runs
-// through is drawn under a box and lost. Nothing in its layout can be asked to leave
-// room, so a label that lands on one is moved to the nearest space the diagram has.
 fn move_labels_clear_of_boxes(svg: &str) -> String {
     let placed = placed_rects(svg);
     let Some(canvas) = canvas_size(svg) else {

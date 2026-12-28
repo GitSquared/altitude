@@ -108,8 +108,6 @@ pub(super) fn draw_backdrop(
     Ok(true)
 }
 
-// Everything one draw reads from the loop and everything it leaves for the next:
-// a drawing is one pass over the interface, not a value the loop keeps.
 pub(super) struct Drawing<'a> {
     pub(super) app: &'a mut App,
     pub(super) is_scan_running: bool,

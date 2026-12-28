@@ -360,7 +360,6 @@ impl App {
             MouseEventKind::ScrollDown => false,
             _ => return,
         };
-        // A wheel notch is three rows.
         const ROWS: u16 = 3;
         let step = |scroll: u16| {
             if up {

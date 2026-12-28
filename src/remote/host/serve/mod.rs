@@ -79,9 +79,6 @@ struct OwnTasks {
     delegation_paused: bool,
 }
 
-// When a transfer in flight would be stale if it said nothing more. A transfer that is
-// moving pushes that moment out, and the server sleeps until it: with nothing in
-// flight there is no moment to wake for, so nothing does.
 pub(super) struct Transfers {
     moving: Mutex<HashMap<String, Instant>>,
     deadline: watch::Sender<Option<Instant>>,
@@ -151,9 +148,6 @@ struct Subscriber {
 }
 
 impl Subscribers {
-    // The sender comes back with the receiver because a client can open a watch on
-    // a machine that is already ready, and the one word that says so was broadcast
-    // to the clients listening when the build finished.
     fn subscribe(
         &self,
         peer: EndpointId,

@@ -10,15 +10,6 @@ use super::{
     state::{self, ReplyRefusal},
 };
 
-// Record the authenticated operator's words in one of their own task's threads, through
-// the same store reply the hosted `serve reply` caller uses. Ownership is checked by the
-// owner-scoped read before anything is written, and the store re-checks it under its
-// guard, so another operator's task is never touched.
-//
-// A task that is absent and one that belongs to another operator answer the same
-// `not_found`, so the route does not become a way to enumerate other operators' tasks.
-// The reply id is the durable identity: a retry under the same id and body lands once,
-// while the same id with different words is refused before anything is written.
 pub(super) async fn execute(
     config: &Config,
     settings: &ServeSettings,

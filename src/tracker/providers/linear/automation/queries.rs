@@ -18,12 +18,6 @@ pub(super) const ISSUE_DELEGATION_QUERY: &str = "query IssueDelegation($id: Stri
     issue(id: $id) { id delegate { id } state { id name type } \
     team { id organization { id } } } }";
 
-// Issues the app has been asked to work on. A delegation is delivered by webhook,
-// and a webhook that arrives while this machine is restarting is gone: this is how
-// the machine finds out what it was asked to do while it was not listening.
-// Only work that is still work. An issue that reached a completed or cancelled state
-// keeps its delegation, and picking one of those up on the next start is starting
-// something somebody already finished.
 pub(super) const DELEGATED_ISSUES_QUERY: &str = "query DelegatedIssues($app: ID!) { \
     issues(filter: { delegate: { id: { eq: $app } }, \
                     state: { type: { nin: [\"completed\", \"canceled\"] } } }, first: 25) { \
@@ -41,9 +35,6 @@ pub(super) const SESSION_STATE_QUERY: &str = "query SessionState($id: String!) {
 pub(super) const CREATE_ACTIVITY_MUTATION: &str = "mutation CreateAgentActivity($input: AgentActivityCreateInput!) { \
     agentActivityCreate(input: $input) { success agentActivity { id } } }";
 
-// The input type is named for the mutation, not for the input: Linear has no
-// `AgentSessionCreateOnIssueInput`, and asking for one is a validation error
-// rather than a refusal, which is why the session was never created.
 pub(super) const FILE_UPLOAD_MUTATION: &str = "mutation Upload($filename: String!, $size: Int!, $contentType: String!) { \
     fileUpload(filename: $filename, size: $size, contentType: $contentType) { \
     uploadFile { uploadUrl assetUrl headers { key value } } } }";
@@ -87,16 +78,11 @@ pub(super) const USER_URL_QUERY: &str =
 pub(super) const UPDATE_SESSION_SUMMARY_MUTATION: &str = "mutation UpdateSession($id: String!, $input: AgentSessionUpdateInput!) { \
     agentSessionUpdate(id: $id, input: $input) { success } }";
 
-// The document a discussion is on, read for what the work asked in it is about. A
-// document inside an issue has no team of its own, so the issue's team names the
-// project, the same way it would for the issue.
 pub(super) const ASKED_IN_DOCUMENT_QUERY: &str = "query AskedInDocument($id: String!) { \
     comment(id: $id) { id body documentContent { id document { id title url content \
     team { id key name organization { id } } \
     issue { team { id key name organization { id } } } } } } }";
 
-// Comments on documents since a moment, newest first. Linear filters neither on who a
-// comment mentions nor on whether it is resolved, so both are read off each comment.
 pub(super) const RECENT_DOCUMENT_COMMENTS_QUERY: &str = "query RecentDocumentComments($since: DateTimeOrDuration!) { \
     comments(first: 100, orderBy: createdAt, \
     filter: { documentContent: { null: false }, createdAt: { gt: $since } }) { \

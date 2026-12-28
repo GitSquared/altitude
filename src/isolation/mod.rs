@@ -40,8 +40,6 @@ pub use sandbox::{DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, Si
 pub(crate) use sandbox::{HarnessRun, renew_sign_in};
 pub(crate) use sandbox::{run_collecting, shell_quote};
 
-// A command's search path inside a sandbox. `/root` is the guest's home whatever
-// account the host runs as, because a host engine maps it onto the sandbox's own.
 pub(crate) const GUEST_PATH: &str = concat!(
     "/root/.cargo/bin:/root/.local/bin",
     ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -57,18 +55,12 @@ pub enum IsolationStatus {
     Failed(String),
 }
 
-// How far the base image has come down. The bytes are unknown until the manifest
-// is read, and the image is fetched only once, so both halves may be zero.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImagePull {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
 }
 
-// How far an environment's installs have come. dpkg names each package as it sets it
-// up, and the count only grows; the name is the one being configured now. There is no
-// total: a build runs apt more than once, and a denominator that grows with each run
-// is a number that promises an end it keeps moving.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackageInstall {
     pub installed: u64,
@@ -127,9 +119,6 @@ pub struct CredentialSandbox {
     pub sign_in_copy: SignInCopy,
 }
 
-// Which copy of a sign-in a sandbox that keeps its own is given. Only an engine that
-// copies profiles out to its sandboxes reads it; one that mounts the profile shares the
-// one file every holder refreshes in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignInCopy {
     AsKept,
@@ -173,8 +162,6 @@ pub struct FileTally {
     pub bytes: u64,
 }
 
-// A tree moves in one step now, so a sink is told how big it is rather than how much
-// of it has happened.
 pub trait FileTransferSink: Send + Sync {
     fn moving(&self, whole: FileTally);
 }
@@ -216,10 +203,6 @@ pub struct EnvironmentDescription {
     pub built_at_ms: i64,
 }
 
-// A resume puts back the workspace the last turn left, so the host it lands on neither
-// clones the project nor runs its setup: either would write the tree the workspace is
-// about to be restored over. `File` is a capsule the engine can restore itself;
-// `Awaited` is one the caller delivers once the sandbox exists.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TaskCapsule {
     File(String),
@@ -370,9 +353,6 @@ impl SandboxOptions {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-// Nothing a guest can write is mounted from the host: mounted files travel through
-// `sandbox.fs()` one at a time, because a guest-writable host directory is a way out
-// of the sandbox and a place to plant a hook the host will run.
 pub struct SandboxMount {
     pub host_path: PathBuf,
     pub guest_path: String,
@@ -383,23 +363,13 @@ pub struct SandboxMount {
     pub quota_mib: u32,
 }
 
-// What a layer's steps run in: the mounts and the variables the sandbox's commands
-// will have. A profile that writes its own configuration has to write it where the
-// task will read it, so a step that runs outside this view prepares a sandbox it
-// cannot fill.
 pub struct LayerView {
     pub mounts: Vec<SandboxMount>,
     pub env_vars: Vec<(String, String)>,
 }
 
-// Where a machine that is its own base records that a layer's steps have already run
-// on it: a note rather than an image, in the layer's own image directory.
 pub(crate) const LAYER_MARKER: &str = "testbed-built";
 
-// What the image a host runs is, when its operator says so. A layer is built on a
-// machine and is only valid for that machine, so the tag it is stored under has to
-// name what the machine is: an image that changes invalidates it by construction,
-// and a host that declares nothing keeps the tags it already has.
 pub(crate) fn host_image() -> Option<String> {
     env::var("ALTITUDE_WORKER_IMAGE")
         .ok()
@@ -430,9 +400,6 @@ pub enum OutputStream {
     Stderr,
 }
 
-// What a runtime can say about a sandbox without being asked to change it. `Unknown`
-// is not an absence: the machine that would know could not be asked, and a caller
-// that would destroy the only copy of a workspace must not read it as one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxLiveness {
     Live,
@@ -456,9 +423,6 @@ impl IsolationError {
         }
     }
 
-    // The record named a sandbox the runtime has never heard of, which a hard stop
-    // leaves behind for every task that was running. Callers that only wanted to
-    // reach that sandbox are done rather than refused.
     pub(crate) fn missing_sandbox(message: impl Into<String>) -> Self {
         Self {
             is_missing_sandbox: true,
@@ -501,33 +465,16 @@ pub trait IsolationEngine: Send + Sync {
 
     fn sandbox_room(&self) -> SandboxRoom;
 
-    // How many sandboxes may be starting at once. A host engine counts cores,
-    // because a start is minutes of boot before it shows in the load and two at
-    // a time is what a machine absorbs; a provider that spawns compute elsewhere
-    // counts what it is allowed to run at all.
     fn start_landings(&self) -> usize {
         landings()
     }
 
-    // Where a project's memory lives on this machine. It comes from the engine rather
-    // than from the caller's config because the engine is the piece that knows
-    // whether this machine scopes storage per operator, and the sandbox mount and the
-    // sync have to agree on one directory.
     fn project_memory_dir(&self, project_id: &str) -> PathBuf;
 
-    // The projects whose cache a running sandbox on this machine has mounted. A
-    // reclaim leaves them alone; an engine that cannot say returns none, and the
-    // reclaim then trusts only idleness. It is a fact about this machine's sandboxes,
-    // so it comes from the engine rather than from the caller's config.
     fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
         None
     }
 
-    // Whether this engine can mount a project's cache read-write and hold it to the
-    // budget. An engine whose mount has no enforceable quota returns false, and the
-    // sandbox is given no persistent cache at all: the project's cache paths fall
-    // inside the sandbox's own disposable tree, cold rather than shared. A shared
-    // cache that cannot be bounded is worse than no cache.
     fn mounts_project_caches(&self) -> bool {
         true
     }
@@ -550,18 +497,10 @@ pub trait IsolationEngine: Send + Sync {
         Ok(self.clone())
     }
 
-    // Whether a path the plan mounts from this machine is the same file inside the
-    // sandbox, so a write in the guest is already this machine's write. A provider
-    // that ships the files to a machine of its own answers false, and what it wrote
-    // has to be collected back.
     fn shares_host_paths(&self) -> bool {
         true
     }
 
-    // Whether a capture this engine stages is one blob a store can hold and another
-    // machine can restore. A microVM snapshot is a directory its runtime indexes where
-    // it lies, so it stays on the machine that made it; a host engine writes one
-    // archive, which is what an external store carries.
     fn capsule_is_portable(&self) -> bool {
         false
     }
@@ -600,9 +539,6 @@ pub trait IsolationEngine: Send + Sync {
         progress: &dyn EnvironmentProgressSink,
     ) -> impl Future<Output = Result<LayerImage, IsolationError>> + Send;
 
-    // The layers are bottom first, and each is built on the one before it: the
-    // machine's own software does not have to be installed again because a project
-    // changed what it wants on top.
     fn ensure_base(
         &self,
         layers: Vec<BaseSandboxRecipe>,
@@ -628,10 +564,6 @@ pub trait IsolationEngine: Send + Sync {
     // stop took with it, and asking is cheaper than building a new one to find out.
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send;
 
-    // What the runtime can say about a sandbox, three-valued. Most engines hold the
-    // sandbox themselves, so a `false` answer is an absence; an engine that asks a
-    // machine it may not reach must answer `Unknown` instead, and its callers must
-    // keep the workspace rather than build it again.
     fn sandbox_liveness(&self, id: String) -> impl Future<Output = SandboxLiveness> + Send {
         async move {
             if self.has_sandbox(id).await {
@@ -642,10 +574,6 @@ pub trait IsolationEngine: Send + Sync {
         }
     }
 
-    // A record can name sandboxes on machines that are not visible yet: a worker's host
-    // may still be re-registering after the master restarted at the same address. Give
-    // those names one bounded chance to appear before recovery reads their silence as an
-    // answer. Engines that hold their sandboxes themselves have nothing to wait for.
     fn await_reconnect(&self, sandbox_ids: &[String]) -> impl Future<Output = ()> + Send {
         let _ = sandbox_ids;
         async {}
@@ -660,9 +588,6 @@ pub trait IsolationEngine: Send + Sync {
         self.remove(id)
     }
 
-    // Stop everything the sandbox is running. Archiving a tree that is still being written
-    // is how a capsule fails, and a turn's processes are not the whole of what writes: a
-    // package manager or a dev server keeps going after the turn that started it.
     fn stop_work(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send
     where
         Self: Sized,
@@ -670,22 +595,6 @@ pub trait IsolationEngine: Send + Sync {
         async move { sandbox::stop_work(self, id).await }
     }
 
-    // A capsule holds the whole workspace the sandbox was working in, because a resume
-    // neither clones nor runs setup: the guest's home with the project checkout, the
-    // agent's edits and whatever setup installed, and the sandbox's own disk. A disk
-    // snapshot (microsandbox) has all of that. A host checkpoint (testbed) archives its
-    // project checkout and the sandbox's tree, and the contents of the project cache mounts
-    // too, since a resume lands on another machine; the rest of the home is what the
-    // installs layer builds first. A microVM
-    // resumes on the machine that holds its cache directories, which persist and are
-    // shared, so its capsule leaves them (an operator who clears a cache clears it for a
-    // resume too). Mounts that are credentials, memory or altitude's own notes belong to
-    // the machine and are never carried. A workspace that cannot be captured whole fails
-    // the staging, and the sandbox is left running.
-    //
-    // The sandbox is left in place: a capture is only a task's once the record names it,
-    // and the caller removes the sandbox after that write lands. A staging that fails on
-    // its own leaves nothing a resume would trust.
     fn stage_capsule(
         &self,
         id: String,

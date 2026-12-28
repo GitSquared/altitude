@@ -10,9 +10,6 @@ use crate::isolation::{Command, CommandEvent, IsolationEngine};
 use super::terminal::CachedTerminalOutput;
 use super::{Task, TaskExecutionUpdate, TaskRunner};
 
-// A shell the operator opened inside a sandbox they are operating. It lives beside
-// the agent's terminal for as long as the take-over does, because the point of it is
-// to step out of the conversation for a moment and step back in.
 pub(crate) struct TaskShell {
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -85,9 +82,6 @@ impl TaskShells {
     }
 }
 
-// Whether the operator's switch landed on a shell that was already there, a new one,
-// or nothing at all: the terminal in front has to know, because a second shell keeps
-// the first one's screen and a fresh one does not.
 pub enum ShellOpening {
     Attached,
     Opened,
@@ -95,12 +89,6 @@ pub enum ShellOpening {
 }
 
 impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
-    // Opens a shell in the task's sandbox, or attaches to the one already open. What
-    // is returned is a command the sandbox keeps running on its own: nothing here is
-    // recorded as a run, because a shell is the operator looking, not the task doing.
-    //
-    // Only reachable from a take-over, which is what keeps the sandbox awake: the
-    // agent's run is still the thing holding it, and the shell ends when that does.
     pub fn open_task_shell(&self, task: Task, rows: u16, cols: u16) -> ShellOpening {
         if self.shells.is_open(&task.id) {
             self.shells.resize(&task.id, rows, cols);

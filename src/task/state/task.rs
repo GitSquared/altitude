@@ -42,9 +42,6 @@ impl Task {
                 == Some(TaskExecutionPauseReason::AwaitingReviewChecks)
     }
 
-    // A task's pull requests are watched for its agent while it works, while it waits on
-    // them and while it waits on the operator: what they say next is the agent's to act
-    // on in every case.
     pub fn watches_pull_requests(&self) -> bool {
         (self.facts.is_awake()
             || self.facts.execution_status == TaskExecutionStatus::Paused
@@ -60,9 +57,6 @@ impl Task {
             && !self.pull_requests.is_empty()
     }
 
-    // Whether a linked pull request is still somewhere the agent's work can land. One
-    // never looked at counts: a pull request pushed in the turn that just ended is
-    // exactly the one whose checks have not been read yet.
     pub fn has_open_pull_requests(&self) -> bool {
         self.pull_requests.iter().any(|pull_request| {
             !self.pull_request_observations.iter().any(|observation| {

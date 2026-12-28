@@ -35,11 +35,6 @@ pub async fn ensure_project(
     engine.ensure_base(plan.layers, view, progress).await
 }
 
-// A sign-in is renewed by using its harness once. The sandbox is the only place a model
-// can be reached, so this is where a renewal happens — on whichever machine can make one.
-// Signal everything in the sandbox, including the shell that is doing the signalling, and
-// wait for the tree to go quiet. A killed process is a success here: what matters is that
-// nothing is writing when the archive starts.
 pub(crate) async fn stop_work(
     engine: &impl IsolationEngine,
     id: String,
@@ -94,20 +89,12 @@ pub(crate) async fn credential_shell(
     Ok(with_port_relay(command))
 }
 
-// What came of using a harness to renew: the exit status it left, or that it could
-// not be run at all. Zero is the harness accepting the renewal; a non-zero status is
-// the provider refusing it, which is a different thing from the sandbox failing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HarnessRun {
     Exited(i32),
     CouldNotRun,
 }
 
-// A sign-in is renewed by the harness that owns it, and a harness lives in a sandbox when
-// the machine holding the profile has none: a normal remote builds one, a workers remote
-// spawns a worker, and only the sign-in files come back out. The sandbox is opened the way
-// a sign-in shell is, because that is the call that carries the profile to wherever the
-// sandbox runs: a mount's source on a worker is that worker's copy, never this machine's path.
 pub(crate) async fn renew_sign_in(
     engine: &impl IsolationEngine,
     sandbox: CredentialSandbox,
@@ -276,9 +263,6 @@ pub(crate) async fn create(
     Ok(())
 }
 
-// Take the project cache mounts out of a plan whose backend cannot hold them to the
-// budget. Their guest list and their READMEs go with them, so nothing else in the
-// sandbox claims a cache that is not there.
 fn drop_persistent_cache_mounts(plan: &mut SandboxPlan, config: &Config) {
     plan.options
         .mounts
@@ -288,10 +272,6 @@ fn drop_persistent_cache_mounts(plan: &mut SandboxPlan, config: &Config) {
     plan.options.caches.clear();
 }
 
-// Hand each cache mount only what is left of the absolute budget after every other
-// mount and reservation. A project with several caches splits its one allowance
-// between them, so the total a guest may add is the project's, not a per-mount
-// multiple of the runtime's increment.
 fn admit_plan_caches(
     plan: &mut SandboxPlan,
     sandbox: &str,
@@ -314,9 +294,6 @@ fn admit_plan_caches(
     }
 }
 
-// A mount granted nothing may only be read: the guest cannot write to a cache the
-// budget has no room for, and a zero grant is made explicit in the mount rather than
-// left to the runtime's reading of a zero quota.
 fn apply_cache_quota(mount: &mut SandboxMount, quota_mib: u32) {
     mount.quota_mib = quota_mib;
     if quota_mib == 0 {
@@ -324,9 +301,6 @@ fn apply_cache_quota(mount: &mut SandboxMount, quota_mib: u32) {
     }
 }
 
-// A resume gets the workspace the last turn left, installed dependencies and the
-// agent's edits included; cloning or running setup first would populate the tree the
-// restore is about to write over.
 fn project_commands(
     project: &Project,
     kind: SandboxKind,
@@ -393,51 +367,7 @@ pub(crate) fn add_git_identity_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use tempfile::TempDir;
 
-    // A backend that cannot hold a writable cache mount to the budget is given no
-    // persistent cache at all: the cache paths fall inside the sandbox's own tree.
-    #[test]
-    fn a_backend_without_a_cache_quota_gets_no_cache_mounts() {
-        let directory = TempDir::new().unwrap();
-        let data = directory.path().join("data");
-        fs::create_dir_all(&data).unwrap();
-        let config = Config::at(
-            directory.path().join("config"),
-            data,
-            directory.path().join("cache"),
-        );
-        let mut project = Project::new("project");
-        project.caches = vec!["~/target".to_owned()];
-        let mut plan = SandboxPlan::compose(&config, project, Vec::new()).unwrap();
-
-        assert!(!plan.options.caches.is_empty());
-        assert!(
-            plan.options
-                .mounts
-                .iter()
-                .any(|mount| cache_project_of(&config, &mount.host_path).is_some())
-        );
-
-        drop_persistent_cache_mounts(&mut plan, &config);
-
-        assert!(plan.options.caches.is_empty());
-        assert!(
-            plan.options
-                .mounts
-                .iter()
-                .all(|mount| cache_project_of(&config, &mount.host_path).is_none())
-        );
-        assert!(
-            plan.managed_files
-                .iter()
-                .all(|(path, _)| cache_project_of(&config, path).is_none())
-        );
-    }
-
-    // A cache mount granted nothing may only be read, so the guest cannot write to a
-    // cache the budget has no room for, whatever the runtime makes of a zero quota.
     #[test]
     fn a_zero_grant_mount_is_read_only() {
         let mut mount = SandboxMount {

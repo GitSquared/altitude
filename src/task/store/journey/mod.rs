@@ -1,10 +1,3 @@
-// The journey's writes still have no production caller: the one-shot host's scripted
-// turn is the next slice, and until it is wired the start, settle and guarded append
-// here are exercised only by the disposable fixture. The read side does have one:
-// `altitude serve state` reads a task through `TaskState::read_task` and the shared
-// replay in `read`.
-#![allow(dead_code)]
-
 use std::error::Error;
 use std::future::Future;
 
@@ -21,7 +14,7 @@ mod sqlite;
 pub(crate) mod worker_turn;
 
 use super::TaskStore;
-use super::claim::{ClaimBackend, ClaimOutcome, TaskRevision, claim};
+use super::claim::{ClaimBackend, TaskRevision};
 use super::read::{TaskLog, TaskRead, TaskReadBackend};
 use super::reply::{ReplyBackend, ReplyOutcome, append_reply};
 use super::threads::instruction_wake;
@@ -31,9 +24,6 @@ use super::threads::instruction_wake;
 // store answers the journey with its own projection and its own guarded write and none
 // of the policy is restated.
 
-// The two answers an opt-in store must give for the journey to be usable: which shape
-// it is, and where it lives. SQLite is the default, so an absent `[store]` is the store
-// every existing path already uses.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreKind {
@@ -59,16 +49,6 @@ pub struct StoreSettings {
     pub url_env: Option<String>,
 }
 
-// A task a caller may ask the claim rule about. Discovery is deliberately not the
-// decision: a candidate is read here and the claim re-reads under its own guard, so a
-// task that stopped being due is refused there rather than trusted from the list.
-pub struct DueTask {
-    pub id: String,
-}
-
-// What a start read says: whether the task is still kept, the sandbox the run must be
-// recorded against, whether this turn id already landed (a retry of a lost
-// acknowledgment), and the append position the guard compares.
 pub struct StartRead {
     pub kept: bool,
     pub sandbox_id: Option<String>,
@@ -96,8 +76,6 @@ impl StartDraft {
     }
 }
 
-// What a start ended as. `Started` and `AlreadyStarted` both mean the turn is the
-// task's newest; only the path to it differs.
 pub enum StartOutcome {
     Started,
     AlreadyStarted,
@@ -105,23 +83,17 @@ pub enum StartOutcome {
     Contended,
 }
 
-// What an owner-scoped review acceptance ended as. `Accepted` and `AlreadyAccepted`
-// both mean the review asks nothing more; only the path to it differs. A retry after
-// the write is `AlreadyAccepted` and writes nothing.
 pub enum AcceptOutcome {
     Accepted,
     AlreadyAccepted,
     // The task exists but is another operator's. A caller must not be able to tell this
     // apart from `Missing`, so an unauthorized caller learns nothing.
     Foreign,
-    Refused(&'static str),
+    Refused,
     Missing,
     Contended,
 }
 
-// What a settle read says: the task's newest run, whether this run already ended or
-// was ended from outside, the operator words a pause must carry into the next turn,
-// and the append position.
 pub struct SettleRead {
     pub kept: bool,
     pub newest_turn_id: Option<String>,
@@ -139,20 +111,15 @@ pub struct SettleRead {
 pub enum SettleOutcome {
     Settled,
     AlreadySettled,
-    Refused(&'static str),
+    Refused,
     Contended,
 }
 
-// A bare kept-and-revision read for the appends between a start and a settle that are
-// not themselves a decision: a provisioning event, a thread opening, a pause.
 pub struct KeptRead {
     pub kept: bool,
     pub revision: TaskRevision,
 }
 
-// The operations the journey needs beyond the claim and the reply. Every method is a
-// single coherent read or a guarded write; the decision between them lives in the free
-// functions below, not in a backend.
 pub(super) trait JourneyBackend: ClaimBackend + ReplyBackend {
     fn read_start(
         &self,
@@ -194,17 +161,9 @@ pub(super) trait JourneyBackend: ClaimBackend + ReplyBackend {
     ) -> impl Future<Output = Result<bool, TaskError>> + Send;
 }
 
-// A guarded write re-reads when the append position moved under it. The bound is the
-// same shape the claim and the reply use.
 const JOURNEY_ATTEMPTS: usize = 4;
-// The same bound for a guarded acceptance: an append position that keeps moving under
-// every attempt is contended, and the caller keeps the id it retries under.
 const ACCEPT_ATTEMPTS: usize = 4;
 
-// The bounded start, written once over any backend. The sandbox equality is the same
-// guard the resident store uses, and the turn id makes a lost acknowledgment idempotent:
-// a retry that finds the turn already recorded recognises the write it already made
-// rather than writing a second one.
 pub(super) async fn record_start<B: JourneyBackend + Sync>(
     backend: &B,
     task_id: &str,
@@ -232,11 +191,6 @@ pub(super) async fn record_start<B: JourneyBackend + Sync>(
     Ok(StartOutcome::Contended)
 }
 
-// The bounded settle, written once over any backend. The newest-run check is the same
-// one `run_can_settle` makes, so a callback that arrives after a later attempt began, or
-// a replay of an ending already consumed, cannot pause or complete a task it no longer
-// owns. A yielding pause queues the operator words the run never read, in the same
-// write, so the pause and its continuation cannot be separated.
 pub(super) async fn record_settle<B: JourneyBackend + Sync>(
     backend: &B,
     task_id: &str,
@@ -255,29 +209,29 @@ async fn record_settle_on<B: JourneyBackend + Sync>(
 ) -> Result<SettleOutcome, TaskError> {
     for _ in 0..JOURNEY_ATTEMPTS {
         let Some(read) = backend.read_settle(task_id, turn_id).await? else {
-            return Ok(SettleOutcome::Refused("this task is no longer in play"));
+            return Ok(SettleOutcome::Refused);
         };
         if !read.kept {
-            return Ok(SettleOutcome::Refused("this task is no longer in play"));
+            return Ok(SettleOutcome::Refused);
         }
         if read.newest_turn_id.as_deref() != Some(turn_id) {
-            return Ok(SettleOutcome::Refused("a newer run owns this task"));
+            return Ok(SettleOutcome::Refused);
         }
         if read.already_ended {
             return Ok(SettleOutcome::AlreadySettled);
         }
         if read.ended_in_tracker {
-            return Ok(SettleOutcome::Refused("the tracker ended this task's work"));
+            return Ok(SettleOutcome::Refused);
         }
         if let Some(sandbox) = sandbox {
             let Some(current) = backend.read_start(task_id, turn_id).await? else {
-                return Ok(SettleOutcome::Refused("this task is no longer in play"));
+                return Ok(SettleOutcome::Refused);
             };
             if current.revision != read.revision {
                 continue;
             }
             if !current.kept || current.bound_sandbox_id.as_deref() != Some(sandbox) {
-                return Ok(SettleOutcome::Refused("the task's sandbox changed"));
+                return Ok(SettleOutcome::Refused);
             }
         }
         let mut batch = events.to_vec();
@@ -299,9 +253,6 @@ async fn record_settle_on<B: JourneyBackend + Sync>(
     Ok(SettleOutcome::Contended)
 }
 
-// The endings an operator can act on: an unanswered question, and a wait on pull
-// requests. A message that reached the task mid-turn takes the place of that second
-// action, so the pause carries it into the next turn instead of stopping on it.
 pub(super) fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
     use crate::task::TaskExecutionPauseReason::*;
     events.iter().any(|event| {
@@ -315,9 +266,6 @@ pub(super) fn has_yielding_pause(events: &[TaskHistoryEvent]) -> bool {
     })
 }
 
-// The rule the pause write and the next turn's opening share: a yielding pause queues
-// the unread instruction the run never saw, and the words it opens with are the
-// operator's when there are any, the pull requests' own words otherwise.
 pub(super) fn unread_wake(
     pending_inputs: &[TaskInput],
     pending_replies: &[PendingReply],
@@ -338,8 +286,6 @@ pub(super) fn unread_wake(
         .map(|input| UnreadWake::Opening(input.body.clone()))
 }
 
-// What a yielding pause queues with, before the prompt is rendered: the operator's
-// whole history, or the one instruction that opens it.
 pub(super) enum UnreadWake {
     Words,
     Opening(String),
@@ -354,9 +300,6 @@ impl UnreadWake {
     }
 }
 
-// The whole journey over a selected backend. The two answers the opt-in store cannot
-// give — the display projection and the resident's other operations — are documented on
-// the `serve` settings and the `state` subcommand, not modelled here.
 #[derive(Clone)]
 pub enum TaskState {
     Sqlite(TaskStore),
@@ -395,76 +338,6 @@ impl TaskState {
         }
     }
 
-    // The candidates a start may ask about, in the order the store would take them.
-    pub async fn discover_due(&self) -> Result<Vec<DueTask>, TaskError> {
-        match self {
-            Self::Sqlite(store) => store.discover_due().await,
-            Self::Postgres(state) => state.discover_due().await,
-        }
-    }
-
-    // The guarded claim, over the selected backend but decided by the shared verdict.
-    pub async fn claim(
-        &self,
-        task_id: &str,
-        claim_id: &str,
-        owner: &str,
-    ) -> Result<ClaimOutcome, TaskError> {
-        claim(self, task_id, claim_id, owner).await
-    }
-
-    // The sandbox a run for this task would be recorded against, or none before one
-    // is provisioned.
-    pub async fn sandbox_id(&self, task_id: &str) -> Result<Option<String>, TaskError> {
-        Ok(self
-            .read_start(task_id, "")
-            .await?
-            .and_then(|read| read.sandbox_id))
-    }
-
-    // Append events only if the task is still kept and its log has not moved. The
-    // caller retries with the read that refused it; a plain append is not a decision.
-    pub async fn append_guarded(
-        &self,
-        task_id: &str,
-        events: &[TaskHistoryEvent],
-    ) -> Result<bool, TaskError> {
-        for _ in 0..JOURNEY_ATTEMPTS {
-            let Some(read) = self.read_kept(task_id).await? else {
-                return Ok(false);
-            };
-            if !read.kept {
-                return Ok(false);
-            }
-            if JourneyBackend::append_guarded(self, task_id, read.revision, events).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    // The guarded start, over the selected backend but decided by the shared verdict.
-    pub async fn start(
-        &self,
-        task_id: &str,
-        draft: &StartDraft,
-    ) -> Result<StartOutcome, TaskError> {
-        record_start(self, task_id, draft).await
-    }
-
-    // The guarded settle, over the selected backend but decided by the shared verdict.
-    pub async fn settle(
-        &self,
-        task_id: &str,
-        turn_id: &str,
-        events: &[TaskHistoryEvent],
-    ) -> Result<SettleOutcome, TaskError> {
-        record_settle(self, task_id, turn_id, events).await
-    }
-
-    // The guarded reply, over the selected backend but decided by the shared verdict.
-    // The reply id is the durable identity a retried caller keeps: the Iroh request id,
-    // or a hosted webhook's verified delivery id.
     pub async fn reply(
         &self,
         operator: &str,
@@ -481,11 +354,6 @@ impl TaskState {
         append_reply(self, operator, task_id, &draft).await
     }
 
-    // The guarded, owner-scoped acceptance of one review thread, over the selected
-    // backend but decided by the shared read and committed under the shared guard. The
-    // task's owner is the first `intent_expressed` id and is immutable, so checking it
-    // before the guarded append authorizes without a second write path. Accepting is
-    // terminal: the review and the task are completed in one guarded batch.
     pub async fn accept_review_as(
         &self,
         operator: &str,
@@ -520,7 +388,7 @@ impl TaskState {
                 return Ok(if accepted {
                     AcceptOutcome::AlreadyAccepted
                 } else {
-                    AcceptOutcome::Refused("this task has no such accepted review")
+                    AcceptOutcome::Refused
                 });
             }
             // The task must be stopped on the operator's review, not on a transfer,
@@ -528,9 +396,7 @@ impl TaskState {
             if task.execution_status != TaskExecutionStatus::Paused
                 || task.execution_pause_reason != Some(TaskExecutionPauseReason::AwaitingOperator)
             {
-                return Ok(AcceptOutcome::Refused(
-                    "wait until the task is stopped on the operator before accepting it",
-                ));
+                return Ok(AcceptOutcome::Refused);
             }
             let Some(thread) = self
                 .threads(task_id)
@@ -538,17 +404,13 @@ impl TaskState {
                 .into_iter()
                 .find(|thread| thread.id == thread_id)
             else {
-                return Ok(AcceptOutcome::Refused("no such thread on this task"));
+                return Ok(AcceptOutcome::Refused);
             };
             if thread.kind != ThreadKind::ReadyForReview {
-                return Ok(AcceptOutcome::Refused(
-                    "only a review request can be accepted",
-                ));
+                return Ok(AcceptOutcome::Refused);
             }
             if thread.is_resolved() {
-                return Ok(AcceptOutcome::Refused(
-                    "only an open review request can be accepted",
-                ));
+                return Ok(AcceptOutcome::Refused);
             }
             let events = [
                 TaskHistoryEvent::ReviewAccepted {
@@ -565,9 +427,6 @@ impl TaskState {
         Ok(AcceptOutcome::Contended)
     }
 
-    // The task as a run reads it, folded from the log by the shared replay. This is
-    // the read a one-shot host's kickoff and recovery make, without the display
-    // projection those paths must not need.
     pub async fn read_task(&self, task_id: &str) -> Result<Option<TaskRead>, TaskError> {
         super::read::read_task(self, task_id).await
     }
@@ -576,9 +435,6 @@ impl TaskState {
         super::read::read_tasks(self).await
     }
 
-    // Whether any task still owes the store a claim, a launch, a workspace or a source
-    // release. The resident reads it before opening admission and again before giving
-    // its store-wide ownership back.
     pub(crate) async fn has_unsettled_work(&self) -> Result<bool, TaskError> {
         Ok(self
             .read_tasks()

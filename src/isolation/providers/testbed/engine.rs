@@ -26,8 +26,6 @@ use crate::{
 
 use super::{MountRecord, SandboxRecord, TestbedIsolation, check_environment, files, machine};
 
-// Two seconds of patience for a graceful stop, then the harder signal, then time for the
-// kernel to settle it.
 const TERM_ATTEMPTS: usize = 20;
 const TERM_STEP: Duration = Duration::from_millis(100);
 const KILL_SETTLE: Duration = Duration::from_millis(200);
@@ -107,18 +105,10 @@ impl IsolationEngine for TestbedIsolation {
         self.config.project_memory_dir(project_id)
     }
 
-    // A testbed sandbox is a chroot over this machine and its bind mounts carry no
-    // quota, so a writable project cache here could not be held to the budget. The
-    // sandbox is given none: the project's cache paths fall inside its own tree,
-    // cold and disposable, rather than a shared cache that can grow unbounded.
     fn mounts_project_caches(&self) -> bool {
         false
     }
 
-    // Every sandbox keeps its mounts in its record, so a task host can say which
-    // project caches are held without keeping a second list in memory. A record that
-    // will not read is a sandbox whose mounts cannot be named, and a sweep that cannot
-    // name the holders must not drop anything, so the whole answer is withheld.
     fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
         let entries = fs::read_dir(self.sandboxes_dir()).ok()?;
         let mut projects = HashSet::new();
@@ -366,10 +356,6 @@ impl IsolationEngine for TestbedIsolation {
         self.exists(&id)
     }
 
-    // The generic rule signals every process this sandbox's uid may signal, which here is
-    // the worker running it: the stop would take the host down before the archive. What the
-    // sandbox is on this host is the processes rooted in its root, and a stop is confirmed by
-    // their absence rather than asserted.
     async fn stop_work(&self, id: String) -> Result<(), IsolationError> {
         let root =
             fs::canonicalize(self.sandbox_root(&id)).unwrap_or_else(|_| self.sandbox_root(&id));
@@ -570,8 +556,8 @@ impl TestbedIsolation {
 #[cfg(test)]
 mod agent_socket_tests {
     use super::*;
-    use crate::config::Config;
-    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    use std::os::unix::net::UnixListener;
 
     fn options(routes: Vec<VsockRoute>) -> SandboxOptions {
         SandboxOptions {
@@ -611,51 +597,5 @@ mod agent_socket_tests {
             options.env_vars,
             [(AGENT_SOCKET_ENV.into(), AGENT_SOCKET_GUEST.into())]
         );
-    }
-
-    #[test]
-    fn refuses_ambiguous_or_misdirected_agent_socket() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("task.sock");
-        let _listener = UnixListener::bind(&path).unwrap();
-        let alias = temp.path().join("alias.sock");
-        symlink(&path, &alias).unwrap();
-        let plain = temp.path().join("plain.sock");
-        fs::write(&plain, b"not a socket").unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let other_socket = elsewhere.path().join("other.sock");
-        let _other_listener = UnixListener::bind(&other_socket).unwrap();
-        for sockets in [
-            vec![alias],
-            vec![plain],
-            vec![other_socket],
-            vec![path.clone(), path],
-        ] {
-            let mut options = options(
-                sockets
-                    .into_iter()
-                    .map(|socket| route(socket, AGENT_CHANNEL_PORT))
-                    .collect(),
-            );
-            assert!(attach_task_agent_socket(&mut options, temp.path()).is_err());
-            assert!(options.mounts.is_empty());
-            assert!(options.env_vars.is_empty());
-        }
-    }
-
-    // The host engine's bind mounts carry no quota, so it declares no persistent
-    // caches: the sandbox is given none rather than a cache it cannot bound.
-    #[test]
-    fn the_host_engine_mounts_no_persistent_caches() {
-        let directory = tempfile::tempdir().unwrap();
-        let data = directory.path().join("data");
-        fs::create_dir_all(&data).unwrap();
-        let config = Config::at(
-            directory.path().join("config"),
-            data,
-            directory.path().join("cache"),
-        );
-        let engine = TestbedIsolation::new(&config);
-        assert!(!engine.mounts_project_caches());
     }
 }

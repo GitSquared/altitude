@@ -51,9 +51,6 @@ where
     ) -> Result<(Task, Turn, RunningCommand), TaskRecorderError> {
         self.start_autopilot_turn(task, "The operator has returned control to altitude. Review the preceding conversation and current workspace state, then continue the task autonomously wherever the original intent reasonably permits. Do not wait for routine confirmation.", None).await
     }
-    // A shell in the sandbox the operator is working in. It is not a run and it says
-    // nothing in the task's history: the agent is at its prompt while this is open,
-    // and what the operator types here is theirs to look at, not a task event.
     pub(crate) async fn start_task_shell(
         &self,
         task: &Task,

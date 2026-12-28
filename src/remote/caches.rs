@@ -20,26 +20,16 @@ use crate::config::Config;
 use crate::remote::protocol::{read_frame, write_frame};
 use crate::remote::server::WorkerHost;
 
-// A host dials this to hand a project's cache to its master, or to ask for the one a
-// host left. It is neither the link (clients and their tasks) nor the worker ALPN (the
-// master asking a host for compute): it is a different conversation.
 pub(crate) const CACHE_ALPN: &[u8] = b"altitude/caches/1";
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
-// The one assumption behind every cache bound: a host moves a cache to or from the
-// master at about this rate (200 Mbit/s). A cache that cannot cross within its patience
-// at that rate is not worth having, so the size cap is the rate times the patience, and
-// the same patience bounds the download, the upload and the packing that precedes it.
 const CACHE_THROUGHPUT: u64 = 25 * MIB;
 pub(crate) const CACHE_PATIENCE: Duration = Duration::from_secs(2 * 60);
 
-// Bounds what a host can put on its master's disk: as much as can cross the link within
-// its patience, so a cache is never stored only to be too slow to fetch.
 pub(crate) const CACHE_MAX_BYTES: u64 = CACHE_THROUGHPUT * CACHE_PATIENCE.as_secs();
 
-// Eviction is a bucket, not a count of files: what costs is bytes.
 const CACHE_BUDGET: u64 = 32 * GIB;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,10 +58,6 @@ pub(crate) enum CacheReply {
     Failed(String),
 }
 
-// What a master keeps of what its hosts leave: one cache per image and project, held
-// only to the byte budget. Only a joined host may call, with its own token. A host is
-// still trusted to say which image it is and which project a cache is for: a project's
-// id is an unguessable UUID.
 pub(crate) struct CacheStore {
     dir: PathBuf,
     // Where a receive writes before it is a cache. Emptied when the store opens: a
@@ -147,9 +133,6 @@ impl CacheStore {
         Ok(len)
     }
 
-    // The one guard on what the store costs, checked where it can change and nowhere
-    // else: after a write, while the store is over its budget, drop the cache nobody
-    // has written since.
     fn enforce_budget(&self, keep: &Path) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
@@ -309,9 +292,6 @@ fn ensure_writable(directory: &Path) -> io::Result<()> {
     fs::remove_file(&probe)
 }
 
-// The cache as it arrives. Kept beside where it will live, so finishing it is a
-// rename on one filesystem: a half-received cache would be one a host restores and
-// cannot unpack.
 async fn receive(recv: &mut RecvStream, destination: &Path, len: u64) -> Result<PathBuf, String> {
     let incoming = destination.with_extension("incoming");
     let mut file = AsyncFile::create(&incoming)

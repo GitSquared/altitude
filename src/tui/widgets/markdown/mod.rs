@@ -14,10 +14,6 @@ use super::palette;
 use crate::task::picture;
 use crate::tui::links::{self, Link};
 
-// A body as a surface draws it: its lines, and the pictures it carries at the place
-// it names them — a mermaid fence, or a reference to a picture the host has already
-// stored. A picture takes the line it comes after, so the words below it start below
-// it rather than the picture being moved to the end of what was written.
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub pictures: Vec<Picture>,
@@ -31,8 +27,6 @@ pub struct Picture {
     pub source: String,
 }
 
-// Where a link's words landed, one run per line they wrap onto: the cells a surface
-// makes clickable once the frame holding them is on screen.
 pub struct Anchor {
     pub line: usize,
     pub column: usize,
@@ -398,9 +392,6 @@ impl Block {
         self.pictures.push(Picture { after, source });
     }
 
-    // A picture the host has already stored is named by the digest of its bytes, which
-    // is the same picture on every machine that holds them: a surface that draws it
-    // gets that name and nothing else has to be said about it.
     fn stored(&self, url: &str) -> Option<String> {
         if !self.draws_pictures {
             return None;

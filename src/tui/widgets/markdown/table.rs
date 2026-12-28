@@ -15,7 +15,6 @@ pub(super) struct Table {
     pub body: Vec<Vec<String>>,
 }
 
-// One cell of padding on each side of a column, and a border between neighbours.
 const LEAST: usize = 1;
 
 // A table is a grid with borders of its own: every cell is padded to the width of its

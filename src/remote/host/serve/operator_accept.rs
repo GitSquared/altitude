@@ -10,13 +10,6 @@ use crate::{
 
 use super::{operator::refused, settings::ServeSettings};
 
-// Accept one of the authenticated operator's own review threads: the terminal control
-// operation. It goes through the shared guarded acceptance, which checks the owner, the
-// paused task and the review thread under the same read-and-guard shape the reply uses,
-// and completes the review and the task in one write.
-//
-// A task that is absent and one that belongs to another operator answer the same way, so
-// the route does not become a way to enumerate other operators' tasks.
 pub(super) async fn execute(
     config: &Config,
     settings: &ServeSettings,
@@ -42,7 +35,7 @@ pub(super) async fn execute(
         }
         // The task is the operator's but the thread is not acceptable: not this route's
         // to explain, and it names nothing of another operator's.
-        AcceptOutcome::Refused(_) => Ok(refused("forbidden")),
+        AcceptOutcome::Refused => Ok(refused("forbidden")),
         AcceptOutcome::Contended => Ok(refused("conflict")),
     }
 }

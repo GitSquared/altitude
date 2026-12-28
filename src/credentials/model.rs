@@ -27,9 +27,6 @@ impl Service {
         Self::ALL.into_iter().find(|service| service.owns(id))
     }
 
-    // A credential id is the service's profile, either bare or with the operator's
-    // own name under it: a settings file from before credentials were named keeps
-    // one credential per service, and its id is the profile alone.
     pub fn owns(self, id: &str) -> bool {
         id == self.id()
             || id

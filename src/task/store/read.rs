@@ -17,8 +17,6 @@ use crate::task::{
     TaskExecutionStatus, TaskHistoryEvent, TaskInput, ThreadAuthor,
 };
 
-// The row that names a task, read apart from its events. One shape serves both
-// stores, so the replay never sees a store-shaped difference.
 #[derive(sqlx::FromRow)]
 pub(super) struct TaskLogRow {
     pub id: String,
@@ -28,9 +26,6 @@ pub(super) struct TaskLogRow {
     pub created_at_ms: i64,
 }
 
-// The facts a store keeps outside the log, on the row that names the task. `host`
-// and `agent_kind` are fixed at founding; `removed_at_ms` says whether the task is
-// still in play.
 pub(super) struct TaskLog {
     pub id: String,
     pub agent_kind: Option<AgentKind>,
@@ -40,9 +35,6 @@ pub(super) struct TaskLog {
     pub events: Vec<(i64, TaskHistoryEvent)>,
 }
 
-// The task as a run needs to read it. Every field is derived from the log, so the
-// same history answers the same way on any store, and `replay` is the only place the
-// derivation is written.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TaskRead {
     pub id: String,
@@ -83,10 +75,6 @@ impl TaskRead {
         self.execution_status == TaskExecutionStatus::Pending && self.arrived_from.is_none()
     }
 
-    // Work a coordinator still owes the store rather than the task: a start it claimed
-    // and did not spend, a sandbox it has, a launch whose outcome it never recorded, or
-    // a source release it never confirmed. A resident may release its hold only when
-    // none of these is left behind.
     pub(crate) fn has_unsettled_work(&self) -> bool {
         self.start_claim.is_some()
             || self.has_sandbox
@@ -234,9 +222,6 @@ impl TaskRead {
     }
 }
 
-// What a store must answer for a task to be read from its log: the row that names it
-// and the events that describe it, in append order. Both come from one place so the
-// replay is the only projection.
 pub(super) trait TaskReadBackend {
     fn read_task_log(
         &self,
@@ -266,9 +251,6 @@ pub(super) async fn read_tasks<B: TaskReadBackend + Sync>(
         .collect())
 }
 
-// The variants that carry `execution_status`, matched where the field lives so a
-// variant that merely has a status-like field is not mistaken for one that moves the
-// task.
 fn status_of(event: &TaskHistoryEvent) -> Option<TaskExecutionStatus> {
     match event {
         TaskHistoryEvent::IntentExpressed {

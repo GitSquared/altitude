@@ -21,9 +21,6 @@ const SUBTITLE: &str = "We detected these existing credentials on the host machi
 const OFFER: &str = "↩ to import";
 const TAKEN: &str = "✓ imported";
 
-// The credentials a setup step found on this machine, offered before its picker opens:
-// importing one is the step's own sign-in, so it happens on the row and nothing
-// asks twice.
 pub struct ImportCredentials {
     host: String,
     rows: Vec<Row>,

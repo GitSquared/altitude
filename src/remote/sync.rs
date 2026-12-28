@@ -10,10 +10,6 @@ use crate::{
 
 use super::LinkClient;
 
-// Syncing a configuration is one mechanism in both directions: what this machine has that
-// the other needs goes out, and what the other kept that outlasts this machine's comes
-// back. A client that has been away is holding a spent sign-in, and sending it would undo
-// what the remote refreshed while nobody was looking, so this happens before the push.
 pub(crate) async fn reconcile_sign_ins(client: &LinkClient, peer: EndpointAddr, config: &Config) {
     let agents = AgentEngines::new();
     for profile in keeper::profiles(config) {

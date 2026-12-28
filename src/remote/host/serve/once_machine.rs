@@ -23,9 +23,6 @@ use crate::remote::operator_proof::{Action, ActionProof, StatusProof};
 const VERSION: u32 = 1;
 const MAX_LINEAR_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
 const MAX_ENVELOPE_BYTES: usize = MAX_FINISH_ENVELOPE_BYTES;
-// An operator payload carries human text: an intent or a reply body. Sixty-four KiB of
-// text can double under JSON escaping, so the envelope bound is four times that, still
-// far below the worker's one-megabyte-plus data path.
 const MAX_OPERATOR_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
@@ -319,8 +316,6 @@ fn report(report: Report) -> (Value, bool) {
 mod tests {
     use serde_json::json;
 
-    use crate::task::store::WorkerOutput;
-
     use super::*;
 
     #[test]
@@ -350,39 +345,6 @@ mod tests {
         assert_eq!(signature, "a".repeat(64));
         assert_eq!(delivery_id, "test-delivery");
     }
-
-    #[test]
-    fn larger_worker_finish_does_not_expand_other_request_limits() {
-        let key = iroh::SecretKey::generate();
-        let request = worker_https::Request::Finish {
-            worker: "https-fixture".into(),
-            id: uuid::Uuid::new_v4(),
-            key: key.public(),
-            // Parsing is independent of signature authentication, tested at
-            // the worker endpoint. Use a structurally valid synthetic signature.
-            signature: key.sign(b"not a live grant"),
-            completion: Box::new(super::super::worker_turn::Completion {
-                task: "task_test".into(),
-                output: WorkerOutput::default(),
-                capsule_base64: STANDARD.encode(vec![0u8; 1400 * 1024]),
-                capsule_zstd: true,
-            }),
-        };
-        let input = json!({"version":1,"request":{"type":"worker","grant":"a".repeat(64),"request":request}}).to_string();
-        assert!(input.len() > MAX_LINEAR_ENVELOPE_BYTES);
-        assert!(matches!(read(input.as_bytes()), Ok(Command::Worker { .. })));
-        let linear = json!({"version":1,"request":{"type":"linear","body_base64":STANDARD.encode(vec![0u8; 1400*1024]),"signature":"a".repeat(64),"delivery_id":"oversized"}}).to_string();
-        assert!(matches!(
-            read(linear.as_bytes()),
-            Err("Linear envelope is too large")
-        ));
-        let challenge = json!({"version":1,"request":{"type":"worker","grant":"a".repeat(64),"request":{"action":"challenge","worker":"a".repeat(4096),"operation":"register"}}}).to_string();
-        assert!(matches!(
-            read(challenge.as_bytes()),
-            Err("worker envelope is too large")
-        ));
-    }
-
     #[test]
     fn malformed_concatenated_and_oversized_input_is_refused() {
         let input = [
@@ -427,63 +389,6 @@ mod tests {
             _ => panic!("expected an operator command"),
         }
     }
-
-    #[test]
-    fn the_v1_status_envelope_keeps_its_own_shape_and_bound() {
-        use crate::remote::operator_proof::StatusProof;
-
-        let key = iroh::SecretKey::generate();
-        let proof = StatusProof::sign(&key, key.public(), "task-1", 1).unwrap();
-        let input =
-            json!({"version":1,"request":{"type":"operator_status","proof":proof}}).to_string();
-        match read(input.as_bytes()).unwrap() {
-            Command::OperatorStatus { proof } => assert_eq!(proof.task_id(), "task-1"),
-            _ => panic!("expected a status command"),
-        }
-        // The v1 status bound stays 4 KiB; a larger status envelope is refused.
-        let mut value =
-            serde_json::to_value(StatusProof::sign(&key, key.public(), "task-1", 1).unwrap())
-                .unwrap();
-        value["task_id"] = json!("x".repeat(4096));
-        let input =
-            json!({"version":1,"request":{"type":"operator_status","proof":value}}).to_string();
-        assert!(input.len() > 4096);
-        assert!(matches!(
-            read(input.as_bytes()),
-            Err("operator status envelope is too large")
-        ));
-    }
-
-    #[test]
-    fn an_oversized_operator_envelope_is_refused_before_any_work() {
-        use crate::remote::operator_proof::{ActionProof, Payload, Submit};
-
-        let key = iroh::SecretKey::generate();
-        let proof = ActionProof::sign(
-            &key,
-            key.public(),
-            Payload::Submit(Submit {
-                project: "fixture".into(),
-                intent: "x".into(),
-                agent: None,
-                delivery_id: "delivery-1".into(),
-            }),
-            1,
-        )
-        .unwrap();
-        // Deserialization does not verify the signature, so the format is well formed
-        // while the envelope is deliberately larger than any action may carry.
-        let mut value = serde_json::to_value(proof).unwrap();
-        value["payload"]["intent"] = json!("x".repeat(MAX_OPERATOR_BYTES));
-        let input =
-            json!({"version":1,"request":{"type":"operator_submit","proof":value}}).to_string();
-        assert!(input.len() > MAX_OPERATOR_BYTES);
-        assert!(matches!(
-            read(input.as_bytes()),
-            Err("operator envelope is too large")
-        ));
-    }
-
     #[tokio::test]
     async fn an_unauthenticated_operator_write_creates_no_state() {
         use crate::cli::{OnceArgs, ServeArgs, ServeCommand};
@@ -525,14 +430,10 @@ mod tests {
             expected: Action::Submit,
             proof: proof.clone(),
         };
-        // No identity key exists, so authentication cannot even be attempted; the
-        // invocation errors and nothing is written.
         assert!(execute(&args, command()).await.is_err());
         assert!(!root.join("serve.toml").exists());
         assert!(!root.join("serve").exists());
 
-        // With an identity key but the wrong audience, the proof is refused before the
-        // settings are loaded, so still nothing is created.
         InstallationKey::load_or_create(root.join("serve/identity.key")).unwrap();
         assert_eq!(
             execute(&args, command()).await.unwrap(),

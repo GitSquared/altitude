@@ -121,9 +121,6 @@ pub(super) fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
         app.thread_activity_scroll = u16::MAX;
         return;
     }
-    // A line the agent reported is one reading, however many rows it needs: it gets a
-    // mark where it starts so a wrapped row is not mistaken for a new one, and the
-    // newest one is at full strength across all of its rows rather than its tail.
     const MARK_WIDTH: u16 = 2;
     let text_width = body.width.saturating_sub(MARK_WIDTH).max(1);
     let mut rows: Vec<(String, bool, Style, char)> = Vec::new();
@@ -184,9 +181,6 @@ pub(super) fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-// The newest line is the one being read, and everything above it is there to be looked
-// back through. What the agent says is the thing itself; a thought it is having is the
-// draft of it, so a thought sits a step back from where its age would put it.
 fn activity_tone(kind: ActivityKind, newest: bool) -> Style {
     match (kind, newest) {
         (ActivityKind::Thinking, true) => palette::muted(),

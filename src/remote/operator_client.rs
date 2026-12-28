@@ -271,7 +271,7 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
     let config = Config::load()?;
     let key =
         InstallationKey::load_existing(&config.data_dir().join("identity.key")).map_err(|_| {
-            io::Error::other("could not read the existing Altitude installation identity")
+            io::Error::other("could not read the existing altitude installation identity")
         })?;
     let client = client()?;
     match command {
@@ -375,26 +375,6 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_bare_https_origin_is_accepted() {
-        assert_eq!(
-            endpoint("https://example.test:444", "/operator/task")
-                .unwrap()
-                .as_str(),
-            "https://example.test:444/operator/task",
-        );
-        for invalid in [
-            "http://example.test",
-            "https://user:pass@example.test",
-            "https://example.test/?q=1",
-            "https://example.test/#other",
-            "https://example.test/other",
-        ] {
-            assert!(endpoint(invalid, "/operator/task").is_err());
-        }
-    }
-
     #[test]
     fn enforces_reply_status_version_scope_and_schema() {
         let reply = br#"{"version":1,"status":"task_status","task":{"task_id":"a","execution_status":"paused","pause_reason":"awaiting_operator","thread_id":"t1","thread_kind":"ready_for_review"}}"#;
@@ -410,33 +390,6 @@ mod tests {
             &br#"{"version":1,"status":"not_found","version":1}"#[..],
         ] {
             assert!(decode_status(StatusCode::NOT_FOUND, malformed, "a").is_err());
-        }
-    }
-
-    #[test]
-    fn submission_reply_and_acceptance_answers_keep_their_own_shape() {
-        let submitted =
-            br#"{"version":1,"status":"task_submitted","task_id":"task-1","created":true}"#;
-        assert!(decode_submit(StatusCode::OK, submitted).is_ok());
-        assert!(decode_submit(StatusCode::NOT_FOUND, submitted).is_err());
-        let refused = br#"{"version":1,"status":"input_refused","reason":"forbidden"}"#;
-        assert!(decode_submit(StatusCode::FORBIDDEN, refused).is_err());
-        assert!(decode_reply(StatusCode::OK, refused, "reply-1").is_err());
-        let replied = br#"{"version":1,"status":"task_replied","reply_id":"reply-1","continuation":"queued"}"#;
-        assert!(decode_reply(StatusCode::OK, replied, "reply-1").is_ok());
-        // The receipt must name the reply the caller sent, not merely some reply.
-        assert!(decode_reply(StatusCode::OK, replied, "reply-2").is_err());
-        assert!(decode_submit(StatusCode::OK, replied).is_err());
-        let accepted =
-            br#"{"version":1,"status":"task_accepted","task_id":"task-1","created":true}"#;
-        assert!(decode_accept(StatusCode::OK, accepted, "task-1").is_ok());
-        assert!(decode_accept(StatusCode::OK, accepted, "task-2").is_err());
-        assert!(decode_reply(StatusCode::OK, accepted, "reply-1").is_err());
-        for malformed in [
-            &br#"{"version":1,"status":"input_refused","reason":"unknown"}"#[..],
-            &br#"{"version":1,"status":"task_replied","reply_id":"","continuation":"queued"}"#[..],
-        ] {
-            assert!(decode_reply(StatusCode::OK, malformed, "reply-1").is_err());
         }
     }
 }

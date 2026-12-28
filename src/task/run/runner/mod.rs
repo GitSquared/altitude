@@ -123,11 +123,6 @@ impl<E> TaskRunner<E>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    // Built dormant under every interface: nothing is scheduled until the sandbox runtime
-    // can make a sandbox and the tasks this machine held are recovered, which `resume`
-    // does once, the same way under the TUI and under serve. Construction starts
-    // nothing, so a caller can handle a command and return without a scheduler left
-    // behind.
     pub fn new(recorder: TaskRecorder<E>) -> (Self, mpsc::UnboundedReceiver<TaskExecutionUpdate>) {
         Self::with_admission(recorder, false)
     }
@@ -140,10 +135,6 @@ where
         (runner, updates)
     }
 
-    // The start every interface shares once the runtime is ready. Pictures nothing names
-    // are swept while no turn can be naming one, the tasks this machine held are
-    // recovered, and admission opens. A caller that owns a shared store can split the
-    // two: `recover` first, decide whether recovery settled, and only then open.
     pub async fn resume(&self) -> Vec<Result<Task, TaskRecorderError>> {
         let recovered = self.recover().await;
         self.enable_admission();
@@ -193,9 +184,6 @@ where
         (runner, receiver)
     }
 
-    // The periodic work only a resident host does: sampling the machine so room opens
-    // as it frees, and observing the pull requests tasks wait on. A dormant
-    // host starts neither, and a runner already watching starts nothing a second time.
     fn watch_for_work(&self) {
         if self.watching.swap(true, Ordering::AcqRel) {
             return;
@@ -208,9 +196,6 @@ where
         self.recorder.task(task_id).await
     }
 
-    // Where every task waiting for room stands, read once for the whole queue. A
-    // client cannot number the queue a machine is serving: the order is the order the
-    // machine takes them in, so the machine is where the answer comes from.
     pub fn places(&self, tasks: &[Task]) -> HashMap<String, QueuePlace> {
         let holding = self.pressure();
         let on_machine = tasks.iter().filter(|task| task.facts.has_sandbox).count();
@@ -288,12 +273,6 @@ where
         Ok(())
     }
 
-    // The operator's reply, proven against the task's owner. A transport says who is
-    // asking; the task says whether they may, so the rule lives below any one link.
-    // The store proves it in the same transaction that records the reply; the resident
-    // host adds the admission wake that only a driver has. `reply_id` is the caller's
-    // identity for one reply, so its own retry lands once; absent, the store mints one
-    // and no idempotency is promised across that caller.
     pub async fn reply_for_operator(
         &self,
         operator: &str,
@@ -309,10 +288,6 @@ where
         Ok(())
     }
 
-    // The task a thread belongs to, proven to be the operator's and still in play. A
-    // removed task keeps its threads readable, so being in the list is the check that
-    // it is still active. This guards resolve and accept, whose own writes already ask
-    // for the state they need.
     pub async fn task_for_thread(
         &self,
         operator: &str,
@@ -368,10 +343,6 @@ where
         Ok(())
     }
 
-    // The same plain message from a transport that says who is asking. The store
-    // proves the task is still kept and theirs in the transaction that records the
-    // message; the resident host adds the admission wake that only a driver has. A
-    // caller-owned delivery id makes a retry of the same message land once.
     pub async fn express_input_for_operator(
         &self,
         operator: &str,
@@ -386,9 +357,6 @@ where
         Ok(())
     }
 
-    // Accepting is the end of a task whichever door it came through, and the ending is
-    // announced here rather than by whoever asked for it: every surface watching learns
-    // that the task finished, rather than reading a card until something refreshes.
     pub async fn accept(&self, task_id: &str, thread_id: &str) -> Result<(), TaskRecorderError> {
         let task = self.recorder.accept_review(task_id, thread_id).await?;
         tracing::debug!(task = %task.id, thread = %thread_id, "a task was accepted");

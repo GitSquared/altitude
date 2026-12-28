@@ -1,4 +1,4 @@
-"""Loopback-only HTTPS smoke for a real Altitude worker + serve-once binary.
+"""Loopback-only HTTPS smoke for a real altitude worker + serve-once binary.
 Run with a disposable Linux container and a verified local test binary. This
 creates no public listener, contacts no provider and uses a temporary SQLite DB.
 """

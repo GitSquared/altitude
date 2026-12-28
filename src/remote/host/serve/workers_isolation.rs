@@ -39,18 +39,11 @@ use crate::remote::bundle::ProfileBundle;
 
 use super::workers::WorkerFleet;
 
-// What a host is given beyond its cache upload's own bound to take its sandbox down.
 const REMOVE_MARGIN: Duration = Duration::from_secs(60);
 
-// How long recovery gives a host the record already names to become visible again:
-// three heartbeats, the same silence the fleet calls a host gone. A host still
-// running after the master restarted at the same address re-registers within one;
-// one that is truly gone costs this wait once per invocation and is then kept, not
-// rebuilt over.
 const RECONNECT_PATIENCE: Duration = Duration::from_secs(30);
 const RECONNECT_POLL: Duration = Duration::from_millis(250);
 
-// These calls return one answer and do not carry profiles, credentials or file streams.
 enum WorkerControlCall {
     Create {
         id: String,
@@ -125,9 +118,6 @@ impl WorkerControl for IrohWorkerControl {
     }
 }
 
-// The isolation provider for a master that has no sandbox runtime of its own: it
-// spawns a disposable host per sandbox and speaks to it over the link. The master
-// keeps every task's state; a host only ever holds one sandbox's compute.
 #[derive(Clone)]
 pub(crate) struct WorkersIsolation {
     control: Arc<dyn WorkerControl>,
@@ -156,9 +146,6 @@ impl WorkersIsolation {
         }
     }
 
-    // Unanswered is not absent: only a host that answers can say it does not hold
-    // this sandbox. A host that is not connected may join again with the sandbox
-    // still on it, so the question is left open rather than answered for it.
     async fn sandbox_liveness_of(&self, id: &str) -> SandboxLiveness {
         if self.fleet.was_removed(id) {
             return SandboxLiveness::Exited;
@@ -254,9 +241,6 @@ impl WorkersIsolation {
         self.call_on(id, call).await
     }
 
-    // A host is given the agent channels of the sandbox it will hold, and may carry no
-    // others. The host is named for the sandbox, so a master that restarts asks for the
-    // name the record already carries.
     async fn provision_host(
         &self,
         id: &str,
@@ -276,12 +260,6 @@ impl WorkersIsolation {
         let _ = self.fleet.deprovision_worker(id).await;
     }
 
-    // The end of a sandbox's host, for a removal and for a park alike: the host hands its
-    // project cache back and the master destroys it. Only a host that confirmed the
-    // sandbox gone is destroyed, and the host is a second thing from the sandbox: a
-    // teardown that fails leaves a billable machine, so the failure is returned rather
-    // than reported and dropped. A caller that answers a durable release keeps the
-    // obligation instead, and the retry's `Remove` is safe because the sandbox is gone.
     async fn release_host(&self, id: &str) -> Result<(), IsolationError> {
         let bound = CACHE_PATIENCE + REMOVE_MARGIN;
         let removed = match time::timeout(
@@ -434,14 +412,10 @@ fn extract_tree(tar_path: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-// The first four bytes of every zstd frame.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
-// What a capsule must leave free on the master: its database and the other tasks' writes
-// share this disk, and they fail with it when it fills.
 const CAPSULE_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 
-// Room held for one capture while it arrives, given back when it is dropped.
 struct CaptureRoom {
     capturing_bytes: Arc<AtomicU64>,
     held: AtomicU64,
@@ -579,9 +553,6 @@ impl IsolationEngine for WorkersIsolation {
         self.config.project_memory_dir(project_id)
     }
 
-    // A host holds its own project caches; this machine holds none of them, so no
-    // project's cache tree here is a running sandbox's. It is an answer rather than a
-    // shrug, because it is exactly true.
     fn mounted_cache_projects(&self) -> Option<HashSet<String>> {
         Some(HashSet::new())
     }
@@ -921,9 +892,6 @@ impl IsolationEngine for WorkersIsolation {
         self.sandbox_liveness_of(&id).await
     }
 
-    // Wait, without running the provision script, until every name the record carries
-    // is connected again or the patience runs out. A host that reconnects on its own is
-    // the one a restarted master must find; provisioning here could be a second host.
     async fn await_reconnect(&self, sandbox_ids: &[String]) {
         let deadline = Instant::now() + RECONNECT_PATIENCE;
         loop {

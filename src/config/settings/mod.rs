@@ -186,9 +186,6 @@ mod credentials;
 mod validate;
 
 impl Settings {
-    // Settings written before their keys were renamed are read under the new names, so
-    // the first start of a newer altitude carries an operator's settings over instead of
-    // dropping what it no longer recognises. Whatever reads settings reads them here.
     pub fn from_toml(source: &str) -> Result<Self, ParseError> {
         Self::from_table(toml::from_str(source)?).map(|(settings, _)| settings)
     }

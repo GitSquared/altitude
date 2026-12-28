@@ -13,15 +13,6 @@ use super::files::{carry_in, carry_out, confirm_arrival, disagreement, read_arch
 const TREE_ARCHIVE: &str = "/tmp/altitude-tree.tar";
 const ARRIVAL_ARCHIVE: &str = "/tmp/altitude-arrival.tar";
 
-// A tree leaves a sandbox as one file, and what left is held against what the
-// sandbox says it has before a byte of it is believed.
-//
-// The sandbox's own tar is what concatenates the tree: fourteen thousand files cost
-// fourteen thousand open-read-close round trips through the filesystem protocol and
-// about a fifth of a second through `tar`. It is not trusted with the tree, only
-// with the bytes — the walk through the filesystem protocol is what the archive is
-// checked against, and a disagreement ends the transfer rather than travelling as a
-// capsule short of work.
 pub(super) async fn carry_tree_out(
     id: &str,
     root: &str,
@@ -78,13 +69,6 @@ pub(super) async fn carry_tree_out(
     Ok(tree.whole)
 }
 
-// A tree arrives as one file, is unpacked by the sandbox's own tar, and the checkout
-// is then read to prove the tree standing there is the tree the capsule carries.
-//
-// Nothing writes through a link: `tar -x` replaces a name that collides with what it
-// is unpacking rather than following it, which is why there is no pass to refuse the
-// links beforehand. A checkout may hold more than the capsule, because the clone on
-// this side brought files of its own; it may not hold less.
 pub(super) async fn put_tree_in(
     id: &str,
     source: PathBuf,

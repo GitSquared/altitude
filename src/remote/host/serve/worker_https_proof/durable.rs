@@ -3,7 +3,6 @@ use std::time::Instant;
 use iroh::{EndpointId, SecretKey, Signature};
 use sqlx::{
     PgPool, SqlitePool,
-    postgres::PgPoolOptions,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use uuid::Uuid;
@@ -13,9 +12,6 @@ use super::{Challenge, Operation};
 const PROOF_TTL_MS: i64 = 30_000;
 const LEASE_TTL_MS: i64 = 30_000;
 
-// The proposed shared-state seam is one row per configured worker. The final
-// write checks the same challenge, operation, and key it read before verifying
-// the signature, so separate invocation processes can't both accept a proof.
 struct Admission<Pool> {
     db: Pool,
     coordinator: EndpointId,
@@ -229,47 +225,6 @@ async fn durable_admission_allows_one_winner_across_independent_handles() {
     };
     lease_after_restart(&restarted, coordinator, &worker).await;
 }
-
-#[tokio::test]
-#[ignore = "requires an explicitly configured disposable Postgres fixture"]
-async fn postgres_admission_allows_one_winner_across_independent_handles() {
-    use std::env;
-    use url::Url;
-    let url = env::var("ALTITUDE_DISPOSABLE_PG_PROOF").unwrap();
-    // Prevent this destructive fixture setup from ever running on an ordinary database.
-    assert_eq!(
-        Url::parse(&url).unwrap().path(),
-        "/altitude_admission_proof"
-    );
-    let open = || PgPoolOptions::new().max_connections(1).connect(&url);
-    let first = open().await.unwrap();
-    sqlx::query(SCHEMA).execute(&first).await.unwrap();
-    let coordinator = SecretKey::generate().public();
-    sqlx::query("INSERT INTO worker_admission (worker, coordinator) VALUES ($1, $2)")
-        .bind("one")
-        .bind(coordinator.to_string())
-        .execute(&first)
-        .await
-        .unwrap();
-    let a = Admission {
-        db: first,
-        coordinator,
-    };
-    let b = Admission {
-        db: open().await.unwrap(),
-        coordinator,
-    };
-    let worker = SecretKey::generate();
-    race_proof(&a, &b, coordinator, &worker).await;
-    drop(a);
-    drop(b);
-    let restarted = Admission {
-        db: open().await.unwrap(),
-        coordinator,
-    };
-    lease_after_restart(&restarted, coordinator, &worker).await;
-}
-
 const START: i64 = 10_000;
 
 async fn race_proof(

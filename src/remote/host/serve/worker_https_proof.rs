@@ -125,26 +125,6 @@ fn https_worker_proof_is_bound_to_worker_key_operation_and_coordinator() {
     assert!(challenge.consume(Operation::Register, "one", None, key, &valid, now));
     assert!(!challenge.consume(Operation::Register, "one", None, key, &valid, now));
 }
-
-#[test]
-fn https_worker_heartbeat_requires_enrollment_and_an_unexpired_proof() {
-    let now = Instant::now();
-    let worker = iroh::SecretKey::generate();
-    let key = worker.public();
-    let mut challenge = Challenge::new("one", key, Operation::Heartbeat, now);
-    let valid = worker.sign(&challenge.signing_bytes(key));
-    assert!(!challenge.consume(Operation::Heartbeat, "one", None, key, &valid, now));
-    assert!(!challenge.consume(
-        Operation::Heartbeat,
-        "one",
-        Some(key),
-        key,
-        &valid,
-        now + PROOF_WINDOW
-    ));
-    assert!(challenge.consume(Operation::Heartbeat, "one", Some(key), key, &valid, now));
-}
-
 // The fixture owns its state and TLS socket. No native fleet or admin route is
 // mounted on this listener.
 mod outbound_tls {

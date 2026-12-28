@@ -38,9 +38,6 @@ impl TrackerKind {
 
 pub const ACCOUNT_FILE: &str = "identity.json";
 
-// What a remote's owner has to do by hand to connect a tracker to it, as the
-// interface draws it and the remote's setup command prints it. The words are the
-// tracker's; the shape is every tracker's.
 pub(crate) struct Guide {
     pub title: &'static str,
     pub intro: &'static [&'static str],
@@ -102,8 +99,6 @@ pub struct IssueScope {
     pub label: String,
 }
 
-// A tracker discussion that belongs to no issue, asking for work: the discussion it
-// was asked in, the scope that names the project, and what was asked.
 #[derive(Clone, Debug)]
 pub struct DelegatedDiscussion {
     pub discussion: String,

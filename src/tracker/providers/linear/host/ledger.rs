@@ -73,11 +73,6 @@ impl Ledger {
 }
 
 impl Delivery {
-    // Every attempt costs calls to the tracker, and one that keeps failing is usually
-    // one that always will: a task that can no longer take the message, say. So each
-    // retry waits twice as long as the one before, and after the last the delivery is
-    // dropped rather than tried for as long as the machine runs. Answers how long until
-    // the next attempt, or None when there is none.
     pub(super) fn record_failure(&mut self, now: i64) -> Option<Duration> {
         self.failures += 1;
         if self.failures >= RETRY_ATTEMPTS {
@@ -286,8 +281,6 @@ pub(super) struct IssueStateChanged {
     pub(super) occurred_at_ms: i64,
 }
 
-// A thread closed or reopened in the tracker. It names the comment the thread was
-// raised on, because that is what both sides already know how to find.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CommentResolution {
     pub(super) comment_id: String,

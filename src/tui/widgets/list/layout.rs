@@ -9,8 +9,6 @@ use ratatui::{
 
 use super::row::{MARK_COLUMN, Row};
 
-// One row of the list, as the lines it takes: the heading of the group it opens
-// and its own two lines, or only the heading when that group is folded.
 pub(super) struct Unit {
     pub(super) index: usize,
     pub(super) folded: bool,
@@ -24,9 +22,6 @@ impl Unit {
         self.heading.is_some()
     }
 
-    // Where the row's own lines start and how many there are: a folded row is its
-    // heading and nothing else, so the heading is what the cursor sits on and what
-    // a bar covers.
     pub(super) fn own(&self) -> (usize, u16) {
         if self.opens_group() && self.folded {
             return (self.top, 1);
@@ -36,9 +31,6 @@ impl Unit {
     }
 }
 
-// A column of the table: which of a row's facts it holds. Where the facts land
-// is the table's business, so a row without this one leaves its cell blank rather
-// than moving the cells after it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cell {
     Reference(usize),
@@ -54,11 +46,6 @@ impl Cell {
     }
 }
 
-// The width is cut into equal shares — the title takes four, every column after it
-// takes one — so the table spreads across the whole screen at any size instead of
-// crowding the border the moment the title has room to spare. The title's share is
-// twice what the number of columns would give it: it is the one that wraps, and the
-// age ends at the border, so the eye needs the room beside it.
 #[derive(Default)]
 pub(super) struct Grid {
     pub(super) width: usize,
@@ -241,9 +228,6 @@ pub(super) fn visible(area: Rect, start: usize, height: usize, offset: usize) ->
     })
 }
 
-// The bar is written, not merely styled: the field is painted into cells that
-// still hold the open marker, and a cell that only carries a background is still
-// one of them.
 pub(super) fn bar(frame: &mut ratatui::Frame, rect: Rect, style: Style) {
     let blank = " ".repeat(usize::from(rect.width));
     for y in rect.top()..rect.bottom() {

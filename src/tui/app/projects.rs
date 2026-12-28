@@ -292,9 +292,6 @@ impl App {
             .filter(|agent| !self.signed_out(agent.profile()))
     }
 
-    // A task that has ended is a record of work this machine finished, and its
-    // project is the one it was started with, so it does not follow the tab. Only
-    // a task that could still put a build on a machine holds a project where it is.
     pub(super) fn project_has_tasks_in_play(&self, id: &str) -> bool {
         let is_in_play = |status: &TaskExecutionStatus| {
             matches!(

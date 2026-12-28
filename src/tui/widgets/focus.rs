@@ -1,6 +1,3 @@
-// What can take the focus is what the screen drew. A ring kept beside the drawing
-// is a second copy of the layout, and the copy is the one that goes stale: a pane
-// behind a tab stays in the ring and eats the keypress meant for the next pane.
 pub struct FocusRing<T> {
     targets: Vec<T>,
 }

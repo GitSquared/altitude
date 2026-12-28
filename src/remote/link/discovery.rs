@@ -40,9 +40,6 @@ struct SourceEvent {
     event: DiscoveryEvent,
 }
 
-// How long the local network is listened to. Browsing is a subscription that never
-// ends by itself, so it is the one source that needs a window; a tailnet scan
-// bounds itself by the peers it has to probe.
 const LOCAL_WINDOW: Duration = Duration::from_secs(3);
 
 pub struct Scan {

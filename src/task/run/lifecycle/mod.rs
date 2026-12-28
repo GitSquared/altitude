@@ -147,10 +147,6 @@ where
             .map_err(TaskRecorderError::Task)
     }
 
-    // The ending of a run is written only while that run may still settle: it is
-    // the task's newest run and has no ending recorded yet. Every caller that ends a
-    // run goes through here, so a superseded or replayed ending writes nothing and
-    // is told so with None.
     pub(crate) async fn record_run_outcome(
         &self,
         turn: &Turn,
@@ -162,10 +158,6 @@ where
             .map_err(TaskRecorderError::Task)
     }
 
-    // Whether this run may still settle: the task names it as its newest run and has
-    // no ending of its own recorded for it. The outcome write asks again under its
-    // own lock; this read is here so a duplicate or superseded run does not touch
-    // its sandbox.
     pub(crate) async fn run_can_settle(&self, turn: &Turn) -> Result<bool, TaskRecorderError> {
         self.store
             .run_can_settle(&turn.task_id, &turn.id)
@@ -629,11 +621,6 @@ where
         })
     }
 
-    // A sandbox holds the sign-in it was given when it was made, without the means to
-    // renew it, so a renewal here is what keeps it working: before a turn reuses a
-    // sandbox, and after this machine renews, the profile's copy goes in when it lasts
-    // longer than the one already there. A provider that mounts this machine's profile
-    // sees the profile itself, and has nothing to be handed.
     pub(crate) async fn hand_agent_sign_in(&self, isolation: &E, task: &Task) {
         if isolation.shares_host_paths() {
             return;
@@ -713,9 +700,6 @@ where
         }
     }
 
-    // Read once, never waited on: a pause or a transfer arriving while this waited would be
-    // undone by the turn it then started. A provider that mounts the profile itself has no
-    // stale copy to be refused for.
     pub(crate) fn sign_in_renewed_since(&self, task: &Task, since_ms: i64) -> bool {
         if self.isolation.shares_host_paths() {
             return false;
@@ -736,9 +720,6 @@ where
             .is_some_and(|since_epoch| since_epoch.as_millis() as i64 > since_ms)
     }
 
-    // None of an operator's sandboxes can renew the sign-in they hold, so a renewal here is
-    // handed to every one of them, mid-turn included: the agent rereads the file when it
-    // changes.
     pub(crate) async fn hand_sign_in_to_sandboxes(&self, owner: &str) {
         let Ok(scoped) = self.as_operator(owner) else {
             return;

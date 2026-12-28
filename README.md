@@ -32,9 +32,8 @@ somewhere else.
 
 ## call a remote from a script
 
-`altitude serve once --json` reads one version 1 request to EOF and emits one
-JSON line. Without `--json`, the existing text and request-file commands are
-unchanged.
+`altitude serve once --json` reads one version 1 request from stdin to EOF and
+writes one JSON line to stdout.
 
 ```sh
 printf '%s\n' '{"version":1,"request":{"type":"tick"}}' | altitude serve once --json
@@ -50,8 +49,8 @@ admission does not run the task. Schedule a separate tick.
 
 For HTTPS worker completion, the checkpoint transport accepts up to 2.5 MiB
 of encoded binary checkpoint data before base64, and up to 16 MiB after
-decompression. Keep the signed JSON request limit at least 3,560,792 bytes
-while retaining the 4 KiB worker control and 1 MiB Linear body limits.
+decompression. The signed JSON envelope admits up to 3,560,792 bytes; worker
+control requests stay within 4 KiB and Linear bodies within 1 MiB.
 
 Exit 0 means the invocation finished, not that a task succeeded. A tick may
 return `idle`, `queued`, `settled`, `paused`, `completed`, `failed` or
@@ -77,7 +76,8 @@ brew install just watchexec
 just dev
 ```
 
-check changes with `cargo fmt --check`, `cargo check`, and `cargo clippy -- -D warnings`.
+check changes with `cargo fmt --all --check`, `cargo check`, and
+`cargo clippy --locked --all-targets -- -D warnings`.
 
 
 ## license

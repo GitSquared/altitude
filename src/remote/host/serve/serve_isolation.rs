@@ -14,17 +14,12 @@ use crate::{
 
 use super::workers_isolation::WorkersIsolation;
 
-// The isolation engine a remote serves with: its own microVMs, or the disposable
-// hosts it provisions across a network. One enum so `OwnTasks` and the task runner
-// do not have to be generic; every method hands the call to the chosen engine.
 #[derive(Clone)]
 pub(crate) enum ServeIsolation {
     Microsandbox(MicrosandboxIsolation),
     Workers(WorkersIsolation),
 }
 
-// An `async fn` in the impl cannot carry the trait's `+ Send`, so the bodies stay
-// `impl Future` returning one `async move` per method.
 #[allow(clippy::manual_async_fn)]
 impl IsolationEngine for ServeIsolation {
     fn pressure(&self) -> Option<Pressure> {

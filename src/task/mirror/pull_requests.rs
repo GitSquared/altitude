@@ -209,11 +209,6 @@ fn backoff(failures: u32) -> Duration {
     PULL_REQUEST_POLL_INTERVAL * 2u32.pow(steps)
 }
 
-// What the agent is shown of its pull requests, as data: everything the provider said
-// that is the agent's to act on, in the shape the provider said it. It is also what the
-// next look is compared with, so it holds what moves when something happened and not
-// what moves while nothing does: a check finishing is in it, a count of checks still
-// running is not.
 pub(crate) fn shown_pull_requests(
     pull_requests: &[PullRequest],
     observations: &[PullRequestObservation],

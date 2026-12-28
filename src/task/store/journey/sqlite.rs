@@ -6,8 +6,8 @@ use sqlx::Sqlite;
 
 use super::super::TaskStore;
 use super::super::claim::TaskRevision;
-use super::{DueTask, KeptRead, SettleRead, StartDraft, StartRead};
-use crate::task::{TaskError, TaskHistoryEvent, is_due};
+use super::{KeptRead, SettleRead, StartDraft, StartRead};
+use crate::task::{TaskError, TaskHistoryEvent};
 
 impl TaskStore {
     pub(super) async fn read_start(
@@ -132,16 +132,6 @@ impl TaskStore {
         Self::write_events(&mut transaction, task_id, events).await?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(true)
-    }
-
-    pub(super) async fn discover_due(&self) -> Result<Vec<DueTask>, TaskError> {
-        Ok(self
-            .in_play()
-            .await?
-            .into_iter()
-            .filter(is_due)
-            .map(|task| DueTask { id: task.id })
-            .collect())
     }
 }
 

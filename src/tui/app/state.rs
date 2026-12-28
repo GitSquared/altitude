@@ -378,9 +378,6 @@ impl App {
     }
 }
 
-// What the machine did that the operator has not been told, if anything: a pause it
-// stopped for, or a task it finished. Worded by the task's own vocabulary so the
-// tracker and the interface say the same thing.
 fn machine_news(before: &Task, after: &Task) -> Option<Activity> {
     let was = (
         &before.facts.execution_status,

@@ -31,9 +31,6 @@ use crate::{
 
 use super::{WorkerService, cache::CacheLease};
 
-// What a host says while it works, and the answer it ends with. A provision is minutes
-// of work — an installs layer is built inside it — so the host keeps
-// talking instead of going quiet and looking dead.
 pub(super) enum Statement {
     Progress(String),
     Log(String),
@@ -43,7 +40,6 @@ pub(super) enum Statement {
 #[derive(Clone)]
 pub(super) struct Progress(mpsc::UnboundedSender<Statement>);
 
-// The host's half of a call: what it says while it works, and the one answer at the end.
 pub(super) struct Narrator {
     statements: mpsc::UnboundedSender<Statement>,
     task: JoinHandle<()>,
@@ -112,8 +108,6 @@ impl Progress {
     }
 }
 
-// Everything the engine narrates on this host travels to the master's status line, so a
-// provision reads the same whether the sandbox is local or a machine we cannot see.
 impl EnvironmentProgressSink for Progress {
     fn report(&self, progress: EnvironmentProgress) {
         self.say(progress.label);
@@ -121,9 +115,6 @@ impl EnvironmentProgressSink for Progress {
 }
 
 impl WorkerService {
-    // The host's end of the agent channel: it listens on the loopback the sandbox
-    // shares and carries each connection to the master over the link. A vsock route
-    // for the agent's channel is what says a sandbox has one.
     fn start_channels(&self, id: &str, vsock: &[VsockRoute]) {
         for route in vsock {
             if route.guest_port != mcp::AGENT_CHANNEL_PORT {
@@ -450,11 +441,6 @@ fn rebuild_recipes(
         .collect()
 }
 
-// The profile files the master pushed with this sandbox, written where the plan
-// will mount the profile. A file's path is relative to the profile's directory and
-// may not climb out of it.
-// A profile is thousands of small files, and this process has one thread to answer the
-// master with: writing them there is a silence the master reads as a dead host.
 async fn write_profiles_off_thread(
     config: Config,
     profiles: Vec<WorkerProfile>,

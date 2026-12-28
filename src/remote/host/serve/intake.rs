@@ -45,13 +45,9 @@ use super::{delegated_work::project_for_scope, settings::ServeSettings};
 
 const SIGNATURE_HEADER: &str = "linear-signature";
 const DELIVERY_HEADER: &str = "linear-delivery";
-// The one request size the handler and the CLI both hold to.
 pub(super) const MAX_BODY_BYTES: usize = 1024 * 1024;
 const TOO_LARGE: &str = "the delivery is larger than a Linear webhook";
 
-// Read one webhook body without ever holding more than the limit: a file larger than
-// the handler accepts is refused after one byte past the limit, rather than read into
-// memory and then rejected.
 pub(super) fn read_body(path: &Path) -> Result<Vec<u8>, String> {
     let file =
         File::open(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
@@ -65,8 +61,6 @@ pub(super) fn read_body(path: &Path) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-// What a fresh admission asks the tracker. `LinearAutomation` answers it; a test
-// answers it without a network, which is what keeps the eligibility rules testable.
 #[async_trait]
 pub(super) trait DelegationSource: Send + Sync {
     async fn session_is_eligible(&self, session_id: &str) -> Result<bool, String>;
@@ -111,8 +105,6 @@ pub(super) struct LinearIntake {
     state: TaskState,
 }
 
-// A delivery that has been verified and authorized: the event, the operator it was
-// resolved to, and the request fingerprint the delivery record names.
 struct Authorized {
     event: AgentSessionEvent,
     owner: String,
@@ -122,19 +114,12 @@ struct Authorized {
     delivery_id: String,
 }
 
-// What a verified delivery did. `Committed` founded a task; `Replayed` found the one
-// a previous delivery committed for this operator; `Ignored` is a signed event that is
-// not this machine's work, acknowledged so the tracker stops retrying it.
 pub(super) enum IntakeOutcome {
     Committed { task_id: String },
     Replayed { task_id: String },
     Ignored { reason: &'static str },
 }
 
-// Why a delivery was not committed. The status a hosted caller answers with follows
-// from the kind: a missing or wrong signature, a request outside this machine's app,
-// workspace or operator scope, a malformed or conflicting delivery, and a store or
-// tracker that cannot be reached are different problems, and none of them is a task.
 pub(super) enum IntakeRefusal {
     Unauthorized(String),
     Forbidden(String),

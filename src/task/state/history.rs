@@ -269,10 +269,6 @@ impl From<&AgentUsage> for TaskHistoryEvent {
 }
 
 impl TaskHistoryEvent {
-    // A cue that asks the task to carry on steers a turn that is running or queued, and
-    // wakes a stopped one with what its next turn opens with. The operator's words, a
-    // reply in a thread and the pull requests changing all take this one path, so none
-    // can reach the agent where the others would not.
     pub(crate) fn steer_or_wake(
         is_awake: bool,
         cue: Cue,
@@ -292,9 +288,6 @@ impl TaskHistoryEvent {
     }
 }
 
-// What steers or wakes the agent: something said to the task, or the operator's reply in
-// one of its threads. A reply's words stay in the thread they were written in, so the
-// cue names the thread rather than saying them a second time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Cue {
@@ -335,9 +328,6 @@ pub enum TaskPlanStatus {
     Canceled,
 }
 
-// One file of a project's memory, as the newest event about it records it. It is a
-// materialized view the memory directory is written from, not a second copy kept in
-// step by hand.
 #[derive(Clone, Debug)]
 pub struct ProjectMemoryFile {
     pub path: String,

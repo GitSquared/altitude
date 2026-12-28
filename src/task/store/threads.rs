@@ -16,10 +16,6 @@ use crate::task::{
 };
 
 impl TaskStore {
-    // Only the events the wake prompt reads, in the order the log recorded them. A long
-    // task's log is mostly agent and run events the prompt never mentions, and a stopped
-    // task's message holds the writer while it is rendered: naming the three kinds it
-    // uses keeps that hold to the facts the prompt is made of.
     pub(super) async fn inputs_in(
         transaction: &mut Transaction<'_, Sqlite>,
         task: &Task,
@@ -60,12 +56,6 @@ impl TaskStore {
         ))
     }
 
-    // The operator's message and the turn it queues are one write. Apart, a process that
-    // stopped between them left the message visible on a stopped task with no
-    // continuation, and no watcher looks at a task that is not already moving. Whether
-    // the message steers a turn or queues one, and what that turn opens with, is read
-    // under the same lock that records it. This is the trusted path: the local interface
-    // and the tracker binding already established the operator.
     pub async fn express_operator_input(
         &self,
         task_id: &str,
@@ -86,12 +76,6 @@ impl TaskStore {
         Ok(task)
     }
 
-    // The same message, proven against the task under the lock that records it. The
-    // task must still be kept and the operator's, checked in the transaction rather
-    // than from a list a removal could overtake: a caller that holds only the store
-    // cannot queue a continuation for a task that is gone or belongs to somebody else.
-    // Both refusals say the same words: a peer learns nothing about whether a task it
-    // does not own exists here.
     pub async fn express_operator_input_as(
         &self,
         operator: &str,
@@ -119,9 +103,6 @@ impl TaskStore {
         Ok(task)
     }
 
-    // One write for both doors: the message, and the steer or wake decided from the
-    // task the caller read under this lock. The turn opens with the same words whether
-    // the message came through the resident host or a caller holding only the store.
     async fn write_operator_input(
         transaction: &mut Transaction<'_, Sqlite>,
         task: Task,
@@ -149,9 +130,6 @@ impl TaskStore {
         Self::read_task(transaction, &task.id).await
     }
 
-    // Whether this task already holds the caller's delivery as an operator input. The
-    // steer and the wake both carry the input the message became, so either is the
-    // write a replay must recognise.
     async fn has_operator_input_delivery(
         transaction: &mut Transaction<'_, Sqlite>,
         task_id: &str,
@@ -183,9 +161,6 @@ impl TaskStore {
             .collect())
     }
 
-    // The one open thread that still waits on the operator, newest first. This reads the
-    // `task_threads` projection instead of replaying the log, so a status read is not
-    // broken by an unrelated event this build cannot deserialize.
     pub(super) async fn leading_thread(
         &self,
         task_id: &str,
@@ -346,13 +321,6 @@ impl TaskStore {
             .await
     }
 
-    // What the operator says in a thread is a message in it, and the turn that answers
-    // reads it from there. Recording it only as a task input put their words in front
-    // of the agent and nowhere the operator could see them: the thread still ended
-    // with the agent's question, so the task read as unanswered after being answered.
-    // The message and the work it sets moving are one write, and whether the reply
-    // steers a run or queues one is read under that lock. This is the trusted path: the
-    // local interface and the tracker binding already established the operator.
     pub async fn reply_in_thread(
         &self,
         task_id: &str,
@@ -371,11 +339,6 @@ impl TaskStore {
         Ok(task)
     }
 
-    // The same reply, proven against the task under the guard that records it. The task
-    // must still be kept and the operator's, checked against the same read the append
-    // position comes from, and the whole batch — the message and the one continuation —
-    // moves or does not. The trusted tracker path above skips the proof because the
-    // binding it arrived through established it.
     pub async fn reply_in_thread_as(
         &self,
         operator: &str,
@@ -440,9 +403,6 @@ impl TaskStore {
         Ok(())
     }
 
-    // One write for both doors: the message, and the steer or wake decided from the
-    // task the caller read under this lock. The turn opens with the same words whether
-    // the reply came through the resident host or a caller holding only the store.
     async fn write_operator_reply(
         transaction: &mut Transaction<'_, Sqlite>,
         task: Task,
@@ -633,9 +593,6 @@ impl TaskStore {
     }
 }
 
-// The two answers that stop a plain message before it is written: an accepted task and
-// one being handed to another machine. Both stores reach this one decision, so neither
-// can record where the other would refuse.
 pub(super) fn validate_operator_input(task: &Task) -> Result<(), TaskError> {
     if task.facts.accepted {
         return Err(TaskError::OperationRejected(
@@ -650,11 +607,6 @@ pub(super) fn validate_operator_input(task: &Task) -> Result<(), TaskError> {
     Ok(())
 }
 
-// The message and the steer or wake it becomes, from the task the caller read for the
-// write that records it. The prompt is rendered from the inputs the caller read plus the
-// new message, so a stopped task opens with the same words on both stores. `external_id`
-// is the caller's durable delivery, kept on the input so a retry can recognise the write
-// it already made.
 pub(super) fn operator_input_events(
     task: &Task,
     body: String,
@@ -678,12 +630,6 @@ pub(super) fn operator_input_events(
     })
 }
 
-// The operator's own words, in the order the log recorded them: the founding intent,
-// then every message they expressed, then what they said in a thread.
-//
-// A caller holding only the log passes the task's id and operator rather than a whole
-// task, so the external backend can build the same wake prompt without the display
-// projection.
 pub(super) fn inputs_from_events(
     task_id: &str,
     operator_id: Option<&str>,
@@ -738,9 +684,6 @@ pub(super) fn inputs_from_events(
     inputs
 }
 
-// What a plain operator message opens the turn it queues with, in one place: a
-// message arriving after a pause and a pause that finds one unread must wake the
-// next run with the same words.
 pub(super) fn instruction_wake(inputs: &[TaskInput]) -> String {
     format!(
         "The operator sent a new message. Read it and the task, answer through a thread              if needed, and continue autonomously.\n\nExpressed intent so far:\n{}",

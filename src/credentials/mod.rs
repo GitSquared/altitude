@@ -37,9 +37,6 @@ pub enum Renewal {
     Unchanged,
 }
 
-// One renewal per profile at a time, however many callers want it: a timer and a
-// task start asking at the same moment is one sandbox, not two. The lock is keyed by
-// the profile so two different profiles still renew together.
 #[derive(Clone, Default)]
 struct RenewalGuards(Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>);
 
@@ -123,9 +120,6 @@ where
         }
     }
 
-    // The same credentials, scoped to the operator whose profiles this machine holds:
-    // a remote keeps each operator's sign-in under its own directory, and a renewal
-    // has to read and write the one that operator's next task mounts.
     pub fn for_operator(&self, owner: &str) -> Result<Self, CredentialsError> {
         // A machine that holds one operator's profiles is not split by operator; the
         // isolation engine says the same thing, and the two have to agree.
@@ -167,9 +161,6 @@ where
     }
 }
 
-// A profile's recipe is built from the profile id and this build's providers, not
-// from an operator's settings, so a machine that holds the profile's files can
-// rebuild it from the id alone.
 pub(crate) fn profile_recipe(
     profile: &str,
     agents: &AgentEngines,
@@ -244,10 +235,6 @@ where
         Ok(answers)
     }
 
-    // Whether a profile is worth renewing right now, decided under the same lock that
-    // renews it: a caller that waited while another renewed sees the new deadline and
-    // does nothing. The lock is what keeps a timer and a task start from making two
-    // sandboxes for one sign-in.
     pub async fn renew_if_due(&self, profile: &str) -> Result<Renewal, CredentialsError> {
         if !self.can_renew(profile) {
             return Ok(Renewal::NothingToRenew);
@@ -263,11 +250,6 @@ where
         self.renew_now(profile).await
     }
 
-    // A sign-in is renewed by the harness that owns it. Where this machine has that
-    // harness it could run it here, but altitude does not ask an operator's machine to
-    // provide one: the renewal runs in a sandbox, which is where a harness lives when the
-    // machine has none — and on a remote whose isolation is workers, that sandbox is a
-    // worker, spawned for this and gone after.
     async fn renew_now(&self, profile: &str) -> Result<Renewal, CredentialsError> {
         let recipe = self.recipe(profile)?;
         // Whether a credential can renew itself is the harness's business, not this
@@ -353,9 +335,6 @@ where
         Ok(Renewal::Renewed)
     }
 
-    // The one way a renewal's files replace the profile's: only a sign-in that can still
-    // renew and lasts longer than the one here. Anything else coming back would leave this
-    // machine holding a refresh that was already spent, or none at all.
     fn adopt_renewed_sign_in(&self, profile: &str, recipe: &ProfileRecipe) {
         let directory = self.config.profile_dir(profile);
         let renewed_path = |name: &str| renewed_sign_in_path(&self.config, profile, name);
@@ -540,9 +519,6 @@ impl<E: IsolationEngine> Credentials<E> {
     }
 }
 
-// The rule both machines share, in the layer that owns the question: a copy whose sign-in
-// ends sooner never replaces one that lasts longer. Answers whether the copy already on
-// this machine should be kept instead of the one arriving.
 pub fn stored_outlasts(
     profile_dir: &Path,
     profile: &str,
@@ -579,11 +555,6 @@ fn renewed_sign_in_path(config: &Config, profile: &str, name: &str) -> PathBuf {
         .join(format!(".{name}.renewed"))
 }
 
-// Prefixed like every throwaway profile sandbox, so one left by a crash is recognisable and
-// swept.
-// Unique per operator as well as per profile: on a remote every operator's keeper renews
-// the same profile names, and a worker is placed by its sandbox's id, so two renewals
-// sharing one would take each other's worker away.
 fn renewal_id(config: &Config, profile: &str) -> String {
     let scope = blake3::hash(config.scoped_data_dir().to_string_lossy().as_bytes()).to_hex();
     format!(
@@ -593,7 +564,5 @@ fn renewal_id(config: &Config, profile: &str) -> String {
     )
 }
 
-// A status command is a file test or a version probe: one that has not answered by now has
-// told us what it is going to.
 const CHECK_PATIENCE: Duration = Duration::from_secs(30);
 const SHELL_COMMAND_NOT_FOUND: i32 = 127;

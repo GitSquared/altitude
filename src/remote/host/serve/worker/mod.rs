@@ -40,9 +40,6 @@ use super::workers::HEARTBEAT_INTERVAL;
 use cache::CacheLease;
 use master_caches::MasterCaches;
 
-// The other end of the fleet contract: an empty host that knows nothing but who
-// made it. It registers, says it is still there, and answers the master's calls
-// for sandboxes on the same endpoint it registered over.
 pub(crate) async fn run(args: &WorkerArgs, base: Config) -> Result<(), Box<dyn Error>> {
     // A worker is spawned by a script, never typed at a terminal. Running one by
     // hand is how a host becomes a host by accident, so say what this is instead
@@ -241,7 +238,6 @@ impl ProtocolHandler for WorkerService {
     }
 }
 
-// A call that went wrong in a way worth saying and then carrying on with.
 type WorkerCallError = dyn Error + Send + Sync;
 
 impl WorkerService {

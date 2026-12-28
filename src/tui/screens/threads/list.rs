@@ -12,10 +12,6 @@ use crate::{
     },
 };
 
-// The task's history: every ask it ever made, the open one at the top and the rest
-// newest first. A row says what it was with one mark and what it said with its first
-// line; a task rarely asks enough questions to be worth a heading, and the day an ask
-// was made is what the age beside it already says.
 pub(super) fn draw_threads(frame: &mut Frame, area: Rect, app: &mut App) {
     app.thread_targets.add(area, ThreadHit::List);
     let agent = app.thread_agent_label();

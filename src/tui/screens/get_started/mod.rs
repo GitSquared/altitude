@@ -261,9 +261,6 @@ impl GetStarted {
         ])
     }
 
-    // What an event says to the list the card has open, in keys: a click on a row
-    // is that row's press, and a click that misses the list is the escape that
-    // leaves it. The wheel only moves the list, and says nothing back.
     pub(in crate::tui) fn list_mouse(&mut self, mouse: MouseEvent) -> Option<KeyCode> {
         let rows = mem::take(&mut self.list_rows);
         let Some(list) = self.open_list() else {

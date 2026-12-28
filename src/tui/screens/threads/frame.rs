@@ -17,8 +17,6 @@ use crate::tui::{
     },
 };
 
-// A plan longer than this scrolls rather than pushing the activity out of the way: a
-// plan is reference, and the record above it is what changes.
 const PLAN_MAX_HEIGHT: u16 = 9;
 
 pub(super) fn draw_plan_tabs(frame: &mut Frame, area: Rect, app: &App) {
@@ -86,10 +84,6 @@ pub(super) fn draw_pane_title(frame: &mut Frame, area: Rect, title: &str, detail
     );
 }
 
-// A border would have to fight the dividers the panes already share, so the focus
-// is a rail in the padding column each pane has to itself: it runs the height of
-// the pane, it cannot collide with a corner, and it is where the eye already is
-// when it is scrolling.
 pub(super) fn draw_focus_rail(frame: &mut Frame, pane: Rect, body: Rect, focused: bool) {
     if !focused {
         return;

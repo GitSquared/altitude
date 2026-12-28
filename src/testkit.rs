@@ -15,13 +15,8 @@ use crate::{
     vcs::VcsProviderKind,
 };
 
-// Where the scripted agent keeps its profile in the sandbox. It is a directory the
-// plan mounts, so the transcript a turn writes lands on the machine, exactly as a
-// real harness's would.
 const SCRIPTED_DIR: &str = "/altitude/scripted";
 
-// What a scripted turn emits, in the shape a real harness's stream is decoded from.
-// One line per fact, so a chunk boundary can fall anywhere.
 pub const SCRIPTED_STREAM: &str = concat!(
     "{\"type\":\"activity\",\"text\":\"reading the task\"}\n",
     "{\"type\":\"model\",\"model\":\"scripted-1\"}\n",
@@ -65,9 +60,6 @@ pub fn scripted_vcs_recipe() -> ProfileRecipe {
     }
 }
 
-// A harness that runs one scripted turn: it writes the stream to its transcript and
-// prints it, which is what a real harness does in the two places the turn loop and
-// the transcript transfer each look.
 pub struct ScriptedAgent;
 
 impl AgentEngine for ScriptedAgent {
@@ -145,8 +137,6 @@ impl AgentEngine for ScriptedAgent {
     }
 }
 
-// The decoder for `SCRIPTED_STREAM`, buffering by line the way a harness that
-// streams JSON does.
 #[derive(Default)]
 pub struct ScriptedStream {
     pending: String,
@@ -227,10 +217,6 @@ pub fn is_scripted() -> bool {
     env::var_os("ALTITUDE_SCRIPTED_AGENT").is_some()
 }
 
-// A controlled credential renewal: a short-lived sign-in, a harness that writes a
-// later one, and the keeper. It proves the schedule the real harnesses are on
-// without an account, a network or a model. The verdict is the exit code; the log
-// lines are the evidence.
 pub async fn credential_renewal_fixture() -> Result<(), String> {
     use crate::{
         credentials::{Credentials, Renewal, freshness, keeper::Keeper},
@@ -241,13 +227,10 @@ pub async fn credential_renewal_fixture() -> Result<(), String> {
     const PROFILE: &str = "claude";
     const SIGN_IN_FILE: &str = "fixture-sign-in.json";
     const ATTEMPTS: &str = "fixture-attempts";
-    // Far enough ahead that a renewal is unmistakable, and fixed so the fixture needs
-    // no clock inside the sandbox.
     const RENEWED_AT_MS: i64 = 4_102_444_800_000;
     const RENEW_COMMAND: &str = r#"printf '%s' '{"expiresAt":4102444800000}' > /altitude/fixture/fixture-sign-in.json; echo x >> /altitude/fixture/fixture-attempts"#;
     const REFUSE_COMMAND: &str = r#"echo x >> /altitude/fixture/fixture-attempts; exit 1"#;
     const UNCHANGED_COMMAND: &str = r#"echo x >> /altitude/fixture/fixture-attempts"#;
-    // What Claude leaves behind when its refresh is refused: a deadline of zero.
     const ZEROED_COMMAND: &str = r#"printf '%s' '{"expiresAt":0}' > /altitude/fixture/fixture-sign-in.json; echo x >> /altitude/fixture/fixture-attempts; exit 1"#;
 
     // The keeper's own lines are the evidence that only profile, deadline and attempt

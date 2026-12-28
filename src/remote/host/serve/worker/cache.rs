@@ -26,10 +26,6 @@ fn restore_staging(directory: &Path) -> PathBuf {
     directory.with_file_name(format!("cache.restore-{}", uuid::Uuid::new_v4()))
 }
 
-// A cache is restored at provision and handed back when the sandbox ends, whether it is
-// removed or parked. Both are best-effort: a cache that cannot be had costs time and
-// nothing else, so every failure here is a line in the log and never an answer to the
-// master.
 pub(super) struct CacheLease {
     pub(super) project: String,
     // The moment the restore finished, before the sandbox's setup ran: whatever is newer
@@ -39,10 +35,6 @@ pub(super) struct CacheLease {
 }
 
 impl WorkerService {
-    // Enforce the absolute cache budget on this host. A disposable host is swept
-    // before it restores a cache and after it hands one back, so a project whose build
-    // grows without bound is cold-started on the turn after it breaks its ceiling
-    // instead of carrying the excess into the next one.
     pub(super) async fn reclaim_caches(&self) {
         let active = self.engine.mounted_cache_projects();
         let config = self.config.clone();
@@ -192,10 +184,6 @@ impl WorkerService {
         release(&transfer_name(sandbox));
     }
 
-    // Called once the sandbox is gone, because nothing is writing the cache after that.
-    // Packing and sending share one bound, the master's own for a cache, so the host is
-    // never held longer than that for it, and the master destroys the host when this
-    // returns.
     pub(super) async fn leave_cache(&self, sandbox: &str) {
         let Some(lease) = self
             .caches
@@ -244,12 +232,6 @@ impl WorkerService {
     }
 }
 
-// An unchanged cache is not packed at all, which is the only saving available without a
-// protocol that exchanges differences: the next host would restore the same bytes, and
-// the upload is the slow part. Anything the task wrote, deleted or created moves a
-// modification time past the moment the restore finished. The walk stops at the deadline
-// and at the size the master keeps, so a cache too big to cross the link in time is not
-// packed to be refused.
 fn pack_if_changed(
     directory: &Path,
     restored_at: SystemTime,
@@ -306,9 +288,6 @@ fn pack_if_changed(
     Ok(Some(archive))
 }
 
-// A conservative ceiling on what unpacking an archive can cost on disk: every entry's
-// logical size plus a block of overhead each for the file or directory it makes. None
-// when the archive cannot be read, which is not a bound at all.
 fn unpack_bound(archive: &Path) -> Option<u64> {
     let file = fs::File::open(archive).ok()?;
     let mut archive = Archive::new(file);
@@ -320,9 +299,6 @@ fn unpack_bound(archive: &Path) -> Option<u64> {
     Some(bound)
 }
 
-// Unpack a stored cache into `staging`, refusing the moment the entries would add up
-// to more than the bytes admission granted. It unpacks off to the side, so a restore
-// that is too large or cut short leaves the cache that was already there untouched.
 fn unpack_capped(archive: &Path, staging: &Path, cap: u64) -> Result<(), String> {
     fs::create_dir_all(staging).map_err(|error| error.to_string())?;
     let file = fs::File::open(archive).map_err(|error| error.to_string())?;
@@ -389,8 +365,6 @@ mod tests {
         archive
     }
 
-    // A restore larger than what admission granted is refused rather than unpacked, so
-    // it cannot outgrow the budget before a mount exists to enforce one.
     #[test]
     fn a_restore_over_its_grant_is_refused() {
         let directory = tempfile::TempDir::new().unwrap();

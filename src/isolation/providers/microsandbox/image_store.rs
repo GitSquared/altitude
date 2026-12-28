@@ -157,11 +157,6 @@ impl LayerImageStore {
     }
 }
 
-// What a store holds is a layer, and a layer is a set of commands: change the commands
-// and the store's name changes with them, so the old one is never composed again and
-// never swept by anything that would know how to find it. A build this old would be
-// redone on its next use regardless, so removing it gives the disk back and costs
-// nothing but the rebuild it was going to pay for anyway.
 pub(super) async fn forget_abandoned_stores(roots: &[PathBuf], older_than: Duration) {
     for root in roots {
         let Ok(stores) = fs::read_dir(root) else {

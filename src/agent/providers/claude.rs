@@ -13,9 +13,6 @@ use serde_json::Value;
 use std::mem;
 use uuid::Uuid;
 
-// The harness's own invocation, in one place: a turn is that program given a conversation and
-// the operator's flags, and a renewal is the same program asked to answer once — which is
-// the only thing that makes a harness renew the sign-in it was handed.
 const HARNESS: &str = "claude -p --permission-mode auto";
 const STREAM_FLAGS: &str = "--output-format stream-json --verbose --include-partial-messages";
 const RENEW_COMMAND: &str = "printf %s 'reply with the single word: ready' | claude -p --permission-mode auto --output-format json";
@@ -35,9 +32,6 @@ fn claude_refresh_deadline_ms(contents: &str) -> Option<i64> {
         .as_i64()
 }
 
-// Without a refresh token Claude Code uses the access token it has and never refreshes,
-// and it rereads the file when it changes, so a copy handed in later takes over. A copy
-// with nothing to remove comes back as it was, which is how a caller tells the two apart.
 fn claude_sign_in_without_renewal(contents: &str) -> Option<String> {
     let mut file: serde_json::Value = serde_json::from_str(contents).ok()?;
     let sign_in = file.get_mut("claudeAiOauth")?.as_object_mut()?;
@@ -98,14 +92,6 @@ const DEFAULT_MCP: &str = r#"{
 "#;
 
 impl ClaudeCode {
-    // Claude Code publishes no major-version channel of its own, so the major is
-    // checked here rather than assumed: the vendor's stable pointer names a
-    // release, the refresh takes the newest 2.x it names, and the day it names a
-    // 3.x this build stops instead of taking the major for us.
-    //
-    // It installs into the home the sandbox gave it rather than into `/root`
-    // outright: on a worker the sandbox is the account the host runs as, and that
-    // account's home is where the guest's `/root` points.
     fn install_command() -> &'static str {
         ": \"${HOME:?the sandbox did not set HOME}\"\n\
          version=$(curl -fsSL https://downloads.claude.ai/claude-code-releases/stable)\n\
@@ -122,9 +108,6 @@ impl ClaudeCode {
 }
 
 impl ClaudeStream {
-    // A plan's prices are list prices: nothing is being paid unless the account is
-    // spending usage credits on top of it. A stream that reported no windows at all
-    // is an API key or a cloud provider, whose number is what it is.
     fn is_charged(&self) -> bool {
         let Some(limit) = self.limit.as_ref() else {
             return true;
@@ -232,9 +215,6 @@ impl ClaudeStream {
 }
 
 impl TaskStreamDecoder for ClaudeStream {
-    // Every window Claude tracks, on every observation, not only the one that is
-    // limiting: `unifiedWindows` is the account's standing and the top-level fields
-    // are only whichever window is currently the tightest.
     fn take_usage_limits(&mut self) -> Option<UsageLimits> {
         if !self.pending.is_empty() {
             let line = mem::take(&mut self.pending);
@@ -349,10 +329,6 @@ impl TaskStreamDecoder for ClaudeStream {
     }
 }
 
-// Claude names a tool in `content_block_start` before it has any arguments, and
-// repeats it complete inside the assistant message; the complete one is what says
-// what the tool is aimed at, so the start only fills the gap while arguments are
-// still arriving.
 pub struct ClaudeProgress {
     pending: String,
     activity: Option<Activity>,

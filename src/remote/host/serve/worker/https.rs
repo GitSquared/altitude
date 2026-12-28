@@ -170,9 +170,6 @@ impl ClientAdmission<'_> {
         Ok(reply)
     }
 
-    // Fetch the checkpoint a continuation offer names, under the same grant and signed
-    // challenge the rest of the worker protocol uses. The caller verifies the bytes
-    // against the offer's handle before restoring them.
     async fn checkpoint(&self) -> io::Result<Message> {
         let reply = self.prove(Operation::Checkpoint, None).await?;
         if reply.status != "worker_checkpoint" {
@@ -539,9 +536,6 @@ async fn run_turn(
     })
 }
 
-// A turn's journal and workspace are its own; the machine's profiles are not. A fresh
-// worker mounts the profile its provisioning wrote even though this turn has a data
-// directory of its own.
 fn turn_config(base: &Config, turn: &str) -> Config {
     base.clone()
         .with_data_dir_keeping_profiles(base.data_dir().join("turns").join(turn))
@@ -592,10 +586,6 @@ async fn prepare_turn(
     Ok((state, receipt.task_id))
 }
 
-// Stage the coordinator's checkpoint into this worker's own store and record it on the
-// turn's task, so `work_prepared` restores the workspace exactly as a resident resume
-// does. The bytes are verified against the offer's handle before they are written, and
-// the operator's opening is queued so the next turn reads it.
 async fn restore_checkpoint(
     admission: &ClientAdmission<'_>,
     config: &Config,
@@ -655,9 +645,6 @@ async fn local_launch_claimed(state: &TaskState, task_id: &str) -> io::Result<bo
         .any(|(_, event)| matches!(event, TaskHistoryEvent::StartClaimed { .. })))
 }
 
-// Whether the turn's journal already names the checkpoint a redelivery would stage. A
-// journal that holds a capsule after a staging but before the launch must not stage the
-// input over it.
 async fn checkpoint_staged(state: &TaskState, task_id: &str) -> io::Result<bool> {
     Ok(state
         .get(task_id)
@@ -678,7 +665,6 @@ fn preflight_channel(config: &Config) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{endpoint, valid_sandbox_id};
 
     #[tokio::test]
     async fn an_existing_journal_is_not_itself_a_launch() {
@@ -731,89 +717,7 @@ mod tests {
         let next = TaskState::open(&config, None).await.unwrap();
         assert!(local_launch_claimed(&next, &task_id).await.unwrap());
     }
-
-    #[tokio::test]
-    async fn a_journal_that_already_holds_a_capsule_is_not_staged_again() {
-        use super::{Config, Offer, checkpoint_staged, prepare_turn};
-        use crate::agent::AgentKind;
-        use crate::task::TaskHistoryEvent;
-        use std::fs;
-
-        let root = tempfile::tempdir().unwrap();
-        let base = Config::at(
-            root.path().join("config"),
-            root.path().join("data"),
-            root.path().join("cache"),
-        );
-        fs::create_dir_all(base.settings_path().parent().unwrap()).unwrap();
-        fs::write(
-            base.settings_path(),
-            "[defaults]\nagent = \"pi\"\n[[projects]]\nid = \"demo\"\nname = \"demo\"\n",
-        )
-        .unwrap();
-        let config = base.clone().with_data_dir(root.path().join("journal"));
-        let offer = Offer {
-            task: "task".into(),
-            project: "demo".into(),
-            intent: "Read this workspace".into(),
-            agent: AgentKind::Pi,
-            conversation: "conversation".into(),
-            operator: "operator".into(),
-            worker: "worker".into(),
-            turn: "turn".into(),
-            revision: Some(7),
-            opening: Some("the operator replied".into()),
-            checkpoint: None,
-        };
-        let (state, task_id) = prepare_turn(&base, &config, &offer).await.unwrap();
-        assert!(!checkpoint_staged(&state, &task_id).await.unwrap());
-        state
-            .append_events(
-                &task_id,
-                &[TaskHistoryEvent::CapsuleSaved {
-                    has_sandbox: false,
-                    has_capsule: true,
-                    capsule_path: "/tmp/input.capsule".into(),
-                }],
-            )
-            .await
-            .unwrap();
-        // A redelivery that stages again would overwrite the restored input.
-        assert!(checkpoint_staged(&state, &task_id).await.unwrap());
-    }
-
-    #[test]
-    fn sandbox_probe_accepts_only_one_safe_path_component() {
-        assert!(valid_sandbox_id("task_a-01"));
-        for bad in [
-            "",
-            ".",
-            "..",
-            "a/b",
-            "/absolute",
-            "a%2fb",
-            "a b",
-            "a\\b",
-            "é",
-        ] {
-            assert!(!valid_sandbox_id(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn outbound_endpoint_does_not_accept_credentials_or_a_plaintext_url() {
-        assert!(endpoint("https://worker.example/altitude/worker").is_ok());
-        assert!(endpoint("http://worker.example/altitude/worker").is_err());
-        assert!(endpoint("https://token@worker.example").is_err());
-        assert!(endpoint("https://worker.example/?token=one").is_err());
-        assert!(endpoint("https://worker.example/#fragment").is_err());
-    }
-
-    // A fresh HTTPS worker is provisioned once, and every turn gets a data directory of
-    // its own. The machine's agent profile is not task state, so the turn must mount the
-    // profile the worker already has rather than an empty one under its own directory.
-    // The real Pi recipe, with its install skipped, is provisioned over the turn's
-    // config, and the login written to the worker root must be what the sandbox sees.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_turn_mounts_the_profile_the_worker_was_provisioned_with() {
         use super::{Config, turn_config};

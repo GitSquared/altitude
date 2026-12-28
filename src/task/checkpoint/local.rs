@@ -8,10 +8,6 @@ use futures_util::future::BoxFuture;
 
 use super::{CheckpointRef, CheckpointStore, CheckpointStoreError};
 
-// The checkpoint store every installation has: a directory on this machine. An engine
-// writes a capture into it and names it atomically, so storing one is confirming it
-// landed. A microVM snapshot is a directory its runtime indexes in place, which is why
-// the directory, and not a moved copy, is what a resume reads.
 #[derive(Clone)]
 pub(crate) struct LocalStore {
     directory: PathBuf,
@@ -64,9 +60,6 @@ impl CheckpointStore for LocalStore {
         })
     }
 
-    // The recorder removes a local checkpoint through the engine that captured it,
-    // because a microVM snapshot needs the runtime's own removal. This is the plain
-    // filesystem answer for a local file, kept so a store always owns its artifacts.
     fn remove(
         &self,
         reference: &CheckpointRef,

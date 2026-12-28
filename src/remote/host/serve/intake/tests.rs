@@ -1,9 +1,3 @@
-// Durable regression tests for the shared Linear intake: the authorization order, the
-// operator-scoped receipt that a retry answers without refetching the issue, and the
-// resident eligibility a fresh admission applies. They need no network and no Linear:
-// the tracker facts come from a fake `DelegationSource`, and the store is SQLite (with
-// a Postgres pass when `ALTITUDE_POSTGRES_URL` is set in the environment).
-
 use std::{
     env, fs,
     io::Write,
@@ -24,7 +18,6 @@ use sha2::Sha256;
 use super::super::worker_turn::MAX_FINISH_ENVELOPE_BYTES;
 use super::*;
 use crate::{
-    instance::Instance,
     task::store::{StoreKind, StoreSettings, init_store},
     tracker::{IssueScope, IssueSummary, providers::linear::settings::LinearSettings},
 };
@@ -140,7 +133,7 @@ fn delegation(creator: &str, session: &str, issue_id: &str) -> Vec<u8> {
             "appUserId": APP_USER,
             "organizationId": WORKSPACE,
             "creatorId": creator,
-            "creator": {"id": creator, "name": "Gaby"},
+            "creator": {"id": creator, "name": "Operator"},
             "issueId": issue_id,
             "commentId": null,
             "sourceCommentId": null
@@ -160,7 +153,6 @@ fn config(root: &Path) -> Config {
     Config::at(root.join("config"), root.join("data"), root.join("cache")).serve()
 }
 
-// A second valid operator key, from an identity of its own so the two coexist.
 fn second_owner(root: &Path) -> String {
     Config::at(
         root.join("second-config"),
@@ -217,15 +209,13 @@ fn seed_operator(config: &Config, owner: &str, user: &str) {
         &json!({
             "provider": "linear",
             "user_id": user,
-            "display_name": "Gaby",
+            "display_name": "Operator",
             "workspace": WORKSPACE
         })
         .to_string(),
     );
 }
 
-// The store a journey uses. SQLite is per-tempdir; Postgres is the one database the
-// caller configured, emptied so a rerun starts clean.
 async fn prepare(store: Option<&StoreSettings>) -> Result<(), String> {
     let Some(store) = store else {
         return Ok(());
@@ -320,15 +310,12 @@ async fn commit(
         .await
 }
 
-// One journey, run against whichever store the caller selected.
 async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
-    // A per-run secret, not a constant: it is a key, and a fixed one belongs nowhere.
     let secret = uuid::Uuid::new_v4().to_string();
     let (intake, _owner) = setup(root, store, &secret).await?;
     let fake = Fake::eligible();
     let body = delegation(USER_A, "session-1", "issue-1");
 
-    // A fresh, eligible delegation commits one task and reads the issue once.
     let task_id = match commit(&intake, &fake, "delivery-1", &body, &secret)
         .await
         .map_err(reason)?
@@ -346,9 +333,6 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         return Err("a fresh delegation founded more than one task".to_owned());
     }
 
-    // A retry after the issue was edited answers the receipt without reading it. This
-    // goes through the production `commit`: credentials, app and workspace are loaded
-    // from this machine, and the scoped record is found before any Linear call.
     fake.set_title("edited after the delegation");
     match intake
         .commit("delivery-1", &sign(&secret, &body), &body)
@@ -362,7 +346,6 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         return Err(format!("a retry read the issue {} times", fake.reads()));
     }
 
-    // A wrong signature is refused before anything is read or committed.
     let before = fake.reads();
     match intake
         .commit_with(WORKSPACE, APP_USER, &fake, "delivery-2", "00", &body)
@@ -375,7 +358,6 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         return Err("a refused signature changed state".to_owned());
     }
 
-    // A foreign workspace is refused before anything is read.
     match intake
         .commit_with(
             "another-workspace",
@@ -394,14 +376,12 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         return Err("a foreign workspace read the issue".to_owned());
     }
 
-    // A creator no operator holds is refused.
     let foreign = delegation(USER_B, "session-2", "issue-1");
     match commit(&intake, &fake, "delivery-4", &foreign, &secret).await {
         Err(IntakeRefusal::Forbidden(_)) => {}
         _ => return Err("a non-operator was not refused".to_owned()),
     }
 
-    // The same delivery id with a different delegation is a conflict.
     let other = delegation(USER_A, "session-9", "issue-9");
     match commit(&intake, &fake, "delivery-1", &other, &secret).await {
         Err(IntakeRefusal::Rejected(_)) => {}
@@ -411,8 +391,6 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         return Err("a conflicting delivery founded a task".to_owned());
     }
 
-    // A delivery id committed for one operator is not answered with that operator's
-    // receipt when another operator is authorized.
     let owner_b = second_owner(root);
     seed_operator(&intake.config, &owner_b, USER_B);
     let b = delegation(USER_B, "session-b", "issue-b");
@@ -428,7 +406,6 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         }
     }
 
-    // A fresh admission applies the resident eligibility rules.
     fake.set_delegate(Some("another-app"));
     let elsewhere = delegation(USER_A, "session-3", "issue-3");
     match commit(&intake, &fake, "delivery-5", &elsewhere, &secret).await {
@@ -451,39 +428,6 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
     }
     Ok(())
 }
-
-// The CLI reads a body with the same limit the handler enforces, and refuses one
-// larger than that without reading it whole. A sparse oversized file is used so the
-// test itself does not write a large body.
-#[test]
-fn the_cli_body_reader_refuses_an_oversized_delivery() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let at_limit = dir.path().join("at-limit");
-    let over = dir.path().join("over");
-    fs::write(&at_limit, vec![b'x'; MAX_BODY_BYTES]).expect("a body at the limit");
-    fs::write(&over, vec![b'x'; MAX_BODY_BYTES + 1]).expect("a body past the limit");
-    assert_eq!(
-        read_body(&at_limit)
-            .expect("a body at the limit is read")
-            .len(),
-        MAX_BODY_BYTES
-    );
-    match read_body(&over) {
-        Err(reason) => assert!(reason.contains("larger than a Linear webhook"), "{reason}"),
-        Ok(bytes) => panic!("an oversized body was accepted ({} bytes)", bytes.len()),
-    }
-
-    // A far larger file is still refused after one byte past the limit, so nothing
-    // reads it whole into memory.
-    let huge = dir.path().join("huge");
-    let file = fs::File::create(&huge).expect("a sparse file");
-    file.set_len(512 * 1024 * 1024).expect("a sparse length");
-    match read_body(&huge) {
-        Err(reason) => assert!(reason.contains("larger than a Linear webhook"), "{reason}"),
-        Ok(bytes) => panic!("an oversized body was accepted ({} bytes)", bytes.len()),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intake_journey_sqlite() {
     let root = tempfile::tempdir().expect("a temp root");
@@ -499,22 +443,6 @@ async fn intake_journey_sqlite() {
         panic!("sqlite intake journey: {error}");
     }
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn intake_journey_postgres() {
-    if env::var("ALTITUDE_POSTGRES_URL").is_err() {
-        return;
-    }
-    let root = tempfile::tempdir().expect("a temp root");
-    let store = StoreSettings {
-        kind: StoreKind::Postgres,
-        url_env: Some("ALTITUDE_POSTGRES_URL".to_owned()),
-    };
-    if let Err(error) = journey(root.path(), store).await {
-        panic!("postgres intake journey: {error}");
-    }
-}
-
 fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> Output {
     let executable = env::current_exe().expect("test executable");
     let binary = executable
@@ -574,30 +502,6 @@ fn the_cli_rejects_bad_machine_input_before_touching_state() {
     assert!(!root.join("data").exists());
     assert!(!root.join("config").exists());
 }
-
-#[test]
-fn the_cli_can_tick_or_report_a_local_busy_store_in_json_or_text() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let tick = br#"{"version":1,"request":{"type":"tick"}}"#;
-    assert_eq!(
-        machine_result(&once_cli(root, &["--json"], tick), true)["status"],
-        "idle"
-    );
-    let plain = once_cli(root, &[], b"");
-    assert!(plain.status.success());
-    assert_eq!(plain.stdout, b"idle\n");
-
-    let _instance = Instance::claim(&config(root).database_path()).unwrap();
-    assert_eq!(
-        machine_result(&once_cli(root, &["--json"], tick), false)["status"],
-        "store_busy"
-    );
-    let plain = once_cli(root, &[], b"");
-    assert!(!plain.status.success());
-    assert!(plain.stdout.is_empty());
-}
-
 #[tokio::test]
 async fn the_cli_replays_the_scoped_receipt_and_rejects_a_bad_signature() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};

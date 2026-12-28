@@ -209,9 +209,6 @@ where
             .map(|_| ())
     }
 
-    // The tracker is where the operator said this work is over, which is the same
-    // ending accepting it in altitude would be: the task is done, not paused with a
-    // reason someone has to interpret later.
     pub async fn complete_task(&self, task_id: &str) -> Result<(), TaskRecorderError> {
         let Some(task) = self
             .list()
@@ -328,11 +325,6 @@ where
         Ok(task)
     }
 
-    // The newest task on an issue that is still in play, which is the one the issue
-    // is being worked on by. Every condition is asked of the same task: the list is
-    // ordered by whatever moved last, so a task on another issue answering "which
-    // task is this issue's" is the bug this shape had — a mention, a comment and a
-    // reply all found nothing to wake whenever a more recent task was running.
     pub async fn work_for_issue(
         &self,
         issue_id: &str,

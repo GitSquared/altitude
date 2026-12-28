@@ -69,9 +69,6 @@ impl S3Store {
         })
     }
 
-    // The store this one is, as it appears in every reference it writes. Two
-    // configurations with the same identity are the same store; a different endpoint
-    // or bucket is a different one, even if the name reads the same.
     pub(crate) fn identity(&self) -> String {
         let label = self
             .config
@@ -123,10 +120,6 @@ impl S3Store {
         }
     }
 
-    // The key a reference carries: this store's identity, then the object's key inside
-    // the bucket. Reading or forgetting it checks the identity first, so an operator
-    // who repoints the configuration at another bucket is told rather than served the
-    // wrong store's object.
     fn reference_key(&self, object_key: &str) -> String {
         format!("{}/{object_key}", self.identity())
     }
@@ -170,9 +163,6 @@ impl S3Store {
         Ok(self.staging.join(name))
     }
 
-    // The headers that carry a signature, computed by the AWS SDK's SigV4 signer. The
-    // S3 settings are the ones the AWS SDK uses: encode the path once, send the payload
-    // checksum header, and leave the path as written.
     fn signed_headers(
         &self,
         method: &str,
@@ -437,9 +427,6 @@ fn store_fingerprint(config: &S3Config) -> Result<String, CheckpointStoreError> 
     Ok(digest[..12].to_owned())
 }
 
-// The endpoint as it means, not as it is spelled: scheme and host in lower case, a
-// default port left out, and a trailing slash ignored. Two spellings of one endpoint
-// fingerprint the same, and a genuinely different one does not.
 fn canonical_endpoint(endpoint: &str) -> Result<String, CheckpointStoreError> {
     let url = url::Url::parse(endpoint)
         .map_err(|error| CheckpointStoreError::new(format!("{endpoint}: {error}")))?;
@@ -448,9 +435,6 @@ fn canonical_endpoint(endpoint: &str) -> Result<String, CheckpointStoreError> {
     Ok(format!("{origin}{path}"))
 }
 
-// Percent-encode every byte SigV4 does not leave alone, keeping the separators that
-// are part of the path. Keys altitude writes are already unreserved, so this exists
-// for an operator's prefix rather than for the object name itself.
 fn uri_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {

@@ -9,12 +9,8 @@ use tokio::fs::File as AsyncFile;
 use crate::remote::LinkClient;
 use crate::remote::caches::{CacheOp, CacheRequest};
 
-// What a host that declares no image calls itself. Hosts that declare nothing share one
-// key, so a project's cache built on one such image is offered to the others.
 pub(super) const UNDECLARED: &str = "undeclared";
 
-// A host's end of the master's cache store: it asks for a project's cache and leaves its
-// own when the sandbox ends. Nothing here decides what a cache holds.
 #[derive(Clone)]
 pub(super) struct MasterCaches {
     client: LinkClient,
@@ -72,9 +68,6 @@ impl MasterCaches {
         }
     }
 
-    // The open handle is what keeps the cache alive: the caller's temporary file is
-    // deleted when it returns, and an unlinked file stays readable through a descriptor
-    // already holding it.
     pub(super) async fn send(&self, project: &str, archive: &Path) {
         let Ok(metadata) = fs::metadata(archive) else {
             return;

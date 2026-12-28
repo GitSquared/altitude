@@ -16,37 +16,21 @@ use crate::remote::server::{BoxFuture, WorkerHost};
 
 use super::settings::WorkersSettings;
 
-// The whole infra contract. A script is handed who it is growing for and which
-// worker to grow, and nothing about altitude beyond that.
 pub(crate) const MASTER_TICKET_ENV: &str = "ALTITUDE_MASTER_TICKET";
 pub(crate) const WORKER_TOKEN_ENV: &str = "ALTITUDE_WORKER_TOKEN";
 pub(crate) const WORKER_NAME_ENV: &str = "ALTITUDE_WORKER_NAME";
 
-// What every host's token is made from. It never leaves this machine.
 const SECRET_FILE: &str = "workers.secret";
 
-// Part of the infra contract: the hosts something outside altitude removed, one name a
-// line, written by whatever removed them. An unanswered host is otherwise never gone, so
-// a task whose host was deleted under it would wait for that host for ever.
 const REMOVED_FILE: &str = "workers.removed";
 
-// The cadence the worker says it is alive at, and the silence that means it is
-// not: three missed beats. The worker role and this master have to agree on the
-// first, which is why it lives here.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const WORKER_SILENCE: Duration = HEARTBEAT_INTERVAL.saturating_mul(3);
 
-// How often the fleet compares what is connected with what it was asked to keep.
 const SUPERVISE_INTERVAL: Duration = Duration::from_secs(10);
 
-// A provision that cannot land is tried a few times, then left alone for a while:
-// an infrastructure outage should not turn into a script running every ten
-// seconds forever.
 const PROVISION_ATTEMPTS: usize = 3;
 const AFTER_FAILURE: Duration = Duration::from_secs(60);
-// A host with no spares to hand is a cold machine: it boots, runs its startup script and
-// only then dials. A minute was the wait for a warm spare that no longer exists, and it
-// declared a healthy boot dead while leaving the instance holding its own name.
 const JOIN_PATIENCE: Duration = Duration::from_secs(300);
 
 struct ConnectedWorker {
@@ -55,7 +39,6 @@ struct ConnectedWorker {
     last_seen: Instant,
 }
 
-// What the fleet is carrying: hosts given a sandbox, and the most it may run.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FleetCapacity {
     pub assigned: usize,
@@ -80,9 +63,6 @@ struct FleetState {
     stopping: bool,
 }
 
-// A master's isolation workers and the scripts that make them. It knows a worker
-// by the name it was provisioned under, because a restarted worker is a new peer
-// and the same host.
 pub(crate) struct WorkerFleet {
     settings: WorkersSettings,
     secret: String,
@@ -188,10 +168,6 @@ impl WorkerFleet {
             .map(|worker| worker.peer.clone())
     }
 
-    // How many hosts are joined, how many are given a sandbox, and how many this
-    // master will ever run at once.
-    // How many hosts are given a sandbox and how many this master will ever run at
-    // once.
     pub(crate) fn capacity(&self) -> FleetCapacity {
         let state = self.state.lock().expect("worker fleet lock poisoned");
         FleetCapacity {
@@ -200,12 +176,6 @@ impl WorkerFleet {
         }
     }
 
-    // A host for the sandbox this name identifies. The name is the sandbox id, so
-    // the host the script makes and the sandbox the record carries share one
-    // identity: a master that restarts asks for the same name and reattaches to
-    // the host that is still running it instead of starting a second one. The
-    // provision script is the whole of the idempotency, and must create-or-get
-    // the host by this name.
     pub(crate) async fn provision_worker(&self, name: String) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(self.settings.provision_timeout_secs);
         loop {
@@ -234,10 +204,6 @@ impl WorkerFleet {
         }
     }
 
-    // A sandbox is over, so its host is destroyed rather than reused. The script
-    // is handed exactly this name, and only this name's host is taken down. The
-    // result is returned rather than swallowed: a host that would not go is not
-    // one the record may call gone.
     pub(crate) async fn deprovision_worker(&self, name: &str) -> Result<(), String> {
         let removed = self.deprovision(name).await;
         {
@@ -300,9 +266,6 @@ impl WorkerFleet {
         }
     }
 
-    // A worker this machine made is this machine's to remove, however it left:
-    // only the ones that are still here can be deprovisioned meaningfully, but the
-    // deprovision script is the place that knows whether a host is already gone.
     fn reap(&self) -> Vec<String> {
         let now = Instant::now();
         let mut state = self.state.lock().expect("worker fleet lock poisoned");
@@ -629,10 +592,6 @@ fn read_removed_hosts(path: &Path) -> io::Result<HashSet<String>> {
     }
 }
 
-// The secret every host's per-name token is made from. It is read from disk when it
-// is there, so a host a previous process handed a token to still answers to it after
-// a restart; only a machine that has never made one gets a new secret. Two UUIDs are
-// 256 bits of randomness without a second source of it.
 fn load_or_create_secret(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),

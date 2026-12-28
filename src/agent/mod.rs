@@ -104,9 +104,6 @@ Set a title with `tasks_title` before you do anything else: at most six words sa
 
 When you create or find a pull request for this task, link it with `vcs_link_pull_request`, once for each pull request, including ones opened from a fork or a different branch. altitude watches what is linked and wakes you when it changes, so do not run your own CI watcher. The turn it wakes opens with what changed and the pull requests as JSON: `pull_requests[]` gives each one's commit (`head`), merge state, whether checks are still running and which are failing, the last review and the newest comment. It wakes you once for each change, including the ones you made yourself, and stays quiet while nothing changes. What each change asks of you is yours to judge.";
 
-// Three kinds of voice reach a task and only two of them are the agent's to answer.
-// Which account is the operator's comes from the project's credential; a machine that
-// cannot name it says where the sandbox can be asked.
 fn engagement_rules(account: Option<&str>) -> String {
     let operator = match account.map(str::trim).filter(|login| !login.is_empty()) {
         Some(login) => format!("`{login}`, the account this task's work is contributed as"),
@@ -232,9 +229,6 @@ pub trait TaskStreamDecoder: Send {
     fn take_model(&mut self) -> Option<String> {
         None
     }
-    // What the account said when it refused the harness, which only matters when a
-    // run ends short: a harness that was told nothing, or that was told in words it
-    // cannot read, leaves a run that failed and no more than that.
     fn refusal(&mut self) -> Option<AgentRefusal> {
         None
     }
@@ -250,16 +244,11 @@ pub trait TaskStreamDecoder: Send {
     }
 }
 
-// What the agent is doing, as it works, for someone who wants to look without
-// taking the terminal. It is a line to read and throw away, never a record: the
-// task's own history is where anything worth keeping is written.
 pub trait TaskProgressDecoder: Send {
     fn process(&mut self, bytes: &[u8]);
     fn take_activity(&mut self) -> Option<Activity>;
 }
 
-// The harnesses a task can name. Held behind `dyn` rather than by concrete type so
-// a test can put a scripted one where a real harness would be.
 #[derive(Clone)]
 pub struct AgentEngines {
     claude: Arc<dyn AgentEngine>,

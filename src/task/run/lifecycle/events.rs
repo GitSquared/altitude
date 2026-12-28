@@ -9,9 +9,6 @@ where
     }
 }
 
-// A restart is the machine's news, not the agent's: it has to know its workspace
-// moved under it, and the operator reads it in the record rather than in a question,
-// because it asks nothing of anybody.
 pub(super) fn restart_events(task: &Task, said: &str) -> Vec<TaskHistoryEvent> {
     notice_event(
         task,
@@ -22,14 +19,6 @@ pub(super) fn restart_events(task: &Task, said: &str) -> Vec<TaskHistoryEvent> {
     )
 }
 
-// What a restart left this task doing, in the words the operator reads: a task that
-// was waiting on a person or on a pull request is not "resuming" anything.
-// The last thing the task's history said it was doing: a run that started and never
-// ended is a run the machine stopped in the middle of.
-// Whether a run was in flight, which is the only thing a restart needs to know
-// about a history it is picking up. The two run markers answer it and nothing else
-// does: a pause is written after the run whose end it explains, and the machine's
-// own suspend writes one at the end of every history it touches.
 pub(super) fn was_running(events: &[TaskHistoryEvent]) -> bool {
     events
         .iter()

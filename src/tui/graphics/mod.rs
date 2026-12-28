@@ -23,11 +23,7 @@ use ratatui_image::{
 use self::kitty::{Cells, Placement};
 use crate::task::picture;
 
-// Long enough for a terminal across an ssh link to answer, short enough that one
-// that never answers does not hold the interface up.
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(800);
-// Rasters are kept so a second reading of the same diagram costs nothing; only the
-// ones a conversation is showing stay warm.
 const WARM_RASTERS: usize = 12;
 
 pub struct Pictures {
@@ -49,25 +45,17 @@ pub struct Pictures {
     cells: Cells,
 }
 
-// A diagram or an attached picture, drawn once and kept: what the terminal is given
-// of it, the cells it covers at its own scale, which is where every other size is
-// measured from, and the column it was drawn for, which is as wide as it is worth.
 struct Raster {
     natural: Size,
     columns: u16,
     pixels: Pixels,
 }
 
-// What is kept of a picture: a terminal that decodes the PNG it is sent never reads
-// the pixels, so only the encoding is held on to; one the crate slices an image into
-// cells is given them instead, because that is the only form it can place.
 enum Pixels {
     Encoded { data: Vec<u8>, height: u32 },
     Raw(DynamicImage),
 }
 
-// A picture the drawing thread has made and not yet encoded: the pixels, the cells
-// they cover at their own scale, and the column they were drawn for.
 pub(super) struct Drawn {
     pub(super) picture: DynamicImage,
     pub(super) natural: Size,
@@ -165,10 +153,6 @@ impl Pictures {
         self.picker.protocol_type() != ProtocolType::Halfblocks
     }
 
-    // A picture is drawn as wide as the column it has, or as wide as it is when that
-    // is narrower, and as tall as its own proportions then make it: a diagram reads at
-    // the size its words are set to, and the column decides how much of that it keeps.
-    // One still being drawn off the loop is nothing to draw yet, so its source stays.
     pub fn size(&mut self, source: &str, columns: u16) -> Option<Size> {
         let natural = self.warm(source, columns)?.natural;
         let box_size = box_of(natural, drawn_scale(natural, columns));
@@ -222,9 +206,6 @@ impl Pictures {
         }
     }
 
-    // Whether a picture has been drawn since the last frame was: it is taken in here,
-    // and the frame that does it is the frame that shows it. One still on its way is
-    // not a reason to draw anything, because there is nothing yet to show.
     pub fn arrived(&mut self) -> bool {
         let mut arrived = false;
         loop {
@@ -316,9 +297,6 @@ fn build_sliced(picker: &Picker, raster: &Raster, columns: u16) -> Option<Sliced
     Some(Sliced { protocol, size })
 }
 
-// The pictures, drawn as they are asked for and answered on their way back. One
-// thread, so a diagram is laid out and rasterized in the order the conversation asked
-// for them, and nothing it does can stall an interface.
 fn draw_off_thread(
     jobs: Receiver<Job>,
     answers: Sender<Answer>,
@@ -435,9 +413,6 @@ fn drawn_scale(natural: Size, columns: u16) -> f32 {
     (f32::from(columns.max(1)) / f32::from(natural.width.max(1))).min(1.0)
 }
 
-// The cells a picture covers at that fraction, with the height following from the
-// picture's own proportions rather than from a second rounding: a diagram is as tall
-// as its content is, and a long one is read by scrolling.
 fn box_of(natural: Size, scale: f32) -> Size {
     let wide = f32::from(natural.width.max(1));
     let tall = f32::from(natural.height.max(1));

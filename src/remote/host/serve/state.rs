@@ -9,15 +9,6 @@ use crate::task::{Delivery, TaskDraft, TaskError};
 
 use super::settings::ServeSettings;
 
-// The state-only external caller: record an operator's reply in the configured store,
-// keyed by the caller's durable id, without the interface. The id is the whole
-// idempotency contract, so an Iroh request id or a hosted webhook's verified delivery id
-// makes a retried delivery land once.
-//
-// The operator is named explicitly and must own the task; the reply is never recorded
-// silently under this machine's identity. A store error propagates as a failure rather
-// than being read as an absent or refused reply, so the caller cannot mistake an
-// unreachable store for a delivered one.
 pub(super) async fn reply(
     config: &Config,
     settings: &ServeSettings,
@@ -37,9 +28,6 @@ pub(super) async fn reply(
     }
 }
 
-// The reply underneath both callers: the hosted `serve reply` command and the
-// authenticated HTTPS operator surface. The same store operation, the same durable id,
-// the same owner check, so the two cannot drift into two orchestration paths.
 #[derive(Debug)]
 pub(super) enum ReplyRefusal {
     // The task is not this operator's, the thread is not on it, the task is inactive, or
@@ -82,7 +70,7 @@ pub(super) async fn record_reply(
         Ok(ReplyOutcome::Recorded(receipt)) => Ok(Replied {
             reply_id: receipt.reply_id,
             continuation: match receipt.continuation {
-                Some(ReplyContinuation::Queued { .. }) => "queued",
+                Some(ReplyContinuation::Queued) => "queued",
                 Some(ReplyContinuation::Steered) => "steered",
                 None => "recorded",
             },
@@ -98,10 +86,6 @@ pub(super) async fn record_reply(
     }
 }
 
-// The read-only external caller: one task, or the whole store, read from the selected
-// store and printed as JSON. It writes nothing, so an operator can inspect an external
-// store without the interface and without the store changing under them. A store that
-// cannot be reached is an error, not an empty answer.
 pub(super) async fn read(
     config: &Config,
     settings: &ServeSettings,
@@ -129,11 +113,6 @@ pub(super) async fn read(
     Ok(())
 }
 
-// The intake caller: one runnable task, created through the same rules the resident
-// uses and keyed by a delivery id the caller keeps across retries. The operator's own
-// settings are what say the project exists, so a caller cannot create work in a project
-// this machine does not hold, and an existing delivery id is returned only after that
-// check has passed. The task is created pending, so the next `serve once` claims it.
 pub(super) async fn create_task(
     config: &Config,
     settings: &ServeSettings,
@@ -169,8 +148,6 @@ pub(super) async fn create_task(
     }
 }
 
-// The intake underneath both callers: the hosted `serve task create` command and the
-// authenticated HTTPS operator surface. One admission rule, one delivery key.
 #[derive(Debug)]
 pub(super) enum SubmitRefusal {
     // The operator has no settings on this machine, no such project, or no agent chosen.
@@ -197,8 +174,6 @@ pub(super) struct Submitted {
     pub created: bool,
 }
 
-// What one submit names. The operator is the authenticated identity; the label is how
-// they are introduced to the agent, and defaults to the identity.
 pub(super) struct SubmitRequest<'a> {
     pub operator: &'a str,
     pub operator_label: Option<&'a str>,
@@ -287,9 +262,6 @@ pub(super) async fn submit_task(
     }
 }
 
-// The schema an external store needs before it can answer a read or a reply. It is
-// idempotent, and only Postgres needs it: SQLite is this machine's own database and
-// migrates itself.
 pub(super) async fn prepare_store(settings: &ServeSettings) -> Result<(), Box<dyn Error>> {
     let Some(store) = settings.store.as_ref() else {
         return Err(
@@ -301,11 +273,6 @@ pub(super) async fn prepare_store(settings: &ServeSettings) -> Result<(), Box<dy
     init_store(store).await
 }
 
-// Clear the invocation owner a crashed one-shot left behind, after the operator has
-// established the holder named by `store_busy` is gone. A fail-closed owner has no
-// expiry, so this is the only way the row goes away. The owner is part of the command:
-// a stale retry or a second operator clears only the exact owner they verified, never a
-// newer one that has taken the store since.
 pub(super) async fn reconcile(
     config: &Config,
     settings: &ServeSettings,

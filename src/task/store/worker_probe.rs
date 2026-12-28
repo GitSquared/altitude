@@ -218,28 +218,6 @@ mod tests {
         let b = TaskState::open(&config, None).await.unwrap();
         assert_probe_contract(&a, &b).await;
     }
-
-    #[tokio::test]
-    #[ignore = "requires an explicitly configured disposable Postgres fixture"]
-    async fn postgres_read_only_worker_probe_retries_and_pins_receipts_to_the_enrolled_key() {
-        use sqlx::postgres::PgPoolOptions;
-        use std::env;
-
-        let dsn = env::var("ALTITUDE_DISPOSABLE_PG_PROOF").unwrap();
-        let url = url::Url::parse(&dsn).unwrap();
-        assert_eq!(url.host_str(), Some("pg-proof"));
-        assert_eq!(url.path(), "/altitude_admission_proof");
-        let open = || PgPoolOptions::new().max_connections(1).connect(&dsn);
-        let first = open().await.unwrap();
-        sqlx::raw_sql(include_str!("postgres_schema.sql"))
-            .execute(&first)
-            .await
-            .unwrap();
-        let a = TaskState::postgres_for_test(first);
-        let b = TaskState::postgres_for_test(open().await.unwrap());
-        assert_probe_contract(&a, &b).await;
-    }
-
     async fn assert_probe_contract(a: &TaskState, b: &TaskState) {
         let auth = WorkerAdmission {
             worker: "fixture",

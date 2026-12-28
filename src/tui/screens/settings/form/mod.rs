@@ -384,10 +384,6 @@ impl Form {
         }
     }
 
-    // A form is a list that scrolls, so what is on screen is a window over it and
-    // not the list itself: the ring is the fields the form has, in the order they
-    // are drawn, which is the order `groups` puts them in. Focusing one that is
-    // scrolled out of sight is how the keyboard scrolls the form.
     fn focus_ring(&self) -> FocusRing<Focus> {
         let mut ring = FocusRing::default();
         for group in groups(!self.target.is_remote()) {
@@ -549,9 +545,6 @@ impl Form {
         }
     }
 
-    // What a click or a wheel said to the pill's own list, if one is open. The row
-    // is pointed at rather than taken, because taking it is a press and the press is
-    // where what a choice means is said.
     pub fn pill_pointer(&mut self, mouse: MouseEvent) -> Option<Pointer> {
         if !self.list_open() {
             return None;

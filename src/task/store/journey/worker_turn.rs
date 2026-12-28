@@ -19,9 +19,6 @@ use super::{
     TaskState, record_settle_on,
 };
 
-// The worker identity handed here must come from verified enrollment, not the
-// receipt body. Persist its binding as the identity of the ordinary TurnStarted
-// event so neither the original claim nor a process-local map has to survive.
 #[derive(Clone, Copy)]
 pub(crate) struct WorkerTurnBinding<'a> {
     pub task: &'a str,
@@ -33,8 +30,6 @@ pub(crate) struct WorkerTurnBinding<'a> {
     pub sandbox: &'a str,
 }
 
-// A worker can report these facts, not a local path, a bucket key, or task history.
-// The coordinator constructs the staging file and renders the ordinary outcome.
 #[derive(Clone, Copy)]
 pub(crate) struct WorkerCheckpointReceipt {
     pub digest: blake3::Hash,
@@ -239,10 +234,6 @@ impl WorkerTurnBinding<'_> {
         .await
     }
 
-    // Stage and settle under the coordinator's existing store ownership. The
-    // staged file is coordinator-owned, private, closed to network writers, and
-    // not yet named in history. A content-specific key makes retries safe without
-    // overwriting a different checkpoint from this same turn.
     #[cfg(test)]
     async fn stage_and_pause(
         &self,
@@ -282,14 +273,12 @@ impl WorkerTurnBinding<'_> {
             return Ok(if self.checkpoint_committed(state, receipt).await? {
                 SettleOutcome::AlreadySettled
             } else {
-                SettleOutcome::Refused("the bound worker turn did not commit this checkpoint")
+                SettleOutcome::Refused
             });
         }
         let directory = checkpoints.staging_dir().to_owned();
         if staged.path().parent() != Some(directory.as_path()) {
-            return Ok(SettleOutcome::Refused(
-                "the file was not staged by this coordinator",
-            ));
+            return Ok(SettleOutcome::Refused);
         }
         let destination = directory.join(&key);
         let receipt = *receipt;
@@ -315,9 +304,7 @@ impl WorkerTurnBinding<'_> {
         })
         .await??;
         let Some(artifact) = artifact else {
-            return Ok(SettleOutcome::Refused(
-                "checkpoint digest or length mismatch",
-            ));
+            return Ok(SettleOutcome::Refused);
         };
         let reference = checkpoints.put(artifact, &key, true).await?;
         // Never remove the artifact here after a refused/ambiguous append: an
@@ -380,13 +367,13 @@ impl WorkerTurnBinding<'_> {
         let outcome = self.settle(state, &batch).await?;
         if matches!(
             outcome,
-            SettleOutcome::AlreadySettled | SettleOutcome::Refused(_)
+            SettleOutcome::AlreadySettled | SettleOutcome::Refused
         ) && self.checkpoint_committed(state, &receipt).await?
         {
             return Ok(SettleOutcome::AlreadySettled);
         }
         Ok(if matches!(outcome, SettleOutcome::AlreadySettled) {
-            SettleOutcome::Refused("a different checkpoint was already committed")
+            SettleOutcome::Refused
         } else {
             outcome
         })
@@ -410,9 +397,6 @@ impl WorkerTurnBinding<'_> {
         )
     }
 
-    // A worker can check whether its exact receipt committed before uploading
-    // again. This only reads history, even if a newer turn has since started.
-    // The transport must authenticate the complete binding and receipt first.
     pub(crate) async fn checkpoint_committed(
         &self,
         state: &TaskState,
@@ -445,9 +429,6 @@ impl WorkerTurnBinding<'_> {
         }))
     }
 
-    // Only locally rendered ordinary events are accepted here. The future wire
-    // adapter must verify the sender and stage any capsule before rendering them;
-    // it must not deserialize worker-supplied task history events.
     pub(crate) async fn settle(
         &self,
         state: &TaskState,
@@ -459,9 +440,7 @@ impl WorkerTurnBinding<'_> {
             _ => None,
         });
         if endings.next() != Some(turn_id.as_str()) || endings.next().is_some() {
-            return Ok(SettleOutcome::Refused(
-                "the receipt must settle exactly its own turn",
-            ));
+            return Ok(SettleOutcome::Refused);
         }
         record_settle_on(state, self.task, &turn_id, Some(self.sandbox), rendered).await
     }
@@ -615,8 +594,6 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // These are the facts after either of two identical offers: getting or
-        // losing a Register response must not yet spend the claim.
         let revision = rejected.prelaunch_revision(&state).await.unwrap().unwrap();
         assert_eq!(
             rejected.prelaunch_revision(&retry).await.unwrap(),
@@ -654,15 +631,15 @@ mod tests {
                 .settle(&retry, &ending(&wrong_worker))
                 .await
                 .unwrap(),
-            SettleOutcome::Refused(_)
+            SettleOutcome::Refused
         ));
         assert!(matches!(
             wrong_worker.settle(&retry, &ending(&scope)).await.unwrap(),
-            SettleOutcome::Refused(_)
+            SettleOutcome::Refused
         ));
         assert!(matches!(
             old.settle(&state, &ending(&old)).await.unwrap(),
-            SettleOutcome::Refused(_)
+            SettleOutcome::Refused
         ));
         if remove_sandbox {
             state
@@ -674,7 +651,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 scope.settle(&retry, &ending(&scope)).await.unwrap(),
-                SettleOutcome::Refused(_)
+                SettleOutcome::Refused
             ));
             assert!(
                 !state
@@ -709,7 +686,7 @@ mod tests {
                 .stage_and_pause(&retry, &checkpoints, stage(), &wrong_digest)
                 .await
                 .unwrap(),
-            SettleOutcome::Refused(_)
+            SettleOutcome::Refused
         ));
         assert_eq!(fs::read_dir(checkpoint_dir.path()).unwrap().count(), 0);
         let TaskState::Sqlite(sqlite) = &state else {
@@ -723,8 +700,6 @@ mod tests {
         .execute(&sqlite.pool)
         .await
         .unwrap();
-        // Confirm the real event representation below; the database trigger
-        // rejects the commit after the store has accepted the staged artifact.
         let interrupted = scope
             .stage_and_pause(&retry, &checkpoints, stage(), &receipt)
             .await;
@@ -794,7 +769,7 @@ mod tests {
                 .stage_and_pause(&reopened, &checkpoints, stage(), &loser)
                 .await
                 .unwrap(),
-            SettleOutcome::Refused(_)
+            SettleOutcome::Refused
         ));
         assert_eq!(
             fs::read_dir(checkpoint_dir.path()).unwrap().count(),

@@ -1,9 +1,6 @@
 use super::*;
 
 impl RemoteTracker {
-    // Answers when a line that says nothing new becomes worth saying again, which is
-    // the only clock this pass keeps: a task waiting in a queue would otherwise say
-    // nothing at all until it moved.
     pub(in crate::tracker::providers::linear::host) async fn report_queue_place(
         &self,
         host: &dyn DelegatedWork,
@@ -77,9 +74,6 @@ impl RemoteTracker {
         next
     }
 
-    // When the line started saying this, so the number on it is the operator's own
-    // clock. It resets when the task moves from waiting to starting and not when the
-    // machine's counts move under it: a second slot filling is not a new wait.
     pub(in crate::tracker::providers::linear::host) fn queue_state_since(
         &self,
         task_id: &str,
@@ -140,9 +134,6 @@ impl RemoteTracker {
     }
 }
 
-// Where a queued task stands, in one line, with how long it has stood there: the
-// queue says what is in front of it, the machine says why it is not moving, and the
-// age is what tells a slow wait apart from one nothing is going to end.
 fn queue_notice_line(state: &str, since: Instant) -> String {
     match waited_words(since.elapsed()) {
         Some(waited) => format!("{state} · {waited}"),

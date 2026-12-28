@@ -122,9 +122,6 @@ pub(in crate::tui) struct PendingConfirm {
     action: ConfirmAction,
 }
 
-// The consent that has to come before a host credential is copied: what is taken, the
-// machine it is taken from, and that a task and every configured remote will
-// receive it.
 pub(in crate::tui) fn import_question(host_credential: &HostCredential) -> String {
     format!(
         "Import the credential for {} found on {} into altitude?\n\nIt will be used to run tasks \

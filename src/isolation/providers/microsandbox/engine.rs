@@ -32,8 +32,6 @@ use super::files::{carry_in, carry_out, io_error};
 use super::image_store::{LayerImageStore, forget_abandoned_stores};
 use super::{MicrosandboxIsolation, connect, transfer};
 
-// The boot screen's view of the base build's installs: the status it shows is the
-// only thing the sink has to say.
 struct BasePackages<'a>(&'a watch::Sender<IsolationStatus>);
 
 impl PackageInstallSink for BasePackages<'_> {
@@ -43,8 +41,6 @@ impl PackageInstallSink for BasePackages<'_> {
     }
 }
 
-// One impl block: a trait whose methods return `impl Future` cannot be implemented
-// in two, so the engine's surface stays in this file and the work stays beside it.
 impl IsolationEngine for MicrosandboxIsolation {
     fn pressure(&self) -> Option<Pressure> {
         self.host_pressure

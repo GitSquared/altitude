@@ -1,23 +1,3 @@
-// The resident's checkpoint recovery over providers selected independently: a Postgres
-// task store, an S3-compatible checkpoint store and an operator's external worker
-// scripts, driven through `serve_open_store` — the seam the native resident lifecycle
-// uses. It is opt-in, skipped unless `ALTITUDE_TEST_POSTGRES` names a live server and
-// `ALTITUDE_TEST_S3_BIN` names a versitygw binary, because no CI machine runs either.
-//
-// What it proves, end to end and over real providers:
-//
-//   turn   the resident grows a disposable worker, runs one synthetic turn that writes
-//          known bytes, and pauses on the agent's question with a capsule in the bucket;
-//   compete a real `serve once` from a separate data root is refused with `store_busy`
-//          while the resident holds the store, and changes nothing;
-//   stop   a clean SIGTERM hands the store back;
-//   resume the local capsule cache and every worker directory are removed, a reply is
-//          queued, and a restarted resident fetches the capsule from the object store,
-//          reads the exact bytes back on a fresh worker, and hands the store back again.
-//
-// A second test verifies one cross pairing — a SQLite task store with the remote
-// checkpoint store, and the local default — so task state, checkpoint bytes and worker
-// provisioning are shown to be selected independently by `serve.toml`.
 #![cfg(test)]
 #![allow(clippy::absolute_paths)]
 
@@ -45,14 +25,11 @@ use crate::{
 
 use super::settings::{CheckpointSettings, ServeSettings, WorkersSettings};
 
-// The dashboard variables for a disposable machine. The store DSN and the S3 binary are
-// the only things this test asks the operator for; everything else is temporary.
 const POSTGRES_ENV: &str = "ALTITUDE_TEST_POSTGRES";
 const S3_BIN_ENV: &str = "ALTITUDE_TEST_S3_BIN";
 const S3_ACCESS: &str = "AKIAAL99FIXTURE";
 const S3_SECRET: &str = "alt99-secret-key";
 
-// Passed to the resident and phase children, which are this same test binary re-invoked.
 const ROOT_ENV: &str = "ALTCP_ROOT";
 const DSN_ENV: &str = "ALTCP_DSN";
 const PHASE_ENV: &str = "ALTCP_PHASE";
@@ -69,9 +46,6 @@ const DELIVERY: &str = "altcp-delivery-1";
 const BUCKET: &str = "altcp-bucket";
 const LABEL: &str = "altcp";
 
-// The scripted turn. Turn one writes a tracked and an untracked file into `/work`; turn
-// two first reads both back into the transcript and only then edits them, which is the
-// read-before-edit evidence a restore is exact.
 const SCRIPTED_TURN: &str = r#"set -eu
 TRANSCRIPT="${ALTITUDE_SCRIPTED_TRANSCRIPT:?}"
 mkdir -p "$(dirname "$TRANSCRIPT")" /work
@@ -131,8 +105,6 @@ fn script(root: &Path, name: &str, body: &str) -> String {
     path.display().to_string()
 }
 
-// The fixture's `serve.toml`: workers and checkpoints are independent of the store,
-// which the phase children select separately.
 fn settings_for(
     root: &Path,
     port: u16,
@@ -200,9 +172,6 @@ fn remote_config(root: &Path) -> Config {
     Config::at(root.join("config"), root.join("data"), root.join("cache")).serve()
 }
 
-// One signed operator request, addressed to this machine's own installation identity.
-// The fixture's task owner is that identity, so the proof authorizes as the operator
-// the journey seeds.
 fn operator_proof(
     root: &Path,
     payload: crate::remote::operator_proof::Payload,
@@ -240,7 +209,6 @@ async fn configured_store(root: &Path) -> Result<TaskState, String> {
         .map_err(|error| error.to_string())
 }
 
-// The operator's own project settings, so the resident has a project to build for.
 fn seed_operator_settings(root: &Path, operator: &str) -> Result<(), String> {
     let path = root
         .join("data/serve/operators")
@@ -272,14 +240,13 @@ fn draft(host: &str, operator: &str) -> TaskDraft {
         intent: INTENT.to_owned(),
         project: project(),
         operator_id: operator.to_owned(),
-        operator_label: "Gaby".to_owned(),
+        operator_label: "Operator".to_owned(),
         host: host.to_owned(),
         agent_kind: Some(AgentKind::Pi),
         agent_conversation_id: Some("scripted-conversation".to_owned()),
     }
 }
 
-// A store over a throwaway database the parent created, never the shared one.
 async fn postgres_state(dsn: &str) -> TaskState {
     let pool = PgPoolOptions::new()
         .max_connections(8)
@@ -306,8 +273,6 @@ fn wait_for_line(log: &Path, needle: &str, budget: Duration) -> bool {
     false
 }
 
-// Each resident has its own process group. Its provision script uses nohup, but
-// does not start a new session, so fallback cleanup also owns the worker.
 struct FixtureProcess {
     child: Child,
     group: Option<u32>,
@@ -387,7 +352,6 @@ fn clear_fixture_dir(path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-// A phase subprocess against one home, over the store the parent selected.
 fn run_phase(
     root: &Path,
     dsn: Option<&str>,
@@ -439,7 +403,6 @@ fn spawn_resident(root: &Path, dsn: Option<&str>, phase: &str) -> Result<Fixture
     FixtureProcess::spawn(&mut command).map_err(|error| error.to_string())
 }
 
-// The real competing `serve once`, from a separate data root sharing the store.
 fn run_competitor(home: &Path, dsn: &str) -> Result<std::process::Output, String> {
     Command::new(altitude_bin())
         .args([
@@ -491,7 +454,6 @@ fn wait_for_port(port: u16) {
     panic!("nothing listened on 127.0.0.1:{port}");
 }
 
-// The object a capsule reference names, on the versitygw POSIX root.
 fn capsule_object(posix_root: &Path, reference: &str) -> Result<PathBuf, String> {
     let rest = reference
         .strip_prefix("s3:")
@@ -503,7 +465,6 @@ fn capsule_object(posix_root: &Path, reference: &str) -> Result<PathBuf, String>
     Ok(posix_root.join(BUCKET).join(key))
 }
 
-// Decompress and unpack one capsule, returning the workspace files and the transcript.
 async fn read_capsule(
     posix_root: &Path,
     reference: &str,
@@ -584,8 +545,6 @@ async fn wait_for(
     Err(format!("timed out waiting for {what}; last {last}"))
 }
 
-// The child half: the real resident startup and shutdown over the store the parent
-// opened, driven exactly as the production `run` drives it.
 #[tokio::test(flavor = "multi_thread")]
 async fn resident_checkpoint_child() {
     if env::var_os(CHILD_ENV).is_none() {
@@ -604,8 +563,6 @@ async fn resident_checkpoint_child() {
         .expect("resident shutdown");
 }
 
-// The store-side phase child: the agent's question the first turn will rest on, and the
-// operator's reply that queues the continuation.
 #[tokio::test(flavor = "multi_thread")]
 async fn checkpoint_recovery_phase() {
     if env::var_os(PHASE_ENV).is_none() {
@@ -642,10 +599,6 @@ async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
                 .map(|id| id.trim().to_owned())
                 .map_err(|error| error.to_string())?;
             let operator = env::var(OPERATOR_ENV).map_err(|error| error.to_string())?;
-            // The reply goes through the authenticated operator surface, not the raw
-            // store, so the real resume this journey proves is driven by the same HTTPS
-            // operation a client sends. A second delivery of the same reply id lands
-            // once and does not queue a second turn.
             let config = remote_config(root);
             let settings = ServeSettings::load_existing(&settings_path(root))
                 .map_err(|error| error.to_string())?;
@@ -743,7 +696,6 @@ async fn phase_work(root: &Path, phase: &str) -> Result<(), String> {
     }
 }
 
-// A throwaway database named after the test, never the shared one.
 fn with_database(url: &str, db: &str) -> String {
     let mut parsed = url::Url::parse(url).expect("a postgres URL");
     parsed.set_path(db);
@@ -857,7 +809,6 @@ async fn run_journey(
     let task_id = receipt.task_id.clone();
     println!("create: committed {task_id} (created={})", receipt.created);
 
-    // Open the question the first turn will rest on.
     let ask = run_phase(root, Some(dsn), "ask", &[(TASK_ENV, task_id.as_str())]);
     if !ask.status.success() {
         return Err(format!(
@@ -868,7 +819,6 @@ async fn run_journey(
     }
     println!("{}", String::from_utf8_lossy(&ask.stdout).trim());
 
-    // Turn one: the resident grows a worker and parks a capsule in the bucket.
     let mut resident = spawn_resident(root, Some(dsn), "turn-one")?;
     if !wait_for_line(
         &root.join("turn-one.log"),
@@ -909,8 +859,6 @@ async fn run_journey(
          and untracked.txt, sandbox {old_sandbox}"
     );
 
-    // A real competing `serve once` from a separate data root is refused while the
-    // resident holds the store, and the task does not move.
     let before = state
         .events(&task_id)
         .await
@@ -935,7 +883,6 @@ async fn run_journey(
     }
     println!("compete: a separate data root's `serve once` printed store_busy and changed nothing");
 
-    // A clean stop hands the store back.
     resident.stop()?;
     let handoff = state
         .acquire_owner("altcp-after-stop")
@@ -947,13 +894,10 @@ async fn run_journey(
     handoff.release().await;
     println!("stop: the resident released the store and a clean handoff took it");
 
-    // Clear the local disposable artifacts so a successful resume proves the read came
-    // from the object store.
     clear_fixture_dir(config.capsules_dir())?;
     clear_fixture_dir(root.join("workers"))?;
     println!("clear: removed the local capsule cache and every worker directory");
 
-    // Queue the continuation from outside the resident.
     let reply = run_phase(
         root,
         Some(dsn),
@@ -972,7 +916,6 @@ async fn run_journey(
     }
     println!("{}", String::from_utf8_lossy(&reply.stdout).trim());
 
-    // Restart on the same providers with a fresh worker.
     let mut resumed = spawn_resident(root, Some(dsn), "turn-two")?;
     if !wait_for_line(
         &root.join("turn-two.log"),
@@ -1036,8 +979,6 @@ async fn run_journey(
          capsule, left checkpoint bytes two, and the old handle {old_sandbox} was released"
     );
 
-    // The terminal control operation on the review the resumed turn left open, through
-    // the same authenticated surface, once and then idempotently.
     let accept = run_phase(
         root,
         Some(dsn),
@@ -1056,7 +997,6 @@ async fn run_journey(
     }
     println!("{}", String::from_utf8_lossy(&accept.stdout).trim());
 
-    // A clean handoff after the restart too.
     let handoff = state
         .acquire_owner("altcp-after-resume")
         .await
@@ -1075,9 +1015,6 @@ fn paused_with_capsule(task: &Task) -> bool {
         && task.facts.has_capsule
 }
 
-// One resident turn over a SQLite task store, with the checkpoint provider chosen by the
-// caller. It proves the store and the checkpoint bytes are independently selected: the
-// same local state store leaves an `s3:` reference with a bucket and a local one without.
 async fn one_sqlite_turn(root: &Path, endpoint: Option<&str>) -> Result<String, String> {
     write_serve_toml(root, &settings_for(root, free_port(), endpoint, false));
     let config = remote_config(root);

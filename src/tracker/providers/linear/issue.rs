@@ -124,13 +124,6 @@ pub(super) fn issue_description(issue: &Value) -> String {
         .to_owned()
 }
 
-// The pull requests Linear keeps beside an issue. Work that is picked up again starts
-// a new task, and the pull request the last one opened is still the work: without it
-// the new task has nothing to watch, and a review it asks for reaches the operator
-// before the checks or the review bots have said anything. The MCP server lists
-// attachments as an array and GraphQL as a connection, so both shapes are read here.
-// One that already merged or closed is not the work any more: it would read as
-// settled and let a review through that its new pull request never held back.
 pub(super) fn pull_requests_of(issue: &Value) -> Vec<String> {
     let attachments = issue.get("attachments");
     attachments
@@ -146,9 +139,6 @@ pub(super) fn pull_requests_of(issue: &Value) -> Vec<String> {
         .collect()
 }
 
-// Linear's GitHub integration keeps the pull request's state in the attachment's
-// metadata. Where there is none, as in the MCP server's answer, nothing says it ended,
-// so it is linked and the watcher reads the truth from GitHub.
 fn has_ended(attachment: &Value) -> bool {
     let Some(metadata) = attachment.get("metadata") else {
         return false;

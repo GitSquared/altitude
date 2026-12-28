@@ -7,12 +7,6 @@ use super::*;
 // holds. The verdict and the bounded retry live in `claim`, over any backend.
 
 impl TaskStore {
-    // The bounded start: decide from one read of the task, then append the claim only
-    // if the task has not changed under it. A caller that loses the race re-reads and
-    // the same rule refuses it, so only one caller records a claim. A retry with the
-    // same claim id recognises the write it already made, or refuses if that claim was
-    // consumed or replaced; a lost acknowledgment never becomes a second claim. The
-    // task comes from the backend's own projection once ownership is confirmed.
     pub async fn claim_start(
         &self,
         task_id: &str,
@@ -29,10 +23,6 @@ impl TaskStore {
         }
     }
 
-    // Give back the claim this caller holds. A claim that is no longer the active one
-    // — because the run it produced has started, or a newer claim replaced it — is
-    // left alone: a caller releases its own fact, never another's. Returns the task
-    // as it stands once the release has been considered.
     pub async fn relinquish_start(
         &self,
         task_id: &str,
@@ -78,10 +68,6 @@ impl TaskStore {
         Ok(Some(task))
     }
 
-    // Reserve a task for a handover, in one transaction with the staged write. A start
-    // claim that committed first is read here and stops the staging; a staged write
-    // that committed first leaves the task Paused, which its own due rule stops a
-    // claim from.
     pub async fn begin_transfer(
         &self,
         task_id: &str,

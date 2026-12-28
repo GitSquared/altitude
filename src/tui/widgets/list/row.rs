@@ -8,16 +8,8 @@ use ratatui::{
 use super::layout::{Cell, Grid};
 use crate::tui::widgets::{format::truncate, palette, shimmer::shimmer};
 
-// A title that needs more than this is a title that should have been written
-// shorter; the rest of it is the detail screen's.
 pub(super) const TITLE_LINES: usize = 3;
-// A group's mark gets a column of its own and the rows sit under the label, so
-// the group reads as a block rather than as lines that happen to follow a
-// heading.
 pub(super) const MARK_COLUMN: usize = 2;
-// A short fact that belongs in a column: an identifier the eye runs down rather
-// than a sentence it reads across. When it names a place, the terminal is told so
-// and the name becomes a way in rather than a label.
 #[derive(Clone)]
 pub struct Reference {
     pub text: String,
@@ -31,9 +23,6 @@ pub struct Heading {
     pub note: String,
 }
 
-// Two lines a row: what it is, then what is true of it. The second line carries
-// the facts a person came to the list to compare, so a row is worth its height
-// wherever it is drawn.
 pub struct Row {
     pub heading: Option<Heading>,
     pub title: String,
@@ -85,9 +74,6 @@ impl Row {
         self
     }
 
-    // Where the work lives: the issue it answers, the pull request it opened, the
-    // machine holding it. Names rather than words, so they are drawn in the accent
-    // and given columns of their own.
     pub fn reference(mut self, text: impl Into<String>) -> Self {
         self.references.push(Reference {
             text: text.into(),
@@ -210,9 +196,6 @@ impl Row {
         lines
     }
 
-    // The row's facts, in the cells the whole list agreed on: a column is a column
-    // because every row puts its value in the same place, and a row without one
-    // leaves the cell empty rather than shifting the rest along.
     fn cells(&self, grid: &Grid, focused: bool, selected: bool) -> Vec<Span<'static>> {
         let accent = if focused {
             palette::focus()
@@ -300,9 +283,6 @@ pub(super) fn width_of(text: &str) -> usize {
     Line::from(text).width()
 }
 
-// Greedy wrapping: `first` is the room on the line carrying the note, `rest` the
-// room on the lines under it, `max` the lines the text may take before it is cut
-// with an ellipsis.
 fn wrap(text: &str, first: usize, rest: usize, max: usize) -> Vec<String> {
     let first = first.max(1);
     let rest = rest.max(1);

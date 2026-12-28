@@ -24,8 +24,8 @@ mod owner;
 // The Postgres backends, proven against a live server by an opt-in fixture. The reply
 // runs the same verdict and guarded commit the SQLite path does, over a reduced
 // projection instead of the display one. `journey` wires the reduced operations a
-// one-shot host needs behind the opt-in `[store]` selection; the display projection and
-// the resident's other operations are the next slice.
+// one-shot host needs behind the opt-in `[store]` selection; the display projection
+// and the resident's other operations are not implemented there yet.
 mod postgres;
 mod postgres_state;
 mod read;
@@ -47,7 +47,6 @@ pub use journey::{StoreKind, StoreSettings, TaskState};
 pub use owner::StoreOwner;
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
 
-// SQL returns the latest recorded properties without interpreting task lifecycle.
 #[derive(FromRow)]
 struct TaskRow {
     id: String,
@@ -73,8 +72,6 @@ impl From<TaskRow> for Task {
     }
 }
 
-// The delivery record a replay reads: the task the id committed, and the request it
-// was committed to.
 #[derive(FromRow)]
 struct IntakeRow {
     task_id: String,
@@ -92,9 +89,6 @@ pub struct TaskDraft {
     pub agent_conversation_id: Option<String>,
 }
 
-// What a caller learns when it asks to reserve a task for a handover. The read that
-// decides this shares one write lock with the staged write, so the task it carries is
-// the state the staging was decided from, not a read taken before the lock.
 pub enum TransferStaging {
     // The staged pause is recorded; the task is the state read in that transaction,
     // before the write, so the caller suspends what it decided from.
@@ -143,9 +137,6 @@ impl TaskStore {
         .map_err(TaskError::Database)
     }
 
-    // Every task that may be waiting on its pull requests: one holding a review for
-    // them, and one whose turn ended on them with nothing asked. The second is only a
-    // pause, so it is read from the pause rather than kept as a fact of its own.
     pub async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
         sqlx::query_as::<_, TaskRow>(concat!(
             include_str!("read_task.sql"),
@@ -245,11 +236,6 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         Ok(task)
     }
 
-    // An intake keyed by a delivery id: the caller's durable identity for one request.
-    // The delivery record and the task it commits are one transaction, so a retry finds
-    // the committed task id rather than founding a second task, and a failure leaves no
-    // record. The key is scoped to the operator, and the request it names must match, so
-    // a reused id cannot quietly point at different work.
     pub async fn admit(
         &self,
         draft: TaskDraft,
@@ -259,12 +245,6 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         self.admit_bound(draft, delivery, &request, &[]).await
     }
 
-    // The same intake, with a caller-supplied request fingerprint and the founding
-    // events a tracker binding needs. The record it commits names the request the
-    // caller replays with, so a caller that never reads mutable tracker state can still
-    // tell a replay from a conflicting delivery. An issue already worked by an active
-    // task keeps that task: the resident rule and the intake rule are the same one, and
-    // the delivery record points at the task the issue already has.
     pub async fn admit_bound(
         &self,
         draft: TaskDraft,
@@ -321,10 +301,6 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         })
     }
 
-    // The delivery record a replay answers from, scoped to the operator resolved from
-    // the signed request: a receipt belongs to the operator it was committed for, and
-    // another operator's delivery id is not theirs to be answered with. The key is the
-    // delivery id, so a retry finds it without reading the tracker.
     pub async fn intake_committed(
         &self,
         operator_id: &str,
@@ -526,9 +502,6 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         .map(|row| row.map(Task::from))
     }
 
-    // A row that is still in play. A claim or a staging picks its candidate from a
-    // list that already hid removed tasks, so the candidate has to be re-checked
-    // against removal under the write lock rather than trusted from the list.
     async fn read_task_if_kept(
         transaction: &mut Transaction<'_, Sqlite>,
         task_id: &str,

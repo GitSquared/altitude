@@ -179,9 +179,6 @@ impl AppNotificationEvent {
     }
 }
 
-// A comment written on an issue is a comment whether or not Linear also thought to
-// notify the app about it, so the comment data event is read as itself rather than
-// waiting for a mention or a reply to something this machine published.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CommentEvent {
@@ -231,9 +228,6 @@ impl CommentEvent {
             <= WEBHOOK_MAX_AGE.as_millis() as f64
     }
 
-    // A mention arrives as a notification as well, and either delivery names the same
-    // comment, so which one comes first decides what is known about it: this one knows
-    // only that something was said, and saying it is enough to admit it.
     pub(super) fn into_stored(self) -> Option<StoredEvent> {
         let actor = by_a_person(self.actor)?;
         // Resolving a thread is a comment event that says nothing new in the body: the
@@ -264,9 +258,6 @@ impl CommentEvent {
     }
 }
 
-// A reaction is a person answering with a symbol instead of a sentence. What it means
-// is theirs to decide and the agent's to read in context, so it is carried to the
-// thread as what happened rather than translated into an act.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReactionEvent {

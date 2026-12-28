@@ -35,9 +35,6 @@ pub fn init_service() {
         .init();
 }
 
-// While a host is answering a call, its log also goes to the master: the machine that
-// asked is the only place a failure on a machine it cannot see can be read. Outside a
-// call this is a sink that takes the line and drops it.
 static RELAY: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
 
 pub fn relay(lines: Option<mpsc::UnboundedSender<String>>) {
@@ -49,8 +46,6 @@ pub fn relay(lines: Option<mpsc::UnboundedSender<String>>) {
 
 struct Relay;
 
-// A tracing event reaches its writer in pieces — the timestamp, then the fields, then
-// the newline — and a reader on the other end wants lines, not pieces.
 static PENDING: OnceLock<Mutex<String>> = OnceLock::new();
 
 impl io::Write for Relay {

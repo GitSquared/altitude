@@ -12,18 +12,12 @@ use crate::tui::widgets::{format::truncate, palette};
 use layout::{Layout, bar, indent_of, visible};
 use row::heading_line;
 
-// Where a row landed, and whether the pointer found a name in it that points
-// somewhere. A name the terminal cannot make clickable is still a name a click
-// can follow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub row: usize,
     pub link: Option<String>,
 }
 
-// What a key did, so a screen can decide what it means: a list already at its top
-// hands the focus back to whatever is above it, and a fold is the screen's to
-// keep.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Moved,

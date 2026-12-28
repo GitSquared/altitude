@@ -119,9 +119,6 @@ impl LinearAutomation {
             }))
     }
 
-    // Mentions of this app on documents that it never acknowledged. Taking one up
-    // starts by reacting to it, so the reaction is the record that it was seen: a
-    // mention is found here once and never again, without a list of the ones seen.
     pub async fn unanswered_document_mentions(
         &self,
         since_ms: i64,

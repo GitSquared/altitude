@@ -72,10 +72,6 @@ impl RemoteTracker {
             .cloned()
     }
 
-    // The report a session is talking to. A session outlives the task that opened it,
-    // so more than one report can name it: the one still in play is the task a message
-    // arriving in that thread is for, and a finished one is what is left when the work
-    // on the issue is over.
     pub(super) fn report_for_session(&self, session_id: &str) -> Option<Cursor> {
         let ledger = self.lock().ok()?;
         let reports: Vec<&Cursor> = ledger
@@ -90,9 +86,6 @@ impl RemoteTracker {
             .map(|report| (*report).clone())
     }
 
-    // What was said in the session left behind does not count as said in the one that
-    // replaces it, so the line is forgotten with it and the next pass says it again where
-    // the operator can read it.
     pub(super) fn move_session(&self, task_id: &str, session: &str) -> Result<(), String> {
         self.mutate(|ledger| {
             if let Some(report) = ledger.cursors.iter_mut().find(|r| r.task_id == task_id) {
@@ -103,11 +96,6 @@ impl RemoteTracker {
         })
     }
 
-    // The session this issue is reported in: the one a report still in play is using,
-    // and otherwise the one the issue's last report used. A session is the issue's
-    // conversation — the thread the operator reads — not a task's, so a task that
-    // replaces another on the same issue carries that conversation on instead of
-    // starting one the issue never shows.
     pub(super) fn session_for_issue(&self, issue_id: &str) -> Option<String> {
         let ledger = self.lock().ok()?;
         let reports: Vec<&Cursor> = ledger
@@ -122,9 +110,6 @@ impl RemoteTracker {
             .and_then(|report| report.session.clone())
     }
 
-    // A report that is over says nothing about what this machine is doing now: its
-    // task was deleted, or its work ended. A delegation that arrives afterwards is
-    // new work rather than a session this machine has already answered.
     pub(super) fn report_in_play_for_session(&self, session_id: &str) -> Option<Cursor> {
         self.report_for_session(session_id)
             .filter(|report| !report.finished)

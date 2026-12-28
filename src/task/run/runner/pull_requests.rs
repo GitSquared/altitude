@@ -165,12 +165,6 @@ where
         .await;
     }
 
-    // Every ending of a wait on pull requests goes through the one transaction, and what
-    // it wrote is what happens next: a queued task is admission's.
-    // `decide` runs under the store's write guard and, on an external store, is
-    // re-run when a concurrent append wins the revision. It must be a pure decision
-    // over the task and history it is handed: it may not read a forge or notify
-    // anyone, or a retry would repeat that side effect.
     pub(super) async fn record_pull_request_look(
         &self,
         task: &Task,
@@ -205,12 +199,8 @@ where
     }
 }
 
-// How long pull requests may sit with nothing running and nothing new before the agent
-// hears that nothing seems to be happening. Said once: what the agent does with it is
-// its own, and the next word from altitude is the next change.
 const QUIET_BEFORE_A_NUDGE_MS: i64 = 30 * 60 * 1000;
 
-// How long pull requests may keep moving before the agent is shown them anyway.
 const SETTLING_AT_MOST_MS: i64 = 2 * 60 * 1000;
 
 pub(super) struct LastLook {
@@ -218,10 +208,6 @@ pub(super) struct LastLook {
     moving_since_ms: Option<i64>,
 }
 
-// A change is shown once a look reads the same as the one before it: a bot that
-// comments, reviews and finishes its checks within a minute is one piece of news,
-// not three. Pull requests that never hold still are shown once they have moved for
-// long enough, because waiting for them would hide them for good.
 fn settle(last: Option<LastLook>, current: &str, now_ms: i64) -> (bool, LastLook) {
     let moving_since_ms = match last {
         Some(last) if last.pull_requests != current => last.moving_since_ms.or(Some(now_ms)),
@@ -298,9 +284,6 @@ fn last_pull_requests_shown(history: &[(i64, TaskHistoryEvent)]) -> Option<(i64,
     })
 }
 
-// Whether the agent is shown its pull requests now, whether as a nudge, and which of
-// them the news is about: shown when they differ from what it was last shown and have
-// settled, nudged once when they have sat still.
 fn what_to_show(
     history: &[(i64, TaskHistoryEvent)],
     now_ms: i64,
@@ -334,9 +317,6 @@ fn what_to_show(
     }
 }
 
-// A message the turn ended without reading is the operator's, and it comes before
-// anything the pull requests say: the turn it wakes reads them too. A notice or a
-// reaction waits for a turn that starts for another reason, as it does everywhere.
 pub(super) fn unread_messages(task: &Task) -> Vec<TaskHistoryEvent> {
     if !task
         .facts

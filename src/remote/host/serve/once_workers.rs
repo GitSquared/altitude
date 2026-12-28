@@ -20,11 +20,6 @@ use super::{
     workers_isolation::WorkersIsolation,
 };
 
-// The isolation a one-shot grows through the operator's scripts, and the link
-// server a host joins on. The server has to outlive the run it serves, so it is
-// returned to the caller rather than shut down here: a host holding a kept
-// sandbox must outlive the process that made it, and a host that is only
-// `provisioned` is not this process's to destroy on the way out.
 pub(super) struct ScriptedWorkers {
     _server: LinkServer,
     _phase: watch::Sender<Phase>,
@@ -37,10 +32,6 @@ impl ScriptedWorkers {
     }
 }
 
-// Build the one-shot's worker remote from the same `[workers]` scripts the resident
-// remote uses. The fleet is the resident one: a one-shot only differs in what it does
-// on the way out, leaving a host alone rather than shutting the fleet down. Admission
-// is never enabled, so nothing beyond the one claimed task pulls work in.
 pub(super) async fn start(
     config: &Config,
     settings: &ServeSettings,
@@ -92,10 +83,6 @@ pub(super) async fn start(
     })
 }
 
-// A one-shot drives its task itself, so there is no client to answer. The link
-// server is shared with a resident remote, which does serve clients; keeping the
-// refusal in one name makes the boundary explicit rather than pretending a task
-// host exists.
 struct NoTasks;
 
 impl TaskHost for NoTasks {

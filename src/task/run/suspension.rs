@@ -6,10 +6,6 @@ use crate::{
     },
 };
 
-// What became of a task's sandbox when a turn stopped using it. Only `Staged` lets a
-// task claim a capsule: a resume from a path that was never written is a task nobody
-// can pick up, and a tree that could not be archived is worth more on its host than in
-// a claim that there is one.
 pub(super) enum Suspension {
     // The capsule is on disk but not yet the task's: it becomes one when the record
     // names it, so the sandbox it was taken from is carried until the caller releases
@@ -35,9 +31,6 @@ pub(super) enum Suspension {
 }
 
 impl Suspension {
-    // The pause this suspension allows, if it allows one. A sandbox that is still there
-    // and unarchived is not a pause — something may still be writing in it — and only
-    // a failure says that honestly.
     pub(super) fn pause_event(
         &self,
         task: &Task,
@@ -64,9 +57,6 @@ impl Suspension {
         })
     }
 
-    // The durable obligation to remove the sandbox a staged capsule came from. It is
-    // written with the pause, before the removal, so a crash in that window leaves a
-    // record a later start retries rather than a sandbox nothing names.
     pub(super) fn release_pending_event(&self) -> Option<TaskHistoryEvent> {
         let Self::Staged { sandbox, .. } = self else {
             return None;
@@ -76,9 +66,6 @@ impl Suspension {
         })
     }
 
-    // A stop or a pause that did not happen, with a workspace that would not be put
-    // away. The opening sentence belongs to the caller: a turn that would not stop and
-    // a task the tracker stopped are the same news about the work.
     pub(super) fn unpaused_events(&self, task: &Task, opening: &str) -> Vec<TaskHistoryEvent> {
         let mut events = self.workspace_events();
         events.extend(failure_events(format!(
@@ -88,9 +75,6 @@ impl Suspension {
         events
     }
 
-    // Where the workspace is now, for the endings that are not a pause. Only a
-    // capsule that was just written is claimed as one; a sandbox that is still there
-    // goes on saying so, and one the engine no longer has says that instead.
     pub(super) fn workspace_events(&self) -> Vec<TaskHistoryEvent> {
         match self {
             Self::Staged { capsule, .. } => vec![TaskHistoryEvent::CapsuleSaved {
@@ -240,9 +224,6 @@ where
         }
     }
 
-    // Release the sandbox a staged capsule came from and record that it is gone. A
-    // failure leaves the `SandboxReleasing` written with the pause, so a later start
-    // retries it rather than the sandbox leaking with nothing to name it.
     pub(super) async fn release_staged_source(&self, task: &Task, suspension: &Suspension) {
         let Suspension::Staged { sandbox, .. } = suspension else {
             return;

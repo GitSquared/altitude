@@ -33,10 +33,6 @@ where
         Ok(())
     }
 
-    // The same message from a transport that already says who is asking: the store
-    // proves the task is still kept and theirs in the transaction that records it. A
-    // caller-owned delivery id makes a retry of the same message land once; absent,
-    // the message is recorded as it always was.
     pub async fn express_input_as(
         &self,
         operator: &str,
@@ -51,10 +47,6 @@ where
         Ok(())
     }
 
-    // A reaction is not an instruction: it is read by a run that is already going, and a
-    // task that is not working has not asked for a sandbox to be built so it can hear
-    // about an emoji. Nothing is said in the thread either, because an operator's message
-    // there is their answer and this is not one.
     pub async fn note_operator_reaction(
         &self,
         task_id: &str,
@@ -134,9 +126,6 @@ where
             .map_err(TaskRecorderError::Task)
     }
 
-    // Resolving a thread is the operator's word like any other, and a word wakes the
-    // task it was waiting on: leaving a task paused behind a question nobody is asking
-    // any more is the same silence as a question that was never heard.
     pub async fn resolve_and_resume(
         &self,
         task_id: &str,
@@ -178,10 +167,6 @@ where
         Ok(())
     }
 
-    // The same reply from a transport that already says who is asking: the store
-    // proves the task is still kept and theirs in the transaction that records it. A
-    // caller-owned id makes a retry of the same reply land once; absent, a fresh id is
-    // minted and the behaviour is what it was.
     pub async fn reply_in_thread_as(
         &self,
         operator: &str,
@@ -208,9 +193,6 @@ where
         .map_err(TaskRecorderError::Task)
     }
 
-    // Every way a person or a pull request puts a task back to work ends here: the
-    // task is queued with what woke it, and admission decides when the machine has
-    // room for its sandbox. A wake is never the thing that makes a sandbox.
     async fn queue_turn(&self, task: &Task, prompt: String) -> Result<(), TaskRecorderError> {
         self.record(
             &task.id,

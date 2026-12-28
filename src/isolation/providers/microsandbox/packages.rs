@@ -2,9 +2,6 @@ use std::mem;
 
 use crate::isolation::PackageInstall;
 
-// What an install is doing, read out of the lines dpkg writes: it names each package
-// as it configures it ("Setting up jq (1.7.1-3build2) ..."). The count only grows,
-// and the name it last printed is the one being configured now.
 #[derive(Default)]
 pub(super) struct Packages {
     // The last line is held back until it is whole: a chunk can end mid-line, and

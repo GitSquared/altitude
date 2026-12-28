@@ -42,9 +42,6 @@ where
         }
     }
 
-    // A first turn the agent refused before it began leaves a workspace worth keeping
-    // and no transcript, so whether there is a conversation to go back to is read from
-    // the transcript rather than from the task having run before.
     pub(crate) async fn conversation_has_begun(
         &self,
         task: &Task,
@@ -81,9 +78,6 @@ where
             }
         }
     }
-    // What a turn is told about this task. The account belongs to the project's
-    // credential rather than to the task, so it is read here, where the credential
-    // store is, and not from the record.
     pub(crate) fn turn_context(
         &self,
         task: &Task,
@@ -145,9 +139,6 @@ where
         }
     }
 
-    // Bring a project's memory directory up to what its newest events say, so a task
-    // that just arrived finds what earlier tasks elsewhere wrote. A file newer on this
-    // machine is left alone, so applying never costs work this machine did later.
     pub(crate) async fn apply_project_memory(&self, owner: Option<&str>, project_id: &str) {
         match self.project_memory_state(project_id).await {
             Ok(state) => {

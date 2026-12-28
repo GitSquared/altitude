@@ -7,9 +7,6 @@ use std::{
 
 use crate::task::{ProjectMemoryFile, TaskHistoryEvent};
 
-// The notes altitude keeps in the directory: what it is, and how to search it.
-// They are the machine's, refreshed at provisioning, so they are not the project's
-// memory and no machine carries them.
 const NOTES: [&str; 2] = ["README.md", "QMD.md"];
 
 // A memory path is one a machine is about to write from a file another machine
@@ -67,9 +64,6 @@ pub fn read(dir: &Path) -> io::Result<Vec<ProjectMemoryFile>> {
     Ok(files)
 }
 
-// Write a project's memory from its newest events: a path is written when the event
-// about it is newer than the file already there, and removed when the newest event
-// says so. Newer work on this machine therefore survives an older one arriving.
 pub fn write(dir: &Path, state: &[ProjectMemoryFile]) -> io::Result<()> {
     for file in state {
         let Some(relative) = safe_path(&file.path) else {
@@ -100,9 +94,6 @@ pub fn write(dir: &Path, state: &[ProjectMemoryFile]) -> io::Result<()> {
     Ok(())
 }
 
-// The events a machine records when it notices the directory changed: a write for
-// each file whose contents are not what the newest event already says, and a removal
-// for each path the state knows that the directory no longer has.
 pub fn changes(
     project_id: &str,
     on_disk: &[ProjectMemoryFile],

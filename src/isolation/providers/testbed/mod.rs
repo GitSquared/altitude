@@ -26,21 +26,10 @@ mod engine;
 mod files;
 mod machine;
 
-// The sandbox directory a layer's steps run in: the view, without a task in it.
 const LAYER_SANDBOX: &str = "layer";
 
-// The directories every sandbox is given over the machine rather than from its own
-// disk. A command resolves paths against these, so the same absolute path means the
-// machine's file here and now.
 const SYSTEM_ROOTS: [&str; 6] = ["/usr", "/etc", "/dev", "/sys", "/proc", "/run"];
 
-// A weaker isolation primitive for running altitude inside one of its own sandboxes,
-// where a nested microVM has no `/dev/kvm` to boot against. Each sandbox is a
-// directory used as a `chroot` root, and every command runs in a private user and
-// mount namespace that binds the machine's system trees and the plan's mounts over
-// it. It is not a boundary: a testbed task shares the machine's `/usr`, and its
-// home is the account's own, which it can write. That is the point — the machine is
-// already a disposable sandbox, and none of it needs root.
 #[derive(Clone)]
 pub struct TestbedIsolation {
     config: Config,
@@ -134,9 +123,6 @@ impl TestbedIsolation {
         self.sandbox_root(id).is_dir()
     }
 
-    // Where a guest path is on the machine. A mount wins if it names the path or a
-    // parent of it; the system trees are the machine's own; anything else is inside
-    // the sandbox's directory.
     pub(super) fn host_path(&self, id: &str, record: &SandboxRecord, guest: &str) -> PathBuf {
         let guest = guest.trim_end_matches('/');
         if let Some(mount) = record
@@ -180,9 +166,6 @@ impl TestbedIsolation {
         }
     }
 
-    // The machine is the base, so a layer is "built" once its commands have run
-    // here. The marker is written only after they have, so a build killed part-way
-    // runs again.
     async fn ensure_layer(
         &self,
         layer: BaseSandboxRecipe,
@@ -209,9 +192,6 @@ impl TestbedIsolation {
         Ok(Self::layer_image(marker, &layer))
     }
 
-    // A layer's steps, in a sandbox directory of their own and in the view the
-    // sandbox's own commands will have: a step that writes its config into $HOME has
-    // to write it where the task will read it.
     async fn run_layer(
         &self,
         view: &LayerView,
@@ -272,15 +252,6 @@ impl TestbedIsolation {
         }
     }
 
-    // A host that is about to be destroyed has no machine to come back to, so a
-    // capsule is the workspace, and a resume neither clones nor runs setup. It has three
-    // kinds of section: `root/`, the sandbox's own tree (task-local state, the
-    // transcript); `checkout/`, the project's checkout directory; `pictures/`, pictures
-    // elsewhere in the home, since a turn may show one an earlier turn took; and
-    // `caches/<guest path>/`, the contents of each project cache mount. Credentials, memory
-    // and altitude's own state are the machine's, not the workspace's, and are left out.
-    // Everything is carried or the archive is not made: the caller keeps the sandbox when
-    // this fails, and a checkout that is absent is a failure.
     pub(crate) fn archive_sandbox(
         &self,
         id: &str,
@@ -335,12 +306,6 @@ impl TestbedIsolation {
         file.sync_all().map_err(io_error)
     }
 
-    // Each entry goes back to the destination it came from. The entry's name is not
-    // trusted: it may climb out of its section, or lie beneath a directory that is a link
-    // pointing elsewhere, so the destination is worked out and checked before anything is
-    // written through it. `root/` and `checkout/` overlay what is there. A cache is only
-    // filled where it is missing, so what the host already holds there is never
-    // overwritten.
     pub(crate) fn restore_sandbox(&self, id: &str, source: &Path) -> Result<(), IsolationError> {
         let home = self.workspace_home()?;
         let root = self.sandbox_root(id);
@@ -476,9 +441,6 @@ impl TestbedIsolation {
         Ok(())
     }
 
-    // The home is the workspace's only where the machine is a worker's own: on any other
-    // machine it is a person's account, shared with every other task of the project, and
-    // archiving or restoring it would read or overwrite what they work on.
     fn workspace_home(&self) -> Result<&Path, IsolationError> {
         if !self.is_worker_host {
             return Err(IsolationError::new(
@@ -525,12 +487,6 @@ impl TestbedIsolation {
     }
 }
 
-// The chain of directories a restored entry lives beneath. A section's base may not
-// exist yet (a cache directory on a fresh host), and an archive names a directory before
-// what is in it, so each missing step is created shallowest first. A step's parent is
-// canonicalized — which follows a link — and checked before anything is made, and the
-// entry's parent is checked once more before it is written through, so a link the
-// checkpoint carried cannot redirect a restore out of its destination.
 fn ensure_parent_within(base: &Path, target: &Path) -> Result<(), IsolationError> {
     if !base.exists() {
         fs::create_dir_all(base).map_err(io_error)?;
@@ -562,10 +518,6 @@ fn ensure_parent_within(base: &Path, target: &Path) -> Result<(), IsolationError
     ensure_inside(&base, parent)
 }
 
-// Whatever is at the destination already is replaced by what the checkpoint carries:
-// a file, link or directory of another kind than the entry would otherwise fail the
-// unpack with `File exists`, or, for a link, be written through. A directory that meets
-// a directory is kept, since its contents are restored entry by entry.
 fn clear_other_kind(target: &Path, entry_is_directory: bool) -> Result<(), IsolationError> {
     let Ok(existing) = fs::symlink_metadata(target) else {
         return Ok(());
@@ -579,9 +531,6 @@ fn clear_other_kind(target: &Path, entry_is_directory: bool) -> Result<(), Isola
     fs::remove_file(target).map_err(io_error)
 }
 
-// Whether a path a restore is about to write through still resolves inside its
-// destination. Canonicalizing follows a link, so an entry beneath one the checkpoint
-// carried is refused instead of followed out of the tree.
 fn ensure_inside(base: &Path, path: &Path) -> Result<(), IsolationError> {
     let resolved = path.canonicalize().map_err(io_error)?;
     if !resolved.starts_with(base) {
@@ -593,11 +542,6 @@ fn ensure_inside(base: &Path, path: &Path) -> Result<(), IsolationError> {
     Ok(())
 }
 
-// Every entry of the tree goes into the archive, or the pack fails and says which one
-// did not, except what the caller names as not part of it. Two things are not content and are left out: an entry that vanished while the
-// tree was walked, which is gone from the workspace too, and a socket, pipe or device,
-// which a process holds and an archive cannot carry. Anything else the account cannot
-// read is workspace content that a restore would silently lose.
 fn archive_whole_tree(
     builder: &mut Builder<fs::File>,
     entry: &str,

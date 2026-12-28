@@ -29,18 +29,8 @@ mod reporting;
 mod setup;
 mod webhook;
 
-// How old a delegation may be and still be picked up by a sweep. Two days is long
-// enough to cover a machine that was off for a weekend and short enough that an
-// issue delegated weeks ago stays a record rather than becoming work again.
 const STALE_DELEGATION_MS: i64 = 48 * 60 * 60 * 1000;
 
-// How late a delegation may arrive and still be the operator's news. A tracker
-// retries a delivery its endpoint could not take, and the retry carries the moment it
-// was retried rather than the moment the operator asked — one such replay stopped a
-// task that was working and started a second one from nothing, three times in a row.
-// Past this the delegation belongs to the sweep, which has its own patience for work
-// the webhook never brought. The hosted intake keeps the same window: a delegation it
-// is handed must be this fresh to start a task.
 pub(crate) const FRESH_DELEGATION_MS: i64 = 5 * 60 * 1000;
 
 const WEBHOOK_ROUTE: &str = "/altitude/linear/webhook";
@@ -49,14 +39,8 @@ const MAX_WEBHOOK_BYTES: usize = 1024 * 1024;
 
 const SIGNATURE_HEADER: &str = "linear-signature";
 
-// A burst of task activity arrives faster than a pass is worth running: the passes
-// read whole task histories and talk to the tracker, so what a burst needs is one pass
-// after it, not one per line. At rest nothing waits on this, because nothing wakes the
-// loop then.
 const SETTLE: Duration = Duration::from_secs(1);
 
-// Linear calls a working session that has been quiet for half an hour stale. A line a
-// few minutes short of that keeps it reading as working.
 const KEEPALIVE_AFTER: Duration = Duration::from_secs(25 * 60);
 
 const KEEPALIVE_RETRY: Duration = Duration::from_secs(60);
@@ -71,7 +55,6 @@ const UNHOOK_GRACE_MS: i64 = 60_000;
 
 const RETRY: Duration = Duration::from_secs(10);
 
-// With the doubling from RETRY, the last attempt is about twenty minutes after the first.
 const RETRY_ATTEMPTS: u32 = 8;
 
 const RETRY_CEILING: Duration = Duration::from_secs(600);
@@ -111,10 +94,6 @@ pub struct RemoteTracker {
     delivered: AtomicBool,
 }
 
-// An error activity ends the session's "working" state, so it says what happened rather
-// than only that something did. Nothing here was stopped: a stop is something someone
-// chose, and this is a run that could not carry on — or, before its first turn, never
-// began. Which of the two is the status the failure was recorded under.
 fn failure_notice(error: &str, status: &TaskExecutionStatus) -> String {
     let (opening, closing) = match status {
         TaskExecutionStatus::Pending => (
@@ -131,12 +110,6 @@ fn failure_notice(error: &str, status: &TaskExecutionStatus) -> String {
     format!("{opening}\n\n{}\n\n{closing}", error.trim())
 }
 
-// A pause that asks a person for something is the last thing a run says, and it is
-// addressed to them. The rest are the machine's own record: they explain a silence
-// without asking anything, so they are written where they do not read as a message.
-//
-// A run that kept taking turns with nothing to say stopped itself, so it asks nobody:
-// putting that in the operator's inbox says someone needs them when nobody does.
 fn waits_on_a_person(reason: &TaskExecutionPauseReason) -> bool {
     matches!(reason, TaskExecutionPauseReason::AwaitingOperator)
 }
@@ -236,9 +209,6 @@ fn stable_id(namespace: &str, discriminator: &str) -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
-// The id a thread's reply is published under. Whoever publishes it and whoever closes
-// the thread behind it have to name the same comment, and neither keeps the other's
-// ids, so both derive it from the reply itself.
 fn thread_reply_id(task_id: &str, thread_id: &str, body: &str) -> String {
     stable_id("reply", &format!("{task_id}:{thread_id}:{body}"))
 }
@@ -329,11 +299,6 @@ impl RemoteTracker {
         self.notify.notify_one();
     }
 
-    // Nothing here runs on a clock. A webhook, a task's history moving, or a moment
-    // something already knows it has to happen at — a delivery that is being retried,
-    // a queue notice that is worth repeating, a working session about to go quiet for
-    // too long — are the only reasons to do anything, and until one of them arrives
-    // this loop waits.
     pub async fn run(self: Arc<Self>, host: Arc<dyn DelegatedWork>) {
         // The two things that are not events, both of them once: a delegation made
         // while this machine was not listening left no webhook to find, and a session a

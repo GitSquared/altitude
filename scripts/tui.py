@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Drives the real Altitude TUI from a script, so an agent that has no terminal of
+"""Drives the real altitude TUI from a script, so an agent that has no terminal of
 its own can exercise it.
 
-tmux does this well and this does not need it: Altitude is started on a pty, keys
+tmux does this well and this does not need it: altitude is started on a pty, keys
 are written to the master, and the bytes it draws are fed to a small terminal
 parser that keeps the visible screen. That screen is what a script asserts on.
 
@@ -73,7 +73,7 @@ def width(character):
 
 
 class Screen:
-    """Enough of a terminal to keep the grid Altitude draws.
+    """Enough of a terminal to keep the grid altitude draws.
 
     Ratatui writes cells with cursor positioning and colour, not with newlines, so
     the screen is built by following `CUP`/`CUU`/`CUD`/`CUF`/`CUB`, `ED` and `EL`,

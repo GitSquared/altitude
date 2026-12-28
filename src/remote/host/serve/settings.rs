@@ -78,9 +78,6 @@ pub struct CacheSettings {
     pub disk_floor_mib: u64,
 }
 
-// An S3-compatible bucket a remote parks task checkpoints in. The endpoint is the
-// service root; `path_style` addresses the bucket as a path, which MinIO and other
-// local endpoints need; `prefix` namespaces objects in a shared bucket.
 fn default_access_key_env() -> String {
     "AWS_ACCESS_KEY_ID".to_owned()
 }
@@ -110,9 +107,6 @@ pub struct CheckpointSettings {
     pub reference_label: Option<String>,
 }
 
-// How a remote grows beyond this machine. The scripts are the whole infra
-// contract: altitude names a worker and runs them, and it does not need to know
-// what a worker actually is.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WorkersSettings {
     // When set, the provisioned host pulls one turn over HTTPS instead of
@@ -130,9 +124,6 @@ pub struct WorkersSettings {
 }
 
 impl WorkersSettings {
-    // The ceiling is `max`, the most hosts this remote will have running at
-    // once. There is no floor: a host is spawned for a sandbox that needs one
-    // and destroyed when it ends, so an idle remote runs none.
     pub fn ceiling(&self) -> usize {
         self.max
     }
@@ -153,9 +144,6 @@ impl Default for ServeSettings {
 }
 
 impl ServeSettings {
-    // The address this remote listens on. An operator's `--listen` wins over the file,
-    // and it is the address a worker is told to reach, so both startup paths choose it
-    // the same way.
     pub(crate) fn listen_address(
         &self,
         override_addr: Option<&str>,
@@ -166,9 +154,6 @@ impl ServeSettings {
         })
     }
 
-    // The task store an opt-in `[store]` selects, when it is not SQLite. A command that
-    // has not been ported to it refuses rather than opening the local database and
-    // silently working a different store than the operator configured.
     pub(crate) fn external_store(&self) -> Option<&StoreSettings> {
         self.store
             .as_ref()

@@ -262,8 +262,6 @@ where
     Ok(false)
 }
 
-// The senders a loop hands an event handler: the ones an action answers on, so a
-// handler never reaches back into the loop to find them.
 pub(super) struct EventReplies<'a> {
     pub(super) landings: &'a mpsc::UnboundedSender<Result<String, String>>,
     pub(super) credentials: &'a mpsc::UnboundedSender<CredentialShellEvent>,

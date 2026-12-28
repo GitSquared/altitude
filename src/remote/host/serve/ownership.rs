@@ -15,9 +15,6 @@ pub(crate) struct ResidentOwnership {
 }
 
 impl ResidentOwnership {
-    // Take the store-wide owner, or name the holder that has it. A second resident,
-    // a one-shot, or a resident on a different data directory that reaches the same
-    // store is refused here, before this process recovers or grows anything.
     pub(crate) async fn take(store: &TaskState, owner_id: &str) -> Result<Self, Box<dyn Error>> {
         let Some(mut owner) = store.acquire_owner(owner_id).await? else {
             return Err(held_message(store).await?.into());
@@ -42,11 +39,6 @@ impl ResidentOwnership {
     }
 }
 
-// Whether recovery left a shared store in a state a resident may open admission from.
-// A local store keeps its existing policy. A shared one refuses when any recovery
-// failed, or when the store still owes a start claim, a launch, a workspace or a
-// source release: a worker that reconnected but still holds a durable workspace is not
-// settled work.
 pub(crate) async fn recovery_is_complete(
     store: &TaskState,
     recovered: &[Result<Task, TaskRecorderError>],

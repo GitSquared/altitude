@@ -6,9 +6,6 @@ use super::{TaskError, now_ms};
 use crate::task::{StartClaim, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent};
 use uuid::Uuid;
 
-// A claim over a Postgres task log. The projection answers only the facts the claim
-// decision touches, and the commit advances the task's own revision row, so the whole
-// guard is conditions on one statement and needs no interactive transaction.
 #[derive(Clone)]
 pub(super) struct PostgresClaim {
     pool: sqlx::PgPool,
@@ -39,11 +36,6 @@ struct ClaimRow {
     was_recorded: bool,
 }
 
-// The claim's projection, in Postgres's own dialect: the accepted flag, the latest
-// execution status and arrival, the newest unspent start claim, the task's revision,
-// and whether this claim id is recorded. Every subquery is per-task, so the whole
-// read is one statement over a small slice of the log rather than the display
-// projection the SQLite store carries.
 const CLAIM_READ: &str = r#"
 SELECT
     CASE WHEN EXISTS (SELECT 1 FROM finished_tasks f WHERE f.task_id = tasks.id)
@@ -119,13 +111,6 @@ impl ClaimBackend for PostgresClaim {
         }))
     }
 
-    // The guarded append as one conditional batch: the update locks the task row and
-    // re-checks its revision, and the insert follows only if the update won. A trigger
-    // keeps `tasks.revision` equal to the log's newest sequence, so any append — the
-    // claim, a turn start, a release — moves the value this compares against. Two
-    // distinct claim ids read at one revision therefore cannot both apply: the second
-    // update blocks on the row lock, re-evaluates after the first commits, and finds
-    // the revision already advanced. `false` means nothing was written.
     async fn claim_if_current(
         &self,
         task_id: &str,
@@ -175,10 +160,6 @@ impl ClaimBackend for PostgresClaim {
     }
 }
 
-// A reply over a Postgres task log. The projection answers only the facts the reply
-// decision touches; the commit advances the task's own revision row and appends the
-// message and its continuation in one statement, so the guard is on the row it locks and
-// needs no interactive transaction.
 #[derive(Clone)]
 pub(super) struct PostgresReply {
     pool: sqlx::PgPool,
@@ -190,11 +171,6 @@ impl PostgresReply {
     }
 }
 
-// The reply's projection, in Postgres's own dialect: the facts the decision touches,
-// whether the task is kept, whether the thread is on it, and the message and
-// continuation this reply id already names. A thread is a `thread_opened` event, so the
-// read needs no view over the log. Every subquery is per-task, so the whole read is one
-// statement over a slice of the log rather than the display projection.
 const REPLY_READ: &str = r#"
 SELECT
     CASE WHEN EXISTS (SELECT 1 FROM finished_tasks f WHERE f.task_id = tasks.id)
@@ -233,16 +209,7 @@ SELECT
      WHERE e.task_id = tasks.id
        AND e.event_type IN ('wake', 'steer')
        AND e.payload #>> '{data,reply_id}' = $3
-     ORDER BY e.sequence DESC LIMIT 1) AS continuation_type,
-    (SELECT (SELECT q.payload #>> '{data,opening}'
-             FROM task_event_logs q
-             WHERE q.task_id = w.task_id AND q.event_type = 'execution_queued'
-               AND q.sequence > w.sequence
-             ORDER BY q.sequence LIMIT 1)
-     FROM task_event_logs w
-     WHERE w.task_id = tasks.id AND w.event_type = 'wake'
-       AND w.payload #>> '{data,reply_id}' = $3
-     ORDER BY w.sequence DESC LIMIT 1) AS continuation_opening
+     ORDER BY e.sequence DESC LIMIT 1) AS continuation_type
 FROM tasks
 WHERE tasks.id = $1
 "#;
@@ -259,7 +226,6 @@ struct ReplyRow {
     recorded_reply_thread: Option<String>,
     recorded_reply_body: Option<String>,
     continuation_type: Option<String>,
-    continuation_opening: Option<String>,
 }
 
 // The pause reason is stored as the event's own snake_case string; the Postgres read
@@ -292,9 +258,7 @@ impl ReplyBackend for PostgresReply {
             body: row.recorded_reply_body.unwrap_or_default(),
             continuation: match row.continuation_type.as_deref() {
                 Some("steer") => Some(ReplyContinuation::Steered),
-                Some("wake") => Some(ReplyContinuation::Queued {
-                    opening: row.continuation_opening.unwrap_or_default(),
-                }),
+                Some("wake") => Some(ReplyContinuation::Queued),
                 _ => None,
             },
         });
@@ -316,13 +280,6 @@ impl ReplyBackend for PostgresReply {
         }))
     }
 
-    // The guarded append as one conditional batch: the update locks the task row and
-    // re-checks its revision, and the insert of every event follows only if the update
-    // won. A trigger keeps `tasks.revision` equal to the log's newest sequence, so any
-    // append — the message, its continuation, a turn start — moves the value this
-    // compares against. Two callers reading one revision therefore cannot both land a
-    // batch, and one reply id cannot append twice: the loser re-reads and the shared
-    // verdict recognises what already landed.
     async fn append_reply(
         &self,
         task_id: &str,

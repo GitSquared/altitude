@@ -17,8 +17,6 @@ use crate::task::{
 };
 use crate::tracker::IssueReader;
 
-// A picture an agent writes into a thread is a path in its own sandbox: the host is
-// the only side that can read one, so collecting it is the tool layer's job.
 pub trait Attachments: Send + Sync {
     fn collect<'a>(
         &'a self,
@@ -52,7 +50,6 @@ where
     }
 }
 
-// The alt text is the only name a picture that fails to arrive has.
 struct ImageReference {
     whole: (usize, usize),
     path: (usize, usize),
@@ -338,10 +335,6 @@ impl TaskAgentTools {
         Ok(json!({ "thread": thread_json(&thread, &self.attachments_dir), "pictures": pictures }))
     }
 
-    // A picture in a message is written the way markdown writes one, with a path in
-    // the agent's own sandbox. The host reads the file once, stores it by content, and
-    // leaves a digest where the path was: the message then means the same thing on
-    // this machine, on a remote, and in the task's issue.
     async fn settle_pictures(&self, body: &str) -> (String, Value) {
         let references = image_paths(body);
         if references.is_empty() {

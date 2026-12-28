@@ -2,7 +2,7 @@
 // recorder and the agent tools call one type, so every method the journey uses is
 // dispatched here and every method it does not call refuses on an external store
 // before it can touch task state or release a workspace. SQLite is the operational
-// default; the Postgres arm is only compiled when the feature is on.
+// default; Postgres is selected at runtime through `[store]`.
 
 use crate::task::{
     ProjectMemoryFile, ProjectProposal, Task, TaskDraft, TaskError, TaskExecutionMode,
@@ -36,9 +36,6 @@ impl TaskState {
         }
     }
 
-    // Clear the named store owner after the operator has established that exact holder
-    // is gone. The owner is part of the guard, so a replayed command never clears a
-    // newer owner that has taken the store since.
     pub async fn reconcile_owner(&self, owner: &str) -> Result<Option<String>, TaskError> {
         match self {
             Self::Sqlite(_) => {
@@ -113,10 +110,6 @@ impl TaskState {
         }
     }
 
-    // The same intake with a caller-supplied request fingerprint and the founding
-    // events a tracker binding needs, so task, binding and delivery record are one
-    // write. A caller that answers replays from the record never has to read mutable
-    // tracker state to name the request.
     pub async fn admit_bound(
         &self,
         draft: TaskDraft,
@@ -130,9 +123,6 @@ impl TaskState {
         }
     }
 
-    // The delivery record a replay answers from, scoped to the operator resolved from
-    // the signed request. More than one operator under one id is a conflict, not a
-    // replay.
     pub async fn intake_committed(
         &self,
         operator_id: &str,
@@ -263,9 +253,6 @@ impl TaskState {
         }
     }
 
-    // Everything below is resident work the one-shot journey does not call. An
-    // external store answers it by naming the operation, before it can change a task
-    // or release a workspace.
     pub async fn list_pull_request_watches(&self) -> Result<Vec<Task>, TaskError> {
         match self {
             Self::Sqlite(store) => store.list_pull_request_watches().await,
@@ -284,9 +271,6 @@ impl TaskState {
         }
     }
 
-    // The request is one event and nothing more: the mode asked for and the turn that
-    // receives it. It writes through the shared append dispatch, so both stores record
-    // it and neither reads a claim or a start into it.
     pub async fn request_control(
         &self,
         task_id: &str,
@@ -315,9 +299,6 @@ impl TaskState {
         }
     }
 
-    // The decision is repeatable because the Postgres arm may re-evaluate it when
-    // another append wins the revision: only a pure decision over the task and its
-    // history may be passed, never a closure that reads a forge or notifies anyone.
     pub async fn record_pull_request_look(
         &self,
         task_id: &str,

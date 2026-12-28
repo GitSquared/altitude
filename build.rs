@@ -38,10 +38,9 @@ fn main() {
     }
 }
 
-/// The first six characters of the commit this build came from.
-///
-/// CI passes it in `ALTITUDE_GIT_SHA`, because a checkout can be shallow and a
-/// container context may not carry `.git` at all.
+// The first six characters of the commit this build came from. CI passes it in
+// `ALTITUDE_GIT_SHA`, because a checkout can be shallow and a container context may
+// not carry `.git` at all.
 fn commit() -> Option<String> {
     env::var("ALTITUDE_GIT_SHA")
         .ok()
@@ -52,12 +51,10 @@ fn commit() -> Option<String> {
         .map(|commit| commit[..6].to_owned())
 }
 
-/// Ask Cargo to run this script again once HEAD moves.
-///
-/// HEAD carries the commit when it is detached, and a commit on a branch updates
-/// HEAD's reflog. Watching the reflog rather than the whole git directory keeps
-/// `git status` from rebuilding the binary; both paths are asked of git because
-/// a worktree keeps them outside its own directory.
+// Ask Cargo to run this script again once HEAD moves. HEAD carries the commit when it
+// is detached, and a commit on a branch updates HEAD's reflog. Watching the reflog
+// rather than the whole git directory keeps `git status` from rebuilding the binary;
+// both paths are asked of git because a worktree keeps them outside its own directory.
 fn watch_commits() {
     for name in ["HEAD", "logs/HEAD"] {
         let Some(path) = git(&["rev-parse", "--git-path", name]) else {
