@@ -35,7 +35,7 @@ the VM's environment.
 
 Set `ALTITUDE_VERCEL_WORKER_CONFIG` to the absolute configuration path,
 `ALTITUDE_VERCEL_PROJECT_ID`, `ALTITUDE_VERCEL_TEAM_ID`, and the Function's
-short-lived `VERCEL_OIDC_TOKEN` in the **coordinator** environment. The SDK
+short-lived `VERCEL_OIDC_TOKEN` in the **coordinator** environment. The token must match that exact project and team and be unexpired. The SDK
 receives that explicit scope on every request. In `serve.toml`:
 
 ```toml
@@ -54,10 +54,11 @@ queue delivery. This is the compute-side recipe, not a complete hosted deploymen
 
 A native worker name always maps to the same disposable Sandbox name. A retry
 reuses a running VM, and an atomic marker in that VM prevents a second worker
-launch if the first detached command's acknowledgement was lost. A stopped
-named VM is not resumed or recreated automatically: inspect the native claim
+launch if the first detached command's acknowledgement was lost. The hook launches against the exact SDK session, avoiding the SDK's
+automatic resume behavior if the session stops between lookup and launch. A stopped
+named VM is not resumed automatically: inspect the native claim
 and provider state before recovery. Release exits successfully only if a fresh
-lookup shows the exact VM stopped/deleted or absent; auth failures, still-stopping
+lookup shows the exact disposable VM stopped or absent; auth failures, still-stopping
 VMs, and ambiguous provider responses leave the native obligation pending.
 
 ## Verify
@@ -72,5 +73,12 @@ the same named VM and launches exactly one process. It also checks the release
 contract and scoped credentials. No provider API call, VM, network credential
 or model inference is used by these tests. A real pinned worker image and live
 Vercel provision/release journey remain the deployer's acceptance test.
+
+With the pinned SDK installed, also exercise its actual HTTP serialization and
+stop-race behavior offline (the test substitutes an HTTP transport, not the SDK):
+
+```sh
+ALTITUDE_TEST_VERCEL_SDK=@vercel/sandbox node --test examples/event-driven/vercel/worker.test.mjs
+```
 
 Provider API reference: [Vercel Sandbox](https://vercel.com/docs/sandbox).

@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs';
 // VM, but must never spawn a second native worker process in it.
 const NAME = /^https-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const GRANT = /^[a-f0-9]{64}$/;
-const STOPPED = new Set(['stopped', 'deleted']);
+const STOPPED = new Set(['stopped']);
 const absent = error => error?.response?.status === 404;
 const conflict = error => error?.response?.status === 409;
 
@@ -33,7 +33,13 @@ function endpoint(value) {
 }
 
 async function lookup(api, name) {
-  try { return await api.get({ name, resume: false }); }
+  try {
+    const sandbox = await api.get({ name, resume: false });
+    if (sandbox.name !== name || sandbox.persistent !== false) {
+      throw new Error('Named sandbox does not match the disposable worker');
+    }
+    return sandbox;
+  }
   catch (error) { if (absent(error)) return null; throw error; }
 }
 
@@ -70,8 +76,10 @@ export function workerHooks({ api, options }) {
         if (!sandbox) throw new Error('Named sandbox conflict could not be reconciled');
       }
     }
+    if (sandbox.name !== name || sandbox.persistent !== false) throw new Error('Named sandbox does not match the disposable worker');
     if (sandbox.status !== 'running') throw new Error('Named worker is not running; reconcile before retrying');
-    const result = await sandbox.runCommand({ cmd: '/bin/sh',
+    // Sandbox.runCommand can auto-resume on a stop race; bind the exact session.
+    const result = await sandbox.currentSession().runCommand({ cmd: '/bin/sh',
       args: ['-ceu', launchOnce, 'altitude-worker', binary, 'serve', 'worker', '--master', master,
         '--token', grant, '--name', worker], detached: true, env: { ...env, ALTITUDE_WORKER_IMAGE: image } });
     if (result?.exitCode != null && result.exitCode !== 0) throw new Error('Native worker launch refused');
@@ -91,18 +99,34 @@ export function workerHooks({ api, options }) {
   return { provision, deprovision };
 }
 
+// The SDK derives its request team from JWT claims even when teamId is explicit.
+export function scopedAuth({ projectId, teamId, token, platformProjectId }) {
+  if (!/^prj_[A-Za-z0-9]+$/.test(projectId ?? '') || !/^team_[A-Za-z0-9]+$/.test(teamId ?? '') ||
+      (platformProjectId && platformProjectId !== projectId)) {
+    throw new Error('Explicit Vercel project and team are required');
+  }
+  let claims;
+  try {
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token ?? '')) throw new Error();
+    claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
+  } catch { throw new Error('Vercel OIDC token required'); }
+  if (claims.owner_id !== teamId || claims.project_id !== projectId ||
+      !Number.isFinite(claims.exp) || claims.exp <= Date.now() / 1000) {
+    throw new Error('Vercel OIDC scope or expiry mismatch');
+  }
+  // This is a local scope constraint, not JWT signature verification. Vercel verifies the token.
+  return { projectId, teamId, token };
+}
+
 async function cli() {
   const [action] = process.argv.slice(2);
   const { ALTITUDE_VERCEL_WORKER_CONFIG: config, ALTITUDE_VERCEL_PROJECT_ID: projectId,
     ALTITUDE_VERCEL_TEAM_ID: teamId, VERCEL_OIDC_TOKEN: token,
     ALTITUDE_WORKER_NAME: worker, ALTITUDE_WORKER_TOKEN: grant, ALTITUDE_MASTER_TICKET: url } = process.env;
-  if (!config || !/^prj_[A-Za-z0-9]+$/.test(projectId ?? '') || !/^team_[A-Za-z0-9]+$/.test(teamId ?? '') || !token ||
-      (process.env.VERCEL_PROJECT_ID && process.env.VERCEL_PROJECT_ID !== projectId)) {
-    throw new Error('Explicit Vercel project, team, OIDC and worker configuration are required');
-  }
+  if (!config) throw new Error('Worker configuration required');
+  const auth = scopedAuth({ projectId, teamId, token, platformProjectId: process.env.VERCEL_PROJECT_ID });
   const { default: options } = await import(pathToFileURL(config).href);
   const { Sandbox } = await import('@vercel/sandbox');
-  const auth = { projectId, teamId, token };
   const hooks = workerHooks({ options, api: {
     get: input => Sandbox.get({ ...input, ...auth }),
     create: input => Sandbox.create({ ...input, ...auth }),
