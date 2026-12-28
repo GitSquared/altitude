@@ -1,0 +1,7 @@
+{
+  "name": "altitude-vercel-worker-hooks",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": { "@vercel/sandbox": "3.9.1" }
+}
