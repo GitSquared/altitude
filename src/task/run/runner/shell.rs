@@ -50,8 +50,6 @@ impl TaskShells {
         }
     }
 
-    // Closing the running command is what ends the shell: its input closes, bash reads end of
-    // file, and the guest process goes with it.
     pub(super) fn close(&self, task_id: &str) {
         self.open
             .lock()

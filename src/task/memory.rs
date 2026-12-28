@@ -9,8 +9,6 @@ use crate::task::{ProjectMemoryFile, TaskHistoryEvent};
 
 const NOTES: [&str; 2] = ["README.md", "QMD.md"];
 
-// A memory path is one a machine is about to write from a file another machine
-// wrote, so it may never name anything but a place under the memory directory.
 fn safe_path(path: &str) -> Option<&Path> {
     let path = Path::new(path);
     (!path.as_os_str().is_empty()
@@ -26,8 +24,6 @@ fn millis(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-// What a directory holds now, as the state a task carries away with it: every regular
-// file a person or an agent put there, with the time it was last written.
 pub fn read(dir: &Path) -> io::Result<Vec<ProjectMemoryFile>> {
     let mut files = Vec::new();
     if !dir.is_dir() {

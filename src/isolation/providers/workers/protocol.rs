@@ -118,7 +118,6 @@ pub(crate) enum WorkerReply {
 }
 
 impl WorkerReply {
-    // What a host says on the way to its answer, never the answer itself.
     pub(crate) fn is_narration(&self) -> bool {
         matches!(self, Self::Progress { .. } | Self::Log { .. })
     }

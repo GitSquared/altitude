@@ -174,8 +174,6 @@ impl HostPressure {
         }
     }
 
-    // A reading and the valve's answer with it: they move together, and a caller that
-    // sampled and then asked would be reading an answer one sample old.
     pub fn observe(&mut self) -> Option<Pressure> {
         let low_disk = self.disk_available_mib() < DISK_FLOOR_MIB;
         if let Some(sample) = self.sampler.as_mut().and_then(HostSampler::sample) {
@@ -241,8 +239,6 @@ impl HostPressure {
         self.mounted_caches.remove(id);
     }
 
-    // Recorded with the promise, because a cache is held for as long as the sandbox
-    // that promised the ceiling. A sandbox with no project cache records nothing.
     pub fn hold_caches(&mut self, id: &str, projects: HashSet<String>) {
         if projects.is_empty() {
             self.mounted_caches.remove(id);
@@ -269,8 +265,6 @@ impl HostPressure {
         self.totals.memory_mib * MEMORY_SHARE_OF_HOST / 100
     }
 
-    // A machine that cannot say how much memory it has is not a machine to stop taking
-    // work for, which is the answer this module gives an unreadable disk too.
     fn room_mib(&self) -> u64 {
         if self.totals.memory_mib == 0 {
             return u64::MAX;
@@ -286,7 +280,6 @@ impl HostPressure {
     }
 }
 
-// What the filesystem holding `path` can still take, or nothing when it cannot be read.
 pub fn available_bytes(path: &Path) -> Option<u64> {
     // Mount points are absolute, so a relative path would match none of them.
     let path = path.canonicalize().ok()?;

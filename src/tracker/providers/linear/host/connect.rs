@@ -22,8 +22,6 @@ pub struct LinearRuntime {
     workspace_name: String,
 }
 
-// Six bytes of the digest: enough to tell two secrets apart, far too little to be
-// a secret itself.
 fn fingerprint(secret: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(&Sha256::digest(secret.as_bytes())[..6])

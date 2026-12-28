@@ -17,8 +17,6 @@ use super::{Drawn, drawn_scale};
 
 const OVERSAMPLE: f32 = 2.0;
 
-// A diagram is rasterized for the column it is drawn in, so what it is drawn at is
-// counted from the column rather than from a size it is only ever shrunk from.
 pub fn raster(source: &str, is_dark: bool, cell: Size, columns: u16) -> Option<Drawn> {
     let parsed = parse_mermaid(source).ok()?;
     let theme = themed(is_dark);
@@ -68,8 +66,6 @@ fn as_cells(extent: f32) -> u16 {
     u16::try_from(extent.round().max(1.0) as u32).unwrap_or(u16::MAX)
 }
 
-// The canvas a diagram is drawn on is not its content: cropping to the ink is what
-// keeps a card from carrying the difference as blank space.
 fn tightened(picture: &DynamicImage) -> DynamicImage {
     let pixels = picture.to_rgba8();
     let mut bounds: Option<(u32, u32, u32, u32)> = None;

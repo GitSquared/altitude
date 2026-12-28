@@ -354,8 +354,6 @@ impl TaskStore {
             .await
     }
 
-    // The authorized reply with a durable identity the caller owns, so a commit whose
-    // acknowledgment was lost can be retried under the same id and land once.
     pub async fn reply_in_thread_as_idempotently(
         &self,
         operator: &str,
@@ -383,8 +381,6 @@ impl TaskStore {
         }
     }
 
-    // The thread a reply names must be on the same task, checked under the write lock
-    // so the reply cannot land on a task the thread does not belong to.
     async fn thread_belongs_to_task(
         transaction: &mut Transaction<'_, Sqlite>,
         task_id: &str,
@@ -725,8 +721,6 @@ struct Resolution {
     resolved_at_ms: Option<i64>,
 }
 
-// A thread id and kind as either store's projection returns them: the kind is the same
-// snake_case name the serde representation uses.
 pub(super) fn decode_thread_kind(
     id: String,
     kind: String,

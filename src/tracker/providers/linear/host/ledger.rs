@@ -163,7 +163,6 @@ pub(super) struct HeldMessage {
 }
 
 impl Cursor {
-    // A report that has not written yet has been quiet since it began.
     pub(super) fn quiet_since_ms(&self) -> i64 {
         self.session_written_at_ms.max(self.created_at_ms)
     }

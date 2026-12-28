@@ -150,8 +150,6 @@ impl Completion {
     }
 }
 
-// Read a checkpoint into memory under the same expanded bound the transport uses, so an
-// oversized file is refused before it is encoded, hashed or measured.
 pub(super) async fn read_checkpoint(path: &Path) -> io::Result<Vec<u8>> {
     let file = tokio_fs::File::open(path).await?;
     let mut raw = Vec::new();
@@ -164,8 +162,6 @@ pub(super) async fn read_checkpoint(path: &Path) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
-// Compression is only a transport encoding. The coordinator persists the original
-// checkpoint bytes and keeps the same receipt and restore paths as legacy workers.
 pub(super) async fn encode_capsule(source: impl AsyncRead + Unpin) -> io::Result<(String, bool)> {
     let mut raw = Vec::new();
     source
@@ -382,8 +378,6 @@ pub(super) async fn offer(
     Ok(Some(offer))
 }
 
-// Read one checkpoint from whichever store holds it and name it to the worker, so a
-// continuation can be offered without the coordinator holding a second copy.
 async fn checkpoint_handle(
     config: &Config,
     settings: &ServeSettings,

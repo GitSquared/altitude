@@ -89,7 +89,6 @@ impl RemoteTracker {
         }
     }
 
-    // When a line that says what the last one said becomes worth saying again.
     fn queue_notice_due_at(&self, task_id: &str, ahead: usize, state: &str) -> Option<Instant> {
         let notices = self
             .queue_notices
@@ -173,7 +172,6 @@ fn queue_notice_state(place: &QueuePlace) -> String {
     }
 }
 
-// The machine says what it is busy with; the operator reads why their task is waiting.
 fn pressure_words(pressure: Pressure) -> &'static str {
     match pressure {
         Pressure::Cpu => "the machine is using as much cpu as it will take",
@@ -183,8 +181,6 @@ fn pressure_words(pressure: Pressure) -> &'static str {
     }
 }
 
-// Minutes, because that is the unit an operator waiting on work counts in, and the
-// first minute is left to the next line that has something to say.
 fn waited_words(elapsed: Duration) -> Option<String> {
     match elapsed.as_secs() / 60 {
         0 => None,

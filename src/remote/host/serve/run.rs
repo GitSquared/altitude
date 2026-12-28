@@ -220,8 +220,6 @@ pub(super) async fn serve_owned(
     serve_open_store(config, settings_path, settings, listen_override, store).await
 }
 
-// The resident once its store is open. The caller holds the data-directory lock; this
-// takes the store-wide owner the one-shot also takes, and holds it for the whole life.
 pub(super) async fn serve_open_store(
     config: &Config,
     settings_path: &Path,
@@ -766,8 +764,6 @@ pub(super) async fn wait_until_ready(
     }
 }
 
-// A first push builds each project's environment from nothing, so each one is what
-// the machine says it is doing while it lasts.
 pub(super) async fn prepare_projects(
     tasks: &TaskRunner<ServeIsolation>,
     owner: &str,

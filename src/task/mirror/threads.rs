@@ -152,8 +152,6 @@ where
         self.queue_turn(&task, prompt).await
     }
 
-    // The turn reads the whole task and the thread; it does not receive a
-    // pre-digested command.
     pub async fn reply_in_thread(
         &self,
         task_id: &str,

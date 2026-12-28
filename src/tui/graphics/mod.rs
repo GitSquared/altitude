@@ -147,8 +147,6 @@ impl Pictures {
         )
     }
 
-    // Halfblocks are coloured squares: a diagram is mostly its labels, so the source
-    // the operator can read beats a picture of it they cannot.
     pub fn has_pictures(&self) -> bool {
         self.picker.protocol_type() != ProtocolType::Halfblocks
     }
@@ -234,8 +232,6 @@ impl Pictures {
         arrived
     }
 
-    // What the terminal has to be told after this frame: pictures are positioned by
-    // the cursor, so they are written once the frame is on screen.
     pub fn settle(&mut self) -> String {
         self.cells.settle()
     }
@@ -362,8 +358,6 @@ fn build(
     })
 }
 
-// The pixels as a PNG, which is what a terminal is sent: encoding them is the drawing
-// thread's work, so the frame that shows a picture never pays for it.
 fn encode(picture: &DynamicImage) -> Option<Vec<u8>> {
     let mut png = Vec::new();
     picture
@@ -395,8 +389,6 @@ fn draw(
     })
 }
 
-// An arrived picture is drawn at half its pixels, which is how a photograph of a screen
-// full of text stays a picture of the card rather than of the terminal.
 fn arrived_cells(picture: &DynamicImage, cell: Size) -> Size {
     let across = |pixels: u32, cell: u16| {
         u16::try_from(pixels.div_ceil(u32::from(cell.max(1)) * 2)).unwrap_or(u16::MAX)
@@ -407,8 +399,6 @@ fn arrived_cells(picture: &DynamicImage, cell: Size) -> Size {
     )
 }
 
-// At its own scale a picture's labels are one cell row tall, so the only question a
-// column asks is how much of that scale it can hold.
 fn drawn_scale(natural: Size, columns: u16) -> f32 {
     (f32::from(columns.max(1)) / f32::from(natural.width.max(1))).min(1.0)
 }

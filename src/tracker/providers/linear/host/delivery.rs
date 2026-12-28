@@ -68,8 +68,6 @@ impl RemoteTracker {
         })
     }
 
-    // Answers when the next delivery is due to be tried again, if one is waiting on a
-    // retry rather than on this machine doing something.
     pub(super) async fn process_deliveries(&self, host: &dyn DelegatedWork) -> Option<Instant> {
         let mut retry = None;
         for delivery in self.pending() {

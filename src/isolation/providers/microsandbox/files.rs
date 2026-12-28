@@ -284,7 +284,6 @@ pub(super) async fn confirm_arrival(
     Ok(())
 }
 
-// What one directory holds now, described the way an archive describes it.
 async fn list(
     fs: &SandboxFsOps<'_>,
     directory: &str,
@@ -332,7 +331,6 @@ async fn describe_entry(fs: &SandboxFsOps<'_>, entry: &FsEntry) -> Result<String
     })
 }
 
-// One file that is not part of a tree, carried out on its own: a task's transcript.
 pub(super) async fn carry_out(
     fs: &SandboxFsOps<'_>,
     guest: &str,
@@ -390,7 +388,6 @@ pub(super) async fn carry_out(
     Ok(written)
 }
 
-// One file that is not part of a tree, put in on its own: a task's transcript.
 pub(super) async fn carry_in(
     fs: &SandboxFsOps<'_>,
     source: &Path,

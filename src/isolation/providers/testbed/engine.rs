@@ -127,8 +127,6 @@ impl IsolationEngine for TestbedIsolation {
         Some(projects)
     }
 
-    // The capture is one tar this host writes, so a blob store can hold it and another
-    // host can restore it.
     fn capsule_is_portable(&self) -> bool {
         true
     }

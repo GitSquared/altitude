@@ -45,8 +45,6 @@ impl App {
         }
     }
 
-    // The rows are built afresh every frame in the order the pills ask for, so
-    // changing one of them only has to say which task the cursor was on.
     pub(in crate::tui) fn apply_task_view(&mut self) {
         self.pending_reveal = self.selected_ref().cloned();
     }

@@ -114,8 +114,6 @@ where
         Ok(updated)
     }
 
-    // A host that confirmed the sandbox is gone takes nothing with it but the work
-    // that was only in it: the task is put back in line, and told what happened.
     async fn record_sandbox_lost(&self, task: &Task) -> Result<Task, TaskRecorderError> {
         tracing::info!(task_id = %task.id, "a task's sandbox did not survive the restart");
         let mut events = vec![TaskHistoryEvent::ExecutionQueued {
@@ -563,8 +561,6 @@ where
         }
     }
 
-    // The capsule a refused ending archived. A pause that kept the task's earlier
-    // capsule names that one, which is still the task's, so only a new path is removed.
     pub(super) async fn remove_unrecorded_capsule(&self, task: &Task, events: &[TaskHistoryEvent]) {
         let written = events.iter().find_map(|event| match event {
             TaskHistoryEvent::ExecutionPaused {

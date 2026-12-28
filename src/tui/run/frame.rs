@@ -66,8 +66,6 @@ pub(super) fn draw_when(
     Ok(true)
 }
 
-// Pictures are positioned by the cursor, so they are written to the terminal once the
-// frame that decided where they go has been drawn.
 pub(super) fn place_pictures(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let placements = app.pictures.settle();
     if placements.is_empty() {
@@ -78,7 +76,6 @@ pub(super) fn place_pictures(terminal: &mut DefaultTerminal, app: &mut App) -> i
     backend.flush()
 }
 
-// A link's words are made clickable after the frame that drew them, like a picture.
 pub(super) fn place_hyperlinks(
     terminal: &mut DefaultTerminal,
     hyperlinks: &[u8],

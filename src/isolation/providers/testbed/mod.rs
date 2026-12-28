@@ -240,8 +240,6 @@ impl TestbedIsolation {
         Ok(())
     }
 
-    // The machine is the base, so a layer's image is the note that its steps ran:
-    // there is no image altitude built, only a marker in the layer's own directory.
     fn layer_image(marker: PathBuf, layer: &BaseSandboxRecipe) -> LayerImage {
         LayerImage {
             path: marker,
@@ -451,8 +449,6 @@ impl TestbedIsolation {
         Ok(&self.home)
     }
 
-    // altitude's own state, which is the machine's rather than any task's: its identity,
-    // the sandboxes' trees, the profiles and caches mounted into them.
     fn altitude_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
             self.config.data_dir().to_path_buf(),
@@ -466,8 +462,6 @@ impl TestbedIsolation {
         dirs
     }
 
-    // Which declared cache an archive path beneath `caches/` belongs to, and the rest of
-    // the path inside it. The longest declared path wins.
     fn cache_destination<'a>(
         &self,
         id: &str,

@@ -114,14 +114,10 @@ fn waits_on_a_person(reason: &TaskExecutionPauseReason) -> bool {
     matches!(reason, TaskExecutionPauseReason::AwaitingOperator)
 }
 
-// A task stopped to watch its pull request checks has not handed anything to anybody:
-// the agent's turn comes back when they settle, so in Linear it is still working.
 fn pause_keeps_working(reason: &TaskExecutionPauseReason) -> bool {
     matches!(reason, TaskExecutionPauseReason::AwaitingReviewChecks)
 }
 
-// What a session says to stay working while nothing else is being said, and nothing for
-// a task Linear should read as done or waiting on someone.
 fn still_working_line(
     status: &TaskExecutionStatus,
     pause_reason: Option<&TaskExecutionPauseReason>,
@@ -138,8 +134,6 @@ fn still_working_line(
     }
 }
 
-// The handoff, in the operator's own name: a tracker is shared with a team, and "you"
-// is only one of the people reading it.
 fn pause_message(
     reason: &TaskExecutionPauseReason,
     operator: &str,
@@ -178,8 +172,6 @@ fn picking_up(operator: Option<&str>, agent: Option<&str>) -> String {
     }
 }
 
-// altitude names its agents in lower case, which belongs mid-sentence in the session
-// summary and not in a sentence the operator reads.
 fn agent_name(agent: &str) -> String {
     let mut characters = agent.chars();
     match characters.next() {
@@ -293,8 +285,6 @@ impl RemoteTracker {
             .with_state(Arc::clone(self))
     }
 
-    // Anything that changed what the tracker owes: a delivery arrived, or a task's
-    // history moved.
     pub fn deliver_soon(&self) {
         self.notify.notify_one();
     }
@@ -325,8 +315,6 @@ impl RemoteTracker {
         }
     }
 
-    // Everything that is due, in the order it has to happen, and when it should be
-    // asked again if that is a moment rather than an event.
     async fn pass(&self, host: &dyn DelegatedWork) -> Option<Instant> {
         let retry = self.process_deliveries(host).await;
         self.adopt_bound_tasks(host).await;

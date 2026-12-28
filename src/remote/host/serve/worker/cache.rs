@@ -16,12 +16,10 @@ use crate::remote::caches::{CACHE_MAX_BYTES, CACHE_PATIENCE};
 
 use super::WorkerService;
 
-// A cache lease's name while its owner is being removed and its cache uploaded.
 fn transfer_name(sandbox: &str) -> String {
     format!("{sandbox}:transfer")
 }
 
-// Beside the cache it will replace, so adopting it is a rename on one filesystem.
 fn restore_staging(directory: &Path) -> PathBuf {
     directory.with_file_name(format!("cache.restore-{}", uuid::Uuid::new_v4()))
 }
@@ -167,8 +165,6 @@ impl WorkerService {
         }
     }
 
-    // The lease that spans a sandbox's removal and the upload that follows it, so a
-    // cache is never unprotected in the gap the mount's own lease leaves.
     pub(super) fn begin_cache_transfer(&self, sandbox: &str) {
         let project = self
             .caches

@@ -24,8 +24,6 @@ pub(super) struct ClaimFacts {
 }
 
 impl ClaimFacts {
-    // The claim a task holds: only a Pending task holds one, because the run a claim
-    // produced is what moves it on.
     pub(super) fn active_claim(&self) -> Option<&StartClaim> {
         if self.execution_status == TaskExecutionStatus::Pending {
             self.last_claim.as_ref()
@@ -82,8 +80,6 @@ pub(super) fn claim_verdict(
     }
 }
 
-// The queue's own rule that a task may start, asked from the facts alone so a store
-// projecting a subset decides eligibility exactly as the queue does.
 fn is_claimable(facts: &ClaimFacts) -> bool {
     is_due_facts(&facts.execution_status, facts.borrowed) && !facts.accepted
 }

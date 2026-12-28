@@ -1,8 +1,6 @@
 use crate::tracker::{IssueReference, TrackerFuture};
 
 pub trait ThreadSurface: Send + Sync {
-    // `marker` is the discussion's identity, stable across retries, so opening the
-    // same ask twice is one discussion rather than two.
     fn open_thread<'a>(
         &'a self,
         issue: &'a IssueReference,
@@ -10,8 +8,6 @@ pub trait ThreadSurface: Send + Sync {
         body: &'a str,
     ) -> TrackerFuture<'a, ()>;
 
-    // The agent's answer goes where the ask was put. `reply_marker` is the reply's
-    // own stable identity, for the same reason.
     fn answer_thread<'a>(
         &'a self,
         issue: &'a IssueReference,

@@ -70,7 +70,6 @@ pub struct TaskRead {
 }
 
 impl TaskRead {
-    // A borrowed task is worked at a desk or not at all, so it never enters a queue.
     pub fn is_due(&self) -> bool {
         self.execution_status == TaskExecutionStatus::Pending && self.arrived_from.is_none()
     }
@@ -238,8 +237,6 @@ pub(super) async fn read_task<B: TaskReadBackend + Sync>(
     Ok(backend.read_task_log(task_id).await?.map(TaskRead::replay))
 }
 
-// Every task in the store, in the order the display list uses: newest event first,
-// which the backend's own query decides.
 pub(super) async fn read_tasks<B: TaskReadBackend + Sync>(
     backend: &B,
 ) -> Result<Vec<TaskRead>, TaskError> {
@@ -328,8 +325,6 @@ fn mode_of(event: &TaskHistoryEvent) -> Option<TaskExecutionMode> {
     }
 }
 
-// The sandbox a task holds, which the release bookkeeping does not move: a retried
-// release landing after a resume must not overwrite the new sandbox.
 fn sandbox_of(event: &TaskHistoryEvent) -> Option<String> {
     match event {
         TaskHistoryEvent::SandboxProvisioned { sandbox_id, .. }

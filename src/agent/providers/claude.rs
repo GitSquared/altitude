@@ -17,14 +17,11 @@ const HARNESS: &str = "claude -p --permission-mode auto";
 const STREAM_FLAGS: &str = "--output-format stream-json --verbose --include-partial-messages";
 const RENEW_COMMAND: &str = "printf %s 'reply with the single word: ready' | claude -p --permission-mode auto --output-format json";
 
-// When the sign-in in a Claude Code profile stops working, as that profile states it.
 fn claude_deadline_ms(contents: &str) -> Option<i64> {
     let file: serde_json::Value = serde_json::from_str(contents).ok()?;
     file.get("claudeAiOauth")?.get("expiresAt")?.as_i64()
 }
 
-// A refresh token has an end of its own that renewing does not move: an organisation's
-// session lasts so long, and after it Claude needs a new sign-in.
 fn claude_refresh_deadline_ms(contents: &str) -> Option<i64> {
     let file: serde_json::Value = serde_json::from_str(contents).ok()?;
     file.get("claudeAiOauth")?
@@ -542,7 +539,6 @@ impl AgentEngine for ClaudeCode {
     }
 }
 
-// The names are Claude's own; the windows they mean are the interface's vocabulary.
 fn window_of(name: Option<&str>) -> AgentWindow {
     match name {
         Some("five_hour") => AgentWindow::Session,

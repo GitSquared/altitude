@@ -66,8 +66,6 @@ impl RemoteTracker {
         Ok(status)
     }
 
-    // The mention goes ahead of the title: placed before the body, it joins the body's
-    // first line, and a body that opens with a heading or a list stops rendering as one.
     fn mention_before_title(&self, report: &Cursor) -> String {
         self.mention_link(&report.tracker_user_id)
             .map(|mention| format!("{mention} "))

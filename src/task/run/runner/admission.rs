@@ -31,8 +31,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         self.recorder.isolation.pressure()
     }
 
-    // The machine's own answer, taken on a clock: this is the whole of what a queue
-    // knows about a host it does not measure itself.
     pub(crate) fn watch_pressure(&self) {
         let runner = self.clone();
         tokio::spawn(async move {
@@ -243,8 +241,6 @@ impl<E: IsolationEngine + Clone + 'static> TaskRunner<E> {
         }
     }
 
-    // The unbounded part is now the bounded one's wrapper: the host still spawns one
-    // future per claim, and that future drives the task to its rest.
     async fn advance(&self, claimed: ClaimedTask) {
         match self.run_claimed(claimed).await {
             Ok(TurnRest::Durable(task)) => {

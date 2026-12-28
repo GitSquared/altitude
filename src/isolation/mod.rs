@@ -430,8 +430,6 @@ impl IsolationError {
         }
     }
 
-    // The machine had no room for what it was asked to keep. Nothing about the work
-    // is wrong, so the operator is told what to free rather than what failed.
     pub(crate) fn out_of_disk(message: impl Into<String>) -> Self {
         Self {
             is_out_of_disk: true,
@@ -457,8 +455,6 @@ impl fmt::Display for IsolationError {
 impl StdError for IsolationError {}
 
 pub trait IsolationEngine: Send + Sync {
-    // Whether the machine is coping, and whether asking it is a question that a
-    // sample has to be taken for.
     fn pressure(&self) -> Option<Pressure>;
 
     fn observe_pressure(&self) -> Option<Pressure>;
@@ -560,8 +556,6 @@ pub trait IsolationEngine: Send + Sync {
 
     fn remove(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send;
 
-    // Whether the runtime still has this sandbox. A record can name one that a hard
-    // stop took with it, and asking is cheaper than building a new one to find out.
     fn has_sandbox(&self, id: String) -> impl Future<Output = bool> + Send;
 
     fn sandbox_liveness(&self, id: String) -> impl Future<Output = SandboxLiveness> + Send {
@@ -579,8 +573,6 @@ pub trait IsolationEngine: Send + Sync {
         async {}
     }
 
-    // Only for a launch whose outcome was never recorded, so it is not asked: its work is
-    // still in the task's capsule, and the machine is all there is to lose.
     fn abandon_launch(
         &self,
         id: String,

@@ -169,8 +169,6 @@ impl LinearAutomation {
     }
 }
 
-// A mention is a node in the comment's document, not the name in its text: a person
-// who writes the app's name without picking it from the list has not addressed it.
 pub(super) fn mentions(node: &Value, user_id: &str) -> bool {
     match node {
         Value::Object(fields) => {

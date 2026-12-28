@@ -39,8 +39,6 @@ pub(super) enum Cell {
 }
 
 impl Cell {
-    // The age is the one column that reads towards the border: it is a measure of
-    // time, and measures line up on their right.
     pub(super) fn is_right(self) -> bool {
         matches!(self, Self::Age)
     }
@@ -130,8 +128,6 @@ impl Layout {
         self.units.iter().map(|unit| (unit.top, unit.index))
     }
 
-    // The group a row belongs to: the heading of the nearest row above it that
-    // opens one.
     pub(super) fn group_of(&self, row: usize) -> Option<(&str, bool)> {
         let at = self.units.iter().position(|unit| unit.index == row)?;
         self.units[..=at]
@@ -194,7 +190,6 @@ impl Grid {
         }
     }
 
-    // Where a cell's text starts, which is where its name starts too.
     pub(super) fn start(&self, index: usize) -> usize {
         self.starts.get(index).copied().unwrap_or(self.width)
     }

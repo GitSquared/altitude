@@ -197,7 +197,6 @@ impl Settings {
     }
 }
 
-// The keys 0.10 renamed, under the tables that hold them.
 fn rename_retired_keys(table: &mut toml::Table) -> bool {
     let mut renamed = rename_key(table, "identities", "git_identities");
     if let Some(toml::Value::Table(interface)) = table.get_mut("interface") {

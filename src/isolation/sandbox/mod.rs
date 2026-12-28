@@ -396,8 +396,6 @@ impl SandboxPlan {
         Ok(())
     }
 
-    // Taken after `initialize`, which is what makes the mount sources exist and
-    // settles their paths.
     fn layer_view(&self) -> LayerView {
         LayerView {
             mounts: self.options.mounts.clone(),

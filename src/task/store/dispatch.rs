@@ -15,8 +15,6 @@ use super::reply::ReplyReceipt;
 use super::{Delivery, IntakeCommit, IntakeReceipt, StoreOwner, TaskState, TransferStaging};
 
 impl TaskState {
-    // The store-wide invocation lease a one-shot takes before it recovers anything. A
-    // local database is already this machine's alone, so it answers a no-op owner.
     pub async fn acquire_owner(&self, owner: &str) -> Result<Option<StoreOwner>, TaskError> {
         match self {
             Self::Sqlite(_) => {
@@ -27,8 +25,6 @@ impl TaskState {
         }
     }
 
-    // The owner a one-shot could not take, with the time it was taken, so the refusal
-    // can name what to reconcile.
     pub async fn held_owner(&self) -> Result<Option<(String, i64)>, TaskError> {
         match self {
             Self::Sqlite(_) => Ok(None),
@@ -97,8 +93,6 @@ impl TaskState {
         }
     }
 
-    // An intake with a durable delivery identity: the same id and the same request is
-    // the same committed task, on whichever store is selected.
     pub async fn admit(
         &self,
         draft: TaskDraft,
@@ -242,7 +236,6 @@ impl TaskState {
         }
     }
 
-    // The open thread that waits on the operator, for the owner-scoped status read.
     pub async fn leading_thread(
         &self,
         task_id: &str,

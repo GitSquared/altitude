@@ -125,8 +125,6 @@ fn draw_bar(frame: &mut Frame, area: Rect, progress: &Progress<'_>) {
     frame.render_widget(Paragraph::new(bar_line(area.width, done, total)), area);
 }
 
-// A bar on one line: filled cells, the eighth-of-a-cell remainder, then the
-// percentage.
 fn bar_line(width: u16, done: u64, total: u64) -> Line<'static> {
     const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
     let percent = (done.min(total) * 100).checked_div(total).unwrap_or(0) as u16;

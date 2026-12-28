@@ -128,8 +128,6 @@ pub(crate) async fn run_collecting(
     ))
 }
 
-// A project's setup is the project's: it runs where the code is, once the task's checkout is
-// there, and never on a machine that has not seen the repository.
 pub(crate) fn project_setup(project: &Project) -> Result<String, IsolationError> {
     let setup = project.setup_command.trim_end();
     if setup.is_empty() {

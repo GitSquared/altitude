@@ -622,8 +622,6 @@ async fn delivery_recorded(
         }))
 }
 
-// Only asked of a comment that does not mention the agent, so any name it finds is
-// somebody else's. An `@` inside a word, as in `name@example.com`, names nobody.
 fn names_someone(body: &str) -> bool {
     if body.contains("mention://user/") {
         return true;

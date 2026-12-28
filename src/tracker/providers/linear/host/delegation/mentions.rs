@@ -1,8 +1,6 @@
 use super::*;
 
 impl RemoteTracker {
-    // Both kinds of session event arrive this way, which is why this answers whether
-    // there was a mention rather than doing something and saying so.
     pub(in crate::tracker::providers::linear::host) async fn mention_beside_task(
         &self,
         event: &SessionEvent,

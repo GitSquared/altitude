@@ -188,8 +188,6 @@ pub(super) async fn forget_abandoned_stores(roots: &[PathBuf], older_than: Durat
     }
 }
 
-// Every build that publishes writes `current`, so that is when the store was last
-// built; a store that never finished one falls back to its own time.
 fn last_used(store: &Path) -> Option<SystemTime> {
     fs::metadata(store.join("current"))
         .and_then(|metadata| metadata.modified())

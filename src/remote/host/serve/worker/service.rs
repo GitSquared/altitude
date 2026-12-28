@@ -80,8 +80,6 @@ impl Narrator {
         Progress(self.statements.clone())
     }
 
-    // The host's log travels to the master for the length of the call, and only then:
-    // outside it there is nobody to tell.
     pub(super) fn relay_log(&self) -> mpsc::UnboundedSender<String> {
         let (lines, mut said) = mpsc::unbounded_channel::<String>();
         let statements = self.statements.clone();
@@ -170,8 +168,6 @@ impl WorkerService {
         }
     }
 
-    // The calls that reach here are quick; the long one, a provision, has its own path
-    // because it reads the profile files before it answers.
     pub(super) async fn dispatch(&self, call: WorkerCall, _progress: &Progress) -> WorkerReply {
         match call {
             WorkerCall::Create { id, options, kind } => {
@@ -220,8 +216,6 @@ impl WorkerService {
         }
     }
 
-    // The profiles of a provision, a credential shell or a watcher are the rest of the
-    // stream: a CLI's home is megabytes of plugins and caches, which no frame would hold.
     pub(super) async fn provision(
         &self,
         mut recv: RecvStream,

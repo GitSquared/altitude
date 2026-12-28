@@ -80,8 +80,6 @@ impl S3Store {
         format!("{label}-{}", self.fingerprint)
     }
 
-    // The URL a request uses. AWS Signature Version 4 signs the URL the client sends,
-    // and the signer derives the canonical path from it, so there is one encoded value.
     fn address(&self, key: &str) -> Result<S3Address, CheckpointStoreError> {
         let endpoint = url::Url::parse(&self.config.endpoint).map_err(|error| {
             CheckpointStoreError::new(format!("{}: {error}", self.config.endpoint))
@@ -419,8 +417,6 @@ async fn write_body(
     Ok(())
 }
 
-// Keep the fingerprint spelling so a reference written with an old label
-// still names the same endpoint and bucket.
 fn store_fingerprint(config: &S3Config) -> Result<String, CheckpointStoreError> {
     let canonical = canonical_endpoint(&config.endpoint)?;
     let digest = blake3::hash(format!("{canonical}\n{}", config.bucket).as_bytes()).to_hex();

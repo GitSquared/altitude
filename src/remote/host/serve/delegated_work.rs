@@ -38,8 +38,6 @@ pub(super) fn project_for_scope(projects: &[Project], scope: &IssueScope) -> Opt
 }
 
 impl OwnTasks {
-    // The project and agent delegated work in a scope goes to, for the operator who
-    // delegated it: the same answer whether the work came as an issue or as a discussion.
     fn delegation_target(
         &self,
         owner: &str,

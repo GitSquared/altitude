@@ -318,8 +318,6 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         Ok(row.map(|(task_id, request)| IntakeCommit { task_id, request }))
     }
 
-    // A task's row and its founding events in one transaction the caller owns, so an
-    // intake can write its delivery record beside them.
     async fn insert_task(
         transaction: &mut Transaction<'_, Sqlite>,
         draft: TaskDraft,

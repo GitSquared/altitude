@@ -117,8 +117,6 @@ pub(super) async fn put_tree_in(
     Ok(arrival.whole)
 }
 
-// The sandbox's tar, run by its own path with arguments: no shell, and nothing from
-// a `PATH` the agent could have changed.
 async fn pack(sandbox: &Sandbox, root: &str, excluded: &[String]) -> Result<(), IsolationError> {
     let root = root.trim_end_matches('/');
     let mut arguments = vec![
@@ -180,8 +178,6 @@ async fn unpack(sandbox: &Sandbox, root: &str) -> Result<(), IsolationError> {
     Ok(())
 }
 
-// The only thing a transfer asks of the guest's programs, answered with whatever
-// tar said when it went wrong.
 async fn tar(
     sandbox: &Sandbox,
     arguments: impl IntoIterator<Item = impl Into<String>>,

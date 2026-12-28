@@ -59,8 +59,6 @@ impl App {
             .filter(move |held| belongs_to(held.summary.project_id.as_deref(), project))
     }
 
-    // What a tab's number counts: the rows in it that are waiting on a person rather
-    // than on themselves, ranked the way the list ranks them.
     pub(in crate::tui) fn attention_in_project(&self, project: &str) -> usize {
         let local = self
             .tasks_in(project)

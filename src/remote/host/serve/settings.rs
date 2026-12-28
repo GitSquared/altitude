@@ -30,8 +30,6 @@ fn default_deprovision_timeout_secs() -> u64 {
     5 * 60
 }
 
-// How much a project's cache may hold on this machine, all of them together, and what
-// the machine's own filesystem must keep free.
 fn default_project_cache_budget_mib() -> u64 {
     24 * 1024
 }
@@ -160,8 +158,6 @@ impl ServeSettings {
             .filter(|store| store.kind != StoreKind::Sqlite)
     }
 
-    // The machine's absolute cache budget: serve.toml when it says, the environment
-    // otherwise, and the built-in defaults when neither does.
     pub(crate) fn cache_budgets(&self) -> CacheBudgets {
         match &self.caches {
             Some(caches) => CacheBudgets::from_parts(

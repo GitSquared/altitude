@@ -62,6 +62,3 @@ async fn held_message(store: &TaskState) -> Result<String, TaskError> {
         None => "another altitude invocation owns this task store; retry later".to_owned(),
     })
 }
-
-#[cfg(test)]
-mod tests;

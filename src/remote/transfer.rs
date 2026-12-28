@@ -101,8 +101,6 @@ impl Transfer {
 }
 
 impl EnvironmentProgressSink for Transfer {
-    // A cold take spends its minutes here, so the bar says which step rather than
-    // standing still through all of them.
     fn report(&self, progress: EnvironmentProgress) {
         self.waiting(format!(
             "{} · step {} of {}",
@@ -114,8 +112,6 @@ impl EnvironmentProgressSink for Transfer {
 }
 
 impl FileTransferSink for Transfer {
-    // A tree moves in one step, so there is no fraction of it to report. What the
-    // bar has counted so far is the capsule arriving, which is still true.
     fn moving(&self, whole: FileTally) {
         self.waiting(format!("putting {} files in…", whole.files));
     }

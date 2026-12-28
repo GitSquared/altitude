@@ -222,8 +222,6 @@ fn settle(last: Option<LastLook>, current: &str, now_ms: i64) -> (bool, LastLook
     (is_settled, look)
 }
 
-// What a look at a stopped task's pull requests ends with, decided from the task and its
-// history as the write lock reads them. Nothing is the watch going on.
 fn pull_requests_seen(
     task: &Task,
     history: &[(i64, TaskHistoryEvent)],
@@ -377,8 +375,6 @@ fn nudge_prompt(current: &str) -> String {
     )
 }
 
-// The pull requests that differ from what was shown before, or all of them when nothing
-// was.
 fn references(previous: Option<&str>, current: &str) -> Vec<String> {
     let before = previous.map(pull_requests).unwrap_or_default();
     pull_requests(current)
@@ -413,8 +409,6 @@ fn pull_requests(shown: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-// Which parts of which pull requests moved, named by the field the agent will read
-// them under, so it starts from what happened rather than from a diff of its own.
 fn what_changed(previous: &str, current: &str) -> Vec<String> {
     let before = pull_requests(previous);
     pull_requests(current)

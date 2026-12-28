@@ -64,8 +64,6 @@ impl fmt::Display for CheckpointRef {
 pub(crate) trait CheckpointStore: Send + Sync + 'static {
     fn staging_dir(&self) -> &Path;
 
-    // The scheme this store's references carry, so a reference written by an earlier
-    // process is answered only by the store that names it.
     fn name(&self) -> &str;
 
     fn put(
@@ -74,14 +72,11 @@ pub(crate) trait CheckpointStore: Send + Sync + 'static {
         key: &str,
     ) -> BoxFuture<'static, Result<CheckpointRef, CheckpointStoreError>>;
 
-    // Put a stored checkpoint back on this machine and answer the path it landed at.
     fn get(
         &self,
         reference: &CheckpointRef,
     ) -> BoxFuture<'static, Result<PathBuf, CheckpointStoreError>>;
 
-    // Forget a stored checkpoint. This is called only for a reference the record no
-    // longer holds, so a failure is reported and never loses an artifact a task names.
     fn remove(
         &self,
         reference: &CheckpointRef,

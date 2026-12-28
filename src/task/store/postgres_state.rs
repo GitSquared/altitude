@@ -39,13 +39,6 @@ pub struct PostgresState {
     pool: sqlx::PgPool,
 }
 
-#[cfg(test)]
-impl super::journey::TaskState {
-    pub(crate) fn postgres_for_test(pool: sqlx::PgPool) -> Self {
-        Self::Postgres(PostgresState { pool })
-    }
-}
-
 impl PostgresState {
     pub(super) fn pool(&self) -> &sqlx::PgPool {
         &self.pool
@@ -590,8 +583,6 @@ impl PostgresState {
             .collect()
     }
 
-    // The logs of the rows a query already bounded, in the order the query returned
-    // them. Reading only these rows is what keeps a list from folding the whole store.
     async fn read_logs_for_rows(&self, rows: Vec<TaskLogRow>) -> Result<Vec<TaskLog>, TaskError> {
         let mut logs = Vec::with_capacity(rows.len());
         for row in rows {
@@ -635,8 +626,6 @@ impl PostgresState {
         ))))
     }
 
-    // The owner a one-shot could not take, with the time it was taken, for the message
-    // that asks the operator to reconcile.
     pub(super) async fn held_owner(&self) -> Result<Option<(String, i64)>, TaskError> {
         sqlx::query_as("SELECT owner, acquired_at_ms FROM store_invocation WHERE id = 'invocation'")
             .fetch_optional(&self.pool)
@@ -644,8 +633,6 @@ impl PostgresState {
             .map_err(TaskError::Database)
     }
 
-    // Clear the named owner after the operator has established the holder is gone. The
-    // owner is part of the guard, so a replayed command cannot clear a newer owner.
     pub(super) async fn release_owner(&self, owner: &str) -> Result<Option<String>, TaskError> {
         let held: Option<(String,)> = sqlx::query_as(
             "DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1 RETURNING owner",
@@ -1070,8 +1057,6 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
         Ok(None)
     }
 
-    // A task's row and its founding events in one transaction the caller owns, so an
-    // intake can write its delivery record beside them.
     async fn insert_task(
         transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         task_id: &str,
@@ -1841,7 +1826,6 @@ fn observation_events(
     events
 }
 
-// The SQLite view returns the latest row per pull request in append order.
 fn remember_observation(
     observations: &mut Vec<PullRequestObservation>,
     observation: &PullRequestObservation,
@@ -1957,8 +1941,6 @@ pub(super) fn threads_from_events(
     threads
 }
 
-// The ask a task is in the middle of: the newest unresolved thread, which is what the
-// display projection names `leading_thread`.
 fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
     threads
         .iter()

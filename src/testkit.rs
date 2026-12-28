@@ -24,21 +24,16 @@ pub const SCRIPTED_STREAM: &str = concat!(
     "{\"type\":\"result\",\"summary\":\"scripted turn complete\"}\n",
 );
 
-// A configuration pointed at directories under one root, so a test's state is its
-// own and nothing global has to be set.
 pub fn config(root: &Path) -> Config {
     Config::at(root.join("config"), root.join("data"), root.join("cache"))
 }
 
-// A project that runs a scripted agent and names no repository: enough to reach the
-// turn loop with nothing to clone and nothing to install.
 pub fn project(name: &str) -> Project {
     let mut project = Project::new(name);
     project.agent = Some(AgentKind::Pi);
     project
 }
 
-// A stand-in for a version-control provider: no install, no mounts, no network.
 pub fn scripted_vcs_recipe() -> ProfileRecipe {
     ProfileRecipe {
         profile: VcsProviderKind::GitHub.profile().to_owned(),
@@ -211,8 +206,6 @@ pub fn engines() -> AgentEngines {
     AgentEngines::new().with(AgentKind::Pi, Arc::new(ScriptedAgent))
 }
 
-// Whether this run was asked for a scripted harness. A debug build, or one with the
-// `testkit` feature, honours it; a release build does not know the name.
 pub fn is_scripted() -> bool {
     env::var_os("ALTITUDE_SCRIPTED_AGENT").is_some()
 }

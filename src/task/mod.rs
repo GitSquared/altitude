@@ -113,7 +113,6 @@ fn capsule_name(task_id: &str) -> String {
     format!("task-{task_id}-{}", Uuid::new_v4())
 }
 
-// The task a capsule's file name says it was written for.
 fn capsule_owner(name: &str) -> Option<&str> {
     let task_and_uuid = name.strip_prefix("task-")?;
     let split = task_and_uuid.len().checked_sub(37)?;
@@ -191,8 +190,6 @@ impl fmt::Display for TaskRecorderError {
     }
 }
 impl TaskRecorderError {
-    // Whether recovery could not decide because the machine was not visible, as opposed
-    // to a loss the record can act on.
     pub fn is_sandbox_unreachable(&self) -> bool {
         matches!(self, Self::SandboxUnreachable { .. })
     }
@@ -286,8 +283,6 @@ where
         self.credentials.override_recipe(profile, recipe);
     }
 
-    // Write a portable capture through an external store. The local store keeps the
-    // staging directory and answers for any reference written before this one existed.
     pub fn with_checkpoints(mut self, checkpoints: checkpoint::Checkpoints) -> Self {
         self.checkpoints = Arc::new(checkpoints);
         self

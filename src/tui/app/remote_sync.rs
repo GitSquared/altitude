@@ -69,7 +69,6 @@ impl App {
         });
     }
 
-    // What this machine still owes a remote, if anything.
     pub(in crate::tui) fn sync_for(&self, address: &str) -> Sync {
         if !self.remote_needs_config(address) {
             return Sync::Nothing;

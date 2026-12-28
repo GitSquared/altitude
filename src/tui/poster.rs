@@ -16,8 +16,6 @@ use tokio::{
 use super::{background::terrain, keys, widgets::palette};
 use crate::{brand, version::VERSION};
 
-// The boot screen with nothing to wait for: the same field and the same title,
-// left running until someone quits it.
 pub async fn run() -> io::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;

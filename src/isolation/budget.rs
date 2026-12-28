@@ -47,8 +47,6 @@ impl CacheBudgets {
         *GLOBAL_BUDGETS.get_or_init(Self::from_environment)
     }
 
-    // What one mount may add on top of what the cache already holds, never more than
-    // the runtime's own incremental allowance.
     fn guest_increment(&self) -> u64 {
         u64::from(PROJECT_CACHE_QUOTA_MIB).saturating_mul(MIB)
     }
@@ -102,8 +100,6 @@ fn ledger() -> MutexGuard<'static, Ledger> {
         .expect("cache ledger poisoned")
 }
 
-// A restore or upload that must not be evicted while it runs. It is replaced by the
-// mount's own lease when the sandbox opens, and released if the sandbox never does.
 pub(crate) fn hold(name: &str, project: &str, reserved_bytes: u64) {
     ledger().leases.insert(
         name.to_owned(),
@@ -198,8 +194,6 @@ fn admit_with(
     per_mount
 }
 
-// Whether `name` still holds `project` and no one else does, so a restore may replace
-// the cache rather than write through a running sandbox's mount.
 fn may_replace_with(ledger: &Ledger, name: &str, project: &str) -> bool {
     let ours = ledger
         .leases
@@ -343,8 +337,6 @@ fn grant_for(
     )
 }
 
-// Unknown free space is no room at all: a machine that cannot say how much disk is
-// left does not get to hand out an allowance against it.
 fn grant_for_free(
     budgets: &CacheBudgets,
     config: &Config,
@@ -530,8 +522,6 @@ fn held_caches(root: &Path) -> Option<Vec<HeldCache>> {
     Some(caches)
 }
 
-// The physical bytes a cache tree holds, or none when it cannot be read. A restore
-// treats an unreadable tree as over budget, and admission grants nothing for it.
 pub(crate) fn physical_bytes(path: &Path) -> Option<u64> {
     measure(path).map(|(bytes, _)| bytes)
 }
@@ -595,7 +585,6 @@ pub(crate) fn cache_project_of(config: &Config, host_path: &Path) -> Option<Stri
     is_safe_project_id(project).then(|| project.to_owned())
 }
 
-// The project caches a set of sandbox mounts names, deduplicated.
 pub(crate) fn cache_projects_of<'a>(
     config: &Config,
     paths: impl Iterator<Item = &'a PathBuf>,

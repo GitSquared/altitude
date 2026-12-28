@@ -170,13 +170,10 @@ impl WorkersIsolation {
         }
     }
 
-    // An unanswered question must not destroy the work it was about, so a host that
-    // cannot be asked is not a host that lost its sandbox.
     async fn sandbox_is_there(&self, id: &str) -> bool {
         !matches!(self.sandbox_liveness_of(id).await, SandboxLiveness::Exited)
     }
 
-    // Unreachable is not gone: only this master's own record can say a host is.
     fn peer_of(&self, worker: &str) -> Result<EndpointAddr, IsolationError> {
         self.fleet.peer(worker).ok_or_else(|| {
             IsolationError::new(format!("isolation worker {worker} is not connected"))
@@ -286,7 +283,6 @@ impl WorkersIsolation {
         })
     }
 
-    // The archive a parked task left on the master, put back on its new host.
     async fn restore_workspace(&self, id: &str, capsule: &str) -> Result<(), IsolationError> {
         let phase =
             |error: String| IsolationError::new(format!("restoring the parked workspace: {error}"));
@@ -317,14 +313,10 @@ impl WorkersIsolation {
         delivered.map_err(|error| phase(error.to_string()))
     }
 
-    // The host a sandbox lives on and the token it answers to, for a call that must
-    // reach it directly.
     fn host_for(&self, id: &str) -> Result<(EndpointAddr, String), IsolationError> {
         Ok((self.peer_of(id)?, self.fleet.host_token(id)))
     }
 
-    // The operator's files for these recipes, gathered as the remote push gathers
-    // them, so a host can mount real credentials.
     fn profile_bundles(
         &self,
         recipes: &[ProfileRecipe],
@@ -429,8 +421,6 @@ impl CaptureRoom {
         }
     }
 
-    // A workspace is admitted at its uncompressed size. How well it compresses is only
-    // known once it has arrived, and a guess that is wrong fills the disk halfway through.
     fn admit(&self, directory: &Path, len: u64) -> LinkResult<()> {
         let Some(free) = available_bytes(directory) else {
             return Ok(());
@@ -458,8 +448,6 @@ impl Drop for CaptureRoom {
     }
 }
 
-// A refusal from `CaptureRoom::admit` comes back through the link as itself; a disk that
-// filled anyway is named for what it is rather than as an operating system error.
 fn capture_error(error: LinkError, directory: &Path) -> IsolationError {
     let error = match error.downcast::<IsolationError>() {
         Ok(refused) => return *refused,
@@ -485,7 +473,6 @@ fn saving_error(error: io::Error, directory: &Path) -> IsolationError {
     out_of_disk()
 }
 
-// What the operator reads: which machine is full. The figures behind it are in the log.
 fn out_of_disk() -> IsolationError {
     let host = whoami::hostname()
         .ok()
@@ -518,8 +505,6 @@ fn expect_ok(reply: WorkerReply) -> Result<(), IsolationError> {
 }
 
 impl IsolationEngine for WorkersIsolation {
-    // A worker's host has no host-pressure reading the master can lean on; the fleet
-    // caps how many run, and the master's own valve is for its own machine.
     fn pressure(&self) -> Option<Pressure> {
         None
     }
@@ -541,8 +526,6 @@ impl IsolationEngine for WorkersIsolation {
         }
     }
 
-    // The master's cores say nothing about how many hosts it may start; `max` is
-    // what the fleet is allowed to run.
     fn start_landings(&self) -> usize {
         self.fleet.capacity().ceiling
     }
@@ -671,14 +654,10 @@ impl IsolationEngine for WorkersIsolation {
         Ok(scoped)
     }
 
-    // A box keeps its own profile files; what a sign-in renewal writes there has to
-    // be collected back to this machine's operator directory.
     fn shares_host_paths(&self) -> bool {
         false
     }
 
-    // The archive is received on the master as one zstd file, so a blob store can hold
-    // it and any host can be handed it back.
     fn capsule_is_portable(&self) -> bool {
         true
     }
@@ -905,7 +884,6 @@ impl IsolationEngine for WorkersIsolation {
         }
     }
 
-    // The host is never asked: it is the one that cannot be reached.
     async fn abandon_launch(&self, id: String) -> Result<(), IsolationError> {
         self.fleet
             .deprovision_worker(&id)
@@ -1093,8 +1071,6 @@ impl IsolationEngine for WorkersIsolation {
     }
 }
 
-// A sign-in that cannot be rewritten is not sent as it is: the copy it would have
-// replaced is the one that spends this machine's refresh.
 fn rewritten_sign_in(
     encoded: &str,
     rewrite: fn(&str) -> Option<String>,

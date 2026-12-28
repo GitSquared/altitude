@@ -19,8 +19,6 @@ pub(crate) fn is_due(task: &Task) -> bool {
     is_due_facts(&task.facts.execution_status, task.facts.is_borrowed())
 }
 
-// The same rule for a caller that has only the facts, so a store projecting a subset
-// of a task decides eligibility exactly as the queue does.
 pub(crate) fn is_due_facts(execution_status: &TaskExecutionStatus, borrowed: bool) -> bool {
     *execution_status == TaskExecutionStatus::Pending
         // A borrowed task is worked at a desk or not at all, so it never enters a

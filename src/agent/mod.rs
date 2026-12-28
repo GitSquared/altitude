@@ -212,11 +212,7 @@ pub trait AgentEngine: Send + Sync {
     ) -> String;
     fn operator_command(&self, conversation_id: &str, opening: &str) -> String;
     fn operator_requires_conversation(&self) -> bool;
-    // The totals already recorded, for a harness whose own numbers are cumulative and
-    // have to be turned into a delta before anyone can add them up.
     fn stream_decoder(&self, recorded: &TaskUsage) -> Box<dyn TaskStreamDecoder>;
-    // Engines that speak while they work say so in the same stream. One that does not
-    // need only return None.
     fn progress_decoder(&self) -> Option<Box<dyn TaskProgressDecoder>> {
         None
     }
@@ -225,20 +221,15 @@ pub trait AgentEngine: Send + Sync {
 pub trait TaskStreamDecoder: Send {
     fn process(&mut self, bytes: &[u8]);
     fn failure_message(&mut self) -> Option<&str>;
-    // The model the run was served by, as the harness named it.
     fn take_model(&mut self) -> Option<String> {
         None
     }
     fn refusal(&mut self) -> Option<AgentRefusal> {
         None
     }
-    // What the run cost, in the harness's own accounting, as a delta: what the task
-    // has spent is the sum of these, whatever the harness counts internally.
     fn take_usage(&mut self) -> Option<AgentUsage> {
         None
     }
-    // The account the run spent, as the harness described it. One shape, whatever a
-    // harness has to do to fill it.
     fn take_usage_limits(&mut self) -> Option<UsageLimits> {
         None
     }

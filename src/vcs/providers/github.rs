@@ -487,8 +487,6 @@ fn observation_of(pull_request: &PullRequest, view: &PullRequestView) -> PullReq
 }
 
 impl PullRequestView {
-    // Only a submitted review is one: a review still being written has no verdict
-    // and no date, and counting it would make the newest review the one nobody made.
     fn latest_review(&self) -> Option<LatestReview> {
         let newest = self
             .reviews
@@ -835,7 +833,6 @@ struct Workflow {
 }
 
 impl CheckRollupEntry {
-    // A check run and a status context name the same thing differently.
     fn name(&self) -> Option<&str> {
         self.name.as_deref().or(self.context.as_deref())
     }
@@ -851,8 +848,6 @@ impl CheckRollupEntry {
         (event, source, self.name())
     }
 
-    // A run that has not started yet is the newest there is: it is the rerun
-    // queued behind the one it replaces.
     fn is_newer_than(&self, other: &Self) -> bool {
         let started = |run: &Self| {
             let is_queued = run.started_at.is_none() && run.conclusion.is_none();

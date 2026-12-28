@@ -53,7 +53,6 @@ pub enum Pointer {
 pub trait Menu {
     fn is_open(&self) -> bool;
     fn key(&mut self, key: KeyEvent);
-    // The same question as a key, in the terms a pointer speaks.
     fn pointer(&mut self, mouse: MouseEvent, rows: &[(Rect, usize)]) -> Pointer;
 }
 

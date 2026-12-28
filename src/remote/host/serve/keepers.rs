@@ -45,8 +45,6 @@ where
     }
 }
 
-// The operators whose configuration this remote holds: one directory per operator,
-// named by the peer that pushed it.
 fn operators(config: &Config) -> Vec<String> {
     let directory = config.scoped_data_dir().join("operators");
     let Ok(entries) = fs::read_dir(&directory) else {

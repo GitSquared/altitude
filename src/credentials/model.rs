@@ -34,8 +34,6 @@ impl Service {
                 .is_some_and(|rest| rest.starts_with('/'))
     }
 
-    // The profile a credential of this service is kept in, which is the id a
-    // default credential of it takes and the whole of what tells two apart.
     pub fn id(self) -> &'static str {
         match self {
             Self::Agent(kind) => kind.profile(),
@@ -72,8 +70,6 @@ impl Service {
         !matches!(self, Self::Tracker(_))
     }
 
-    // What the service is called once a label has to name one of its credentials:
-    // the shortest word its id already ends in.
     pub fn slug(self) -> &'static str {
         self.id().rsplit('/').next().unwrap_or_default()
     }

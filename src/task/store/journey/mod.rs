@@ -307,8 +307,6 @@ pub enum TaskState {
 }
 
 impl TaskState {
-    // The task-state backend the opt-in configuration selects. SQLite stays the
-    // default: an absent `[store]` is the store every existing path already uses.
     pub async fn open(
         config: &Config,
         store: Option<&StoreSettings>,
@@ -605,8 +603,6 @@ impl JourneyBackend for TaskState {
     }
 }
 
-// The schema an external store needs before it can answer a read or a reply. SQLite
-// migrates itself, so only the opt-in store is prepared here.
 pub(crate) async fn init_store(settings: &StoreSettings) -> Result<(), Box<dyn Error>> {
     match settings.kind {
         StoreKind::Postgres => super::postgres_state::PostgresState::init_schema(settings).await,

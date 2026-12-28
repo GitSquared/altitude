@@ -148,8 +148,6 @@ fn file_digest(path: &Path) -> Result<String, String> {
 }
 
 impl FileTransferSink for WatchedCollect {
-    // The sandbox packs in one step, so what the other machine is told is what is
-    // being collected, not a fraction of it.
     fn moving(&self, whole: FileTally) {
         self.record(|update| {
             update.stage = format!("collecting {} files…", whole.files);

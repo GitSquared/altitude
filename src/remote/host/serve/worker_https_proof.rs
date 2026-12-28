@@ -57,8 +57,6 @@ impl Challenge {
         .into_bytes()
     }
 
-    // Only the independently authorized worker can complete a challenge.
-    // The caller must hold exclusive access to this challenge through consume.
     fn consume(
         &mut self,
         required_operation: Operation,

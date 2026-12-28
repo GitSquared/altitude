@@ -24,8 +24,6 @@ pub fn credentials(config: &Config, known: &[Credential]) -> Vec<HostCredential>
         .collect()
 }
 
-// Copying is the whole of it: the file stays where the tool wrote it, and the
-// profile gets a private copy the task mounts.
 pub fn import(config: &Config, host_credential: &HostCredential, id: &str) -> io::Result<()> {
     let destination = config.profile_dir(id).join(host_credential.relative);
     let parent = destination
@@ -77,8 +75,6 @@ fn holds_credential(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
-// The directory a tool keeps its credential in: the variable it honours, else the
-// place under the operator's home it falls back to.
 fn tool_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
     dir_from_env(variable).or_else(|| home_dir().map(|home| home.join(fallback)))
 }

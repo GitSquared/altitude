@@ -172,8 +172,6 @@ impl List {
         }
     }
 
-    // Folding is asked for in a direction — h closes the group the cursor is in, l
-    // opens it — so the key says what it wants rather than what went before.
     fn fold_at_cursor(&mut self, open: bool) -> Option<Event> {
         let (title, folded) = self.layout.group_of(self.cursor)?;
         if open == !folded {
@@ -323,8 +321,6 @@ impl List {
         hitboxes
     }
 
-    // A line of the list, painted where the layout put it and only as wide as it
-    // has something to say: what is not written is the field showing through.
     fn put(&self, frame: &mut Frame, list_area: Rect, line_index: usize, line: Line<'static>) {
         let Some(y) = self.line_on_screen(list_area, line_index) else {
             return;
@@ -344,8 +340,6 @@ impl List {
         self.layout.grid.title
     }
 
-    // Each column's name, starting where its values start: the table is drawn
-    // from the same grid, so the name is over its column by construction.
     pub fn headers(&self, frame: &mut Frame, area: Rect, gutter: u16, labels: &[&str]) {
         let gutter = gutter.min(area.width / 2);
         let list_area = Rect {
@@ -381,8 +375,6 @@ impl List {
         }
     }
 
-    // Where the names in a row landed, for the pointer. The pointer is told the
-    // cells the row drew its names in, so a click follows the name it is on.
     fn reference_targets(
         &self,
         list_area: Rect,

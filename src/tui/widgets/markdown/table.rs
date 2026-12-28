@@ -17,8 +17,6 @@ pub(super) struct Table {
 
 const LEAST: usize = 1;
 
-// A table is a grid with borders of its own: every cell is padded to the width of its
-// column, so the separators line up instead of drifting with the text.
 pub(super) fn lines(table: &Table, width: usize) -> Vec<Line<'static>> {
     let columns = table
         .head
@@ -132,7 +130,6 @@ fn flat(table: &Table) -> Vec<Line<'static>> {
         .collect()
 }
 
-// A cell wraps inside its column rather than at the end of the line.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();

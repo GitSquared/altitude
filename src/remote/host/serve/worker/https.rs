@@ -410,8 +410,6 @@ pub(super) async fn run(
     }
 }
 
-// The offer selects an agent and a locally installed project. Remote input
-// cannot supply a setup script, credential bundle, mount or executable.
 async fn run_turn(
     admission: &ClientAdmission<'_>,
     base: &Config,

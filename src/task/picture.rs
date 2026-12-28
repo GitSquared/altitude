@@ -8,8 +8,6 @@ pub const PREFIX: &str = "altitude-image:";
 
 pub const LARGEST: u64 = 8 * 1024 * 1024;
 
-// A digest is the whole name, so nothing else may appear in one: this is also what
-// keeps a request from naming a file outside the store.
 pub fn is_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -19,8 +17,6 @@ pub struct Picture {
     pub alt: String,
 }
 
-// The pictures a body names, and the body with them taken out. The alt text stays
-// with the picture: it is the only name a digest has.
 pub fn take(body: &str) -> (String, Vec<Picture>) {
     let mut pictures = Vec::new();
     let text = substitute(body, |picture| {
@@ -30,7 +26,6 @@ pub fn take(body: &str) -> (String, Vec<Picture>) {
     (text, pictures)
 }
 
-// In place, not gathered at the end: "before" and "after" stay under their words.
 pub fn substitute(body: &str, mut by: impl FnMut(Picture) -> String) -> String {
     let mut text = String::with_capacity(body.len());
     let mut rest = body;
@@ -57,8 +52,6 @@ pub fn substitute(body: &str, mut by: impl FnMut(Picture) -> String) -> String {
     text
 }
 
-// Content addressed: storing the same bytes twice is one file, and the digest is the
-// whole reference, so nothing else has to be recorded about it.
 pub fn store(directory: &Path, bytes: &[u8]) -> io::Result<String> {
     let id = blake3::hash(bytes).to_hex().to_string();
     if directory.join(&id).is_file() {
@@ -71,8 +64,6 @@ pub fn store(directory: &Path, bytes: &[u8]) -> io::Result<String> {
     Ok(id)
 }
 
-// The same, for a picture that is already a file on this machine: it is hashed where
-// it lies and moved into place, so a screenshot out of a sandbox is written once.
 pub fn adopt(directory: &Path, staged: &Path) -> io::Result<String> {
     let id = blake3::hash(&fs::read(staged)?).to_hex().to_string();
     if directory.join(&id).is_file() {
@@ -90,8 +81,6 @@ fn id_path(directory: &Path, id: &str) -> PathBuf {
     directory.join(id)
 }
 
-// What a picture is, from the bytes themselves. The answer doubles as the test for
-// whether something is a picture at all, so the set of formats is written once.
 pub fn mime(bytes: &[u8]) -> Option<&'static str> {
     const TYPES: [(&[u8], &str); 3] = [
         (b"\x89PNG", "image/png"),
@@ -136,7 +125,6 @@ pub fn sweep(directory: &Path, keep: &HashSet<String>) -> io::Result<usize> {
     Ok(swept)
 }
 
-// What a picture weighs, which is all a reader needs to know about one it cannot see.
 pub fn bytes(directory: &Path, id: &str) -> Option<u64> {
     fs::metadata(path(directory, id))
         .ok()

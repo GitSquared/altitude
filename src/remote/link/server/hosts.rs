@@ -34,7 +34,6 @@ pub trait WorkerHost: Send + Sync + 'static {
         capacity: WorkerReport,
     ) -> BoxFuture<Result<(), String>>;
     fn worker_heartbeat(&self, peer: EndpointId, name: String) -> BoxFuture<Result<(), String>>;
-    // Whether `peer` is a joined host and `token` is that host's own.
     fn is_joined_host(&self, peer: EndpointId, token: &str) -> bool;
     fn may_carry_channel(&self, peer: EndpointId, token: &str, socket: &Path) -> bool;
 }

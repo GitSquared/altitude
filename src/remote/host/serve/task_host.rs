@@ -107,8 +107,6 @@ impl TaskHost for OwnTasks {
         })
     }
 
-    // The message from a peer, proven against the task's owner and kept state under
-    // the same transaction that records it.
     fn input(
         &self,
         peer: EndpointId,

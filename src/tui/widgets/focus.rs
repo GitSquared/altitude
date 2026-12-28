@@ -15,8 +15,6 @@ impl<T: Copy + PartialEq> FocusRing<T> {
         self.targets.clear();
     }
 
-    // Registered in the order the panes are read, so the ring follows the screen
-    // rather than the order the drawing code happens to run in.
     pub fn add(&mut self, target: T) {
         if !self.contains(target) {
             self.targets.push(target);

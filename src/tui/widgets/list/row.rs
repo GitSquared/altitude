@@ -50,8 +50,6 @@ impl Row {
         }
     }
 
-    // The mark and the count belong to the group, so they are drawn once here
-    // rather than on every row under it.
     pub fn heading(
         mut self,
         title: impl Into<String>,
@@ -68,7 +66,6 @@ impl Row {
         self
     }
 
-    // What the row is about: the fact that would change what the operator does.
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
@@ -82,7 +79,6 @@ impl Row {
         self
     }
 
-    // A reference that is also somewhere to go.
     pub fn link(mut self, text: impl Into<String>, url: impl Into<String>) -> Self {
         self.references.push(Reference {
             text: text.into(),
@@ -91,8 +87,6 @@ impl Row {
         self
     }
 
-    // How long ago the row last said something new, as the list reckons it: the one
-    // column that reads towards the border rather than away from it.
     pub fn age(mut self, age: impl Into<String>) -> Self {
         let age = age.into();
         if !age.is_empty() {
@@ -124,8 +118,6 @@ impl Row {
         indent + self.mark_width()
     }
 
-    // The title's column is the table's first cell, so the mark and the group's
-    // indent are taken off its width rather than off the line's.
     pub(super) fn title_room(&self, indent: usize, grid: &Grid) -> usize {
         grid.title.saturating_sub(self.leading(indent)).max(1)
     }
@@ -134,8 +126,6 @@ impl Row {
         wrap(&self.title, room, room, TITLE_LINES)
     }
 
-    // The sentence the row is about: the agent's question, what it is doing, why
-    // it stopped. One line, cut where the room ends.
     fn sentence(&self, room: usize, focused: bool, selected: bool) -> Option<Line<'static>> {
         // A row the bar is under carries its own colours, so the line reads the
         // same on the bar as it does on the field.
@@ -156,8 +146,6 @@ impl Row {
         u16::try_from((titles + facts).max(1)).unwrap_or(u16::MAX)
     }
 
-    // Only what the row says: no padding, so the field shows between the words of
-    // a row that is not the one being read.
     pub(super) fn lines(
         &self,
         indent: usize,

@@ -91,8 +91,6 @@ macro_rules! backend {
                 Ok(row.map(|(challenge,)| challenge))
             }
 
-            // One statement consumes the nonce and updates the lease, including
-            // when separate coordinator invocations race against the same row.
             pub(super) async fn prove(
                 pool: &$pool,
                 scope: &WorkerAdmission<'_>,

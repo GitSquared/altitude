@@ -36,8 +36,6 @@ impl Link {
     }
 }
 
-// A link's address is written after its words only where clicking them will not
-// open it, and never when the words already are the address.
 pub fn wants_written_target(url: &str, words: &str, is_clickable: bool) -> bool {
     target_needs_writing(url, words, is_clickable && !*IGNORES_HYPERLINKS)
 }

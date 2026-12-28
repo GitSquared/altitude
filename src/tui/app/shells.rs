@@ -59,8 +59,6 @@ impl App {
         self.foreground = Foreground::Tasks;
     }
 
-    // What ctrl-q does from either half of a take-over: give the task back and take
-    // both terminals with it.
     fn end_take_over<E>(&mut self, task_id: &str, runner: &TaskRunner<E>)
     where
         E: IsolationEngine + Clone + 'static,
@@ -99,8 +97,6 @@ impl App {
         };
     }
 
-    // Both of a task's terminals go together: the shell was opened to look at the
-    // take-over that is ending, and a take-over that has ended has nothing to look at.
     pub(in crate::tui) fn remove_shell<E>(&mut self, task_id: &str, runner: &TaskRunner<E>)
     where
         E: IsolationEngine + Clone + 'static,

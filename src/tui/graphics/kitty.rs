@@ -114,8 +114,6 @@ impl Cells {
         });
     }
 
-    // What the terminal has to be told once the frame is on screen: where each picture
-    // goes, and the pixels of any it has not been given yet.
     pub fn settle(&mut self) -> String {
         let mut out = String::new();
         let wanted: HashSet<u32> = self.pending.iter().map(|emission| emission.id).collect();
@@ -141,8 +139,6 @@ impl Cells {
     }
 }
 
-// The pixels the picture is shown from, so a partly scrolled picture shows the part
-// that is left rather than a squashed whole.
 fn crop_of(height: u32, rows: u16, hidden: u16, shown: u16) -> Option<(u32, u32)> {
     if hidden == 0 && shown >= rows {
         return None;

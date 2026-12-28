@@ -89,8 +89,6 @@ pub trait VcsProvider: Send + Sync {
 
     fn short_repository(&self, repository: &str) -> Option<String>;
 
-    // The lines a signed-in CLI writes that name the account, so the interface can
-    // call a profile by the person it belongs to rather than by the forge's name.
     fn account_markers(&self) -> &'static [&'static str];
 
     fn purpose(&self) -> &'static str;
@@ -203,8 +201,6 @@ impl LatestReview {
 }
 
 impl PullRequestState {
-    // Checks that are running, or that the provider has not had time to start, are not
-    // checks that finished.
     pub fn has_checks_running(&self, now_ms: i64) -> bool {
         self.checks_pending > 0 || now_ms < self.checks_settle_by_ms
     }

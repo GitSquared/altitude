@@ -75,8 +75,6 @@ impl RowState {
         }
     }
 
-    // A row that is waiting on a person rather than on itself, which is what a
-    // project's tab is counting: what the tab leads to is what its number counts.
     pub(in crate::tui) fn wants_a_person(self) -> bool {
         matches!(self, Self::NeedsYou | Self::ReadyToReview)
     }
@@ -258,8 +256,6 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-// The pills are the first column's header — it is the column they act on — and
-// the columns after it are named where the rows put them.
 fn draw_controls(frame: &mut Frame, area: Rect, popup_area: Rect, app: &mut App) {
     app.task_control_targets.clear();
     surface::cover(frame, area);
@@ -633,8 +629,6 @@ fn detail_of(
     }
 }
 
-// A limit is the one wait with a time on it, so it is the one that says when.
-// Why the machine is not taking work, in the width of a row.
 fn holding_words(pressure: Pressure) -> &'static str {
     match pressure {
         Pressure::Cpu => "the machine is busy",

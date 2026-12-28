@@ -90,8 +90,6 @@ impl CacheStore {
         Ok(Self { dir, staging })
     }
 
-    // Unique per receive: two tasks of one project end at once, and a shared name would
-    // have them write the same file and hand the master a cache of both.
     fn staging_path(&self, request: &CacheRequest) -> PathBuf {
         self.staging.join(format!(
             "{}.{}.incoming",
@@ -105,8 +103,6 @@ impl CacheStore {
         key[..32].to_owned()
     }
 
-    // Both halves are hashed rather than trusted: an image is a name and a project an
-    // id, and neither may become a path.
     fn cache_path(&self, host_image: &str, project: &str) -> PathBuf {
         self.dir
             .join(format!("{}.tar", self.key(host_image, project)))

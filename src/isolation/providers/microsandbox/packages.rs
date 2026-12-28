@@ -11,7 +11,6 @@ pub(super) struct Packages {
 }
 
 impl Packages {
-    // Reads a chunk of output and answers the count if this chunk moved it.
     pub(super) fn observe(&mut self, chunk: &str) -> Option<PackageInstall> {
         self.pending.push_str(chunk);
         let mut moved = false;

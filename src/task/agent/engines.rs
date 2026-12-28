@@ -98,8 +98,6 @@ where
             .map_err(TaskRecorderError::Task)
     }
 
-    // The directory the sandbox mounts for this project, for the operator whose work
-    // it is: the engine scopes it, so the sync writes where the agent reads.
     fn memory_directory(&self, owner: Option<&str>, project_id: &str) -> PathBuf {
         owner
             .and_then(|owner| self.isolation.for_operator(owner).ok())
@@ -107,8 +105,6 @@ where
             .unwrap_or_else(|| self.isolation.project_memory_dir(project_id))
     }
 
-    // Record what a project's memory directory now holds, as events on the task that
-    // is here to carry them, so the directory's changes have a log to travel by.
     pub(crate) async fn capture_project_memory(
         &self,
         owner: Option<&str>,

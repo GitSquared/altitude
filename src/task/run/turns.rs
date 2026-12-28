@@ -367,8 +367,6 @@ where
             .await
     }
 
-    // The account's limit is a wait, not a loss: the sandbox is given back so the
-    // wait costs no room, and the task comes back on its own once the clock runs out.
     pub async fn hold_for_limit(
         &self,
         task: &Task,

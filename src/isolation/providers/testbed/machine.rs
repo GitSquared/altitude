@@ -24,8 +24,6 @@ use super::SandboxRecord;
 const STEP_PATIENCE: Duration = Duration::from_secs(25 * 60);
 const SAID_LINES: usize = 20;
 
-// The skeleton a sandbox's own disk holds. Everything else a command sees is bound
-// over it: the machine's system trees, and the plan's mounts.
 pub(super) fn prepare_root(root: &Path) -> Result<(), IsolationError> {
     for directory in [
         "usr", "etc", "dev", "sys", "proc", "tmp", "run", "root", "altitude", "var", ".testbed",
@@ -259,8 +257,6 @@ pub(super) async fn run_step(
     )))
 }
 
-// Enough of a step's output to explain it, which is the end of it: the start is the
-// part that says nothing a reader did not already know.
 async fn relay<R>(reader: R, tail: Arc<Mutex<VecDeque<String>>>)
 where
     R: AsyncRead + Unpin,

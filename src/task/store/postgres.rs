@@ -17,8 +17,6 @@ impl PostgresClaim {
     }
 }
 
-// The status is stored as the event's own snake_case string; the Postgres read
-// returns text, and the shared enum decides what it means.
 fn parse_execution_status(value: &str) -> Result<TaskExecutionStatus, TaskError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(TaskError::HistoryData)
@@ -228,8 +226,6 @@ struct ReplyRow {
     continuation_type: Option<String>,
 }
 
-// The pause reason is stored as the event's own snake_case string; the Postgres read
-// returns text, and the shared enum decides what it means.
 fn parse_pause_reason(value: &str) -> Result<TaskExecutionPauseReason, TaskError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(TaskError::HistoryData)

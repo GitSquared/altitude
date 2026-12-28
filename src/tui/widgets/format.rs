@@ -58,16 +58,12 @@ pub fn ago(at_ms: i64, now_ms: i64) -> String {
     }
 }
 
-// The hour and minute on the operator's own clock, because a time is something to
-// read whereas a countdown is a number that goes stale in front of them.
 pub fn clock(at_ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(at_ms)
         .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_default()
 }
 
-// A run's cost can be a fraction of a cent, and two decimal places would round it to
-// nothing: the precision follows the size of the number instead.
 pub fn money(cost_usd_micros: i64) -> String {
     let dollars = cost_usd_micros as f64 / 1_000_000.0;
     if dollars >= 0.01 {
@@ -77,8 +73,6 @@ pub fn money(cost_usd_micros: i64) -> String {
     }
 }
 
-// A sign-in command answers with a line naming the account. Which line is the
-// provider's word; reading the name out of it is the same for all of them.
 pub fn account_from_output(output: &str, markers: &[&str]) -> Option<String> {
     for line in plain(output).lines() {
         for marker in markers {

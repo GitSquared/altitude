@@ -48,8 +48,6 @@ impl RemoteTracker {
             .await
     }
 
-    // Every line written through a report says the session is not quiet, so the
-    // keepalive counts from here and never has to know who spoke last.
     fn stamp_session_write(&self, report: &Cursor) {
         if let Err(error) = self.record_session_write(&report.task_id) {
             tracing::warn!(task = %report.task_id, %error, "could not record when a session was written");
@@ -116,8 +114,6 @@ impl RemoteTracker {
         }
     }
 
-    // Named from the held message's own id rather than this process's start, so a
-    // restart between saying it and recording that it was said says it once.
     async fn say_held_message(
         &self,
         report: &Cursor,
@@ -201,8 +197,6 @@ impl RemoteTracker {
         Ok(())
     }
 
-    // The paths that write into a session before a report exists still sign the
-    // machine's words; they just have no report to mark broken if the write fails.
     pub(in crate::tracker::providers::linear::host) async fn create_system_activity(
         &self,
         session_id: &str,
@@ -264,8 +258,6 @@ impl RemoteTracker {
         }
     }
 
-    // The ending a pass reports is written after its run's last words were read, which
-    // is what keeps them from arriving a pass later as a second ending.
     pub(in crate::tracker::providers::linear::host) async fn hold_last_words(
         &self,
         host: &dyn DelegatedWork,
@@ -341,8 +333,6 @@ impl RemoteTracker {
         }
     }
 
-    // The message before is said for good once there is a newer one to hold. The ledger
-    // is what is held; the session only shows it.
     async fn hold(
         &self,
         report: &Cursor,
@@ -474,8 +464,6 @@ fn ends_a_run(event: &TaskHistoryEvent) -> bool {
     )
 }
 
-// Plain, with nothing around the mountain: emphasis there makes Linear draw it as a
-// colour emoji instead of its glyph.
 fn turn_ending_body(held: &str, altitude_line: &str) -> String {
     format!("{held}\n\n---\n\n{}", brand::mark(altitude_line))
 }

@@ -98,8 +98,6 @@ where
         })
     }
 
-    // A remote's operator scope as its own credentials, for a keeper that keeps an
-    // operator's sign-ins alive while no task is running.
     pub(crate) fn credentials_for_operator(
         &self,
         owner: &str,
@@ -109,8 +107,6 @@ where
             .map_err(TaskRecorderError::Credentials)
     }
 
-    // Where the minutes of a cold environment go. A caller with something to say
-    // about them passes a sink; one with nothing to say passes `Unwatched`.
     pub async fn prepare_project(
         &self,
         project: &Project,
@@ -571,8 +567,6 @@ where
             .await
     }
 
-    // Where a task's agent keeps its sign-in, in its sandbox and in the operator's
-    // profile on this machine. None when the task has no agent sign-in to move.
     fn sign_in_place(&self, task: &Task) -> Option<SignInPlace> {
         let (Some(sandbox), Some(project), Some(kind)) = (
             task.facts.sandbox_id.clone(),
@@ -774,8 +768,6 @@ struct SignInPlace {
     directory: PathBuf,
 }
 
-// The machine telling the agent something it has to know at its next turn: what it is
-// starting from, when the workspace it had is gone.
 pub(super) fn notice_event(task: &Task, body: &str) -> Vec<TaskHistoryEvent> {
     vec![TaskHistoryEvent::Steer {
         cue: Cue::Input {

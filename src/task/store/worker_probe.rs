@@ -172,7 +172,6 @@ impl TaskState {
         }
     }
 
-    // A trusted coordinator read, not a worker-facing operation.
     #[cfg(test)]
     pub(super) async fn read_worker_probe_result(
         &self,

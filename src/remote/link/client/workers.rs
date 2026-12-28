@@ -111,7 +111,6 @@ impl LinkClient {
         }
     }
 
-    // One sandbox call to a worker the master provisioned.
     pub(crate) async fn worker_call(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -132,8 +131,6 @@ impl LinkClient {
         }
     }
 
-    // A provision carries the operator's profiles, which are too large for a frame:
-    // they follow it as the rest of the stream, the way a delivered file does.
     pub(crate) async fn worker_provision(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -157,8 +154,6 @@ impl LinkClient {
         }
     }
 
-    // A host carries one connection from an agent inside its sandbox to the
-    // channel the master serves for that task.
     pub(crate) async fn pipe_agent_channel(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -193,7 +188,6 @@ impl LinkClient {
         Ok(())
     }
 
-    // Send a file's bytes to a worker on the stream that carries the call.
     pub(crate) async fn worker_deliver(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -244,8 +238,6 @@ impl LinkClient {
         }
     }
 
-    // A command on a worker keeps its stream open: input goes one way and events
-    // the other until the command exits.
     pub(crate) async fn worker_command(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -295,8 +287,6 @@ impl LinkClient {
         Ok(RunningCommand { commands, events })
     }
 
-    // A provisioned worker tying itself to the master it was made for. The token
-    // is the only thing that says the connection is wanted.
     pub async fn register_worker(
         &self,
         peer: impl Into<EndpointAddr>,

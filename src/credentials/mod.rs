@@ -445,8 +445,6 @@ where
     }
 }
 
-// For files that have travelled instead of staying on this machine: a host is handed a
-// profile's files, and asking whether they still work uses the provider that made them.
 pub fn freshness_of(
     profile: &str,
     agents: &AgentEngines,
@@ -461,8 +459,6 @@ pub fn freshness_of(
     (recipe.read_sign_in_expiry?)(contents).map(freshness::Expiry::new)
 }
 
-// Read from the directory the operator's copy lives in, so the list says the same thing
-// the check would find out later.
 fn expiry_of(credentials: &Credentials<impl IsolationEngine>, profile: &str) -> Option<String> {
     credentials
         .sign_in_expiry(profile)
@@ -484,8 +480,6 @@ impl<E: IsolationEngine> Credentials<E> {
         profile_recipe(profile, &self.agents)
     }
 
-    // Whether using the sign-in can still extend it: the provider has a way, and the
-    // sign-in has not passed the last moment that way works.
     pub fn can_renew(&self, profile: &str) -> bool {
         self.recipe(profile)
             .is_ok_and(|recipe| recipe.sign_in_renewal.is_some())
@@ -494,15 +488,12 @@ impl<E: IsolationEngine> Credentials<E> {
                 .is_none_or(|until| until > freshness::now_ms())
     }
 
-    // Spent, and nothing this machine can do brings it back: only signing in again does.
     pub fn sign_in_has_ended(&self, profile: &str) -> bool {
         self.sign_in_expiry(profile)
             .is_some_and(|expires_at| expires_at <= freshness::now_ms())
             && !self.can_renew(profile)
     }
 
-    // What this profile's own provider says about the sign-in in it: the file it keeps, and
-    // the deadline inside it. The credential layer carries the answer and nothing else.
     pub fn sign_in_expiry(&self, profile: &str) -> Option<i64> {
         let recipe = self.recipe(profile).ok()?;
         (recipe.read_sign_in_expiry?)(&self.sign_in_contents(&recipe, profile)?)
@@ -545,8 +536,6 @@ pub fn stored_outlasts(
     here.outlasts(arriving)
 }
 
-// Beside the profile rather than in it: everything in the profile travels to the next
-// sandbox made from it.
 fn renewed_sign_in_path(config: &Config, profile: &str, name: &str) -> PathBuf {
     let directory = config.profile_dir(profile);
     directory

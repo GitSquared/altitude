@@ -297,8 +297,6 @@ impl ReactionEvent {
             <= WEBHOOK_MAX_AGE.as_millis() as f64
     }
 
-    // Taking a reaction away is not a thing to say to the agent: it already read the
-    // symbol, and a thread that says both is a thread arguing with itself.
     pub(super) fn into_stored(self) -> Option<StoredEvent> {
         if self.action != "create" {
             return None;
@@ -323,8 +321,6 @@ impl ReactionEvent {
     }
 }
 
-// Linear sends a null actor for a change no one made by hand, such as one an
-// automation made: like an integration's, it is not a person's word to act on.
 fn by_a_person(actor: Option<IssueActor>) -> Option<IssueActor> {
     actor.filter(|actor| actor.actor_type == "user")
 }

@@ -60,7 +60,6 @@ impl MessagePrompt {
         }
     }
 
-    // Nothing to say is nothing to send, whichever way the operator asked.
     fn send(&self) -> Option<Decision> {
         let body = self.body.value();
         let body = body.trim();

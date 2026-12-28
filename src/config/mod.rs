@@ -83,8 +83,6 @@ impl Config {
         &self.data_dir
     }
 
-    // A configuration pointed at directories a caller already made, so a test does
-    // not have to write process-wide environment variables to place its state.
     #[cfg(any(test, debug_assertions, feature = "testkit"))]
     pub fn at(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         Self {
@@ -248,8 +246,6 @@ impl Config {
         }
     }
 
-    // The settings as they are written, for a reader that must not create or
-    // rewrite them: a turn looking up a credential is not an edit.
     pub fn settings_if_written(&self) -> Option<Settings> {
         Settings::from_toml(&fs::read_to_string(self.settings_path()).ok()?).ok()
     }
@@ -479,8 +475,6 @@ impl Config {
             .join("memory")
     }
 
-    // The project's brief and altitude's rules, kept on the machine so the sandbox
-    // mounts them read-only rather than writing them into a disk the agent owns.
     pub fn project_brief_dir(&self, project_id: &str) -> PathBuf {
         self.scoped_data_dir()
             .join("projects")

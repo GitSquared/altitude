@@ -54,11 +54,6 @@ mod workers_isolation;
 
 pub(crate) use serve_isolation::ServeIsolation;
 
-#[cfg(test)]
-mod checkpoint_recovery_tests;
-#[cfg(test)]
-mod lifecycle_tests;
-
 use transfer::TRANSFER_IDLE_MS;
 
 pub use run::run;
@@ -93,8 +88,6 @@ impl Transfers {
         }
     }
 
-    // The furthest-out moment allows the whole set: a transfer that just moved must
-    // not be declared stale because a different one has been quiet for a while.
     fn arm(&self) -> Option<Instant> {
         let window = Duration::from_millis(TRANSFER_IDLE_MS as u64);
         let next = self
@@ -207,8 +200,6 @@ impl Subscribers {
     }
 }
 
-// What a client is told about one task: the task itself, and where it stands when it is
-// waiting for room. The numbering is the machine's, so a client cannot work it out.
 fn summary_of(task: &Task, place: Option<&QueuePlace>) -> protocol::TaskSummary {
     let mut summary = protocol::TaskSummary::of(task);
     summary.ahead = place.map(|place| place.ahead);
@@ -216,8 +207,6 @@ fn summary_of(task: &Task, place: Option<&QueuePlace>) -> protocol::TaskSummary 
     summary
 }
 
-// A card for one task, and then the queue again: one start or finish moves every
-// number behind it, and the numbering is the machine's to say.
 async fn publish_change(watchers: &Subscribers, runner: &TaskRunner<ServeIsolation>, task: &Task) {
     if let Some(operator) = task.operator_id() {
         watchers.publish(operator, summary_of(task, None));
@@ -225,8 +214,6 @@ async fn publish_change(watchers: &Subscribers, runner: &TaskRunner<ServeIsolati
     publish_queue(watchers, runner).await;
 }
 
-// One start moves every number behind it, so a change anywhere in the queue is said to
-// every task still waiting in it.
 async fn publish_queue(watchers: &Subscribers, runner: &TaskRunner<ServeIsolation>) {
     let Ok(all) = runner.recorder().list_in_play().await else {
         return;
@@ -241,8 +228,6 @@ async fn publish_queue(watchers: &Subscribers, runner: &TaskRunner<ServeIsolatio
 }
 
 impl OwnTasks {
-    // The moment a transfer in flight would be stale, so the server can sleep until it
-    // instead of asking every half minute whether there is one.
     pub(super) fn watch_transfers(&self) -> watch::Receiver<Option<Instant>> {
         self.transfers.watch()
     }

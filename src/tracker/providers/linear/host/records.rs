@@ -40,8 +40,6 @@ impl RemoteTracker {
             .unwrap_or(false)
     }
 
-    // Work asked for in a document's discussion has no issue state for an ending to be
-    // written in, so its ending is never already written: the report is what finishes.
     pub(super) fn is_report_settled(&self, report: &Cursor) -> bool {
         report
             .issue_id
@@ -185,8 +183,6 @@ impl RemoteTracker {
             .unwrap_or(false)
     }
 
-    // What has been said in this task's session so far: the count its activities are
-    // named by, and the last line, which is what a pass compares against.
     pub(super) fn activity_state(&self, task_id: &str) -> (u32, Option<String>) {
         self.lock()
             .ok()
@@ -219,8 +215,6 @@ impl RemoteTracker {
             .and_then(|report| report.held_message)
     }
 
-    // Held is said, as far as the next pass is concerned: the line it compares against
-    // moves with it, in the same write.
     pub(super) fn record_held(
         &self,
         task_id: &str,

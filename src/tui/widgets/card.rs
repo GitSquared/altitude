@@ -211,8 +211,6 @@ pub fn draw_clipped<'a>(
     slots
 }
 
-// A body line's row in the card: below the border, and below every picture laid in
-// before it.
 fn card_row(message: &Message<'_>, inner: Rect, line: usize) -> usize {
     let pictures_above: usize = message
         .body

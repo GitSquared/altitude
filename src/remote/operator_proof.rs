@@ -227,8 +227,6 @@ impl ActionProof {
     }
 }
 
-// The window is two-sided and short: a captured proof has no second life, and a client
-// whose clock is ahead of the coordinator's by more than the window is not trusted.
 fn fresh(expires_at: u64, now: u64) -> bool {
     expires_at > now && expires_at - now <= MAX_PROOF_LIFETIME_SECONDS
 }
@@ -277,8 +275,6 @@ fn action_bytes(
     bytes
 }
 
-// A task id, thread id, reply id, project or agent name: short, non-empty and made of
-// printable ASCII, so it can be named in a log line or a URL segment without escaping.
 fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_ID_BYTES
@@ -292,8 +288,6 @@ fn valid_delivery_id(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-// The operator's own words: any UTF-8 they can type, bounded so a web request cannot
-// carry an unbounded body into the task log.
 fn valid_text(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TEXT_BYTES
 }

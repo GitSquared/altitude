@@ -224,8 +224,6 @@ impl IsolationEngine for ServeIsolation {
         }
     }
 
-    // Each variant's engine answers this: a worker from its own account's processes, a
-    // microVM inside its guest.
     fn stop_work(&self, id: String) -> impl Future<Output = Result<(), IsolationError>> + Send {
         async move {
             match self {

@@ -7,15 +7,11 @@ impl TaskFacts {
             .is_some_and(LeadingThread::waits_on_operator)
     }
 
-    // A task whose turn is running or about to: what reaches it now is read by that
-    // turn rather than starting one of its own.
     pub fn is_awake(&self) -> bool {
         is_awake_facts(&self.execution_status)
     }
 }
 
-// The same rule for a caller that has only the status, so a store projecting a subset
-// of a task decides whether a reply steers or wakes exactly as a whole task does.
 pub(crate) fn is_awake_facts(execution_status: &TaskExecutionStatus) -> bool {
     matches!(
         execution_status,
@@ -34,8 +30,6 @@ pub struct Task {
 }
 
 impl Task {
-    // A task stopped on its pull requests: its turn ended with what is left waiting on
-    // them, and nothing of it is the operator's.
     pub fn waits_on_pull_requests(&self) -> bool {
         self.facts.execution_status == TaskExecutionStatus::Paused
             && self.facts.execution_pause_reason
@@ -143,8 +137,6 @@ pub struct TaskFacts {
 }
 
 impl TaskFacts {
-    // A borrowed task is here for a desk, not for the queue: nothing carried to this
-    // machine is this machine's to schedule.
     pub fn is_borrowed(&self) -> bool {
         self.arrived_from.is_some()
     }

@@ -87,8 +87,6 @@ impl Suspension {
         }
     }
 
-    // What is left of the work, in the words the operator reads on the task row. A
-    // failure is theirs to act on, so it says what survived and what a reply does.
     pub(super) fn workspace_report(&self, task: &Task) -> String {
         match self {
             Self::Staged { .. } => {
@@ -239,8 +237,6 @@ where
         }
     }
 
-    // The removal a `SandboxReleasing` asked for, confirmed: the sandbox is gone and
-    // the obligation is answered. Anything but a returned `Ok` leaves it outstanding.
     pub(super) async fn confirm_source_release(
         &self,
         task_id: &str,

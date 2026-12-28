@@ -194,8 +194,6 @@ where
         }
     }
 
-    // In this operator's own data, not in the profile: a profile's files travel to every
-    // sandbox that mounts it, and this is the keeper's own note.
     fn refusal_path(&self, profile: &str) -> PathBuf {
         self.credentials
             .config()
@@ -204,7 +202,6 @@ where
             .join(profile.replace('/', "__"))
     }
 
-    // The sign-in expiry a recorded refusal was given for, when there is one.
     fn recorded_refusal(&self, profile: &str) -> Option<Option<i64>> {
         let recorded = fs::read_to_string(self.refusal_path(profile)).ok()?;
         match recorded.trim() {
@@ -213,8 +210,6 @@ where
         }
     }
 
-    // How long until the last moment worth asking again before the sign-in runs out,
-    // when that moment is still ahead.
     fn last_chance(&self, profile: &str) -> Option<Duration> {
         let expires_at_ms = self.credentials.sign_in_expiry(profile)?;
         let wait_ms = expires_at_ms - LAST_CHANCE_MS - freshness::now_ms();
@@ -248,8 +243,6 @@ where
     }
 }
 
-// A kept scope's whole clock: the first pass renews what is already due, and every
-// pass after it sleeps to the next deadline.
 pub async fn run<E>(credentials: Credentials<E>)
 where
     E: IsolationEngine + Clone + 'static,

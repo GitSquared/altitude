@@ -95,8 +95,6 @@ impl Settings {
         }
     }
 
-    // The id of the one credential that answers, when there is exactly one: a credential a
-    // default can be worked out from, rather than one of several to choose.
     fn sole_credential(credentials: &[Credential], keep: impl Fn(&str) -> bool) -> Option<String> {
         let mut matching = credentials
             .iter()

@@ -34,8 +34,6 @@ pub struct Anchor {
     pub link: Link,
 }
 
-// `draws_pictures` says whether the surface this is for draws the pictures a body
-// carries: one that does not keeps each where it was written, as its own source.
 pub fn render(body: &str, width: u16, draws_pictures: bool) -> Rendered {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -48,7 +46,6 @@ pub fn render(body: &str, width: u16, draws_pictures: bool) -> Rendered {
     block.finish()
 }
 
-// A one-line stand-in for a body the operator only glances at, in a list.
 pub fn preview(body: &str) -> String {
     render(body, 400, false)
         .lines
@@ -366,7 +363,6 @@ impl Block {
         self.lines.extend(table::lines(&table, self.width));
     }
 
-    // A mermaid fence is a picture, not a listing, on a surface that draws pictures.
     fn draws_fence(&self, kind: &CodeBlockKind<'_>) -> bool {
         let CodeBlockKind::Fenced(language) = kind else {
             return false;
@@ -374,8 +370,6 @@ impl Block {
         self.draws_pictures && language.trim().eq_ignore_ascii_case("mermaid")
     }
 
-    // The source of a diagram is not read out as text: it is what the picture is drawn
-    // from, so it is kept whole and nothing of it reaches the lines.
     fn fence_line(&mut self, text: &str) {
         let Some(fence) = self.fence.as_mut() else {
             return;
@@ -460,7 +454,6 @@ impl Block {
         }
     }
 
-    // A link styled in pieces, bold in the middle say, is still one run of cells.
     fn anchor(&mut self, column: usize, width: usize, link: Link) {
         let line = self.lines.len();
         if let Some(last) = self.anchors.last_mut()
@@ -520,8 +513,6 @@ impl Block {
     }
 }
 
-// Splitting at the last space before the edge keeps words whole; a word longer
-// than the line has to be cut, or it would never fit.
 fn split_at(text: &str, room: usize) -> (&str, &str) {
     let mut used = 0;
     let mut cut = None;

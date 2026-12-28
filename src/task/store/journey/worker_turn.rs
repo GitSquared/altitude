@@ -104,8 +104,6 @@ impl WorkerTurnBinding<'_> {
         Ok(false)
     }
 
-    // A competing tick may retry the same script by name, but cannot attribute
-    // a provisioning intent to a task whose claim has moved on.
     pub(crate) async fn launch(
         state: &TaskState,
         task: &str,
@@ -135,8 +133,6 @@ impl WorkerTurnBinding<'_> {
         .await
     }
 
-    // Read the launch identity and claim at one revision. Schedule discovery
-    // is not permission to accept or release a task that has since moved on.
     pub(crate) async fn prelaunch_revision(
         &self,
         state: &TaskState,

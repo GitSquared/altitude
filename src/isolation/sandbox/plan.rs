@@ -63,7 +63,6 @@ pub(crate) async fn provision(
     .await
 }
 
-// The layer a task runs on: what a sandbox would be shown, without building it.
 pub(crate) fn environment_top_layer(
     config: &Config,
     project: Project,

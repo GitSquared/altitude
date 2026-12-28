@@ -141,8 +141,6 @@ impl App {
             .find(|held| held.address == remote.address && held.summary.id == remote.task_id)
     }
 
-    // The account the task's credential runs on: how much of each window is gone, and
-    // how long ago that was true. A reading, not a state, so the age travels with it.
     pub(in crate::tui) fn thread_task_usage_limits(&self) -> Option<&UsageLimits> {
         let usage_limits = match self.thread_task() {
             Some(task) => task.facts.usage_limits.as_ref(),

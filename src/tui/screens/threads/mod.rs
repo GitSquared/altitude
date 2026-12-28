@@ -102,8 +102,6 @@ pub fn primary_action(thread: &Thread) -> Option<ThreadAction> {
     })
 }
 
-// Closing is theirs on any thread, an unanswered review included: they can see that
-// the work has moved on, and the agent reading the thread is told what they decided.
 pub fn secondary_action(thread: &Thread) -> Option<ThreadAction> {
     if thread.is_resolved() {
         return None;

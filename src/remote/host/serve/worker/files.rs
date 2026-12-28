@@ -13,7 +13,6 @@ use crate::{
 use super::WorkerService;
 
 impl WorkerService {
-    // The bytes on the stream are a file the master is putting in the sandbox.
     pub(super) async fn receive_file(
         &self,
         mut send: SendStream,
@@ -38,7 +37,6 @@ impl WorkerService {
         let _ = send.finish();
     }
 
-    // The bytes on the stream are a tar of a tree the master is putting in.
     pub(super) async fn receive_tree(
         &self,
         mut send: SendStream,
@@ -152,8 +150,6 @@ impl WorkerService {
         let _ = send.finish();
     }
 
-    // The whole workspace, archived on its way to the master. An archive that is not
-    // complete is not sent: the master keeps its sandbox when this fails.
     pub(super) async fn send_capsule(&self, mut send: SendStream, _recv: RecvStream, id: String) {
         let archived = NamedTempFile::new()
             .map_err(|error| error.to_string())
@@ -194,7 +190,6 @@ impl WorkerService {
         let _ = send.finish();
     }
 
-    // The same archive, put back on a host that has just been provisioned.
     pub(super) async fn receive_capsule(
         &self,
         mut send: SendStream,
@@ -213,8 +208,6 @@ impl WorkerService {
     }
 }
 
-// The bytes on an incoming stream, kept in a temporary file the engine can read as
-// a host path.
 async fn receive_to_temp(recv: &mut RecvStream) -> Result<NamedTempFile, String> {
     let temp = NamedTempFile::new().map_err(|error| error.to_string())?;
     let mut file = AsyncFile::create(temp.path())

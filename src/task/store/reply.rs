@@ -119,8 +119,6 @@ pub(super) fn reply_events(facts: &ReplyFacts, draft: &ReplyDraft) -> Vec<TaskHi
     events
 }
 
-// What a reply opens the turn it queues with. It is built beside the write so a caller
-// holding only the store wakes the next run with the same words the resident host does.
 pub(super) fn reply_opening(thread_id: &str) -> String {
     format!(
         "The operator replied on thread {thread_id}. Read the thread and the task, answer in the thread, and do the work the reply asks for. Continue autonomously if there is more to do."

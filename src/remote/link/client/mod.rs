@@ -61,8 +61,6 @@ impl LinkClient {
         })
     }
 
-    // An endpoint that also serves: the worker answers the master's calls on the
-    // same endpoint it registers over.
     pub(crate) fn from_endpoint(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
@@ -74,8 +72,6 @@ impl LinkClient {
         discovery::scan(&self.endpoint).await
     }
 
-    // A conversation is what a dial starts: a client's tasks, a host's sandboxes, a
-    // host's cache.
     pub(super) async fn dial(
         &self,
         peer: impl Into<EndpointAddr>,

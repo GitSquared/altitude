@@ -311,7 +311,6 @@ impl LinkClient {
         }
     }
 
-    // The bytes a digest names, read from the machine that holds them.
     pub async fn picture(&self, peer: impl Into<EndpointAddr>, id: &str) -> LinkResult<Vec<u8>> {
         let dial = self.dial(peer, Conversation::Link).await?;
         let (mut send, mut recv) = dial.0.open_bi().await?;

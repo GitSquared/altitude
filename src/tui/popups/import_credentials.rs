@@ -181,8 +181,6 @@ impl ImportCredentials {
             .is_some_and(|row| !row.imported)
     }
 
-    // The selection never rests on a row that has been taken; when the one it was
-    // on goes, it moves on to the next that can still be.
     fn settle(&mut self) {
         if self.selected_is_takeable() {
             return;

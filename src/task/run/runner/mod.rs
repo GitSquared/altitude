@@ -141,8 +141,6 @@ where
         recovered
     }
 
-    // The recovery half of `resume`, without opening admission: sweeping what nothing
-    // names and settling what a previous process left behind.
     pub(crate) async fn recover(&self) -> Vec<Result<Task, TaskRecorderError>> {
         match self.recorder.sweep_pictures().await {
             Ok(0) => {}
@@ -366,7 +364,6 @@ where
         Ok(())
     }
 
-    // A reaction is news for a run that is going and nothing worth starting one for.
     pub async fn react(&self, task_id: &str, note: String) -> Result<(), TaskRecorderError> {
         self.recorder.note_operator_reaction(task_id, note).await
     }
@@ -399,8 +396,6 @@ where
         });
     }
 
-    // Hand a borrowed task back to the machine it came from. The interface asks for
-    // this when the operator leaves; the run ending asks for it too.
     pub fn hand_back(&self, task: Task) {
         let Some(home) = self.sends_home() else {
             return;

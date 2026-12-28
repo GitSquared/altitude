@@ -23,8 +23,6 @@ use super::{
 // proof that binds one action and its whole payload. Authentication happens before the
 // settings or the store are touched, so an invalid write request cannot create state.
 
-// The operator the v1 status proof authenticates, or nothing. The installation key is
-// read, never created: an unconfigured coordinator refuses rather than writing one.
 pub(super) fn authenticate_status(
     config: &Config,
     proof: &StatusProof,
@@ -47,8 +45,6 @@ fn now() -> Result<u64, Box<dyn Error>> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-// Run one authenticated v2 action. The owner comes from the proof, not the body, and
-// every handler checks it against the task's owner through the store.
 pub(super) async fn execute_action(
     config: &Config,
     settings: &ServeSettings,

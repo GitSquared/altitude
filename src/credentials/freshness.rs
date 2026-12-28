@@ -12,14 +12,10 @@ impl Expiry {
         Self { expires_at_ms }
     }
 
-    // Whether acting now is worth it: spent, or close enough that a task starting would
-    // be the thing that spends it.
     pub fn is_due(self) -> bool {
         self.expires_at_ms <= now_ms() + RENEW_WITHIN_MS
     }
 
-    // Whether this copy will outlast another, which is the whole of the rule for deciding
-    // which of two copies of one credential to keep.
     pub fn outlasts(self, other: Self) -> bool {
         self.expires_at_ms > other.expires_at_ms
     }

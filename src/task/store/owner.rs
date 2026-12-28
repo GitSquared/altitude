@@ -18,8 +18,6 @@ pub(super) struct PostgresInvocation {
 }
 
 impl StoreOwner {
-    // SQLite is this machine's own database and the `Instance` file lock already makes
-    // this process the only one, so there is no second store to take.
     pub(super) fn local() -> Self {
         Self { postgres: None }
     }
@@ -30,8 +28,6 @@ impl StoreOwner {
         }
     }
 
-    // Give the owner back on a graceful exit. A crash never runs this, which is the
-    // point: the row stays for the operator to reconcile.
     pub async fn release(self) {
         if let Some(inner) = self.postgres {
             let _ =
@@ -42,8 +38,6 @@ impl StoreOwner {
         }
     }
 
-    // A resident may incur work across awaits. Unless it explicitly completes
-    // the drain, cancellation or an error must leave its fence in place.
     pub(crate) fn retain_on_drop(&mut self) {
         if let Some(inner) = &mut self.postgres {
             inner.retained = true;

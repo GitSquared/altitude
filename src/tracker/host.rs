@@ -69,8 +69,6 @@ pub trait DelegatedWork: Send + Sync + 'static {
     fn complete(&self, task_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn record_status(&self, task_id: String, status: TrackerStatus) -> DelegatedWorkFuture<'_, ()>;
     fn threads(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<Thread>>;
-    // The operator's word on whether a thread needs anything more, said the same way
-    // from the interface and the tracker.
     fn resolve_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn reopen_thread(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn events(&self, task_id: String) -> DelegatedWorkFuture<'_, Vec<(i64, TaskHistoryEvent)>>;
@@ -89,8 +87,6 @@ pub trait DelegatedWork: Send + Sync + 'static {
         answer: String,
         reply_id: Option<String>,
     ) -> DelegatedWorkFuture<'_, ()>;
-    // A reaction, which is not an instruction: the machine hands it to a task that is
-    // working and does nothing for one that is not.
     fn react(&self, task_id: String, note: String) -> DelegatedWorkFuture<'_, ()>;
     fn accept(&self, task_id: String, thread_id: String) -> DelegatedWorkFuture<'_, ()>;
     fn is_kept(&self, task_id: String) -> DelegatedWorkFuture<'_, bool>;
@@ -111,15 +107,9 @@ pub trait DelegatedWork: Send + Sync + 'static {
 pub trait TrackerIntegration: Send + Sync + 'static {
     fn workspace_label(&self) -> &str;
     fn webhook_address(&self) -> &str;
-    // A tracker integration that can read issues itself, for the machine's own
-    // queue and the work it starts. One that reports through pushed credentials has none.
     fn issue_reader(&self) -> Option<Arc<dyn IssueReader>>;
-    // Anything that changed what the tracker owes: a delivery arrived, or a task's
-    // history moved.
     fn deliver_soon(&self);
     fn forget_task<'a>(&'a self, task_id: &'a str) -> HostTask<'a>;
     fn announce_shutdown<'a>(&'a self, work: &'a dyn DelegatedWork) -> HostTask<'a>;
-    // Starts the webhook listener and the event loop. The caller has already built
-    // the work it will be told about.
     fn run(self: Arc<Self>, work: Arc<dyn DelegatedWork>);
 }

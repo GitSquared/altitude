@@ -592,8 +592,6 @@ where
         }
     }
 
-    // Whether this turn was the resume that follows a turn ending with nothing handed
-    // back, and the agent spent it without opening, answering or closing a thread.
     async fn nudge_changed_nothing(&self, task: &Task, run: &Turn) -> bool {
         let Ok(events) = self.recorder.store.events(&task.id).await else {
             return false;

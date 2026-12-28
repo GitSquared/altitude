@@ -91,8 +91,6 @@ impl WorkerFleet {
         })
     }
 
-    // The ticket only exists once the link is listening, and a worker cannot find
-    // this machine without it, so the fleet starts after the server does.
     pub(crate) fn start(self: &Arc<Self>, master_ticket: String) {
         *self.ticket.lock().expect("worker fleet lock poisoned") = Some(master_ticket);
         let fleet = Arc::clone(self);
@@ -120,7 +118,6 @@ impl WorkerFleet {
         }
     }
 
-    // What a host named `name` is provisioned with and sends on every call.
     pub(crate) fn host_token(&self, name: &str) -> String {
         host_token(&self.secret, name).to_hex().to_string()
     }
@@ -129,8 +126,6 @@ impl WorkerFleet {
         blake3::Hash::from_hex(token).is_ok_and(|token| token == host_token(&self.secret, name))
     }
 
-    // The host a connection comes from, by the endpoint it joined with, and only if the
-    // token it sent is the one made for that host's name.
     fn joined_name(&self, peer: EndpointId, token: &str) -> Option<String> {
         let name = self
             .state
@@ -143,8 +138,6 @@ impl WorkerFleet {
         self.holds_token(&name, token).then_some(name)
     }
 
-    // Only a socket handed to a host may be reached through it, so one host cannot
-    // speak on another sandbox's channel.
     pub(crate) fn grant_channels(&self, name: &str, sockets: impl IntoIterator<Item = PathBuf>) {
         self.state
             .lock()
@@ -545,14 +538,10 @@ fn provision_backoff(attempt: usize) -> Duration {
     Duration::from_secs(5 * attempt as u64)
 }
 
-// A host's token is keyed on its name, so the secret stays on this machine and a token
-// read off one host is good for that host and no other.
 fn host_token(secret: &str, name: &str) -> blake3::Hash {
     blake3::keyed_hash(blake3::hash(secret.as_bytes()).as_bytes(), name.as_bytes())
 }
 
-// What `altitude serve worker-token` prints: the token a host made outside this
-// process, by the pool or by hand, has to be made from the running remote's secret.
 pub(crate) fn token_for_host(data_dir: &Path, name: &str) -> io::Result<String> {
     let path = data_dir.join(SECRET_FILE);
     let secret = fs::read_to_string(&path).map_err(|error| {
