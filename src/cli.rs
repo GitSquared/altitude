@@ -43,6 +43,9 @@ pub enum Command {
     #[command(long_about = PROBE_MODE)]
     Probe(ProbeArgs),
     /// Talk to an HTTPS operator surface: status, submit or reply.
+    #[command(
+        after_help = "For an HTTPS gateway that requires additional authentication, set ALTITUDE_REMOTE_HEADER to 'Authorization: value' or 'X-Name: value'. The header is sent only to the selected HTTPS origin; the native operator proof is still required."
+    )]
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
@@ -173,16 +176,36 @@ Compute uses the remote's local isolation or the two scripts in [workers]. SQLit
 is the default task store. To try Postgres with this command, set [store] kind = \
 \"postgres\", provide DATABASE_URL, and run altitude serve store init once.
 
+For event-driven infrastructure, keep the same coordinator identity and operator \
+settings across invocations, and supply database and checkpoint credentials from \
+the host environment. Configure [workers] provision, deprovision, max and \
+https_url (the HTTPS endpoint workers call). See altitude serve worker --help.
+
+Expose the native request routes through your HTTP adapter; forward the correct \
+versioned envelope to stdin without manufacturing operator or worker proofs. \
+Keep ticks on an authenticated internal wake-up route. Schedule a tick after \
+intake or a runnable reply; retry a busy store with backoff. An independently \
+verified stopped invocation can be reconciled, never one merely assumed gone.
+
 Exit 0 means the invocation finished. Read the result line to distinguish idle, \
 paused, failed, and other outcomes. Exit 1 means the invocation could not finish.";
 
 const SERVE_AFTER_HELP: &str = "\
-Run `altitude serve` to keep the remote available to clients. Use
-`altitude serve once` to run a task already queued in the store and exit.
+Choose the deployment that fits your workload:
+ 1. Local: run `altitude`. No remote infrastructure is required.
+ 2. Resident remote: run `altitude serve` on an always-on machine. The remote
+    owns SQLite, local checkpoints and isolation by default.
+ 3. Resident remote with detached workers: add [workers] to serve.toml. The
+    remote stays up; your scripts provision and release execution hosts over
+    Iroh. See `altitude serve worker --help` for the script contract.
+ 4. Event-driven remote: run `altitude serve once --json` on each intake,
+    operator request, worker request or tick. Use a durable store and checkpoint
+    storage, and set [workers] https_url for disposable HTTPS workers. See
+    `altitude serve once --help` for the infrastructure contract.
 
-Both read serve.toml. SQLite, local checkpoints, and local isolation are the
-defaults. [store], [checkpoints], and [workers] select providers independently.
-Resident serve supports SQLite. Postgres is available for one-shot use.
+Both serve commands read serve.toml. [store], [checkpoints], and [workers]
+select independent providers; choose only what you need. Resident serve
+supports SQLite; Postgres is available for one-shot use.
 
 A remote can run work delegated from a task tracker. That needs, on this machine:
 \x20 1. an OAuth application in the tracker, owned by whoever administers it here
@@ -463,6 +486,16 @@ To set workers up on a remote:
       provision = \"/etc/altitude/provision-worker.sh\"
       deprovision = \"/etc/altitude/deprovision-worker.sh\"
       max = 8
+
+    For `altitude serve once`, optionally add:
+      https_url = \"https://coordinator.example.com/worker\"
+
+    This is the worker request endpoint, passed as ALTITUDE_MASTER_TICKET.
+    It selects the HTTPS one-turn protocol instead of Iroh. The HTTP adapter
+    accepts the worker grant and request and forwards a versioned JSON envelope
+    to `altitude serve once --json`; it must preserve the native signed proof.
+    The provision script starts the worker but does not wait for its turn to
+    finish. Never expose an unauthenticated tick route.
  4. Run it as an ordinary user, not root. The sandbox is an unprivileged user and
     mount namespace over the account's home, so the host needs unprivileged user
     namespaces (the kernel default on modern systems) and no more than that. Every
@@ -495,7 +528,7 @@ pub struct WorkerArgs {
         long,
         value_name = "TICKET",
         display_order = 1,
-        help = "The master's address ticket, from its worker settings or debug log"
+        help = "The coordinator's Iroh ticket or HTTPS worker endpoint, passed as ALTITUDE_MASTER_TICKET"
     )]
     pub master: String,
 
@@ -503,7 +536,7 @@ pub struct WorkerArgs {
         long,
         value_name = "TOKEN",
         display_order = 2,
-        help = "This host's token: ALTITUDE_WORKER_TOKEN, or `altitude serve worker-token --name NAME` on the remote"
+        help = "This host's token: ALTITUDE_WORKER_TOKEN, or `altitude serve worker-token --name NAME [--https]` on the remote"
     )]
     pub token: String,
 

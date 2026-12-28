@@ -1,10 +1,16 @@
 use std::{
+    env,
     error::Error,
+    ffi::OsString,
     io,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::{Client, StatusCode, Url, header::CACHE_CONTROL, redirect::Policy};
+use reqwest::{
+    Client, StatusCode, Url,
+    header::{AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderName, HeaderValue},
+    redirect::Policy,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -233,10 +239,39 @@ async fn post<T: Serialize>(
     Ok((status, body))
 }
 
+fn transport_headers(raw: Option<OsString>) -> io::Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let Some(raw) = raw else { return Ok(headers) };
+    let invalid = || {
+        io::Error::other(
+            "invalid ALTITUDE_REMOTE_HEADER (expected Authorization or X-* header: value)",
+        )
+    };
+    let (name, value) = raw
+        .to_str()
+        .and_then(|s| s.split_once(':'))
+        .ok_or_else(invalid)?;
+    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+    // Transport authentication is independent of native operator proofs. Do not
+    // permit overrides of framing, TLS destination or protocol headers.
+    if name != AUTHORIZATION && !name.as_str().starts_with("x-") {
+        return Err(invalid());
+    }
+    let value = value.trim_matches(' ');
+    if value.is_empty() || value.len() > 8192 {
+        return Err(invalid());
+    }
+    let mut value = HeaderValue::from_str(value).map_err(|_| invalid())?;
+    value.set_sensitive(true);
+    headers.insert(name, value);
+    Ok(headers)
+}
+
 fn client() -> io::Result<Client> {
     Client::builder()
         .https_only(true)
         .redirect(Policy::none())
+        .default_headers(transport_headers(env::var_os("ALTITUDE_REMOTE_HEADER"))?)
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(io::Error::other)
@@ -375,6 +410,27 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_transport_header_is_sensitive_and_fail_closed() {
+        assert!(transport_headers(None).unwrap().is_empty());
+        let headers = transport_headers(Some("X-Platform-Auth: fixture:token".into())).unwrap();
+        let value = &headers["x-platform-auth"];
+        assert_eq!(value.to_str().unwrap(), "fixture:token");
+        assert!(value.is_sensitive());
+        assert!(!format!("{headers:?}").contains("fixture:token"));
+        assert!(transport_headers(Some("Authorization: Bearer fixture".into())).is_ok());
+        for bad in [
+            "Host: example.com",
+            "Content-Length: 1",
+            "Content-Type: text/html",
+            "X-Auth:",
+            "X-Auth: a\r\nb",
+            "no-separator",
+        ] {
+            let err = transport_headers(Some(bad.into())).unwrap_err();
+            assert!(!err.to_string().contains(bad));
+        }
+    }
     #[test]
     fn enforces_reply_status_version_scope_and_schema() {
         let reply = br#"{"version":1,"status":"task_status","task":{"task_id":"a","execution_status":"paused","pause_reason":"awaiting_operator","thread_id":"t1","thread_kind":"ready_for_review"}}"#;
