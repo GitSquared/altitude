@@ -209,9 +209,14 @@ listen = "{listen}"
 
 # Compute: provision and release a named worker with your own scripts.
 # See altitude serve worker --help for the script contract.
+# With resident serve, the worker connects by Iroh. For an event-driven remote
+# using serve once --json, set https_url to the worker request endpoint exposed
+# by your HTTP adapter. Leave it unset for Iroh.
 # [workers]
 # provision = "/etc/altitude/provision-worker.sh"
 # deprovision = "/etc/altitude/deprovision-worker.sh"
+# max = 8
+# https_url = "https://coordinator.example.com/worker"
 
 # Portable checkpoints: use a bucket on an S3-compatible endpoint.
 # Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment.

@@ -21,6 +21,7 @@ import threading
 
 parser = argparse.ArgumentParser()
 parser.add_argument("binary", type=Path)
+parser.add_argument("--require-transport-header", action="store_true", help="Also exercise private HTTPS gateway authentication.")
 ns = parser.parse_args()
 binary = ns.binary.resolve(strict=True)
 
@@ -136,6 +137,9 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
 
         def do_POST(self):
             self.connection.settimeout(20)
+            if ns.require_transport_header and self.headers.get("X-Test-Transport") != "fixture-auth:123":
+                self.send_error(401)
+                return
             route = {"/operator/status": "operator_status",
                      "/operator/task": "operator_task",
                      "/operator/submit": "operator_submit",
@@ -187,6 +191,14 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
         return json.loads(result.stdout)
 
     try:
+        if ns.require_transport_header:
+            args = ("submit", "--endpoint", endpoint, "--coordinator", coordinator_id,
+                    "--project", "demo", "--intent", "Must not be admitted.",
+                    "--delivery-id", "transport:refused")
+            assert remote_call(*args).returncode != 0, "missing gateway credential accepted"
+            assert invoke(["remote", *args], extra_env={**client_env, "ALTITUDE_REMOTE_HEADER": "X-Test-Transport: wrong"}).returncode != 0, "wrong gateway credential accepted"
+            client_env["ALTITUDE_REMOTE_HEADER"] = "X-Test-Transport: fixture-auth:123"
+            print("private gateway rejects missing/wrong header; testing native signed calls behind it", flush=True)
         submit = remote_json(
             "submit", "--endpoint", endpoint, "--coordinator", coordinator_id,
             "--project", "demo", "--intent", "Record a short summary of this workspace.",
