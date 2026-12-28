@@ -214,6 +214,7 @@ impl TestbedIsolation {
                 .collect(),
             env_vars: view.env_vars.clone(),
         };
+        let allowed = machine::command_environment(&record);
         for (completed, step) in steps.iter().enumerate() {
             tracing::info!(
                 step = %step.label,
@@ -226,7 +227,7 @@ impl TestbedIsolation {
                 completed,
                 total: steps.len(),
             });
-            machine::run_step(&root, &record, &step.command, &self.home)
+            machine::run_step(&root, &record, &step.command, &self.home, &allowed)
                 .await
                 .map_err(|error| IsolationError::new(format!("{}: {error}", step.label)))?;
         }

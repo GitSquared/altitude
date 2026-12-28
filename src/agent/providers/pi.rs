@@ -3,8 +3,7 @@ use crate::agent::{
     TaskStreamDecoder, TaskUsage, activity, system_prompt,
 };
 use crate::isolation::{
-    DefaultFile, GUEST_PATH, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand,
-    shell_quote,
+    DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand, shell_quote,
 };
 use crate::task::TaskAgentTurnContext;
 use serde_json::Value;
@@ -312,7 +311,6 @@ impl AgentEngine for PiCode {
                 ("PI_CODING_AGENT_DIR", "/altitude/pi"),
                 ("PI_SKIP_VERSION_CHECK", "1"),
                 ("PI_TELEMETRY", "0"),
-                ("PATH", GUEST_PATH),
             ],
         }
     }

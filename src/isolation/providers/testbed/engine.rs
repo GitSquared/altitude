@@ -212,7 +212,8 @@ impl IsolationEngine for TestbedIsolation {
             )));
         }
         let record = self.read_record(&id)?;
-        machine::run_command(root, record, command, self.home.clone())
+        let allowed = machine::command_environment(&record);
+        machine::run_command(root, record, command, self.home.clone(), &allowed)
     }
 
     async fn ensure_project(
@@ -595,5 +596,138 @@ mod agent_socket_tests {
             options.env_vars,
             [(AGENT_SOCKET_ENV.into(), AGENT_SOCKET_GUEST.into())]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod environment_tests {
+    use super::*;
+
+    use std::env;
+
+    use crate::isolation::{CommandEvent, GUEST_PATH, GUEST_TERM};
+
+    // The guest's own environment, as the sandbox plan composes it. PATH is set
+    // again by the provider, so it is listed here too.
+    fn managed() -> Vec<(String, String)> {
+        vec![
+            ("PATH".into(), GUEST_PATH.into()),
+            ("HOME".into(), "/root".into()),
+            ("SHELL".into(), "/bin/bash".into()),
+            ("TERM".into(), GUEST_TERM.into()),
+            ("BROWSER".into(), "/usr/local/bin/xdg-open".into()),
+        ]
+    }
+
+    // A variable this process really holds, that neither the guest nor the shell
+    // defines, so a child that inherited the host environment would be caught.
+    fn unrelated_host_variable() -> String {
+        const GUEST_AND_SHELL: [&str; 12] = [
+            "PATH", "HOME", "SHELL", "TERM", "BROWSER", "PWD", "SHLVL", "OLDPWD", "PPID", "IFS",
+            "ENV", "_",
+        ];
+        env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .find(|(name, value)| {
+                !value.is_empty()
+                    && !name.starts_with("BASH")
+                    && !GUEST_AND_SHELL.contains(&name.as_str())
+            })
+            .map(|(name, _)| name)
+            .expect("this process has an environment to test against")
+    }
+
+    fn record() -> SandboxRecord {
+        SandboxRecord {
+            mounts: Vec::new(),
+            env_vars: managed(),
+            caches: Vec::new(),
+            checkout: None,
+        }
+    }
+
+    fn allowed() -> Vec<(String, String)> {
+        vec![(
+            "ALTITUDE_FIXTURE_ALLOWED".to_owned(),
+            "fixture-value".to_owned(),
+        )]
+    }
+
+    async fn run_to_end(
+        root: PathBuf,
+        record: SandboxRecord,
+        command: String,
+        home: PathBuf,
+        allowed: Vec<(String, String)>,
+    ) -> (i32, String) {
+        let mut running = machine::run_command(root, record, command, home, &allowed).unwrap();
+        let mut output = String::new();
+        loop {
+            match running.events.recv().await {
+                Some(CommandEvent::Output { bytes, .. }) => {
+                    output.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Some(CommandEvent::Exited(code)) => {
+                    return (code, output.replace("\r\n", "\n"));
+                }
+                Some(CommandEvent::Failed(error)) => panic!("the command failed: {error}"),
+                None => panic!("the command closed without an exit"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_command_sees_only_the_named_host_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let home = temp.path().join("home");
+        machine::prepare_root(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let hidden = unrelated_host_variable();
+        let record = record();
+        // The record is what a resume reads back. The deployment's value is resolved
+        // when a command runs, so it never reaches the record on disk.
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert!(!encoded.contains("fixture-value"));
+
+        let command = format!(
+            "printf 'allowed=%s\\n' \"$ALTITUDE_FIXTURE_ALLOWED\"\n\
+             printf 'hidden=%s\\n' \"${{{hidden}-absent}}\"\n\
+             printf 'term=%s\\n' \"$TERM\"\n\
+             printf 'path=%s\\n' \"$PATH\"\n"
+        );
+        let (status, output) = run_to_end(root, record, command, home, allowed()).await;
+        assert_eq!(status, 0, "status={status}\n{output}");
+        assert!(output.contains("allowed=fixture-value\n"), "{output}");
+        assert!(
+            output.contains("hidden=absent\n"),
+            "the host variable {hidden} leaked into the guest: {output}"
+        );
+        assert!(output.contains(&format!("term={GUEST_TERM}\n")), "{output}");
+        assert!(output.contains(&format!("path={GUEST_PATH}\n")), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_setup_step_sees_only_the_named_host_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let home = temp.path().join("home");
+        machine::prepare_root(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let hidden = unrelated_host_variable();
+        let record = record();
+        let command = format!(
+            "printf 'allowed=%s hidden=%s term=%s\\n' \
+             \"$ALTITUDE_FIXTURE_ALLOWED\" \"${{{hidden}-absent}}\" \"$TERM\" > /root/step.out"
+        );
+        machine::run_step(&root, &record, &command, &home, &allowed())
+            .await
+            .unwrap();
+        let written = fs::read_to_string(home.join("step.out")).unwrap();
+        assert!(written.contains("allowed=fixture-value"), "{written}");
+        assert!(written.contains("hidden=absent"), "{written}");
+        assert!(written.contains(&format!("term={GUEST_TERM}")), "{written}");
     }
 }

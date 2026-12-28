@@ -21,8 +21,9 @@ use crate::isolation::{
     EnvironmentDescription, EnvironmentProgressSink, FileTally, FileTransferSink, ImagePull,
     IsolationEngine, IsolationError, IsolationStatus, LayerImage, LayerView, OutputStream,
     PackageInstall, PackageInstallSink, Pressure, ProfileRecipe, RunningCommand, SandboxCeiling,
-    SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX, reclaim,
-    release,
+    SandboxKind, SandboxOptions, SandboxRoom, TaskCapsule, VsockRoute, WATCHER_PREFIX,
+    environment::sandbox_environment,
+    reclaim, release,
     sandbox::{self, REFRESH_AFTER, private_directory},
 };
 
@@ -358,8 +359,19 @@ impl IsolationEngine for MicrosandboxIsolation {
             .connect_or_start()
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
+        // The deployment's allowlist is resolved here, on the execution host, and
+        // handed to this one execution. It is never part of the sandbox's own
+        // environment, so nothing it names is captured in a restored snapshot.
+        let managed: Vec<String> = sandbox
+            .config()
+            .spec
+            .env
+            .iter()
+            .map(|var| var.key.clone())
+            .collect();
+        let allowed = sandbox_environment(&managed);
         let mut process = sandbox
-            .shell_stream_with(command, |exec| exec.stdin_pipe().tty(true))
+            .shell_stream_with(command, |exec| exec.stdin_pipe().tty(true).envs(allowed))
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         let stdin = process

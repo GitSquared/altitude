@@ -17,6 +17,13 @@ const ROOT_HELP_TEMPLATE: &str = "\
 
 {all-args}{after-help}";
 
+const SANDBOX_ENVIRONMENT_NOTE: &str = "\
+A sandbox starts from its own PATH, HOME, SHELL and TERM plus the agent and project
+profile values; altitude injects nothing else from the machine running it. To let a
+setup step or an agent see a variable that machine holds, name it in
+ALTITUDE_SANDBOX_ENV (comma- or space-separated); its value is read when a command runs
+and is never written to settings, a checkpoint or a log.";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "altitude",
@@ -27,6 +34,7 @@ const ROOT_HELP_TEMPLATE: &str = "\
         "{}\n\nStart altitude without any argument for the interactive TUI application to manage tasks and agents.\n\n{SERVE_MODE}", env!("CARGO_PKG_DESCRIPTION")
     ),
     help_template = ROOT_HELP_TEMPLATE,
+    after_help = SANDBOX_ENVIRONMENT_NOTE,
     max_term_width = 90
 )]
 pub struct Cli {
@@ -216,7 +224,16 @@ A remote can run work delegated from a task tracker. That needs, on this machine
 Without one, this remote still runs work sent from altitude, and reports through
 each operator's own credential.
 
-Set LOG_LEVEL=debug for detailed logs. Terminal colors are automatic; set NO_COLOR to disable them.";
+Set LOG_LEVEL=debug for detailed logs. Terminal colors are automatic; set NO_COLOR to disable them.
+
+The sandbox's own environment is fixed: PATH, HOME, SHELL and TERM are the guest's,
+and the agent and project profiles add their own; nothing the execution host happens
+to carry leaks in. To let a setup step or an agent see a variable this host holds —
+SSH_AUTH_SOCK, a registry token — list its name in ALTITUDE_SANDBOX_ENV (comma- or
+space-separated) in the environment the remote or worker runs in. Values are read when
+a command runs and are never written to settings, a checkpoint, a sandbox record or a
+log; a name the guest already defines is ignored. A deployment that used to rely on
+ambient inheritance must name here every variable it needs a step or agent to see.";
 
 const CONNECT_AFTER_HELP: &str = "\
 The steps:
@@ -520,7 +537,16 @@ them. The task does not wait for that upload, but the host is destroyed only onc
 finishes, for at most ten minutes.
 
 The remote spawns a host when a task needs one and destroys it when the task ends.
-Run this by hand only to debug a provision script.";
+Run this by hand only to debug a provision script.
+
+The sandbox's own environment is fixed: PATH, HOME, SHELL and TERM are the guest's,
+and the agent and project profiles add their own; nothing the execution host happens
+to carry leaks in. To let a setup step or an agent see a variable this host holds —
+SSH_AUTH_SOCK, a registry token — list its name in ALTITUDE_SANDBOX_ENV (comma- or
+space-separated) in the worker's environment. Values are read when a command runs and
+are never written to settings, a checkpoint, a sandbox record or a log; a name the
+guest already defines is ignored. A worker image that used to rely on ambient
+inheritance must name here every variable it needs a step or agent to see.";
 
 #[derive(Debug, Args)]
 pub struct WorkerArgs {
