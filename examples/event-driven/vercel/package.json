@@ -3,5 +3,5 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
-  "dependencies": { "@vercel/sandbox": "3.9.1", "@vercel/blob": "2.9.0" }
+  "dependencies": { "@vercel/sandbox": "3.9.1", "@vercel/blob": "2.9.0", "@vercel/queue": "0.12.1", "@vercel/oidc": "6.0.7" }
 }

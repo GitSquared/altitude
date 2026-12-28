@@ -129,3 +129,110 @@ The test uses the real local HTTP bridge with an in-memory SDK transport:
 it exercises a 12 MiB opaque checkpoint, lost-write acknowledgement, conflicting
 replay, cold restart with unchanged store identity and new lease, and exact
 read/delete. No hosted resources are created.
+
+## Connect the cold-boot coordinator and durable wakes
+
+The native binary remains the task engine. The Vercel deployment supplies a
+known Linux build, the worker image/config above, a **dedicated external
+Postgres database**, a private Blob store, and the queue callback. Initialize
+the selected native external store once with `altitude serve store init`
+using a native config selecting Postgres and its connection environment.
+Do not initialize new state on every cold boot.
+
+Keep the following values in the deployment's secret configuration:
+
+- The base64 contents of the native coordinator's `serve/identity.key`
+  (32 bytes), and the contents of `serve/workers.secret` (64 hex characters).
+  Restore these exact keys on every deployment. New values mean a different
+  identity or invalid existing worker grants.
+- The native operator public key(s) and their ordinary `config.toml` contents,
+  enrolled by the deployer. Neither the task's input nor the worker selects
+  these settings. Never include a private operator key.
+- The dedicated Postgres connection, private Blob store ID, a stable Blob
+  prefix, explicit Vercel project/team IDs and pinned worker image/config.
+
+For example, the shared server-side module for the HTTP handler and the
+trusted queue route can be this small:
+
+```js
+import { QueueClient } from '@vercel/queue';
+import { getVercelOidcToken } from '@vercel/oidc';
+import * as blob from '@vercel/blob';
+import { createBlobBridge } from './blob.mjs';
+import { coldInvocation } from './invocation.mjs';
+import { queuedCoordinator } from './wake.mjs';
+
+const bridge = await createBlobBridge(blob);
+const invoke = coldInvocation({
+  binary: '/app/bin/altitude',
+  workerUrl: 'https://your-coordinator.example/worker',
+  workerConfig: '/app/worker-config.mjs',
+  projectId: process.env.ALTITUDE_VERCEL_PROJECT_ID,
+  teamId: process.env.ALTITUDE_VERCEL_TEAM_ID,
+  databaseUrl: process.env.DATABASE_URL,
+  identity: process.env.ALTITUDE_COORDINATOR_IDENTITY,
+  workerSecret: process.env.ALTITUDE_WORKERS_SECRET,
+  operators: JSON.parse(process.env.ALTITUDE_OPERATORS_JSON),
+  bridge,
+  storeId: process.env.BLOB_STORE_ID,
+  prefix: 'altitude/your-coordinator',
+  getOidcToken: getVercelOidcToken,
+});
+const queue = new QueueClient({
+  region: 'fra1',
+  deploymentId: process.env.VERCEL_DEPLOYMENT_ID,
+});
+export const altitude = queuedCoordinator({
+  invoke, queue, topic: 'altitude-wake',
+  deployment: process.env.VERCEL_DEPLOYMENT_ID,
+});
+export const wakeCallback = queue.handleCallback(altitude.consume, {
+  visibilityTimeoutSeconds: 300,
+  retry: (_error, meta) => meta.deliveryCount >= 3
+    ? { acknowledge: true } : { afterSeconds: 15 },
+});
+```
+
+Route the existing root-level `/operator/*` and `/worker` POST requests to
+`altitude.fetch(request)`. Use a separate queue-only route exporting
+`wakeCallback`, and register the same queue topic in the deployment's trigger
+configuration. E.g. for an App Router callback function:
+
+```json
+{
+  "functions": {
+    "app/api/wake/route.js": {
+      "maxDuration": 300,
+      "experimentalTriggers": [
+        {"type":"queue/v2beta","topic":"altitude-wake","maxDeliveries":3,"maxConcurrency":1}
+      ]
+    }
+  }
+}
+```
+
+Keep the callback protected as an infrastructure route and use the SDK to
+validate and receive actual queue messages; never expose `altitude.consume`
+or `altitude.tick` directly to an ordinary HTTP caller. Use one deployment
+scope and topic, and a trusted periodic tick for missed wakeups and
+future-due work. Alert on repeated native failures. No queue message contains
+a task, grant, operator proof or credential. Native task state decides
+which work is due, not the queue. The coordinator child has a 260-second
+limit; give the function more time than that and size resources/concurrency
+for its configured worker-hook timeouts. A crashed store owner is not
+automatically cleared.
+
+This example covers the native CLI path. Enabling the Linear webhook also
+requires durable installation/OAuth credentials beyond the per-invocation
+files here; this recipe does not enable Linear OAuth or claim that a
+serverless tracker installation has been migrated.
+
+The local tests use the published native binary to show that valid signed
+input reaches the enrolled project and external-store path after separate
+cold boots, while foreign proofs/projects are refused. They deliberately
+use an invalid external database configuration so no database or cloud
+resource is contacted, and verify ephemeral files are removed. A queue
+fixture proves only scoped wake hints are accepted and failed ticks retry.
+For a runnable hosted deployment, supply the worker image and framework
+entry points; the real Postgres/Blob/Sandbox acceptance journey remains a
+separate test of your configuration.
