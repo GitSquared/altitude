@@ -360,8 +360,9 @@ impl IsolationEngine for MicrosandboxIsolation {
             .await
             .map_err(|error| IsolationError::new(error.to_string()))?;
         // The deployment's allowlist is resolved here, on the execution host, and
-        // handed to this one execution. It is never part of the sandbox's own
-        // environment, so nothing it names is captured in a restored snapshot.
+        // handed to this one execution. altitude keeps it out of the sandbox's own
+        // environment, so altitude does not serialize it into a restored snapshot;
+        // a command that receives it can still write it into the sandbox.
         let managed: Vec<String> = sandbox
             .config()
             .spec

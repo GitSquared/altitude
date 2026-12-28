@@ -604,8 +604,14 @@ mod environment_tests {
     use super::*;
 
     use std::collections::BTreeSet;
+    use std::process::Command;
 
     use crate::isolation::{CommandEvent, GUEST_PATH, GUEST_TERM};
+
+    // A multiline value standing in for a private key. The probe must list the name
+    // and never the continuation, whichever shell asks for the names.
+    const CANARY: &str = "ALTITUDE_FIXTURE_CANARY";
+    const CANARY_CONTINUATION: &str = "ALTITUDE_FIXTURE_CONTINUATION";
 
     // The guest's own environment, as the sandbox plan composes it. PATH is set
     // again by the provider, so it is listed here too.
@@ -616,6 +622,10 @@ mod environment_tests {
             ("SHELL".into(), "/bin/bash".into()),
             ("TERM".into(), GUEST_TERM.into()),
             ("BROWSER".into(), "/usr/local/bin/xdg-open".into()),
+            (
+                CANARY.into(),
+                format!("-----BEGIN FAKE KEY-----\n{CANARY_CONTINUATION}\n-----END FAKE KEY-----"),
+            ),
         ]
     }
 
@@ -637,14 +647,16 @@ mod environment_tests {
 
     // The probe never prints a value. A child that inherited the host environment
     // would print the names it carries, never the secrets those names hold, and a
-    // non-shell-safe name is never embedded in the command.
+    // non-shell-safe name is never embedded in the command. The names come from a
+    // names-only builtin, so a multiline value cannot print its continuation lines
+    // the way `env` parsed by `cut` would.
     fn environment_probe() -> String {
         format!(
             "if [ \"${{ALTITUDE_FIXTURE_ALLOWED-}}\" = \"fixture-value\" ]; then printf 'allowed=ok\\n'; else printf 'allowed=bad\\n'; fi\n\
              if [ \"$TERM\" = '{term}' ]; then printf 'term=ok\\n'; else printf 'term=bad\\n'; fi\n\
              if [ \"$PATH\" = '{path}' ]; then printf 'path=ok\\n'; else printf 'path=bad\\n'; fi\n\
              printf 'names: '\n\
-             env | cut -d= -f1 | sort | tr '\\n' ' '\n\
+             bash -c 'compgen -e' | sort | tr '\\n' ' '\n\
              printf '\\n'\n",
             term = GUEST_TERM,
             path = GUEST_PATH,
@@ -676,11 +688,18 @@ mod environment_tests {
         for verdict in ["allowed=ok", "term=ok", "path=ok"] {
             assert!(
                 output.contains(&format!("{verdict}\n")),
-                "missing {verdict}:\n{output}"
+                "the guest did not report {verdict}"
             );
         }
+        // The message never carries the output: a regression here is exactly what
+        // could put a multiline value into it.
+        assert!(
+            !output.contains(CANARY_CONTINUATION),
+            "a multiline value's continuation reached the output"
+        );
         let observed = guest_names(output);
         for name in [
+            CANARY,
             "ALTITUDE_FIXTURE_ALLOWED",
             "PATH",
             "HOME",
@@ -696,6 +715,34 @@ mod environment_tests {
         assert!(
             observed.is_subset(&expected_names()),
             "the guest saw variables beyond the managed set: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn the_probe_never_prints_a_multiline_value() {
+        let output = Command::new("bash")
+            .env_clear()
+            .env("PATH", GUEST_PATH)
+            .env("HOME", "/root")
+            .env("SHELL", "/bin/bash")
+            .env("TERM", GUEST_TERM)
+            .env(
+                CANARY,
+                format!("-----BEGIN FAKE KEY-----\n{CANARY_CONTINUATION}\n-----END FAKE KEY-----"),
+            )
+            .arg("-c")
+            .arg(environment_probe())
+            .output()
+            .expect("bash runs the probe");
+        assert!(output.status.success(), "the probe did not exit cleanly");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            guest_names(&text).contains(CANARY),
+            "the probe did not list {CANARY}"
+        );
+        assert!(
+            !text.contains(CANARY_CONTINUATION),
+            "a multiline value's continuation reached the probe output"
         );
     }
 
