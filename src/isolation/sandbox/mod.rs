@@ -10,10 +10,10 @@ use std::{
 use crate::{config::Config, project::Project};
 
 use super::{
-    BaseSandboxRecipe, CommandEvent, CredentialSandbox, EnvironmentProgressSink, IsolationEngine,
-    IsolationError, LayerImage, LayerView, OutputStream, PORT_RELAY_GUEST_PORT,
-    PROJECT_CACHE_QUOTA_MIB, STORE_QUOTA_MIB, SandboxKind, SandboxMount, SandboxOptions, SetupStep,
-    VsockRoute, host_image,
+    BaseSandboxRecipe, CommandEvent, CredentialSandbox, EnvironmentProgressSink, GUEST_PATH,
+    GUEST_TERM, IsolationEngine, IsolationError, LayerImage, LayerView, OutputStream,
+    PORT_RELAY_GUEST_PORT, PROJECT_CACHE_QUOTA_MIB, STORE_QUOTA_MIB, SandboxKind, SandboxMount,
+    SandboxOptions, SetupStep, VsockRoute, host_image,
 };
 
 mod guest;
@@ -94,8 +94,12 @@ impl SandboxPlan {
         }
         let git_identity = project.git_identity.clone();
         let env_vars = vec![
+            // The guest's own environment, first: the deployment's allowlist may
+            // add to it through `ALTITUDE_SANDBOX_ENV`, never replace it.
+            ("PATH".into(), GUEST_PATH.into()),
             ("HOME".into(), GUEST_HOME.into()),
             ("SHELL".into(), "/bin/bash".into()),
+            ("TERM".into(), GUEST_TERM.into()),
             // So that a tool which asks a browser to open something uses the
             // opener altitude answers, not a browser that is not there.
             ("BROWSER".into(), OPENER.into()),

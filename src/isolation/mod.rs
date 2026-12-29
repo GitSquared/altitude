@@ -20,6 +20,7 @@ pub(crate) mod capacity;
 
 pub use capacity::{PROJECT_CACHE_QUOTA_MIB, Pressure, STORE_QUOTA_MIB, SandboxRoom, landings};
 mod budget;
+mod environment;
 pub(crate) use budget::{
     CacheBudgets, admit, adopt_staged, cache_project_of, cache_projects_of, hold, physical_bytes,
     reclaim, release,
@@ -44,6 +45,10 @@ pub(crate) const GUEST_PATH: &str = concat!(
     "/root/.cargo/bin:/root/.local/bin",
     ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 );
+
+// The sandbox's own terminal type, rather than whatever terminal happens to be
+// driving the execution host: the provider's tty is not the operator's.
+pub(crate) const GUEST_TERM: &str = "xterm-256color";
 
 #[derive(Clone, Debug)]
 pub enum IsolationStatus {

@@ -4,8 +4,7 @@ use crate::agent::{
     UsageLimits, activity, system_prompt,
 };
 use crate::isolation::{
-    DefaultFile, GUEST_PATH, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand,
-    shell_quote,
+    DefaultFile, GuestPath, PersistentDirectory, ProfileRecipe, SignInCommand, shell_quote,
 };
 use crate::task::TaskAgentTurnContext;
 use crate::vcs::now_ms;
@@ -525,7 +524,6 @@ impl AgentEngine for ClaudeCode {
             env_vars: vec![
                 ("CLAUDE_CONFIG_DIR", "/altitude/claude"),
                 ("DISABLE_AUTOUPDATER", "1"),
-                ("PATH", GUEST_PATH),
             ],
         }
     }

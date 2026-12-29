@@ -204,6 +204,17 @@ listen = "{listen}"
 # Stop starting delegated work while keeping the tracker connected.
 # pause_delegated_work = true
 
+# What a sandbox command on this machine is allowed to see from its environment.
+# A sandbox always starts with the guest's own PATH, HOME, SHELL and TERM plus the
+# values the agent and project profiles set, and nothing else. To pass a variable
+# this machine holds — SSH_AUTH_SOCK, a registry token — set ALTITUDE_SANDBOX_ENV
+# in this process's environment, not in this file, to a comma- or space-separated
+# list of names: ALTITUDE_SANDBOX_ENV="SSH_AUTH_SOCK,GITHUB_TOKEN". Values are
+# read when a command runs. altitude itself writes them to none of its settings,
+# checkpoints, sandbox records or logs, but a command can write what it reads
+# wherever its sandbox reaches, and this isolation is a chroot, not a security
+# boundary. A name the guest already defines is ignored.
+
 # The default remote uses SQLite, local checkpoints, and local isolation.
 # Uncomment each provider section independently.
 

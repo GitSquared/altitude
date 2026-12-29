@@ -212,7 +212,8 @@ impl IsolationEngine for TestbedIsolation {
             )));
         }
         let record = self.read_record(&id)?;
-        machine::run_command(root, record, command, self.home.clone())
+        let allowed = machine::command_environment(&record);
+        machine::run_command(root, record, command, self.home.clone(), &allowed)
     }
 
     async fn ensure_project(
@@ -595,5 +596,212 @@ mod agent_socket_tests {
             options.env_vars,
             [(AGENT_SOCKET_ENV.into(), AGENT_SOCKET_GUEST.into())]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod environment_tests {
+    use super::*;
+
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    use crate::isolation::{CommandEvent, GUEST_PATH, GUEST_TERM};
+
+    // A multiline value standing in for a private key. The probe must list the name
+    // and never the continuation, whichever shell asks for the names.
+    const CANARY: &str = "ALTITUDE_FIXTURE_CANARY";
+    const CANARY_CONTINUATION: &str = "ALTITUDE_FIXTURE_CONTINUATION";
+
+    // The guest's own environment, as the sandbox plan composes it. PATH is set
+    // again by the provider, so it is listed here too.
+    fn managed() -> Vec<(String, String)> {
+        vec![
+            ("PATH".into(), GUEST_PATH.into()),
+            ("HOME".into(), "/root".into()),
+            ("SHELL".into(), "/bin/bash".into()),
+            ("TERM".into(), GUEST_TERM.into()),
+            ("BROWSER".into(), "/usr/local/bin/xdg-open".into()),
+            (
+                CANARY.into(),
+                format!("-----BEGIN FAKE KEY-----\n{CANARY_CONTINUATION}\n-----END FAKE KEY-----"),
+            ),
+        ]
+    }
+
+    fn record() -> SandboxRecord {
+        SandboxRecord {
+            mounts: Vec::new(),
+            env_vars: managed(),
+            caches: Vec::new(),
+            checkout: None,
+        }
+    }
+
+    fn allowed() -> Vec<(String, String)> {
+        vec![(
+            "ALTITUDE_FIXTURE_ALLOWED".to_owned(),
+            "fixture-value".to_owned(),
+        )]
+    }
+
+    // The probe never prints a value. A child that inherited the host environment
+    // would print the names it carries, never the secrets those names hold, and a
+    // non-shell-safe name is never embedded in the command. The names come from a
+    // names-only builtin, so a multiline value cannot print its continuation lines
+    // the way `env` parsed by `cut` would.
+    fn environment_probe() -> String {
+        format!(
+            "if [ \"${{ALTITUDE_FIXTURE_ALLOWED-}}\" = \"fixture-value\" ]; then printf 'allowed=ok\\n'; else printf 'allowed=bad\\n'; fi\n\
+             if [ \"$TERM\" = '{term}' ]; then printf 'term=ok\\n'; else printf 'term=bad\\n'; fi\n\
+             if [ \"$PATH\" = '{path}' ]; then printf 'path=ok\\n'; else printf 'path=bad\\n'; fi\n\
+             printf 'names: '\n\
+             bash -c 'compgen -e' | sort | tr '\\n' ' '\n\
+             printf '\\n'\n",
+            term = GUEST_TERM,
+            path = GUEST_PATH,
+        )
+    }
+
+    fn guest_names(output: &str) -> BTreeSet<String> {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("names: "))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    // The names the guest shell or the provider adds of their own accord, which are
+    // not inherited from the execution host.
+    fn expected_names() -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = managed().into_iter().map(|(name, _)| name).collect();
+        names.insert("ALTITUDE_FIXTURE_ALLOWED".to_owned());
+        for shell in ["PWD", "OLDPWD", "SHLVL", "_", "CI"] {
+            names.insert(shell.to_owned());
+        }
+        names
+    }
+
+    fn assert_policy(output: &str) {
+        for verdict in ["allowed=ok", "term=ok", "path=ok"] {
+            assert!(
+                output.contains(&format!("{verdict}\n")),
+                "the guest did not report {verdict}"
+            );
+        }
+        // The message never carries the output: a regression here is exactly what
+        // could put a multiline value into it.
+        assert!(
+            !output.contains(CANARY_CONTINUATION),
+            "a multiline value's continuation reached the output"
+        );
+        let observed = guest_names(output);
+        for name in [
+            CANARY,
+            "ALTITUDE_FIXTURE_ALLOWED",
+            "PATH",
+            "HOME",
+            "SHELL",
+            "TERM",
+            "BROWSER",
+        ] {
+            assert!(
+                observed.contains(name),
+                "the guest is missing {name}: {observed:?}"
+            );
+        }
+        assert!(
+            observed.is_subset(&expected_names()),
+            "the guest saw variables beyond the managed set: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn the_probe_never_prints_a_multiline_value() {
+        let output = Command::new("bash")
+            .env_clear()
+            .env("PATH", GUEST_PATH)
+            .env("HOME", "/root")
+            .env("SHELL", "/bin/bash")
+            .env("TERM", GUEST_TERM)
+            .env(
+                CANARY,
+                format!("-----BEGIN FAKE KEY-----\n{CANARY_CONTINUATION}\n-----END FAKE KEY-----"),
+            )
+            .arg("-c")
+            .arg(environment_probe())
+            .output()
+            .expect("bash runs the probe");
+        assert!(output.status.success(), "the probe did not exit cleanly");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            guest_names(&text).contains(CANARY),
+            "the probe did not list {CANARY}"
+        );
+        assert!(
+            !text.contains(CANARY_CONTINUATION),
+            "a multiline value's continuation reached the probe output"
+        );
+    }
+
+    async fn run_to_end(
+        root: PathBuf,
+        record: SandboxRecord,
+        command: String,
+        home: PathBuf,
+        allowed: Vec<(String, String)>,
+    ) -> (i32, String) {
+        let mut running = machine::run_command(root, record, command, home, &allowed).unwrap();
+        let mut output = String::new();
+        loop {
+            match running.events.recv().await {
+                Some(CommandEvent::Output { bytes, .. }) => {
+                    output.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Some(CommandEvent::Exited(code)) => {
+                    return (code, output.replace("\r\n", "\n"));
+                }
+                Some(CommandEvent::Failed(error)) => panic!("the command failed: {error}"),
+                None => panic!("the command closed without an exit"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_command_sees_only_the_named_host_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let home = temp.path().join("home");
+        machine::prepare_root(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let record = record();
+        // The record is what a resume reads back. The deployment's value is resolved
+        // when a command runs, so it never reaches the record on disk.
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert!(!encoded.contains("fixture-value"));
+
+        let (status, output) = run_to_end(root, record, environment_probe(), home, allowed()).await;
+        assert_eq!(status, 0, "status={status}");
+        assert_policy(&output);
+    }
+
+    #[tokio::test]
+    async fn a_setup_step_sees_only_the_named_host_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let home = temp.path().join("home");
+        machine::prepare_root(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let record = record();
+        let command = format!("(\n{}) > /root/step.out", environment_probe());
+        machine::run_step(&root, &record, &command, &home, &allowed())
+            .await
+            .unwrap();
+        let written = fs::read_to_string(home.join("step.out")).unwrap();
+        assert_policy(&written);
     }
 }

@@ -16,13 +16,25 @@ use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 
 use crate::isolation::{
-    Command, CommandEvent, GUEST_PATH, IsolationError, OutputStream, RunningCommand, shell_quote,
+    Command, CommandEvent, GUEST_PATH, IsolationError, OutputStream, RunningCommand, environment,
+    shell_quote,
 };
 
 use super::SandboxRecord;
 
 const STEP_PATIENCE: Duration = Duration::from_secs(25 * 60);
 const SAID_LINES: usize = 20;
+
+// The environment a command in this sandbox may see, resolved now on the execution
+// host: the deployment's allowlist, minus every name the guest already defines.
+pub(super) fn command_environment(record: &SandboxRecord) -> Vec<(String, String)> {
+    let managed: Vec<String> = record
+        .env_vars
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    environment::sandbox_environment(&managed)
+}
 
 pub(super) fn prepare_root(root: &Path) -> Result<(), IsolationError> {
     for directory in [
@@ -61,6 +73,7 @@ pub(super) fn run_command(
     record: SandboxRecord,
     command: String,
     home: PathBuf,
+    allowed: &[(String, String)],
 ) -> Result<RunningCommand, IsolationError> {
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -90,8 +103,14 @@ pub(super) fn run_command(
     // depending on whether the machine's account can reach that path. `chroot`
     // puts the command at `/` inside it either way.
     builder.cwd(&root);
-    // The guest's own search path, not the machine's: the command is chrooted, so a
-    // path naming the account's home is a path that does not exist inside it.
+    // The execution host's own environment stops here. The guest sees its managed
+    // values and what the deployment allowlisted, and nothing else the host happens
+    // to be carrying; setting each again after the allowlist keeps the guest's PATH
+    // and profile defaults in front of a same-named host variable.
+    builder.env_clear();
+    for (key, value) in allowed {
+        builder.env(key, value);
+    }
     builder.env("PATH", GUEST_PATH);
     for (key, value) in &record.env_vars {
         builder.env(key, value);
@@ -189,6 +208,7 @@ pub(super) async fn run_step(
     record: &SandboxRecord,
     command: &str,
     home: &Path,
+    allowed: &[(String, String)],
 ) -> Result<(), IsolationError> {
     let mut builder = TokioCommand::new("/usr/bin/unshare");
     builder.args([
@@ -204,6 +224,12 @@ pub(super) async fn run_step(
     builder.arg("altitude-testbed");
     builder.arg(command);
     builder.current_dir(root);
+    // A layer's steps run on the execution host's behalf, so they get the guest's
+    // environment and the deployment's allowlist rather than the host's own.
+    builder.env_clear();
+    for (key, value) in allowed {
+        builder.env(key, value);
+    }
     builder.env("PATH", GUEST_PATH);
     for (key, value) in &record.env_vars {
         builder.env(key, value);
