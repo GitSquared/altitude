@@ -36,7 +36,8 @@ use crate::{
                 verify_signature,
             },
             host::{
-                FRESH_DELEGATION_MS, credentials_path,
+                FRESH_DELEGATION_MS, LedgerStore, RemoteTracker, RemoteTrackerConfig,
+                credentials_path,
                 ledger_store::{self, DurableLedger},
             },
             installation::{self, DurableInstallation},
@@ -131,6 +132,7 @@ enum Authorization {
     Done(IntakeOutcome),
 }
 
+#[derive(Debug)]
 pub(super) enum IntakeOutcome {
     Committed { task_id: String },
     Replayed { task_id: String },
@@ -176,6 +178,58 @@ impl LinearIntake {
             installation,
             ledger,
         })
+    }
+
+    /// The reporting tracker a cold coordinator runs a bounded pass with: the same
+    /// durable ledger and installation the intake admits through, so the cursor a
+    /// pass advances is the one a later invocation reads back. None when `[store]`
+    /// is not external, because a reporting pass needs the durable ledger and the
+    /// resident file path already has a running tracker.
+    pub(super) async fn coordinator_tracker(
+        &self,
+    ) -> Result<Option<Arc<RemoteTracker>>, Box<dyn Error>> {
+        let (Some(installation), Some(ledger)) = (&self.installation, &self.ledger) else {
+            return Ok(None);
+        };
+        let tracker_settings = self
+            .settings
+            .tracker
+            .as_ref()
+            .ok_or("this machine has no Linear app configured")?;
+        let credentials =
+            installation::current_credentials(installation, &self.config, &self.settings)
+                .await
+                .map_err(io::Error::other)?;
+        let credentials = installation::refresh_credentials(
+            installation,
+            &self.settings,
+            &credentials.workspace_id,
+            &credentials.app_user_id,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let automation = Arc::new(
+            LinearAutomation::new(
+                credentials.access_token(),
+                &credentials.workspace_id,
+                &credentials.app_user_id,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let webhook_secret = tracker_settings
+            .webhook_secret()
+            .map_err(io::Error::other)?;
+        let tracker = RemoteTracker::open(RemoteTrackerConfig {
+            automation,
+            webhook_secret: webhook_secret.into_bytes(),
+            oauth_client_id: tracker_settings.client_id.clone(),
+            ledger: LedgerStore::Durable(Arc::new(ledger.clone())),
+            attachments_dir: self.config.attachments_dir(),
+            operators_dir: self.config.data_dir().join("operators"),
+            host_label: whoami::hostname().unwrap_or_else(|_| "coordinator".to_owned()),
+        })
+        .await?;
+        Ok(Some(tracker))
     }
 
     pub(super) async fn commit(

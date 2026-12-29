@@ -134,6 +134,20 @@ impl DurableLedger {
                 .map_err(|error| error.to_string())?;
         Ok(current.unwrap_or(0))
     }
+
+    /// A test's view of one reporting cursor: how many events it has reported and
+    /// whether its report finished. A cold-boot journey proves both are durable.
+    #[cfg(test)]
+    pub(crate) async fn test_cursor(&self, task_id: &str) -> Option<(usize, bool)> {
+        let LoadOutcome::Found { ledger, .. } = self.load().await.ok()? else {
+            return None;
+        };
+        ledger
+            .cursors
+            .iter()
+            .find(|cursor| cursor.task_id == task_id)
+            .map(|cursor| (cursor.reported_events, cursor.finished))
+    }
 }
 
 /// One coordinator's Linear state, so two coordinators sharing the database keep

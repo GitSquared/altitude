@@ -210,6 +210,17 @@ pub fn is_scripted() -> bool {
     env::var_os("ALTITUDE_SCRIPTED_AGENT").is_some()
 }
 
+/// The Linear GraphQL address a controlled build talks to. A fixture sets
+/// `ALTITUDE_LINEAR_ENDPOINT` so a cold coordinator's provider calls reach a local
+/// server instead of Linear; an empty or unset variable leaves the compiled-in
+/// address in place.
+pub fn linear_graphql_endpoint() -> Option<String> {
+    env::var("ALTITUDE_LINEAR_ENDPOINT")
+        .ok()
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty())
+}
+
 pub async fn credential_renewal_fixture() -> Result<(), String> {
     use crate::{
         credentials::{Credentials, Renewal, freshness, keeper::Keeper},

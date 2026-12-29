@@ -96,6 +96,7 @@ pub(crate) struct RemoteTrackerConfig {
     pub(crate) host_label: String,
 }
 
+pub(crate) use intake::DeliveryAck;
 use intake::webhook as intake_webhook;
 use reporting::QueueNotice;
 
@@ -312,7 +313,7 @@ impl RemoteTracker {
     /// a durable one is written once per pass so a cold boot does not leave a whole
     /// pass of cursor advances behind. A fenced write that lost a race reports it so
     /// the caller can retry rather than overwrite a newer cursor.
-    pub(super) async fn flush(&self) -> Result<(), String> {
+    pub(crate) async fn flush(&self) -> Result<(), String> {
         let LedgerStore::Durable(store) = &self.config.ledger else {
             return Ok(());
         };
@@ -388,5 +389,15 @@ impl RemoteTracker {
         // Last, so whatever the passes above wrote counts as the session not being quiet.
         let keepalive = self.keep_sessions_working(host).await;
         [retry, notice, keepalive].into_iter().flatten().min()
+    }
+
+    /// One bounded pass over the durable ledger, for a coordinator that is not
+    /// resident. It processes queued deliveries, adopts bound tasks and writes every
+    /// pending report, then flushes the ledger so the next cold invocation reads the
+    /// advanced cursor back. It takes no run loop and no timer: the caller decides
+    /// when to run it, and a resident never uses it.
+    pub async fn run_once(&self, host: &dyn DelegatedWork) -> Result<(), String> {
+        let _ = self.pass(host).await;
+        self.flush().await
     }
 }

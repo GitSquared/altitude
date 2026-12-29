@@ -1804,6 +1804,9 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
     let mut agent_conversation_id = None;
     let mut title = None;
     let mut plan = None;
+    let mut tracker_issue = None;
+    let mut tracker_delegation = None;
+    let mut tracker_status = None;
     let mut pull_requests: Vec<PullRequest> = Vec::new();
     let mut pull_request_observations: Vec<PullRequestObservation> = Vec::new();
     let mut last_error = None;
@@ -1848,6 +1851,18 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             // back to work, so it clears the error it left behind.
             TaskHistoryEvent::ExecutionFailed { error, .. } => last_error = Some(error.clone()),
             TaskHistoryEvent::TurnStarted { .. } => last_error = None,
+            // The binding the display projection's `tracker_issue` subquery states: the
+            // latest `tracker_issue_bound` names the issue. `tracker_delegation` is the
+            // latest of either binding event, the session for an issue and the document
+            // for a discussion, so a cold reporter can tell whose work a task is.
+            TaskHistoryEvent::TrackerIssueBound { issue, delegation } => {
+                tracker_issue = Some(issue.issue.reference.clone());
+                tracker_delegation = delegation.clone();
+            }
+            TaskHistoryEvent::TrackerDiscussionBound { discussion } => {
+                tracker_delegation = Some(discussion.clone());
+            }
+            TaskHistoryEvent::TrackerSynced { status, .. } => tracker_status = *status,
             _ => {}
         }
     }
@@ -1893,10 +1908,10 @@ pub(super) fn task_from_log(log: TaskLog) -> Task {
             usage_limits: None,
             last_error,
             latest_operator_message: None,
-            tracker_issue: None,
-            tracker_delegation: None,
+            tracker_issue,
+            tracker_delegation,
             arrived_from: read.arrived_from,
-            tracker_status: None,
+            tracker_status,
             leading_thread,
             start_claim: read.start_claim,
             opening: read.opening,

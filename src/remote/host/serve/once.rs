@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-use super::{intake, once_workers, settings::ServeSettings};
+use super::{StoreWork, intake, once_workers, settings::ServeSettings};
 
 pub(super) async fn run(
     config: &Config,
@@ -73,6 +73,29 @@ pub(super) async fn tick(
             holder: store.held_owner().await?.map(|(holder, _)| holder),
         });
     };
+    // A cold coordinator reports to the tracker around the turn it takes: before, so
+    // a reply that arrived since the last invocation is recorded and can put a task
+    // back in line for this pass to claim; after, so the question or completion the
+    // turn produced reaches the issue in the same invocation. The resident runs the
+    // same passes from its own loop; a one-shot runs exactly one and flushes the
+    // durable ledger when it is done.
+    let coordinator = if settings.tracker.is_some() {
+        intake::LinearIntake::open(config, settings)
+            .await?
+            .coordinator_tracker()
+            .await?
+    } else {
+        None
+    };
+    let reporting_host = coordinator.as_ref().map(|_| StoreWork::new(store.clone()));
+    if let (Some(tracker), Some(reporting_host)) = (&coordinator, &reporting_host)
+        && let Err(error) = tracker.run_once(reporting_host).await
+    {
+        owner.release().await;
+        return Err(
+            format!("the Linear reporting pass did not finish before the turn: {error}").into(),
+        );
+    }
     // A remote configured with [workers] owns no sandbox runtime: it grows one
     // disposable host through the operator's scripts and drives the claimed task on
     // it. The rest of this file is the same either way, because the worker engine is
@@ -108,7 +131,16 @@ pub(super) async fn tick(
     };
     // Give the owner back on a graceful exit. A crash leaves the row for the operator to
     // reconcile, which is the point of a fail-closed owner.
+    let reporting = match (&coordinator, &reporting_host) {
+        (Some(tracker), Some(reporting_host)) => tracker.run_once(reporting_host).await,
+        _ => Ok(()),
+    };
     owner.release().await;
+    if let Err(error) = reporting {
+        return Err(
+            format!("the Linear reporting pass did not finish after the turn: {error}").into(),
+        );
+    }
     report
 }
 

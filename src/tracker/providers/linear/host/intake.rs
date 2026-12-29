@@ -22,6 +22,78 @@ pub(super) enum WebhookOutcome {
     Reject(String),
 }
 
+/// What a signed Linear delivery did, shared by the resident HTTP route and the
+/// one-shot intake so a cold boot and a resident agree on what is recorded and what
+/// is refused. A cold coordinator routes its non-delegation webhooks through this
+/// and reports the outcome as a JSON status.
+pub(crate) enum DeliveryAck {
+    /// Durable now; `new` is false when the tracker had already recorded it.
+    Recorded { new: bool },
+    /// Well-formed, but a resource this coordinator does not handle.
+    Ignored(&'static str),
+    /// No signature, or one that does not match this machine's secret.
+    Unauthorized,
+    /// The body could not be read as a Linear webhook.
+    Rejected(String),
+    /// The delivery could not be recorded durably.
+    Unavailable(String),
+}
+
+impl RemoteTracker {
+    /// Verify and durably record a signed Linear delivery. A delivery that was
+    /// already recorded is `Recorded { new: false }`, so a replay is acknowledged
+    /// without a second effect.
+    pub(crate) fn accept_delivery(&self, signature: Option<&str>, body: &[u8]) -> DeliveryAck {
+        let Some(signature) = signature else {
+            tracing::warn!("Linear delivery rejected · the request carried no signature header");
+            return DeliveryAck::Unauthorized;
+        };
+        if !verify_signature(&self.config.webhook_secret, Some(signature), body) {
+            tracing::warn!(
+                "Linear delivery rejected · its signature does not match this machine's webhook secret"
+            );
+            return DeliveryAck::Unauthorized;
+        }
+        let event = match classify_webhook(self, body) {
+            WebhookOutcome::Store(event) => event,
+            // A well-formed webhook for another resource is not this coordinator's
+            // work. Acknowledging it stops Linear retrying it forever.
+            WebhookOutcome::Ignore(reason) => {
+                tracing::debug!(reason, "Linear delivery ignored");
+                return DeliveryAck::Ignored(reason);
+            }
+            WebhookOutcome::Reject(reason) => {
+                tracing::warn!(%reason, "Linear delivery rejected");
+                return DeliveryAck::Rejected(reason);
+            }
+        };
+        // The line says what arrived, never what it said: a delivery carries the
+        // operator's own words, and a log is not the place to keep them.
+        let delivery = event.describe();
+        // Identity comes from the signed body, not the unsigned delivery header:
+        // a header a sender can choose is transport, not what the event is.
+        let key = event.dedupe_key();
+        match self.enqueue(key, event) {
+            Ok(new) if new && !self.delivered.swap(true, Ordering::Relaxed) => {
+                tracing::info!(%delivery, "Linear delivery received · the first one since this machine started");
+                DeliveryAck::Recorded { new: true }
+            }
+            Ok(true) => {
+                tracing::debug!(%delivery, "Linear delivery recorded");
+                DeliveryAck::Recorded { new: true }
+            }
+            Ok(false) => {
+                tracing::debug!(%delivery, "Linear delivery was already recorded");
+                DeliveryAck::Recorded { new: false }
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not durably record a Linear delivery");
+                DeliveryAck::Unavailable(error)
+            }
+        }
+    }
+}
+
 pub(super) async fn webhook(
     State(tracker): State<Arc<RemoteTracker>>,
     headers: HeaderMap,
@@ -30,54 +102,12 @@ pub(super) async fn webhook(
     let signature = headers
         .get(SIGNATURE_HEADER)
         .and_then(|value| value.to_str().ok());
-    // A delivery with no signature is almost never Linear: anything that finds the
-    // public address can post here. Saying which of the two it was keeps a probe
-    // from reading as a secret that needs rotating.
-    let Some(signature) = signature else {
-        tracing::warn!("Linear delivery rejected · the request carried no signature header");
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    if !verify_signature(&tracker.config.webhook_secret, Some(signature), &body) {
-        // Loud, and without the value: a secret that does not match the app's is
-        // the one misconfiguration that otherwise looks like Linear sending
-        // nothing at all.
-        tracing::warn!(
-            "Linear delivery rejected · its signature does not match this machine's webhook secret"
-        );
-        return StatusCode::UNAUTHORIZED.into_response();
+    match tracker.accept_delivery(signature, &body) {
+        DeliveryAck::Recorded { .. } | DeliveryAck::Ignored(_) => StatusCode::OK.into_response(),
+        DeliveryAck::Unauthorized => StatusCode::UNAUTHORIZED.into_response(),
+        DeliveryAck::Rejected(_) => StatusCode::BAD_REQUEST.into_response(),
+        DeliveryAck::Unavailable(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    let event = match classify_webhook(&tracker, &body) {
-        WebhookOutcome::Store(event) => event,
-        // A well-formed webhook for another resource is not this coordinator's
-        // work. Acknowledging it stops Linear retrying it forever.
-        WebhookOutcome::Ignore(reason) => {
-            tracing::debug!(reason, "Linear delivery ignored");
-            return StatusCode::OK.into_response();
-        }
-        WebhookOutcome::Reject(reason) => {
-            tracing::warn!(%reason, "Linear delivery rejected");
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-    };
-    // The line says what arrived, never what it said: a delivery carries the
-    // operator's own words, and a log is not the place to keep them.
-    let delivery = event.describe();
-    // Identity comes from the signed body, not the unsigned delivery header:
-    // a header a sender can choose is transport, not what the event is.
-    let key = event.dedupe_key();
-    match tracker.enqueue(key, event) {
-        Ok(true) if !tracker.delivered.swap(true, Ordering::Relaxed) => tracing::info!(
-            %delivery,
-            "Linear delivery received · the first one since this machine started"
-        ),
-        Ok(true) => tracing::debug!(%delivery, "Linear delivery recorded"),
-        Ok(false) => tracing::debug!(%delivery, "Linear delivery was already recorded"),
-        Err(error) => {
-            tracing::error!(%error, "could not durably record a Linear delivery");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    }
-    StatusCode::OK.into_response()
 }
 
 fn classify_webhook(tracker: &RemoteTracker, body: &[u8]) -> WebhookOutcome {

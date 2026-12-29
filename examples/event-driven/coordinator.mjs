@@ -18,7 +18,7 @@ const workerReceipts = new Set([
   'worker_probe_recorded', 'worker_checkpoint', 'worker_transfer',
 ]);
 const wakeReceipts = new Set([
-  'task_submitted', 'task_replied', 'task_accepted', 'admitted', 'duplicate',
+  'task_submitted', 'task_replied', 'task_accepted', 'admitted', 'duplicate', 'recorded',
   'worker_recorded', 'worker_turn_declined', 'worker_probe_recorded',
 ]);
 const continueTicks = new Set(['queued', 'settled', 'rested', 'paused', 'completed', 'failed']);
@@ -124,7 +124,7 @@ export function coordinator({ invoke, wake }) {
         if (!signature || !delivery_id) return refused(403);
         limit = 4 * Math.ceil(LINEAR / 3) + CONTROL;
         input = envelope({ type: 'linear', body_base64: (await bytes(request, LINEAR)).toString('base64'), signature, delivery_id });
-        allowed = new Set(['admitted', 'duplicate', 'ignored']);
+        allowed = new Set(['admitted', 'duplicate', 'ignored', 'recorded']);
       } else {
         return response(404, { version: 1, status: 'not_found' });
       }

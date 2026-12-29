@@ -87,3 +87,15 @@ test('retain the exact signed Linear body; refuse oversized or malformed input',
   assert.equal((await adapter.fetch(post('/operator/status', 'a'.repeat(4097)))).status, 413);
   assert.equal(requests.length, 1);
 });
+
+// A reply or issue move the native tracker recorded in its durable ledger is a
+// reason to run the bounded reporting pass, so a recorded receipt wakes the queue
+// exactly as an admitted delegation does.
+test('a recorded Linear delivery wakes the bounded pass', async () => {
+  let wakes = 0;
+  const adapter = coordinator({ invoke: async () => ({ code: 0, document: { version: 1, status: 'recorded' } }),
+    wake: async () => { wakes += 1; } });
+  const body = '{"type":"Comment"}';
+  assert.equal((await adapter.fetch(post('/linear', body, { 'linear-signature': 'a'.repeat(64), 'linear-delivery': 'reply-1' }))).status, 200);
+  assert.equal(wakes, 1);
+});

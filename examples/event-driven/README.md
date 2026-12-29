@@ -108,6 +108,43 @@ later boot, which relies on the provider's own grace for the old refresh token. 
 crashed store owner is not cleared automatically; `serve store reconcile` with an
 ownership proof is the only path.
 
+### The bounded reporting pass in a cold invocation
+
+A resident runs its tracker pass from a loop and flushes the ledger after each
+pass. A cold coordinator has no loop, so every `serve once --json` tick runs
+exactly one bounded pass: it opens the installation and the ledger, serves the
+tracker's host from the native task store, processes queued deliveries, adopts
+bound tasks, writes every pending report, and flushes under the revision fence. It
+runs before the turn it is about and again after it, so a reply recorded since the
+last wake resumes the task this tick claims and the question or completion the turn
+produced reaches Linear in the same invocation. A `linear` request that is not a
+delegation-create — a reply, an issue move, a reaction — is recorded in the same
+durable ledger and flushed before that invocation returns; a `recorded` receipt
+wakes the queue, which runs the tick that answers it.
+
+Concurrency is the store owner plus the ledger's revision fence. One invocation
+owns the store at a time, so two ticks do not recover or work beside each other; a
+write that a concurrent pass has already moved past is reported stale and retried
+rather than overwriting the newer cursor. A delivery the provider keeps refusing is
+deferred with backoff, and a pass that cannot finish fails the invocation so the
+queue retries it.
+
+What the cold pass deliberately does not do:
+
+- It runs one pass, not the resident's startup sweeps: the un-webhooked delegation
+  scan and the session verification stay the resident's. A cold coordinator relies
+  on the webhook and on the cursor the intake seeded.
+- It has no queue view and no in-memory activity, so queue notices and live
+  activity stay the resident's. A cold pass reports what the task's history says,
+  not what a run is saying as it happens.
+- It starts delegated work through the Linear intake, not through the pass. A
+  session-create that reaches the ledger with no admitted task is refused rather
+  than founding one.
+- Stopping a task that still holds a sandbox or a capsule records the pause but
+  cannot release the resource; that release belongs to the machine holding it.
+- Only the durable ledger defers to one write per pass. The resident file backend
+  still writes on every mutation.
+
 ## Verify locally
 
 ```sh

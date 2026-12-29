@@ -19,6 +19,7 @@ use super::{
     worker_turn::MAX_FINISH_ENVELOPE_BYTES,
 };
 use crate::remote::operator_proof::{Action, ActionProof, StatusProof};
+use crate::tracker::providers::linear::host::DeliveryAck;
 
 const VERSION: u32 = 1;
 const MAX_LINEAR_ENVELOPE_BYTES: usize = 4 * MAX_BODY_BYTES.div_ceil(3) + 4096;
@@ -261,8 +262,50 @@ async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Bo
                         Ok(IntakeOutcome::Replayed { task_id }) => {
                             (json!({"status": "duplicate", "task_id": task_id}), true)
                         }
+                        // A webhook that is not a delegation-create is the resident
+                        // tracker's to record: a reply or an issue move is queued in
+                        // the durable ledger, and the bounded pass that follows the
+                        // wake is what answers it. The intake has already verified
+                        // the signature, so this records rather than trusts.
                         Ok(IntakeOutcome::Ignored { reason }) => {
-                            (json!({"status": "ignored", "reason": reason}), true)
+                            match intake.coordinator_tracker().await? {
+                                Some(tracker) => {
+                                    match tracker.accept_delivery(Some(&signature), &body) {
+                                        // The delivery is in memory until it is flushed:
+                                        // a wake is a separate invocation, so the durable
+                                        // ledger has to hold it before this one returns.
+                                        DeliveryAck::Recorded { new } => {
+                                            match tracker.flush().await {
+                                                Ok(()) => (
+                                                    json!({
+                                                        "status": if new { "recorded" } else { "duplicate" },
+                                                        "reason": reason
+                                                    }),
+                                                    true,
+                                                ),
+                                                Err(error) => {
+                                                    tracing::warn!(%error, "the Linear delivery could not be persisted");
+                                                    (json!({"status": "unavailable"}), false)
+                                                }
+                                            }
+                                        }
+                                        DeliveryAck::Ignored(tracker_reason) => (
+                                            json!({"status": "ignored", "reason": tracker_reason}),
+                                            true,
+                                        ),
+                                        DeliveryAck::Unauthorized => refused("invalid_signature"),
+                                        DeliveryAck::Rejected(reason) => {
+                                            tracing::warn!(%reason, "the Linear delivery was refused");
+                                            refused("invalid_delivery")
+                                        }
+                                        DeliveryAck::Unavailable(error) => {
+                                            tracing::warn!(%error, "the Linear delivery could not be recorded");
+                                            (json!({"status": "unavailable"}), false)
+                                        }
+                                    }
+                                }
+                                None => (json!({"status": "ignored", "reason": reason}), true),
+                            }
                         }
                         Err(IntakeRefusal::Unauthorized(_)) => refused("invalid_signature"),
                         Err(IntakeRefusal::Forbidden(_)) => refused("forbidden"),
