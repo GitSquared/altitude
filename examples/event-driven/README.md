@@ -108,6 +108,54 @@ later boot, which relies on the provider's own grace for the old refresh token. 
 crashed store owner is not cleared automatically; `serve store reconcile` with an
 ownership proof is the only path.
 
+### The bounded reporting pass in a cold invocation
+
+A resident runs its tracker pass from a loop and flushes the ledger after each
+pass. A cold coordinator has no loop, so every `serve once --json` tick runs
+exactly one bounded pass: it opens the installation and the ledger, serves the
+tracker's host from the native task store, processes queued deliveries, adopts
+bound tasks, writes every pending report, and flushes under the revision fence. It
+runs before the turn it is about and again after it, so a reply recorded since the
+last wake resumes the task this tick claims and the question or completion the turn
+produced reaches Linear in the same invocation. A `linear` request that is not a
+delegation-create — a reply, an issue move, a reaction — is recorded in the same
+durable ledger and flushed before that invocation returns; a `recorded` receipt
+wakes the queue, which runs the tick that answers it.
+
+Concurrency is the store owner plus the ledger's revision fence. One invocation
+owns the store at a time, so two ticks do not recover or work beside each other; a
+write that a concurrent pass has already moved past is reported stale and retried
+rather than overwriting the newer cursor. Every failure after the owner is taken
+gives it back checked, so an ordinary credential, configuration or database error
+does not strand the row and force the operator to reconcile it by hand.
+
+The pass returns when its next work is due. A deferred delivery gives its backoff
+deadline and a report the provider refused gives a short bounded retry; the tick
+carries that as `retry_after_ms` and the adapter schedules a delayed queue wake for
+it. A delivery refused once is therefore retried by a later wake with no new
+webhook, and an idle tick never spins: with nothing pending it carries no deadline
+and only an event runs the next pass. A due-now hint (0) is still a hint and gets
+the smallest bounded delay; a long native backoff is capped. The deployment's wake
+must retain a message longer than the largest delay it will be asked to hold: the
+Vercel adapter keeps its 600-second retention and caps the delay at 540, so a long
+backoff cannot outlive the message. The one-shot never sleeps itself.
+
+What the cold pass deliberately does not do:
+
+- It runs one pass, not the resident's startup sweeps: the un-webhooked delegation
+  scan and the session verification stay the resident's. A cold coordinator relies
+  on the webhook and on the cursor the intake seeded.
+- It has no queue view and no in-memory activity, so queue notices and live
+  activity stay the resident's. A cold pass reports what the task's history says,
+  not what a run is saying as it happens.
+- It starts delegated work through the Linear intake, not through the pass. A
+  session-create that reaches the ledger with no admitted task is refused rather
+  than founding one.
+- Stopping a task that still holds a sandbox or a capsule records the pause but
+  cannot release the resource; that release belongs to the machine holding it.
+- Only the durable ledger defers to one write per pass. The resident file backend
+  still writes on every mutation.
+
 ## Verify locally
 
 ```sh

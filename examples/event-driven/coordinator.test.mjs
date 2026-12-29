@@ -87,3 +87,47 @@ test('retain the exact signed Linear body; refuse oversized or malformed input',
   assert.equal((await adapter.fetch(post('/operator/status', 'a'.repeat(4097)))).status, 413);
   assert.equal(requests.length, 1);
 });
+
+// A deferred delivery or a report the provider refused makes the native tick return
+// how long to wait. The adapter schedules a delayed wake instead of leaving the work
+// to a future webhook that may never come; a genuinely idle tick wakes nobody.
+test('a retry hint schedules a delayed wake, and an idle tick does not', async () => {
+  const wakes = [];
+  const deferred = coordinator({
+    invoke: async () => ({ code: 0, document: { version: 1, status: 'idle', retry_after_ms: 30000 } }),
+    wake: async options => { wakes.push(options); },
+  });
+  await deferred.tick();
+  assert.deepEqual(wakes, [{ delaySeconds: 30 }]);
+  // A due-now hint is a hint too: the smallest bounded delay, never dropped.
+  const due = coordinator({
+    invoke: async () => ({ code: 0, document: { version: 1, status: 'idle', retry_after_ms: 0 } }),
+    wake: async options => { wakes.push(options); },
+  });
+  await due.tick();
+  assert.deepEqual(wakes[1], { delaySeconds: 1 });
+  // A very long native backoff is capped below any sane queue TTL.
+  const long = coordinator({
+    invoke: async () => ({ code: 0, document: { version: 1, status: 'idle', retry_after_ms: 10_000_000 } }),
+    wake: async options => { wakes.push(options); },
+  });
+  await long.tick();
+  assert.deepEqual(wakes[2], { delaySeconds: 540 });
+  const quiet = coordinator({
+    invoke: async () => ({ code: 0, document: { version: 1, status: 'idle' } }),
+    wake: () => { throw Error('an idle tick with no retry must not wake'); },
+  });
+  assert.equal((await quiet.tick()).document.status, 'idle');
+});
+
+// A reply or issue move the native tracker recorded in its durable ledger is a
+// reason to run the bounded reporting pass, so a recorded receipt wakes the queue
+// exactly as an admitted delegation does.
+test('a recorded Linear delivery wakes the bounded pass', async () => {
+  let wakes = 0;
+  const adapter = coordinator({ invoke: async () => ({ code: 0, document: { version: 1, status: 'recorded' } }),
+    wake: async () => { wakes += 1; } });
+  const body = '{"type":"Comment"}';
+  assert.equal((await adapter.fetch(post('/linear', body, { 'linear-signature': 'a'.repeat(64), 'linear-delivery': 'reply-1' }))).status, 200);
+  assert.equal(wakes, 1);
+});

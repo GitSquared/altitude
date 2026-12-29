@@ -44,6 +44,7 @@ mod run;
 mod serve_isolation;
 pub(crate) mod settings;
 mod state;
+mod store_work;
 mod task_host;
 mod transfer;
 mod worker;
@@ -57,6 +58,7 @@ pub(crate) use serve_isolation::ServeIsolation;
 use transfer::TRANSFER_IDLE_MS;
 
 pub use run::run;
+pub(crate) use store_work::StoreWork;
 pub(crate) use transfer::export_task;
 
 struct OwnTasks {

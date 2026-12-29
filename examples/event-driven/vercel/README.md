@@ -255,10 +255,16 @@ than founding a second. The `[linear]` secrets and the token pair stay on the
 coordinator and never reach a worker. The `serve.toml` file the recipe writes
 contains the secret environment variable names, not their values; the test in
 `invocation.test.mjs` asserts it refuses an inline secret or a non-HTTPS public
-URL. The one-shot invocation that reads the seeded cursor to post a task's
-status back to Linear is the remaining recipe slice; the store now persists the
-cursor it will read, and the delegation/refusal journey is proven on both
-stores.
+URL. Each `tick` runs one bounded pass over that cursor: before the turn it
+records any reply queued since the last wake, so a signed reply put the task back
+in line for the tick to claim, and after the turn it posts what the run produced —
+a question, a review or completion — and flushes the ledger. A signed reply or
+issue move the intake does not admit is recorded by the `/linear` route and a
+`recorded` receipt wakes the queue exactly as `admitted` does. The delegation,
+question, reply, resume and completion journey across separate cold invocations is
+proven on an isolated Postgres schema against a local provider fixture in the
+crate's own tests. What stays provider-specific is a real acceptance run against
+Linear: those tests call a local GraphQL fixture and never Linear itself.
 
 The local tests use the published native binary to show that valid signed
 input reaches the enrolled project and external-store path after separate

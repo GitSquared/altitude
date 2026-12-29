@@ -1,5 +1,8 @@
 use std::{fmt, sync::RwLock};
 
+#[cfg(any(debug_assertions, feature = "testkit"))]
+use crate::testkit;
+
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use serde_json::{Value, json};
@@ -31,6 +34,10 @@ pub struct LinearAutomation {
     workspace_id: String,
     app_user_id: String,
     client: reqwest::Client,
+    // The GraphQL address, `LINEAR_GRAPHQL_URL` except in a controlled build a
+    // fixture points at a local server. It is a field so a test replaces the whole
+    // provider without a token or a live call.
+    endpoint: String,
 }
 
 impl fmt::Debug for LinearAutomation {
@@ -60,6 +67,7 @@ impl LinearAutomation {
             workspace_id: workspace_id.into(),
             app_user_id: app_user_id.into(),
             client,
+            endpoint: graphql_endpoint(),
         })
     }
 
@@ -215,7 +223,7 @@ impl LinearAutomation {
             .clone();
         let response = self
             .client
-            .post(LINEAR_GRAPHQL_URL)
+            .post(&self.endpoint)
             .bearer_auth(token)
             .json(&json!({ "query": query, "variables": variables }))
             .send()
@@ -247,6 +255,19 @@ impl LinearAutomation {
             .cloned()
             .ok_or_else(|| TrackerError::new("Linear returned no data"))
     }
+}
+
+// A controlled debug build may point the provider at a local fixture through the
+// environment, exactly as the scripted agent replaces a real harness. A release
+// build never reads the variable, so the compiled-in Linear address is the only
+// one an operator's machine can reach.
+fn graphql_endpoint() -> String {
+    #[cfg(any(debug_assertions, feature = "testkit"))]
+    if let Some(endpoint) = testkit::linear_graphql_endpoint() {
+        tracing::warn!(%endpoint, "the Linear provider is talking to a fixture endpoint");
+        return endpoint;
+    }
+    LINEAR_GRAPHQL_URL.to_owned()
 }
 
 pub(super) fn string_field(value: &Value, field: &str) -> Result<String, TrackerError> {

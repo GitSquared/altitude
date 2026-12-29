@@ -18,10 +18,15 @@ const workerReceipts = new Set([
   'worker_probe_recorded', 'worker_checkpoint', 'worker_transfer',
 ]);
 const wakeReceipts = new Set([
-  'task_submitted', 'task_replied', 'task_accepted', 'admitted', 'duplicate',
+  'task_submitted', 'task_replied', 'task_accepted', 'admitted', 'duplicate', 'recorded',
   'worker_recorded', 'worker_turn_declined', 'worker_probe_recorded',
 ]);
 const continueTicks = new Set(['queued', 'settled', 'rested', 'paused', 'completed', 'failed']);
+// The longest delay the adapter will ask a queue to hold. A deployment whose wake
+// retains messages for less than this must lower it; the Vercel adapter clamps again
+// to its own TTL. A finite `retry_after_ms`, including 0 for due-now, is a reason to
+// come back, so it is never dropped.
+const MAX_RETRY_SECONDS = 540;
 const envelope = request => ({ version: 1, request });
 const response = (status, document) => Response.json(document, {
   status, headers: { 'cache-control': 'no-store' },
@@ -124,7 +129,7 @@ export function coordinator({ invoke, wake }) {
         if (!signature || !delivery_id) return refused(403);
         limit = 4 * Math.ceil(LINEAR / 3) + CONTROL;
         input = envelope({ type: 'linear', body_base64: (await bytes(request, LINEAR)).toString('base64'), signature, delivery_id });
-        allowed = new Set(['admitted', 'duplicate', 'ignored']);
+        allowed = new Set(['admitted', 'duplicate', 'ignored', 'recorded']);
       } else {
         return response(404, { version: 1, status: 'not_found' });
       }
@@ -150,7 +155,17 @@ export function coordinator({ invoke, wake }) {
 
   async function tick() {
     const result = await invoke(envelope({ type: 'tick' }));
-    if (result.code === 0 && continueTicks.has(result.document.status)) await wake();
+    if (result.code !== 0) return result;
+    const document = result.document;
+    if (continueTicks.has(document.status)) {
+      await wake();
+    } else if (Number.isFinite(document.retry_after_ms)) {
+      // A one-shot pass that deferred a delivery or was refused by the provider says
+      // how long to wait; 0 is due now. The queue schedules the wake, bounded to a
+      // nonzero delay, so an idle tick never spins and a due hint is never dropped.
+      const delaySeconds = Math.max(1, Math.min(MAX_RETRY_SECONDS, Math.ceil(document.retry_after_ms / 1000)));
+      await wake({ delaySeconds });
+    }
     return result;
   }
 

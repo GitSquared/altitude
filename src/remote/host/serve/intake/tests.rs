@@ -12,6 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -1101,4 +1102,882 @@ async fn the_cli_replays_the_scoped_receipt_and_rejects_a_bad_signature() {
     );
     assert_eq!(old.stdout, format!("replayed {task_id}\n").as_bytes());
     assert_eq!(task_ids(&intake).await, vec![task_id]);
+}
+
+// ---- Cold-boot Linear reporting and replies -------------------------------------
+//
+// The journey ALT-113 asks for: one signed delegation through the durable intake,
+// then one bounded reporting pass per cold invocation against a local provider
+// fixture, proving that a blocking question and a review reach the tracker, a
+// signed reply is recorded exactly once and resumes the task, completion is
+// reported, and a replay duplicates neither a task nor a report.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::{net::TcpListener, time::sleep};
+
+use crate::tracker::providers::linear::host::DeliveryAck;
+use axum::{
+    Json, Router,
+    extract::State,
+    response::{IntoResponse, Response},
+    routing::post,
+};
+
+use super::super::StoreWork;
+
+#[derive(Default)]
+struct ProviderState {
+    // The thread markers this coordinator published, and whether they are resolved.
+    comments: HashMap<String, bool>,
+    // Every agent activity id the tracker wrote, for a "reported once" assertion.
+    activities: Vec<String>,
+    // Every workflow state the tracker moved the issue to.
+    statuses: Vec<String>,
+    // Every GraphQL call the fixture answered, to prove a refused event reaches none.
+    calls: usize,
+    // How many of the next activity calls the fixture refuses, and how many it has.
+    refuse_activities: usize,
+    refused: usize,
+}
+
+// A local Linear GraphQL server. It answers the operations a reporting pass issues
+// and remembers what the pass wrote, so a test can assert a question was asked once
+// and the work ended. It exercises the tracker's HTTP shape with no token, no
+// network and no code from Linear.
+struct ProviderFixture {
+    state: Arc<Mutex<ProviderState>>,
+    endpoint_set: bool,
+}
+
+impl ProviderFixture {
+    async fn start() -> Self {
+        let state = Arc::new(Mutex::new(ProviderState::default()));
+        let router = Router::new()
+            .route("/graphql", post(fixture_graphql))
+            .with_state(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a fixture listener");
+        let address = listener.local_addr().expect("the fixture address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let endpoint = format!("http://{address}/graphql");
+        // SAFETY: the reporting journey runs with one test thread, so no other
+        // thread reads the variable while it names this fixture.
+        unsafe { env::set_var("ALTITUDE_LINEAR_ENDPOINT", &endpoint) };
+        Self {
+            state,
+            endpoint_set: true,
+        }
+    }
+
+    fn comments(&self) -> usize {
+        self.state.lock().expect("the fixture lock").comments.len()
+    }
+
+    fn statuses(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("the fixture lock")
+            .statuses
+            .clone()
+    }
+
+    fn activities(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("the fixture lock")
+            .activities
+            .clone()
+    }
+
+    fn calls(&self) -> usize {
+        self.state.lock().expect("the fixture lock").calls
+    }
+
+    fn refused(&self) -> usize {
+        self.state.lock().expect("the fixture lock").refused
+    }
+
+    fn refuse_next_activities(&self, count: usize) {
+        self.state
+            .lock()
+            .expect("the fixture lock")
+            .refuse_activities = count;
+    }
+}
+
+impl Drop for ProviderFixture {
+    fn drop(&mut self) {
+        if self.endpoint_set {
+            // SAFETY: see `start`; a later test then falls back to the compiled-in
+            // Linear address rather than a fixture that is gone.
+            unsafe { env::remove_var("ALTITUDE_LINEAR_ENDPOINT") };
+        }
+    }
+}
+// The request shape a test's local provider reads. Typed rather than a bare
+// `Value`: a concrete type with only the fields the fixture needs is the parser's
+// validation, so a crafted body cannot ask the fixture for anything more.
+#[derive(Default, Deserialize)]
+struct FixtureRequest {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    variables: FixtureVariables,
+}
+
+#[derive(Default, Deserialize)]
+struct FixtureVariables {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    input: FixtureInput,
+}
+
+#[derive(Default, Deserialize)]
+struct FixtureInput {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "stateId")]
+    state_id: Option<String>,
+}
+
+async fn fixture_graphql(
+    State(state): State<Arc<Mutex<ProviderState>>>,
+    Json(request): Json<FixtureRequest>,
+) -> Response {
+    state.lock().expect("the fixture lock").calls += 1;
+    // A test may force the provider to refuse the next activities, to prove the pass
+    // reports the retry and a later tick progresses without a new webhook.
+    if request.query.starts_with("mutation CreateAgentActivity") {
+        let mut held = state.lock().expect("the fixture lock");
+        if held.refuse_activities > 0 {
+            held.refuse_activities -= 1;
+            held.refused += 1;
+            drop(held);
+            return Json(json!({"errors": [{"message": "the provider refused the activity"}]}))
+                .into_response();
+        }
+    }
+    let data = fixture_data(&state, &request.query, &request.variables);
+    Json(json!({ "data": data })).into_response()
+}
+
+fn fixture_data(
+    state: &Arc<Mutex<ProviderState>>,
+    query: &str,
+    variables: &FixtureVariables,
+) -> Value {
+    let id = variables.id.as_deref();
+    let input_id = variables.input.id.as_deref();
+    let input_state = variables.input.state_id.as_deref();
+    if query.starts_with("query IssueDelegation") {
+        return json!({"issue": {
+            "id": "issue-1",
+            "delegate": {"id": APP_USER},
+            "state": {"id": "state-todo", "name": "Todo", "type": "unstarted"},
+            "team": {"id": TEAM_ID, "organization": {"id": WORKSPACE}}
+        }});
+    }
+    if query.starts_with("query IssueStates") {
+        return json!({"issue": {
+            "id": "issue-1",
+            "team": {"id": TEAM_ID, "organization": {"id": WORKSPACE}, "states": {"nodes": [
+                {"id": "state-todo", "name": "Todo", "type": "unstarted"},
+                {"id": "state-doing", "name": "In Progress", "type": "started"},
+                {"id": "state-review", "name": "In Review", "type": "started"},
+                {"id": "state-done", "name": "Done", "type": "completed"}
+            ]}}
+        }});
+    }
+    if query.starts_with("mutation CreateComment") {
+        let id = input_id.unwrap_or("comment").to_owned();
+        state
+            .lock()
+            .expect("the fixture lock")
+            .comments
+            .entry(id.clone())
+            .or_insert(false);
+        return json!({"commentCreate": {"success": true, "comment": {"id": id}}});
+    }
+    if query.starts_with("query CommentExists") {
+        let id = id.unwrap_or_default();
+        let held = state
+            .lock()
+            .expect("the fixture lock")
+            .comments
+            .get(id)
+            .copied();
+        return match held {
+            Some(resolved) => json!({"comment": {
+                "id": id,
+                "parentId": null,
+                "body": "a question",
+                "resolvedAt": if resolved { json!("2026-01-01T00:00:00Z") } else { json!(null) }
+            }}),
+            None => json!({"comment": null}),
+        };
+    }
+    if query.starts_with("mutation ResolveComment") {
+        let id = id.unwrap_or_default().to_owned();
+        state
+            .lock()
+            .expect("the fixture lock")
+            .comments
+            .insert(id, true);
+        return json!({"commentResolve": {"success": true}});
+    }
+    if query.starts_with("mutation UnresolveComment") {
+        return json!({"commentUnresolve": {"success": true}});
+    }
+    if query.starts_with("mutation UpdateComment") {
+        return json!({"commentUpdate": {"success": true}});
+    }
+    if query.starts_with("mutation CreateAgentActivity") {
+        let id = input_id.unwrap_or("activity").to_owned();
+        state.lock().expect("the fixture lock").activities.push(id);
+        return json!({"agentActivityCreate": {"success": true, "agentActivity": {"id": "a"}}});
+    }
+    if query.starts_with("mutation UpdateIssueState") {
+        let id = input_state.unwrap_or_default().to_owned();
+        state.lock().expect("the fixture lock").statuses.push(id);
+        return json!({"issueUpdate": {"success": true}});
+    }
+    if query.starts_with("mutation UpdateSession") {
+        return json!({"agentSessionUpdate": {"success": true}});
+    }
+    if query.starts_with("query UserUrl") {
+        return json!({"user": {"id": "user-a", "name": "Operator", "url": "https://linear.app/u/operator"}});
+    }
+    if query.starts_with("query SessionState") {
+        return json!({"agentSession": {
+            "status": "active", "dismissedAt": null, "lastAgentReplyAt": null,
+            "createdAt": "2026-01-01T00:00:00Z"
+        }});
+    }
+    if query.starts_with("query DelegatedIssues") {
+        return json!({"issues": {"nodes": []}});
+    }
+    json!({})
+}
+
+fn prompted(session: &str, activity: &str, body: &str) -> Vec<u8> {
+    prompted_in(WORKSPACE, session, activity, body)
+}
+
+fn prompted_in(workspace: &str, session: &str, activity: &str, body: &str) -> Vec<u8> {
+    let timestamp = chrono::Utc::now().timestamp_millis() as f64;
+    serde_json::to_vec(&json!({
+        "type": "AgentSessionEvent",
+        "action": "prompted",
+        "organizationId": workspace,
+        "appUserId": APP_USER,
+        "oauthClientId": CLIENT_ID,
+        "webhookId": format!("webhook-{activity}"),
+        "webhookTimestamp": timestamp,
+        "agentSession": {
+            "id": session,
+            "appUserId": APP_USER,
+            "organizationId": workspace,
+            "creatorId": USER_A,
+            "creator": {"id": USER_A, "name": "Operator"},
+            "issueId": "issue-1",
+            "commentId": null,
+            "sourceCommentId": null
+        },
+        "agentActivity": {
+            "id": activity,
+            "userId": USER_A,
+            "user": {"id": USER_A, "name": "Operator"},
+            "content": {"type": "prompt", "body": body},
+            "signal": null
+        }
+    }))
+    .expect("a prompted body")
+}
+
+// A fresh tracker over the same durable store is a cold invocation: it rereads the
+// cursor and the installation rather than anything held in process memory.
+async fn cold_invocation(intake: &LinearIntake) -> (Arc<RemoteTracker>, StoreWork) {
+    let tracker = intake
+        .coordinator_tracker(true)
+        .await
+        .expect("a coordinator tracker")
+        .expect("the durable ledger is external");
+    (tracker, StoreWork::new(intake.state.clone()))
+}
+
+async fn cursor_of(intake: &LinearIntake, task_id: &str) -> Option<(usize, bool)> {
+    intake
+        .ledger
+        .as_ref()
+        .expect("an external ledger")
+        .test_cursor(task_id)
+        .await
+}
+
+async fn replies_recorded(intake: &LinearIntake, task_id: &str) -> usize {
+    intake
+        .state
+        .events(task_id)
+        .await
+        .expect("events")
+        .iter()
+        .filter(|(_, event)| {
+            matches!(
+                event,
+                TaskHistoryEvent::ThreadMessagePosted {
+                    author: ThreadAuthor::Operator,
+                    id: Some(_),
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+async fn journey_reports_questions_replies_and_completion() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let provider = ProviderFixture::start().await;
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+
+    // Cold invocation 1: the signed delegation founds the task and seeds the cursor.
+    let body = delegation(USER_A, "session-1", "issue-1");
+    let task_id = match commit(&fixture.intake, &fake, "delivery-1", &body, &secret)
+        .await
+        .map_err(reason)
+        .expect("the delegation is admitted")
+    {
+        IntakeOutcome::Committed { task_id } => task_id,
+        other => panic!("a fresh delegation did not commit: {other:?}"),
+    };
+    // The report says what happens from when it existed, and a task event recorded in
+    // the same millisecond as the cursor is not newer than it. Let the clock move so
+    // the synthetic turn is the report's to say.
+    sleep(Duration::from_millis(20)).await;
+
+    // The agent's turn asks a blocking question and pauses, standing in for a real
+    // run: what matters is the task history a cold pass reads.
+    let (_, question) = fixture
+        .intake
+        .state
+        .open_thread(
+            &task_id,
+            ThreadKind::BlockingQuestion,
+            "Which way?",
+            "Tell me which way to go.",
+            None,
+        )
+        .await
+        .expect("a blocking question");
+    fixture
+        .intake
+        .state
+        .append_events(&task_id, &[paused()])
+        .await
+        .expect("the pause");
+
+    // Cold invocation 2: a bounded pass reports the question and advances the cursor.
+    let (tracker, work) = cold_invocation(&fixture.intake).await;
+    tracker.run_once(&work).await.expect("the first report");
+    assert_eq!(
+        provider.comments(),
+        1,
+        "the question did not reach the tracker"
+    );
+    assert!(
+        cursor_of(&fixture.intake, &task_id)
+            .await
+            .expect("a cursor")
+            .0
+            > 0,
+        "the cursor did not advance"
+    );
+    drop(tracker);
+
+    // A replay of the same invocation posts no second question.
+    let (tracker, work) = cold_invocation(&fixture.intake).await;
+    tracker.run_once(&work).await.expect("the second report");
+    assert_eq!(provider.comments(), 1, "a replay posted the question again");
+    drop(tracker);
+
+    // Cold invocation 3: a signed reply is recorded in the durable ledger.
+    let reply = prompted("session-1", "activity-reply-1", "this way");
+    let (tracker, work) = cold_invocation(&fixture.intake).await;
+    match tracker.accept_delivery(Some(&sign(&secret, &reply)), &reply) {
+        DeliveryAck::Recorded { new: true } => {}
+        _ => panic!("the reply was not recorded"),
+    }
+    tracker
+        .run_once(&work)
+        .await
+        .expect("the reply is answered");
+    assert_eq!(replies_recorded(&fixture.intake, &task_id).await, 1);
+    // The reply put the task back in line: it is due for a turn again.
+    let read = fixture
+        .intake
+        .state
+        .get(&task_id)
+        .await
+        .expect("the task")
+        .expect("the task is there");
+    assert_eq!(
+        read.facts.execution_status,
+        TaskExecutionStatus::Pending,
+        "the reply did not resume the task"
+    );
+    // The exact replay is the same recorded delivery, not a second reply.
+    let replay = prompted("session-1", "activity-reply-1", "this way");
+    assert!(matches!(
+        tracker.accept_delivery(Some(&sign(&secret, &replay)), &replay),
+        DeliveryAck::Recorded { new: false }
+    ));
+    tracker
+        .run_once(&work)
+        .await
+        .expect("the replay reports nothing new");
+    assert_eq!(
+        replies_recorded(&fixture.intake, &task_id).await,
+        1,
+        "the replayed reply duplicated the message"
+    );
+    drop(tracker);
+
+    // The agent's answer ends the question it answered, which is what lets the next
+    // ask open. A cold pass reports the resolution too.
+    fixture
+        .intake
+        .state
+        .resolve_thread(&task_id, &question, ThreadAuthor::Operator, None)
+        .await
+        .expect("the question is resolved");
+
+    // A wrong signature is refused and records nothing.
+    let before = fixture
+        .intake
+        .state
+        .events(&task_id)
+        .await
+        .expect("events")
+        .len();
+    let (tracker, _work) = cold_invocation(&fixture.intake).await;
+    assert!(matches!(
+        tracker.accept_delivery(Some(&"0".repeat(64)), &reply),
+        DeliveryAck::Unauthorized
+    ));
+    assert_eq!(
+        fixture
+            .intake
+            .state
+            .events(&task_id)
+            .await
+            .expect("events")
+            .len(),
+        before
+    );
+    drop(tracker);
+
+    // A review the pass reaches the tracker with, then the work ends. A cold pass
+    // reports both, and a later boot reads the finished report back.
+    fixture
+        .intake
+        .state
+        .open_thread(
+            &task_id,
+            ThreadKind::ReadyForReview,
+            "Review",
+            "Please review the work.",
+            None,
+        )
+        .await
+        .expect("a review thread");
+    fixture
+        .intake
+        .state
+        .append_events(&task_id, &[paused()])
+        .await
+        .expect("the review pause");
+    let (tracker, work) = cold_invocation(&fixture.intake).await;
+    tracker
+        .run_once(&work)
+        .await
+        .expect("the review is reported");
+    assert!(
+        provider
+            .statuses()
+            .iter()
+            .any(|id| id.as_str() == "state-review"),
+        "the review state did not reach the tracker"
+    );
+    drop(tracker);
+
+    fixture
+        .intake
+        .state
+        .append_events(
+            &task_id,
+            &[TaskHistoryEvent::TaskCompleted {
+                execution_status: TaskExecutionStatus::Completed,
+            }],
+        )
+        .await
+        .expect("the completion");
+    let (tracker, work) = cold_invocation(&fixture.intake).await;
+    tracker
+        .run_once(&work)
+        .await
+        .expect("the completion is reported");
+    assert!(
+        provider
+            .statuses()
+            .iter()
+            .any(|id| id.as_str() == "state-done"),
+        "the completion did not reach the tracker"
+    );
+    assert!(
+        cursor_of(&fixture.intake, &task_id)
+            .await
+            .expect("a cursor")
+            .1,
+        "the report did not finish"
+    );
+    drop(tracker);
+
+    // The task ended: a redelegation replays the same task rather than founding one.
+    match commit(&fixture.intake, &fake, "delivery-2", &body, &secret)
+        .await
+        .map_err(reason)
+        .expect("the redelegation is answered")
+    {
+        IntakeOutcome::Replayed { task_id: replayed } => assert_eq!(replayed, task_id),
+        other => panic!("a redelegation founded a second task: {other:?}"),
+    }
+    assert_eq!(task_ids(&fixture.intake).await, vec![task_id.clone()]);
+
+    drop(provider);
+    fixture.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_coordinator_reports_questions_replies_and_completion() {
+    journey_reports_questions_replies_and_completion().await;
+}
+
+// The Vercel recipe's wake consumer invokes `{"type":"tick"}`. This drives the real
+// binary against an isolated schema and a local provider: the tick's bounded Linear
+// pass reports the task's question out of the durable ledger, and the replay of the
+// same wake writes nothing more. No sandbox is grown because the only task is
+// waiting on the operator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tick_command_runs_the_bounded_linear_pass() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let provider = ProviderFixture::start().await;
+    let root = fixture.root.path();
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let body = delegation(USER_A, "session-1", "issue-1");
+    let task_id = match commit(&fixture.intake, &fake, "delivery-1", &body, &secret)
+        .await
+        .map_err(reason)
+        .expect("the delegation is admitted")
+    {
+        IntakeOutcome::Committed { task_id } => task_id,
+        other => panic!("a fresh delegation did not commit: {other:?}"),
+    };
+    sleep(Duration::from_millis(20)).await;
+    fixture
+        .intake
+        .state
+        .open_thread(
+            &task_id,
+            ThreadKind::BlockingQuestion,
+            "Which way?",
+            "Tell me which way to go.",
+            None,
+        )
+        .await
+        .expect("a blocking question");
+    fixture
+        .intake
+        .state
+        .append_events(&task_id, &[paused()])
+        .await
+        .expect("the pause");
+
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    write(
+        &config(root).serve_settings_path(),
+        &toml::to_string(&settings(Some(store), &secret)).expect("serve.toml"),
+    );
+    let tick = br#"{"version":1,"request":{"type":"tick"}}"#;
+    let first = once_cli(root, &["--json"], tick);
+    let result = machine_result(&first, true);
+    assert_eq!(result["status"], "idle");
+    assert_eq!(
+        provider.comments(),
+        1,
+        "the tick did not report the question"
+    );
+    let second = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&second, true)["status"], "idle");
+    assert_eq!(
+        provider.comments(),
+        1,
+        "a replayed tick posted the question again"
+    );
+
+    // A signed reply arrives as its own Linear delivery. The one-shot route records
+    // it in the durable ledger (a delegation-create is the intake's, this is the
+    // tracker's), returns `recorded`, and a replay is `duplicate` and writes nothing.
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let reply = prompted("session-1", "activity-tick-reply", "this way");
+    let reply_envelope = |delivery: &str| {
+        json!({"version": 1, "request": {
+            "type": "linear",
+            "body_base64": STANDARD.encode(&reply),
+            "signature": sign(&secret, &reply),
+            "delivery_id": delivery
+        }})
+        .to_string()
+    };
+    let recorded = once_cli(root, &["--json"], reply_envelope("reply-1").as_bytes());
+    assert_eq!(machine_result(&recorded, true)["status"], "recorded");
+    let duplicate = once_cli(root, &["--json"], reply_envelope("reply-1").as_bytes());
+    assert_eq!(machine_result(&duplicate, true)["status"], "duplicate");
+
+    // The next cold pass answers the queued reply. This test is about the delivery,
+    // not the turn, so the task is marked carried from another machine: it is not due,
+    // the tick claims nothing, and the pass still records the reply.
+    fixture
+        .intake
+        .state
+        .append_events(
+            &task_id,
+            &[TaskHistoryEvent::TaskArrivedFrom {
+                address: "another-machine".to_owned(),
+            }],
+        )
+        .await
+        .expect("the task is carried");
+    let answering = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&answering, true)["status"], "idle");
+    assert_eq!(replies_recorded(&fixture.intake, &task_id).await, 1);
+    let read = fixture
+        .intake
+        .state
+        .get(&task_id)
+        .await
+        .expect("the task")
+        .expect("the task is there");
+    assert_eq!(read.facts.execution_status, TaskExecutionStatus::Pending);
+    assert_eq!(
+        provider.comments(),
+        1,
+        "answering the reply posted the question again"
+    );
+    // A replay of the same cold tick writes nothing new.
+    let activities_after_answer = provider.activities();
+    let replay_answer = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&replay_answer, true)["status"], "idle");
+    assert_eq!(provider.activities(), activities_after_answer);
+
+    // The task waits again, and the pass reports the pause. A provider that refuses the
+    // report surfaces a bounded retry deadline; the next tick, with no new webhook,
+    // progresses and clears it. A paused task has no keepalive to mask the short retry.
+    fixture
+        .intake
+        .state
+        .append_events(&task_id, &[paused()])
+        .await
+        .expect("the task waits again");
+    provider.refuse_next_activities(2);
+    let refused = once_cli(root, &["--json"], tick);
+    let refused = machine_result(&refused, true);
+    assert_eq!(refused["status"], "idle");
+    assert!(
+        refused["retry_after_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms > 0 && ms < 60_000),
+        "a refused report did not surface a short retry: {refused}"
+    );
+    assert!(provider.refused() >= 1, "the provider refused nothing");
+    let recovered = once_cli(root, &["--json"], tick);
+    let recovered = machine_result(&recovered, true);
+    assert_eq!(recovered["status"], "idle");
+    assert!(
+        recovered.get("retry_after_ms").is_none(),
+        "the refused report did not clear: {recovered}"
+    );
+    assert!(
+        provider.activities().len() > activities_after_answer.len(),
+        "the pause was never reported after the retry"
+    );
+
+    drop(provider);
+    fixture.cleanup().await;
+}
+
+// A failure after the store owner is taken must give it back. A missing Linear secret
+// is an ordinary configuration error; if the owner row is stranded, every later
+// invocation is refused as a busy store and the operator must reconcile by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_coordinator_initialization_releases_the_store_owner() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    let mut broken = settings(Some(store.clone()), &fixture.secret);
+    // The webhook secret names an environment variable that is not set, so building
+    // the coordinator fails after the tick has already taken the store owner.
+    broken.tracker = Some(LinearSettings {
+        client_id: CLIENT_ID.to_owned(),
+        public_url: format!("https://{WORKSPACE}.example.com"),
+        listen: "127.0.0.1:0".to_owned(),
+        client_secret: Some("fixture-secret".to_owned()),
+        webhook_secret: None,
+        client_secret_env: "ALTITUDE_TEST_UNSET_CLIENT".to_owned(),
+        webhook_secret_env: "ALTITUDE_TEST_UNSET_WEBHOOK".to_owned(),
+    });
+    let failed = super::super::once::tick(&fixture.intake.config, &broken, None).await;
+    assert!(
+        failed.is_err(),
+        "a missing webhook secret should fail the tick"
+    );
+    // A new process reads the store back and finds the owner row gone.
+    let reopened = TaskState::open(&fixture.intake.config, Some(&store))
+        .await
+        .expect("the store reopens");
+    assert!(
+        reopened
+            .held_owner()
+            .await
+            .expect("the owner row")
+            .is_none(),
+        "a failed initialization stranded the store owner"
+    );
+    let owner = reopened
+        .acquire_owner("a-second-invocation")
+        .await
+        .expect("the store is reachable")
+        .expect("the owner was released");
+    owner
+        .release_checked()
+        .await
+        .expect("the second invocation releases");
+    fixture.cleanup().await;
+}
+
+// A signed delivery from another workspace is not this coordinator's to record, and
+// deciding that must reach no provider: no credential refresh and no API call before
+// the event is known to be this machine's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ignored_foreign_delivery_makes_no_provider_call() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let provider = ProviderFixture::start().await;
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    let intake = LinearIntake::open(
+        &fixture.intake.config,
+        &settings(Some(store), &fixture.secret),
+    )
+    .await
+    .expect("the intake opens");
+
+    let calls_before = provider.calls();
+    let foreign = prompted_in("another-workspace", "session-x", "activity-x", "hello");
+    let signature = sign(&fixture.secret, &foreign);
+    // The route's first half: a delegation-create is the intake's, and this is not one,
+    // so the intake ignores it without a provider call.
+    assert!(matches!(
+        intake
+            .commit("delivery-x", &signature, &foreign)
+            .await
+            .map_err(reason),
+        Ok(IntakeOutcome::Ignored { .. })
+    ));
+    // The route's second half: classify before any due refresh. The foreign event is
+    // refused, and the provider was never asked for anything.
+    let tracker = intake
+        .coordinator_tracker(false)
+        .await
+        .expect("a tracker without a refresh")
+        .expect("the durable ledger is external");
+    assert!(matches!(
+        tracker.accept_delivery(Some(&signature), &foreign),
+        DeliveryAck::Ignored(_) | DeliveryAck::Rejected(_)
+    ));
+    assert_eq!(
+        provider.calls(),
+        calls_before,
+        "an ignored foreign delivery reached the provider"
+    );
+
+    drop(tracker);
+    drop(provider);
+    fixture.cleanup().await;
+}
+
+// The same release, across processes: a real invocation fails its coordinator setup
+// and leaves, then a second real invocation takes the store. Were the owner stranded
+// the second would be refused as store_busy for as long as the row lived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_process_acquires_the_store_after_a_failed_initialization() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let root = fixture.root.path();
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    let mut broken = settings(Some(store.clone()), &fixture.secret);
+    broken.tracker = Some(LinearSettings {
+        client_id: CLIENT_ID.to_owned(),
+        public_url: format!("https://{WORKSPACE}.example.com"),
+        listen: "127.0.0.1:0".to_owned(),
+        client_secret: Some("fixture-secret".to_owned()),
+        webhook_secret: None,
+        client_secret_env: "ALTITUDE_TEST_UNSET_CLIENT".to_owned(),
+        webhook_secret_env: "ALTITUDE_TEST_UNSET_WEBHOOK".to_owned(),
+    });
+    write(
+        &config(root).serve_settings_path(),
+        &toml::to_string(&broken).expect("serve.toml"),
+    );
+    let tick = br#"{"version":1,"request":{"type":"tick"}}"#;
+    let failed = once_cli(root, &["--json"], tick);
+    assert!(
+        !failed.status.success(),
+        "a missing webhook secret should fail the tick: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // The next invocation reads a free store: no store_busy, just an idle pass.
+    write(
+        &config(root).serve_settings_path(),
+        &toml::to_string(&settings(Some(store), &fixture.secret)).expect("serve.toml"),
+    );
+    let recovered = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&recovered, true)["status"], "idle");
+    fixture.cleanup().await;
 }
