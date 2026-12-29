@@ -58,29 +58,33 @@ async function object(request, maximum) {
 }
 
 // The caller supplies stable coordinator configuration, identity and operator state.
-export function nativeOnce({ binary = 'altitude', config, dataDir, env = process.env } = {}) {
+export function nativeOnce({ binary = 'altitude', config, dataDir, env = process.env, cwd, timeoutMs } = {}) {
   const args = ['serve'];
   if (config) args.push('--config', config);
   if (dataDir) args.push('--data-dir', dataDir);
   args.push('once', '--json');
   return input => new Promise((resolve, reject) => {
-    const child = spawn(binary, args, { env, stdio: ['pipe', 'pipe', 'ignore'] });
-    let length = 0;
+    const child = spawn(binary, args, { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
+    let length = 0, failure;
     const chunks = [];
-    child.on('error', reject);
-    child.stdin.on('error', reject);
+    const stop = error => {
+      if (!failure) { failure = error; child.kill('SIGKILL'); }
+    };
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => stop(new Error('native invocation timed out')), timeoutMs);
+    child.on('error', error => { failure ??= error; });
+    child.stdin.on('error', stop);
     child.stdout.on('data', chunk => {
       length += chunk.length;
-      if (length > OUTPUT) {
-        child.kill();
-        reject(new Error('native response too large'));
-      } else {
-        chunks.push(chunk);
-      }
+      if (length > OUTPUT) stop(new Error('native response too large'));
+      else if (!failure) chunks.push(chunk);
     });
+    // The deployment may release its temporary files and credentials when this
+    // promise settles. Wait for the child to actually close, including on failure.
     child.on('close', (code, signal) => {
+      clearTimeout(timer);
       try {
-        if (signal || code === null || length > OUTPUT) throw new Error('native invocation failed');
+        if (failure) throw failure;
+        if (signal || code === null) throw new Error('native invocation failed');
         const document = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (document?.version !== 1 || typeof document.status !== 'string') throw new Error('invalid native response');
         resolve({ code, document });

@@ -1,0 +1,238 @@
+# Vercel Sandbox worker hooks
+
+Use these hooks with the [event-driven coordinator](../README.md) to let native
+`altitude serve once --json` directly start and release a named Vercel Sandbox.
+There is no second task store or worker launch ledger. Native altitude owns the
+claim, grant and release obligation; the hook owns the physical VM side effect.
+
+## Configure a worker
+
+Install the pinned `@vercel/sandbox` dependency in this example. Supply a pinned
+worker image with the Linux `altitude` binary and the tools/profiles your tasks
+need. Build an image for your own workload using the worker requirements in
+`altitude serve worker --help`. The hook uses your deployer's existing Vercel
+project and team and does not create a Vercel project or a reusable VM.
+
+Provide a trusted configuration module (`/app/worker-config.mjs`, for example):
+
+```js
+export default {
+  image: 'your-registry/altitude-worker@sha256:<exact-image-digest>',
+  binary: '/usr/local/bin/altitude',
+  timeout: 300_000,
+  vcpus: 2,
+  region: 'fra1',
+  networkPolicy: { allow: ['your-coordinator.example'] },
+  env: {}, // only explicitly scoped worker variables; not coordinator credentials
+};
+```
+
+The image must be ready to run as the sandbox's ordinary user. Adjust the
+network allow-list for the tools each workload needs. For a protected Vercel
+preview, use a deployment-scoped, short-lived ingress transform matching the
+worker POST route; never copy a coordinator's OIDC or database credential into
+the VM's environment.
+
+Set `ALTITUDE_VERCEL_WORKER_CONFIG` to the absolute configuration path,
+`ALTITUDE_VERCEL_PROJECT_ID`, `ALTITUDE_VERCEL_TEAM_ID`, and the Function's
+short-lived `VERCEL_OIDC_TOKEN` in the **coordinator** environment. The token must match that exact project and team and be unexpired. The SDK
+receives that explicit scope on every request. In `serve.toml`:
+
+```toml
+[workers]
+https_url = "https://your-coordinator.example/worker"
+provision = "node /app/vercel/worker.mjs provision"
+deprovision = "node /app/vercel/worker.mjs deprovision"
+max = 2
+provision_timeout_secs = 120
+deprovision_timeout_secs = 120
+```
+
+Allow the tick invocation enough time for these scripts. Use your existing
+provider configuration for durable state, Blob/checkpoints, HTTP routing and
+queue delivery. This is the compute-side recipe, not a complete hosted deployment.
+
+A native worker name always maps to the same disposable Sandbox name. A retry
+reuses a running VM, and an atomic marker in that VM prevents a second worker
+launch if the first detached command's acknowledgement was lost. The hook launches against the exact SDK session, avoiding the SDK's
+automatic resume behavior if the session stops between lookup and launch. A stopped
+named VM is not resumed automatically: inspect the native claim
+and provider state before recovery. Release exits successfully only if a fresh
+lookup shows the exact disposable VM stopped or absent; auth failures, still-stopping
+VMs, and ambiguous provider responses leave the native obligation pending.
+
+## Verify
+
+```sh
+ALTITUDE_TEST_BINARY=/absolute/path/to/altitude node --test examples/event-driven/vercel/worker.test.mjs
+```
+
+This runs real native `serve once` against temporary SQLite, invokes the actual
+provision script with a local SDK fixture, and verifies repeated dispatch keeps
+the same named VM and launches exactly one process. It also checks the release
+contract and scoped credentials. No provider API call, VM, network credential
+or model inference is used by these tests. A real pinned worker image and live
+Vercel provision/release journey remain the deployer's acceptance test.
+
+With the pinned SDK installed, also exercise its actual HTTP serialization and
+stop-race behavior offline (the test substitutes an HTTP transport, not the SDK):
+
+```sh
+ALTITUDE_TEST_VERCEL_SDK=@vercel/sandbox node --test examples/event-driven/vercel/worker.test.mjs
+```
+
+Provider API reference: [Vercel Sandbox](https://vercel.com/docs/sandbox).
+
+## Private checkpoints with Vercel Blob
+
+With a private Blob store already linked to the coordinator deployment, use
+`createBlobBridge` from `blob.mjs`. It adapts the native checkpoint transport
+to Vercel Blob's SDK on a **loopback-only** port; no S3 service is created.
+Native state records the durable object reference, not a local file or a
+credential. Keep the port, store ID and prefix stable across cold boots and
+deployments; dedicate a prefix to one coordinator. A changed endpoint or store
+ID changes native checkpoint identity.
+
+```js
+import * as blob from '@vercel/blob';
+import { createBlobBridge } from './blob.mjs';
+
+const bridge = await createBlobBridge(blob); // create once per coordinator instance
+const lease = bridge.issue({
+  storeId: process.env.BLOB_STORE_ID,
+  oidcToken: process.env.VERCEL_OIDC_TOKEN,
+  prefix: 'altitude/your-coordinator',
+});
+try {
+  // Materialize lease.settings in the native [checkpoints] table.
+  // Pass lease.env only to the native coordinator invocation.
+  // Do not forward them to the worker or expose the bridge over HTTP.
+} finally {
+  lease.dispose();
+}
+```
+
+The bridge issues a distinct ephemeral capability for each invocation, with
+a five-minute maximum lifetime. This is a private loopback compatibility
+transport, not an S3 authentication server. It validates each checkpoint key,
+size and upload checksum, and never overwrites a stored checkpoint. If a
+provider acknowledgement is lost, it accepts a replay only when exact bytes
+are present. Native's expanded checkpoint limit is 16 MiB. Keep the bridge
+lease alive through the native invocation; do not renew it in the worker.
+In a deployment, use the same fixed port on every coordinator instance.
+
+```sh
+node --test examples/event-driven/vercel/blob.test.mjs
+```
+
+The test uses the real local HTTP bridge with an in-memory SDK transport:
+it exercises a 12 MiB opaque checkpoint, lost-write acknowledgement, conflicting
+replay, cold restart with unchanged store identity and new lease, and exact
+read/delete. No hosted resources are created.
+
+## Connect the cold-boot coordinator and durable wakes
+
+The native binary remains the task engine. The Vercel deployment supplies a
+known Linux build, the worker image/config above, a **dedicated external
+Postgres database**, a private Blob store, and the queue callback. Initialize
+the selected native external store once with `altitude serve store init`
+using a native config selecting Postgres and its connection environment.
+Do not initialize new state on every cold boot.
+
+Keep the following values in the deployment's secret configuration:
+
+- The base64 contents of the native coordinator's `serve/identity.key`
+  (32 bytes), and the contents of `serve/workers.secret` (64 hex characters).
+  Restore these exact keys on every deployment. New values mean a different
+  identity or invalid existing worker grants.
+- The native operator public key(s) and their ordinary `config.toml` contents,
+  enrolled by the deployer. Neither the task's input nor the worker selects
+  these settings. Never include a private operator key.
+- The dedicated Postgres connection, private Blob store ID, a stable Blob
+  prefix, explicit Vercel project/team IDs and pinned worker image/config.
+
+For example, the shared server-side module for the HTTP handler and the
+trusted queue route can be this small:
+
+```js
+import { QueueClient } from '@vercel/queue';
+import { getVercelOidcToken } from '@vercel/oidc';
+import * as blob from '@vercel/blob';
+import { createBlobBridge } from './blob.mjs';
+import { coldInvocation } from './invocation.mjs';
+import { queuedCoordinator } from './wake.mjs';
+
+const bridge = await createBlobBridge(blob);
+const invoke = coldInvocation({
+  binary: '/app/bin/altitude',
+  workerUrl: 'https://your-coordinator.example/worker',
+  workerConfig: '/app/worker-config.mjs',
+  projectId: process.env.ALTITUDE_VERCEL_PROJECT_ID,
+  teamId: process.env.ALTITUDE_VERCEL_TEAM_ID,
+  databaseUrl: process.env.DATABASE_URL,
+  identity: process.env.ALTITUDE_COORDINATOR_IDENTITY,
+  workerSecret: process.env.ALTITUDE_WORKERS_SECRET,
+  operators: JSON.parse(process.env.ALTITUDE_OPERATORS_JSON),
+  bridge,
+  storeId: process.env.BLOB_STORE_ID,
+  prefix: 'altitude/your-coordinator',
+  getOidcToken: getVercelOidcToken,
+});
+const queue = new QueueClient({
+  region: 'fra1',
+  deploymentId: process.env.VERCEL_DEPLOYMENT_ID,
+});
+export const altitude = queuedCoordinator({
+  invoke, queue, topic: 'altitude-wake',
+  deployment: process.env.VERCEL_DEPLOYMENT_ID,
+});
+export const wakeCallback = queue.handleCallback(altitude.consume, {
+  visibilityTimeoutSeconds: 300,
+  retry: (_error, meta) => meta.deliveryCount >= 3
+    ? { acknowledge: true } : { afterSeconds: 15 },
+});
+```
+
+Route the existing root-level `/operator/*` and `/worker` POST requests to
+`altitude.fetch(request)`. Use a separate queue-only route exporting
+`wakeCallback`, and register the same queue topic in the deployment's trigger
+configuration. E.g. for an App Router callback function:
+
+```json
+{
+  "functions": {
+    "app/api/wake/route.js": {
+      "maxDuration": 300,
+      "experimentalTriggers": [
+        {"type":"queue/v2beta","topic":"altitude-wake","maxDeliveries":3,"maxConcurrency":1}
+      ]
+    }
+  }
+}
+```
+
+Keep the callback protected as an infrastructure route and use the SDK to
+validate and receive actual queue messages; never expose `altitude.consume`
+or `altitude.tick` directly to an ordinary HTTP caller. Use one deployment
+scope and topic, and a trusted periodic tick for missed wakeups and
+future-due work. Alert on repeated native failures. No queue message contains
+a task, grant, operator proof or credential. Native task state decides
+which work is due, not the queue. The coordinator child has a 260-second
+limit; give the function more time than that and size resources/concurrency
+for its configured worker-hook timeouts. A crashed store owner is not
+automatically cleared.
+
+This example covers the native CLI path. Enabling the Linear webhook also
+requires durable installation/OAuth credentials beyond the per-invocation
+files here; this recipe does not enable Linear OAuth or claim that a
+serverless tracker installation has been migrated.
+
+The local tests use the published native binary to show that valid signed
+input reaches the enrolled project and external-store path after separate
+cold boots, while foreign proofs/projects are refused. They deliberately
+use an invalid external database configuration so no database or cloud
+resource is contacted, and verify ephemeral files are removed. A queue
+fixture proves only scoped wake hints are accepted and failed ticks retry.
+For a runnable hosted deployment, supply the worker image and framework
+entry points; the real Postgres/Blob/Sandbox acceptance journey remains a
+separate test of your configuration.
