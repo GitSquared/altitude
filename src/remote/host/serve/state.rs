@@ -148,6 +148,36 @@ pub(super) async fn create_task(
     }
 }
 
+pub(super) async fn fail_stopped_worker(
+    config: &Config,
+    settings: &ServeSettings,
+    task: &str,
+    turn: &str,
+    worker: &str,
+    yes: bool,
+) -> Result<(), Box<dyn Error>> {
+    use crate::task::store::SettleOutcome;
+    if !yes {
+        return Err(
+            "pass --yes once you have established the named worker cannot execute this turn again"
+                .into(),
+        );
+    }
+    let state = TaskState::open(config, settings.store.as_ref()).await?;
+    match state.fail_stopped_https_worker(task, turn, worker).await? {
+        SettleOutcome::Settled => println!("failed {task} {turn}"),
+        SettleOutcome::AlreadySettled => println!("replayed {task} {turn}"),
+        SettleOutcome::Refused => {
+            return Err(
+                "the recovery was refused: the turn is not this exact stopped worker's, or it already ended with a different result"
+                    .into(),
+            )
+        }
+        SettleOutcome::Contended => return Err("the task changed during recovery".into()),
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(super) enum SubmitRefusal {
     // The operator has no settings on this machine, no such project, or no agent chosen.
