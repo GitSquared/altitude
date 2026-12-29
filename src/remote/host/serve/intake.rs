@@ -193,10 +193,19 @@ impl LinearIntake {
         };
         // Only now, with the request authenticated and authorized, does a due token
         // refresh touch the provider: the eligibility reads below need the fresh token.
+        // The refresh is bound to the identity just authorized, so a reinstall in
+        // between cannot make it refresh or use another workspace or app.
+        let workspace_id = credentials.workspace_id.clone();
+        let app_user_id = credentials.app_user_id.clone();
         let credentials = match &self.installation {
-            Some(durable) => installation::refresh_credentials(durable, &self.settings)
-                .await
-                .map_err(IntakeRefusal::Unavailable)?,
+            Some(durable) => installation::refresh_credentials(
+                durable,
+                &self.settings,
+                &workspace_id,
+                &app_user_id,
+            )
+            .await
+            .map_err(IntakeRefusal::Unavailable)?,
             None => credentials,
         };
         let source = LinearAutomation::new(

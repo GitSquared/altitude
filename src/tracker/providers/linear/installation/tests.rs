@@ -26,13 +26,23 @@ const WORKSPACE: &str = "workspace-1";
 const APP_USER: &str = "app-user-1";
 
 fn credentials(access: &str, refresh: &str, expires_at_ms: i64) -> AppCredentials {
+    credentials_for(access, refresh, expires_at_ms, WORKSPACE, APP_USER)
+}
+
+fn credentials_for(
+    access: &str,
+    refresh: &str,
+    expires_at_ms: i64,
+    workspace_id: &str,
+    app_user_id: &str,
+) -> AppCredentials {
     serde_json::from_value(json!({
         "access_token": access,
         "refresh_token": refresh,
         "expires_at_ms": expires_at_ms,
-        "workspace_id": WORKSPACE,
+        "workspace_id": workspace_id,
         "workspace_name": "Workspace",
-        "app_user_id": APP_USER,
+        "app_user_id": app_user_id,
     }))
     .expect("a Linear credential")
 }
@@ -226,8 +236,8 @@ async fn concurrent_refresh_rotates_once_and_fences() {
         .expect("seed the installation");
     let refresher = FakeRefresher::new(Behavior::Rotate);
     let (left, right) = tokio::join!(
-        durable.refresh(CLIENT_ID, &refresher, now_ms()),
-        durable.refresh(CLIENT_ID, &refresher, now_ms()),
+        durable.refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms()),
+        durable.refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms()),
     );
     let left = left.expect("the left refresh");
     let right = right.expect("the right refresh");
@@ -290,7 +300,9 @@ async fn a_refused_refresh_is_recorded_and_not_retried() {
         .expect("seed the installation");
     let refresher = FakeRefresher::new(Behavior::Revoked);
     assert!(matches!(
-        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        durable
+            .refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms())
+            .await,
         Ok(RefreshOutcome::Revoked)
     ));
     assert_eq!(refresher.calls(), 1);
@@ -302,7 +314,9 @@ async fn a_refused_refresh_is_recorded_and_not_retried() {
     assert!(stored.needs_reinstall);
     // Once recorded, a later boot fails closed without asking the provider again.
     assert!(matches!(
-        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        durable
+            .refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms())
+            .await,
         Ok(RefreshOutcome::Revoked)
     ));
     assert_eq!(refresher.calls(), 1, "a recorded refusal is not retried");
@@ -325,7 +339,9 @@ async fn a_transient_refresh_leaves_the_pair_for_a_later_boot() {
         .expect("seed the installation");
     let refresher = FakeRefresher::new(Behavior::Transient);
     assert!(matches!(
-        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        durable
+            .refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms())
+            .await,
         Ok(RefreshOutcome::Failed { .. })
     ));
     let stored = durable
@@ -433,7 +449,7 @@ FOR EACH ROW EXECUTE FUNCTION altitude_fail_linear_update();
     .expect("the failure trigger");
     assert!(
         durable
-            .refresh(CLIENT_ID, &refresher, now_ms())
+            .refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms())
             .await
             .is_err(),
         "the write must fail"
@@ -455,7 +471,9 @@ FOR EACH ROW EXECUTE FUNCTION altitude_fail_linear_update();
         .await
         .expect("drop the trigger");
     assert!(matches!(
-        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        durable
+            .refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms())
+            .await,
         Ok(RefreshOutcome::Refreshed { revision: 2 })
     ));
     assert_eq!(
@@ -473,5 +491,56 @@ FOR EACH ROW EXECUTE FUNCTION altitude_fail_linear_update();
             .refresh_token(),
         "recovered-refresh"
     );
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn a_replacement_with_another_identity_is_refused_without_a_provider_call() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    let authorized = credentials("old-access", "old-refresh", now_ms() - 1_000);
+    durable
+        .save(CLIENT_ID, &authorized, InstallEdge::Insert, now_ms())
+        .await
+        .expect("seed the installation the request was authorized against");
+
+    // An operator reinstalls a different workspace/app under the same client id while
+    // the request is in flight.
+    durable
+        .save(
+            CLIENT_ID,
+            &credentials_for(
+                "other-access",
+                "other-refresh",
+                now_ms() - 1_000,
+                "other-workspace",
+                "other-app-user",
+            ),
+            InstallEdge::Match(1),
+            now_ms(),
+        )
+        .await
+        .expect("the replacement");
+
+    let refresher = FakeRefresher::new(Behavior::Rotate);
+    assert!(matches!(
+        durable
+            .refresh(CLIENT_ID, WORKSPACE, APP_USER, &refresher, now_ms())
+            .await,
+        Ok(RefreshOutcome::Foreign)
+    ));
+    assert_eq!(
+        refresher.calls(),
+        0,
+        "a mismatched identity never reaches the provider"
+    );
+    let stored = durable
+        .load(CLIENT_ID)
+        .await
+        .expect("read")
+        .expect("installed");
+    assert_eq!(stored.credentials.workspace_id, "other-workspace");
+    assert_eq!(stored.revision, 2, "the replacement is untouched");
     drop_schema(&admin, &schema).await;
 }

@@ -58,6 +58,12 @@ impl TryFrom<InstallationRow> for StoredInstallation {
     }
 }
 
+impl StoredInstallation {
+    fn same_identity(&self, workspace_id: &str, app_user_id: &str) -> bool {
+        self.credentials.workspace_id == workspace_id && self.credentials.app_user_id == app_user_id
+    }
+}
+
 /// Whether a write may only insert, or may replace only if the installation is still
 /// at a named revision.
 #[derive(Clone, Copy)]
@@ -87,6 +93,9 @@ pub enum RefreshOutcome {
     },
     NotDue,
     NotInstalled,
+    /// The stored installation no longer names the workspace/app the request was
+    /// authorized against, so it was not refreshed at all.
+    Foreign,
     /// The provider refused the refresh, or the store already recorded a refusal.
     Revoked,
     /// Another writer won the fence between the read and the write.
@@ -212,13 +221,19 @@ impl DurableInstallation {
         }
     }
 
-    /// Refresh one installation if it is due. The per-installation advisory lock and
-    /// the row lock are held across the exchange, so two concurrent invocations do one
-    /// refresh between them. A rejected refresh is recorded as needing reinstall; a
-    /// transient failure leaves the pair untouched for a later boot.
+    /// Refresh one installation if it is due, bound to the workspace/app the request
+    /// was authorized against. The per-installation advisory lock and the row lock are
+    /// held across the exchange, so two concurrent invocations do one refresh between
+    /// them. The stored identity is checked under that lock before the provider call,
+    /// so a reinstall that changed the workspace or app is refused rather than
+    /// refreshed; a same-identity rotation proceeds. A rejected refresh is recorded as
+    /// needing reinstall; a transient failure leaves the pair untouched for a later
+    /// boot.
     pub async fn refresh(
         &self,
         client_id: &str,
+        workspace_id: &str,
+        app_user_id: &str,
         refresher: &dyn TokenRefresher,
         now_ms: i64,
     ) -> Result<RefreshOutcome, String> {
@@ -241,6 +256,10 @@ impl DurableInstallation {
             return Ok(RefreshOutcome::NotInstalled);
         };
         let stored = StoredInstallation::try_from(row)?;
+        if !stored.same_identity(workspace_id, app_user_id) {
+            transaction.rollback().await.ok();
+            return Ok(RefreshOutcome::Foreign);
+        }
         if stored.needs_reinstall {
             transaction.rollback().await.ok();
             return Ok(RefreshOutcome::Revoked);
@@ -368,20 +387,34 @@ pub async fn current_credentials(
 }
 
 /// Refresh the installation only now that the request is authorized, and only when the
-/// token is due. A revoked authorization refuses; a transient failure refuses this
-/// request and leaves the stored pair for a later boot.
+/// token is due. The refresh is bound to the authorized workspace and app: if an
+/// operator reinstalled a different one in between, it is refused before the provider
+/// is called and again after the final read. A revoked authorization refuses; a
+/// transient failure refuses this request and leaves the stored pair for a later boot.
 pub async fn refresh_credentials(
     durable: &DurableInstallation,
     settings: &ServeSettings,
+    workspace_id: &str,
+    app_user_id: &str,
 ) -> Result<AppCredentials, String> {
     let tracker = tracker_of(settings)?;
     let client_id = tracker.client_id.as_str();
     let refresher = OAuthRefresher::new(tracker.clone());
-    match durable.refresh(client_id, &refresher, now_ms()).await? {
+    match durable
+        .refresh(client_id, workspace_id, app_user_id, &refresher, now_ms())
+        .await?
+    {
         RefreshOutcome::NotInstalled => {
             return Err(
                 "the Linear app is not installed in this durable store; run \
                  `altitude serve connect linear` with this store configured"
+                    .into(),
+            );
+        }
+        RefreshOutcome::Foreign => {
+            return Err(
+                "the Linear installation was replaced with a different workspace or app \
+                 while this request was being authorized"
                     .into(),
             );
         }
@@ -413,6 +446,13 @@ pub async fn refresh_credentials(
         return Err(
             "the Linear app authorization was refused; run `altitude serve connect linear` with \
              this store configured to install it again"
+                .into(),
+        );
+    }
+    if !stored.same_identity(workspace_id, app_user_id) {
+        return Err(
+            "the Linear installation was replaced with a different workspace or app while this \
+             request was being authorized"
                 .into(),
         );
     }
