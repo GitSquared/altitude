@@ -380,6 +380,8 @@ const TASK_MODE: &str = "Create a runnable task in the task store this remote's 
 
 const CREATE_TASK_ABOUT: &str = "Create one task through the same task rules the resident uses, keyed by a delivery id the caller keeps across retries. The task is created pending, so the next `serve once` claims it.";
 
+const FAIL_STOPPED_WORKER_ABOUT: &str = "Record the ordinary failure of an HTTPS worker that stopped after its turn durably started but before returning a result, keeping the release obligation that worker still owes. Name the exact task, turn and worker, and pass --yes only once you have established the named worker cannot execute that turn again; a turn that already ended with a genuine checkpoint or a different result is refused, never replaced.";
+
 #[derive(Debug, Args)]
 pub struct TaskArgs {
     #[command(subcommand)]
@@ -390,6 +392,36 @@ pub struct TaskArgs {
 pub enum TaskCommand {
     #[command(about = CREATE_TASK_ABOUT)]
     Create(CreateTaskArgs),
+    #[command(hide = true, about = FAIL_STOPPED_WORKER_ABOUT)]
+    FailStoppedWorker {
+        #[arg(
+            long,
+            value_name = "ID",
+            display_order = 1,
+            help = "The task whose turn stopped"
+        )]
+        task: String,
+        #[arg(
+            long,
+            value_name = "ID",
+            display_order = 2,
+            help = "The exact turn the stopped worker started"
+        )]
+        turn: String,
+        #[arg(
+            long,
+            value_name = "NAME",
+            display_order = 3,
+            help = "The exact HTTPS worker that stopped"
+        )]
+        worker: String,
+        #[arg(
+            long,
+            display_order = 4,
+            help = "Confirm you have established the named worker cannot execute this turn again"
+        )]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -336,6 +336,65 @@ impl TaskState {
         }
     }
 
+    // Coordinator-local administrative recovery only: the caller has independently
+    // established the exact named worker cannot execute again, and no HTTP client
+    // reaches this authority.
+    pub(crate) async fn fail_stopped_https_worker(
+        &self,
+        task_id: &str,
+        turn_id: &str,
+        worker: &str,
+    ) -> Result<SettleOutcome, TaskError> {
+        use crate::task::TurnOutcome;
+        const ERROR: &str = "the HTTPS worker stopped without returning a result";
+        let exact_worker = worker.strip_prefix("https-").is_some_and(|id| {
+            uuid::Uuid::parse_str(id)
+                .is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == id)
+        });
+        let exact_turn = turn_id.strip_prefix("worker-").is_some_and(|id| {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if !exact_worker || !exact_turn {
+            return Ok(SettleOutcome::Refused);
+        }
+        let batch = [
+            TaskHistoryEvent::TurnEnded {
+                turn_id: turn_id.into(),
+                outcome: TurnOutcome::Failed,
+                exit_code: None,
+            },
+            TaskHistoryEvent::ExecutionFailed {
+                execution_status: TaskExecutionStatus::Failed,
+                error: ERROR.into(),
+            },
+            TaskHistoryEvent::SandboxRemoved { has_sandbox: false },
+            TaskHistoryEvent::SandboxReleasing {
+                sandbox_id: worker.into(),
+            },
+        ];
+        let result = record_settle_on(self, task_id, turn_id, Some(worker), &batch).await?;
+        // A checkpoint or a different ending may have won the race. Generic
+        // already-ended is not proof this recovery was the write that landed.
+        if matches!(result, SettleOutcome::AlreadySettled) {
+            let history = self.events(task_id).await?;
+            let applied = history.windows(4).any(|events| {
+                matches!(&events[0].1, TaskHistoryEvent::TurnEnded {turn_id: id, outcome: TurnOutcome::Failed, exit_code: None} if id == turn_id)
+                    && matches!(&events[1].1, TaskHistoryEvent::ExecutionFailed {execution_status: TaskExecutionStatus::Failed, error} if error == ERROR)
+                    && matches!(&events[2].1, TaskHistoryEvent::SandboxRemoved {has_sandbox: false})
+                    && matches!(&events[3].1, TaskHistoryEvent::SandboxReleasing {sandbox_id} if sandbox_id == worker)
+            });
+            return Ok(if applied {
+                SettleOutcome::AlreadySettled
+            } else {
+                SettleOutcome::Refused
+            });
+        }
+        Ok(result)
+    }
+
     pub async fn reply(
         &self,
         operator: &str,
