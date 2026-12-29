@@ -391,7 +391,10 @@ pub(super) async fn execute(
                     .as_ref()
                     .and_then(|w| w.https_url.as_ref())
                     .is_none()
-                || claim.digest.len() != 64
+                || claim
+                    .digest
+                    .as_deref()
+                    .is_some_and(|digest| digest.len() != 64)
                 || claim
                     .output_digest
                     .as_deref()

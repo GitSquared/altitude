@@ -1,8 +1,10 @@
 use std::{io, os::unix::net::UnixListener, path::Path, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncWriteExt},
@@ -187,23 +189,7 @@ impl ClientAdmission<'_> {
     /// Ask the coordinator for a single-object capability for this turn's
     /// checkpoint. `Ok(None)` means the configured store has no out-of-band
     /// transport and the caller must fall back to the inline bounded path.
-    async fn transfer(
-        &self,
-        task: &str,
-        turn: &str,
-        direction: TransferDirection,
-        length: u64,
-        digest: &str,
-        output_digest: Option<&str>,
-    ) -> io::Result<Option<CheckpointTransfer>> {
-        let claim = TransferClaim {
-            task: task.into(),
-            turn: turn.into(),
-            direction,
-            length,
-            digest: digest.into(),
-            output_digest: output_digest.map(str::to_owned),
-        };
+    async fn transfer(&self, claim: TransferClaim) -> io::Result<Option<CheckpointTransfer>> {
         let operation = claim.operation();
         let challenge = self
             .request(&Request::Challenge {
@@ -475,9 +461,10 @@ pub(super) async fn run(
     }
 }
 
-pub(super) async fn capsule_digest(path: &Path) -> io::Result<(u64, String)> {
+pub(super) async fn capsule_digest(path: &Path) -> io::Result<(u64, String, String)> {
     let mut file = File::open(path).await?;
-    let mut hasher = blake3::Hasher::new();
+    let mut blake3 = blake3::Hasher::new();
+    let mut sha256 = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut length = 0u64;
     loop {
@@ -486,9 +473,20 @@ pub(super) async fn capsule_digest(path: &Path) -> io::Result<(u64, String)> {
             break;
         }
         length += read as u64;
-        hasher.update(&buffer[..read]);
+        blake3.update(&buffer[..read]);
+        sha256.update(&buffer[..read]);
     }
-    Ok((length, hasher.finalize().to_hex().to_string()))
+    Ok((
+        length,
+        blake3.finalize().to_hex().to_string(),
+        STANDARD.encode(sha256.finalize()),
+    ))
+}
+
+/// A reqwest error keeps the capability URL it was sent to, which is a
+/// short-lived bearer secret. Never let it reach a log or a stored error.
+fn transfer_error(error: reqwest::Error) -> io::Error {
+    io::Error::other(error.without_url())
 }
 
 pub(super) async fn upload_transfer(
@@ -515,7 +513,7 @@ pub(super) async fn upload_transfer(
         .body(reqwest::Body::from(file))
         .send()
         .await
-        .map_err(io::Error::other)?;
+        .map_err(transfer_error)?;
     let status = response.status();
     // A replay against an object that is already there is not a failure: the
     // coordinator still validates the committed bytes, and the key is derived
@@ -543,7 +541,7 @@ pub(super) async fn download_transfer(
         .get(&transfer.url)
         .send()
         .await
-        .map_err(io::Error::other)?;
+        .map_err(transfer_error)?;
     let status = response.status();
     if !status.is_success() {
         return Err(io::Error::other(format!(
@@ -551,20 +549,21 @@ pub(super) async fn download_transfer(
         )));
     }
     let mut file = File::create(destination).await?;
-    let mut hasher = blake3::Hasher::new();
+    let mut sha256 = Sha256::new();
     let mut length = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+    while let Some(chunk) = response.chunk().await.map_err(transfer_error)? {
         length += chunk.len() as u64;
         if length > transfer.length {
             return Err(io::Error::other(
                 "the checkpoint store returned more bytes than were granted",
             ));
         }
-        hasher.update(&chunk);
+        sha256.update(&chunk);
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
-    if length != transfer.length || hasher.finalize().to_hex().to_string() != transfer.digest {
+    let checksum = STANDARD.encode(sha256.finalize());
+    if length != transfer.length || checksum != transfer.checksum {
         return Err(io::Error::other(
             "the restored checkpoint did not match its grant",
         ));
@@ -680,22 +679,26 @@ async fn run_turn(
     if path.parent() != Some(config.capsules_dir().as_path()) {
         return Err(bad_response());
     }
-    let (length, digest) = capsule_digest(path).await?;
+    let (length, digest, sha256) = capsule_digest(path).await?;
     let output_digest = blake3::hash(&serde_json::to_vec(&output)?)
         .to_hex()
         .to_string();
     match admission
-        .transfer(
-            &offer.task,
-            &offer.turn,
-            TransferDirection::Upload,
+        .transfer(TransferClaim {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            direction: TransferDirection::Upload,
             length,
-            &digest,
-            Some(&output_digest),
-        )
+            checksum: sha256.clone(),
+            digest: Some(digest.clone()),
+            output_digest: Some(output_digest.clone()),
+        })
         .await?
     {
         Some(transfer) => {
+            if transfer.length != length || transfer.checksum != sha256 {
+                return Err(bad_response());
+            }
             upload_transfer(&admission.transfer_client, &transfer, path).await?;
             Ok(Completion {
                 task: offer.task.clone(),
@@ -704,7 +707,8 @@ async fn run_turn(
                 capsule_zstd: false,
                 capsule_out_of_band: Some(OutOfBandCapsule {
                     length,
-                    digest,
+                    blake3: digest,
+                    sha256,
                     output_digest,
                 }),
             })
@@ -790,22 +794,26 @@ async fn restore_checkpoint(
     fs::create_dir_all(&directory).await?;
     let path = directory.join(format!("resume-{}.capsule", Uuid::new_v4()));
     if handle.out_of_band {
+        let Some(expected) = handle.sha256.as_deref() else {
+            return Err(bad_response());
+        };
         let Some(transfer) = admission
-            .transfer(
-                &offer.task,
-                &offer.turn,
-                TransferDirection::Download,
-                handle.length,
-                &handle.digest,
-                None,
-            )
+            .transfer(TransferClaim {
+                task: offer.task.clone(),
+                turn: offer.turn.clone(),
+                direction: TransferDirection::Download,
+                length: handle.length,
+                checksum: expected.to_owned(),
+                digest: None,
+                output_digest: None,
+            })
             .await?
         else {
             return Err(io::Error::other(
                 "the coordinator no longer offers this checkpoint out of band",
             ));
         };
-        if transfer.length != handle.length || transfer.digest != handle.digest {
+        if transfer.length != handle.length || transfer.checksum != expected {
             return Err(bad_response());
         }
         download_transfer(&admission.transfer_client, &transfer, &path).await?;

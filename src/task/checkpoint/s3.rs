@@ -319,9 +319,12 @@ impl CheckpointStore for S3Store {
                             vec![
                                 ("content-length".to_owned(), length),
                                 ("if-none-match".to_owned(), "*".to_owned()),
+                                // The provider rejects a body whose SHA-256 does
+                                // not match this; it is validated, not stored
+                                // metadata.
                                 (
-                                    "x-amz-meta-altitude-blake3".to_owned(),
-                                    artifact.digest.clone(),
+                                    "x-amz-checksum-sha256".to_owned(),
+                                    artifact.checksum.clone(),
                                 ),
                             ],
                         )
@@ -338,7 +341,7 @@ impl CheckpointStore for S3Store {
                 url,
                 headers,
                 length: artifact.length,
-                digest: artifact.digest.clone(),
+                checksum: artifact.checksum.clone(),
                 expires_at_ms: now_ms() + lifetime_secs as i64 * 1000,
             }))
         })
@@ -353,9 +356,15 @@ impl CheckpointStore for S3Store {
         Box::pin(async move {
             let object_key = store.object_key_of(&reference)?.to_owned();
             let address = store.address(&object_key)?;
-            let signed = store.signed_headers("HEAD", &address.url, &[], SignableBody::empty())?;
+            let signed = store.signed_headers(
+                "HEAD",
+                &address.url,
+                &[("x-amz-checksum-mode", "ENABLED")],
+                SignableBody::empty(),
+            )?;
             let response = store
                 .request("HEAD", &address.url, signed)
+                .header("x-amz-checksum-mode", "ENABLED")
                 .send()
                 .await
                 .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", address.url)))?;
@@ -379,12 +388,13 @@ impl CheckpointStore for S3Store {
             else {
                 return Ok(None);
             };
-            // An object stored before out-of-band existed carries no checksum
-            // metadata; the caller falls back to reading it inline.
-            let Some(digest) = header("x-amz-meta-altitude-blake3") else {
+            // An object stored before out-of-band existed, or by a provider that
+            // does not enforce a checksum, carries none: the caller falls back to
+            // reading it inline rather than trusting user metadata.
+            let Some(checksum) = header("x-amz-checksum-sha256") else {
                 return Ok(None);
             };
-            Ok(Some(CommittedCheckpoint { length, digest }))
+            Ok(Some(CommittedCheckpoint { length, checksum }))
         })
     }
 

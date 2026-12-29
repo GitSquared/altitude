@@ -114,8 +114,11 @@ pub struct CheckpointSettings {
     // Keep references written under existing configurations readable after a downgrade.
     #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
     pub reference_label: Option<String>,
-    // Out-of-band transfer: how large a checkpoint may be and how long a
-    // single-object capability the coordinator grants stays valid.
+    // Out-of-band transfer is opt-in: it needs a store a detached worker can
+    // reach directly, not one that is only reachable through the coordinator.
+    #[serde(default)]
+    pub out_of_band: bool,
+    // How large a single checkpoint may be and how long one capability stays valid.
     #[serde(default = "default_max_checkpoint_bytes")]
     pub max_checkpoint_bytes: u64,
     #[serde(default = "default_transfer_lifetime_secs")]
@@ -250,15 +253,19 @@ listen = "{listen}"
 # Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment.
 # Set AWS_SESSION_TOKEN for temporary AWS credentials.
 # Use path_style = true for an endpoint that needs path-style addressing.
-# A worker moves a large checkpoint straight to and from this store through a
-# short-lived, single-object capability the coordinator grants; the worker is
+# out_of_band = true lets a worker move a large checkpoint straight to and from
+# this store through a short-lived, single-object capability, so the worker is
 # given no static bucket credential and the bytes never pass through the
-# coordinator. max_checkpoint_bytes bounds what a single checkpoint may hold;
+# coordinator. It requires a store the worker reaches directly and that returns
+# a provider-enforced checksum; a store reachable only through the coordinator
+# (a loopback bridge, a local mount) must leave it off and keep the inline path.
+# max_checkpoint_bytes bounds what a single checkpoint may hold;
 # transfer_lifetime_secs bounds how long one capability stays valid.
 # [checkpoints]
 # endpoint = "https://s3.us-east-1.amazonaws.com"
 # bucket = "altitude-checkpoints"
 # region = "us-east-1"
+# out_of_band = true
 # max_checkpoint_bytes = 5368709120
 # transfer_lifetime_secs = 300
 

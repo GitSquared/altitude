@@ -34,18 +34,34 @@ pub(crate) enum TransferMethod {
 /// exactly one checkpoint object directly to or from the configured store. The
 /// coordinator carries none of the bytes and never hands out a credential that
 /// reaches beyond this one object and operation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CheckpointTransfer {
     pub method: TransferMethod,
     pub url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<(String, String)>,
-    /// The artifact bound to this capability. An upload must produce it; a
-    /// download must verify it.
     pub length: u64,
-    pub digest: String,
+    /// The provider-enforced checksum of the artifact (base64 SHA-256), which a
+    /// PUT must match and a GET must verify.
+    pub checksum: String,
     pub expires_at_ms: i64,
+}
+
+// A capability URL is a bearer secret for one object until it expires, so it is
+// never rendered in a log, a trace or a persisted error.
+impl fmt::Debug for CheckpointTransfer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CheckpointTransfer")
+            .field("method", &self.method)
+            .field("url", &"<redacted>")
+            .field("headers", &self.headers)
+            .field("length", &self.length)
+            .field("checksum", &self.checksum)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 /// What the provider itself committed for an object, read without downloading
@@ -53,14 +69,15 @@ pub(crate) struct CheckpointTransfer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommittedCheckpoint {
     pub length: u64,
-    pub digest: String,
+    /// The provider-computed, provider-enforced checksum (base64 SHA-256).
+    pub checksum: String,
 }
 
 /// The artifact a transfer is scoped to.
 #[derive(Clone, Debug)]
 pub(crate) struct TransferArtifact {
     pub length: u64,
-    pub digest: String,
+    pub checksum: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +202,10 @@ impl Error for CheckpointStoreError {}
 pub(crate) struct Checkpoints {
     local: LocalStore,
     blob: Option<Arc<dyn CheckpointStore>>,
+    // Out-of-band transfer is opt-in: a deployment whose store is only reachable
+    // through the coordinator (a loopback bridge, a local mount) keeps the
+    // bounded inline path.
+    out_of_band: bool,
 }
 
 impl Checkpoints {
@@ -192,11 +213,17 @@ impl Checkpoints {
         Self {
             local: LocalStore::new(directory),
             blob: None,
+            out_of_band: false,
         }
     }
 
     pub(crate) fn with_blob(mut self, store: Arc<dyn CheckpointStore>) -> Self {
         self.blob = Some(store);
+        self
+    }
+
+    pub(crate) fn with_out_of_band(mut self, out_of_band: bool) -> Self {
+        self.out_of_band = out_of_band;
         self
     }
 
@@ -237,7 +264,8 @@ impl Checkpoints {
     }
 
     /// Only the configured blob store can move a checkpoint out of band; a
-    /// local checkpoint is already wherever the coordinator is.
+    /// local checkpoint is already wherever the coordinator is. The capability is
+    /// issued only when the deployment has explicitly opted in.
     pub(crate) async fn authorize_transfer(
         &self,
         direction: TransferDirection,
@@ -245,6 +273,9 @@ impl Checkpoints {
         artifact: &TransferArtifact,
         lifetime_secs: u64,
     ) -> Result<Option<CheckpointTransfer>, CheckpointStoreError> {
+        if !self.out_of_band {
+            return Ok(None);
+        }
         match self.store_for(reference)? {
             Some(blob) => {
                 blob.authorize_transfer(direction, reference, artifact, lifetime_secs)

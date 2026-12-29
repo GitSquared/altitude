@@ -68,9 +68,14 @@ pub(super) struct Offer {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckpointHandle {
-    // blake3, hex.
+    // blake3, hex; empty when the checkpoint is fetched out of band.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
     pub length: u64,
+    // The provider-enforced SHA-256 (base64) the worker verifies on an
+    // out-of-band fetch. Never user metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     // True when the worker should fetch the bytes straight from the configured
     // store through a capability instead of the inline bounded path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -151,7 +156,10 @@ pub(super) struct Completion {
 #[serde(deny_unknown_fields)]
 pub(super) struct OutOfBandCapsule {
     pub length: u64,
-    pub digest: String,
+    // blake3, hex: the object's identity in the event log.
+    pub blake3: String,
+    // base64 SHA-256 the provider committed and enforces over the bytes.
+    pub sha256: String,
     pub output_digest: String,
 }
 
@@ -164,7 +172,11 @@ pub(super) struct TransferClaim {
     pub turn: String,
     pub direction: TransferDirection,
     pub length: u64,
-    pub digest: String,
+    // base64 SHA-256 the transfer is bound to.
+    pub checksum: String,
+    // blake3, hex: the upload's object identity; absent on a download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_digest: Option<String>,
 }
@@ -452,7 +464,7 @@ async fn checkpoint_handle(
             .unwrap_or(0);
         let artifact = TransferArtifact {
             length: committed.length,
-            digest: committed.digest.clone(),
+            checksum: committed.checksum.clone(),
         };
         if stores
             .authorize_transfer(
@@ -467,8 +479,9 @@ async fn checkpoint_handle(
             .is_some()
         {
             return Ok(Some(CheckpointHandle {
-                digest: committed.digest,
+                digest: String::new(),
                 length: committed.length,
+                sha256: Some(committed.checksum),
                 out_of_band: true,
             }));
         }
@@ -484,6 +497,7 @@ async fn checkpoint_handle(
     Ok(Some(CheckpointHandle {
         digest: blake3::hash(&data).to_hex().to_string(),
         length: data.len() as u64,
+        sha256: None,
         out_of_band: false,
     }))
 }
@@ -583,9 +597,18 @@ pub(super) async fn finish(
     };
     let output_digest = blake3::hash(&serde_json::to_vec(&completion.output)?);
     let (receipt, inline_data) = if let Some(out_of_band) = &completion.capsule_out_of_band {
-        let Some(digest) = blake3::Hash::from_hex(&out_of_band.digest).ok() else {
+        let Some(digest) = blake3::Hash::from_hex(&out_of_band.blake3).ok() else {
             return Ok(None);
         };
+        // The provider checksum must be a well-formed SHA-256; a malformed or
+        // missing one is never settled.
+        if STANDARD
+            .decode(&out_of_band.sha256)
+            .map(|bytes| bytes.len() != 32)
+            .unwrap_or(true)
+        {
+            return Ok(None);
+        }
         if out_of_band.length == 0
             || out_of_band.output_digest != output_digest.to_hex().to_string()
             || out_of_band.length > max_checkpoint_bytes(settings)
@@ -625,12 +648,12 @@ pub(super) async fn finish(
         Some(out_of_band) => {
             let turn = binding.turn_id();
             let reference = stores.reference_for(&binding.checkpoint_key(&turn, &receipt))?;
-            // The provider's own committed metadata is the proof the bytes are
-            // there; a worker's word is not.
+            // The provider's own provider-enforced checksum is the proof the
+            // bytes are there; a worker's word, or its user metadata, is not.
             let Some(committed) = stores.committed(&reference).await? else {
                 return Ok(None);
             };
-            if committed.length != out_of_band.length || committed.digest != out_of_band.digest {
+            if committed.length != out_of_band.length || committed.checksum != out_of_band.sha256 {
                 return Ok(None);
             }
             binding
@@ -716,15 +739,24 @@ pub(super) async fn transfer(
         .as_ref()
         .map(|checkpoints| checkpoints.transfer_lifetime_secs)
         .unwrap_or(0);
+    if STANDARD
+        .decode(&claim.checksum)
+        .map(|bytes| bytes.len() != 32)
+        .unwrap_or(true)
+    {
+        return Ok(None);
+    }
     match claim.direction {
         TransferDirection::Upload => {
-            let (Some(output_digest), Ok(digest)) = (
-                claim.output_digest.as_deref(),
-                blake3::Hash::from_hex(&claim.digest),
-            ) else {
+            let (Some(digest), Some(output_digest)) =
+                (claim.digest.as_deref(), claim.output_digest.as_deref())
+            else {
                 return Ok(None);
             };
-            let Ok(output_digest) = blake3::Hash::from_hex(output_digest) else {
+            let (Ok(digest), Ok(output_digest)) = (
+                blake3::Hash::from_hex(digest),
+                blake3::Hash::from_hex(output_digest),
+            ) else {
                 return Ok(None);
             };
             let receipt = WorkerCheckpointReceipt {
@@ -736,7 +768,7 @@ pub(super) async fn transfer(
             let reference = stores.reference_for(&binding.checkpoint_key(&turn, &receipt))?;
             let artifact = TransferArtifact {
                 length: claim.length,
-                digest: receipt.digest.to_hex().to_string(),
+                checksum: claim.checksum.clone(),
             };
             Ok(stores
                 .authorize_transfer(
@@ -761,7 +793,7 @@ pub(super) async fn transfer(
             let reference = CheckpointRef::parse(reference);
             let artifact = TransferArtifact {
                 length: claim.length,
-                digest: claim.digest.clone(),
+                checksum: claim.checksum.clone(),
             };
             Ok(stores
                 .authorize_transfer(

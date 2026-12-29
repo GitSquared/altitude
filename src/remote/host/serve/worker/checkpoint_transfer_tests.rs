@@ -21,8 +21,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::{fs, net::TcpListener, spawn, task::JoinHandle};
 use uuid::Uuid;
 
@@ -32,7 +34,7 @@ use crate::{
     project::Project,
     task::{
         TaskDraft, TaskExecutionStatus, TaskState,
-        checkpoint::{CheckpointTransfer, TransferDirection},
+        checkpoint::{CheckpointTransfer, TransferDirection, TransferMethod},
         store::{WorkerOutput, WorkerTurnBinding},
     },
 };
@@ -40,7 +42,7 @@ use crate::{
 use super::super::{
     settings::{CheckpointSettings, ServeSettings, WorkersSettings},
     worker_https::{self, Operation, Request, signing_bytes},
-    worker_turn::{self, Completion, OutOfBandCapsule, TransferClaim},
+    worker_turn::{self, Completion, OutOfBandCapsule, TransferClaim, encode_capsule},
 };
 
 const BUCKET: &str = "altitude-fixture";
@@ -50,7 +52,8 @@ const SECRET_ENV: &str = "ALT110_FIXTURE_SECRET";
 #[derive(Clone)]
 struct Object {
     bytes: Vec<u8>,
-    digest: String,
+    // The provider-enforced checksum, present only when the writer supplied one.
+    checksum: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -89,20 +92,26 @@ async fn fake_store_request(
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
-            let claimed = headers
-                .get("x-amz-meta-altitude-blake3")
+            // Arbitrary custom metadata is accepted and ignored; only the
+            // provider-computed checksum is authoritative.
+            let checksum = match headers
+                .get("x-amz-checksum-sha256")
                 .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            let digest = blake3::hash(&body).to_hex().to_string();
-            if claimed != digest {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
+            {
+                Some(claimed) => {
+                    let computed = STANDARD.encode(Sha256::digest(&body));
+                    if claimed != computed {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    Some(computed)
+                }
+                None => None,
+            };
             store.objects.lock().unwrap().insert(
                 key,
                 Object {
                     bytes: body.to_vec(),
-                    digest,
+                    checksum,
                 },
             );
             StatusCode::OK.into_response()
@@ -117,13 +126,15 @@ async fn fake_store_request(
             } else {
                 Body::empty()
             });
-            response
-                .headers_mut()
-                .insert("x-amz-meta-altitude-blake3", object.digest.parse().unwrap());
             response.headers_mut().insert(
                 "content-length",
                 object.bytes.len().to_string().parse().unwrap(),
             );
+            if let Some(checksum) = object.checksum {
+                response
+                    .headers_mut()
+                    .insert("x-amz-checksum-sha256", checksum.parse().unwrap());
+            }
             response
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -144,7 +155,7 @@ async fn start_fake_store() -> (FakeStore, String, JoinHandle<()>) {
     (store, format!("http://{address}"), server)
 }
 
-fn settings(endpoint: String) -> ServeSettings {
+fn settings(endpoint: String, out_of_band: bool) -> ServeSettings {
     ServeSettings {
         workers: Some(WorkersSettings {
             https_url: Some("https://coordinator.example/worker".into()),
@@ -163,6 +174,7 @@ fn settings(endpoint: String) -> ServeSettings {
             path_style: true,
             prefix: Some("altitude".into()),
             reference_label: None,
+            out_of_band,
             max_checkpoint_bytes: 64 * 1024 * 1024,
             transfer_lifetime_secs: 300,
         }),
@@ -210,6 +222,10 @@ fn binding<'a>(
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(true).await
+}
+
+async fn fixture_with(out_of_band: bool) -> Fixture {
     unsafe {
         env::set_var(ACCESS_ENV, "altitude-fixture-access");
         env::set_var(SECRET_ENV, "altitude-fixture-secret");
@@ -222,7 +238,7 @@ async fn fixture() -> Fixture {
     )
     .serve();
     let (store, endpoint, server) = start_fake_store().await;
-    let settings = settings(endpoint);
+    let settings = settings(endpoint, out_of_band);
     let state = TaskState::open(&config, None).await.unwrap();
     let task = state
         .create(
@@ -419,19 +435,24 @@ fn output_digest(output: &WorkerOutput) -> String {
         .to_string()
 }
 
-async fn write_capsule(directory: &Path, seed: u8, marker: &[u8]) -> (PathBuf, u64, String) {
+async fn write_capsule(
+    directory: &Path,
+    seed: u8,
+    marker: &[u8],
+) -> (PathBuf, u64, String, String) {
     let path = directory.join(format!("resume-{seed}.capsule"));
     let mut body = vec![seed; 20 * 1024 * 1024];
     body.extend_from_slice(marker);
     fs::write(&path, &body).await.unwrap();
-    let (length, digest) = super::https::capsule_digest(&path).await.unwrap();
-    (path, length, digest)
+    let (length, blake3, sha256) = super::https::capsule_digest(&path).await.unwrap();
+    (path, length, blake3, sha256)
 }
 
 fn upload_claim(
     fixture: &Fixture,
     length: u64,
-    digest: String,
+    blake3: String,
+    sha256: String,
     output_digest: String,
 ) -> TransferClaim {
     TransferClaim {
@@ -439,8 +460,21 @@ fn upload_claim(
         turn: fixture.turn.clone(),
         direction: TransferDirection::Upload,
         length,
-        digest,
+        checksum: sha256,
+        digest: Some(blake3),
         output_digest: Some(output_digest),
+    }
+}
+
+fn download_claim(fixture: &Fixture, turn: &str, length: u64, sha256: String) -> TransferClaim {
+    TransferClaim {
+        task: fixture.task.clone(),
+        turn: turn.to_owned(),
+        direction: TransferDirection::Download,
+        length,
+        checksum: sha256,
+        digest: None,
+        output_digest: None,
     }
 }
 
@@ -448,7 +482,7 @@ fn upload_claim(
 async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
     let fixture = fixture().await;
     let directory = tempfile::tempdir().unwrap();
-    let (source, length, digest) =
+    let (source, length, blake3, sha256) =
         write_capsule(directory.path(), 0x5a, b"tracked-and-untracked-markers").await;
     assert!(length > 16 * 1024 * 1024);
 
@@ -460,12 +494,18 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
         &fixture.worker,
         &fixture.grant,
         &fixture.key,
-        upload_claim(&fixture, length, digest.clone(), output_digest.clone()),
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
     )
     .await
     .expect("the coordinator grants an upload capability");
     assert_eq!(transfer.length, length);
-    assert_eq!(transfer.digest, digest);
+    assert_eq!(transfer.checksum, sha256);
 
     let client = reqwest::Client::builder().build().unwrap();
     super::https::upload_transfer(&client, &transfer, &source)
@@ -484,7 +524,8 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
         capsule_zstd: false,
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
-            digest: digest.clone(),
+            blake3: blake3.clone(),
+            sha256: sha256.clone(),
             output_digest,
         }),
     };
@@ -542,7 +583,8 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
     let handle = offer.checkpoint.clone().expect("a checkpoint handle");
     assert!(handle.out_of_band);
     assert_eq!(handle.length, length);
-    assert_eq!(handle.digest, digest);
+    assert!(handle.digest.is_empty());
+    assert_eq!(handle.sha256.as_deref(), Some(sha256.as_str()));
 
     let download = transfer_grant(
         &fixture.config,
@@ -550,14 +592,7 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
         &worker,
         &grant,
         &key,
-        TransferClaim {
-            task: fixture.task.clone(),
-            turn: offer.turn.clone(),
-            direction: TransferDirection::Download,
-            length,
-            digest: digest.clone(),
-            output_digest: None,
-        },
+        download_claim(&fixture, &offer.turn, length, sha256.clone()),
     )
     .await
     .expect("the coordinator grants a download capability");
@@ -575,7 +610,7 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
 async fn a_worker_cannot_commit_an_object_the_store_never_took() {
     let fixture = fixture().await;
     let directory = tempfile::tempdir().unwrap();
-    let (_, length, digest) = write_capsule(directory.path(), 0x11, b"missing").await;
+    let (_, length, blake3, sha256) = write_capsule(directory.path(), 0x11, b"missing").await;
     let output = resumable_output();
     let completion = Completion {
         task: fixture.task.clone(),
@@ -584,7 +619,8 @@ async fn a_worker_cannot_commit_an_object_the_store_never_took() {
         capsule_zstd: false,
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
-            digest: digest.clone(),
+            blake3: blake3.clone(),
+            sha256: sha256.clone(),
             output_digest: output_digest(&output),
         }),
     };
@@ -600,9 +636,10 @@ async fn a_worker_cannot_commit_an_object_the_store_never_took() {
     assert!(!ok);
     let task = fixture.state.get(&fixture.task).await.unwrap().unwrap();
     assert!(task.facts.capsule_path.is_none());
+    assert!(!task.facts.has_capsule);
 
     // A stale turn cannot be granted a capability at all.
-    let mut stale = upload_claim(&fixture, length, digest, output_digest(&output));
+    let mut stale = upload_claim(&fixture, length, blake3, sha256, output_digest(&output));
     stale.turn = format!("worker-{}", "0".repeat(64));
     assert!(
         transfer_grant(
@@ -619,10 +656,10 @@ async fn a_worker_cannot_commit_an_object_the_store_never_took() {
 }
 
 #[tokio::test]
-async fn the_store_rejects_a_body_that_does_not_match_its_checksum() {
+async fn a_provider_checksum_decides_commit_not_user_metadata() {
     let fixture = fixture().await;
     let directory = tempfile::tempdir().unwrap();
-    let (source, length, digest) = write_capsule(directory.path(), 0x22, b"marker").await;
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0x22, b"marker").await;
     let output = resumable_output();
     let capability = transfer_grant(
         &fixture.config,
@@ -630,31 +667,221 @@ async fn the_store_rejects_a_body_that_does_not_match_its_checksum() {
         &fixture.worker,
         &fixture.grant,
         &fixture.key,
-        upload_claim(&fixture, length, digest, output_digest(&output)),
+        upload_claim(
+            &fixture,
+            length,
+            blake3,
+            sha256.clone(),
+            output_digest(&output),
+        ),
     )
     .await
     .unwrap();
     let client = reqwest::Client::builder().build().unwrap();
-    // The declared URL carries the real digest; a different body is refused and
-    // nothing is committed.
-    let tampered = directory.path().join("tampered.capsule");
-    fs::write(&tampered, vec![0u8; length as usize])
-        .await
-        .unwrap();
-    assert!(
-        super::https::upload_transfer(&client, &capability, &tampered)
+    let body = fs::read(&source).await.unwrap();
+
+    // The provider accepts arbitrary custom metadata but rejects a body that
+    // does not match the actual checksum it was told to enforce.
+    let raw = |checksum: &str| {
+        client
+            .put(&capability.url)
+            .header("x-amz-meta-altitude-blake3", "arbitrary-user-metadata")
+            .header("x-amz-meta-anything", "not-authenticated")
+            .header("x-amz-checksum-sha256", checksum.to_owned())
+            .body(body.clone())
+    };
+    assert_eq!(
+        raw(&STANDARD.encode([0u8; 32]))
+            .send()
             .await
-            .is_err()
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
     );
     assert!(fixture.store.object_keys().is_empty());
-    let _ = source;
+    assert_eq!(raw(&sha256).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(fixture.store.object_keys().len(), 1);
+}
+
+#[tokio::test]
+async fn an_object_without_a_provider_checksum_is_never_settled() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, length, blake3, sha256) =
+        write_capsule(directory.path(), 0x23, b"unchecked").await;
+    let output = resumable_output();
+    let capability = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest(&output),
+        ),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().build().unwrap();
+    // A store that took the object without enforcing a checksum (an older
+    // object, a provider without checksum support) is not proof of the bytes.
+    assert_eq!(
+        client
+            .put(&capability.url)
+            .body(fs::read(&source).await.unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output: output.clone(),
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256,
+            output_digest: output_digest(&output),
+        }),
+    };
+    let (_, ok) = finish(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        &completion,
+    )
+    .await;
+    assert!(!ok);
+    let task = fixture.state.get(&fixture.task).await.unwrap().unwrap();
+    assert!(task.facts.capsule_path.is_none());
+    assert!(!task.facts.has_capsule);
+}
+
+#[tokio::test]
+async fn a_capability_url_never_reaches_an_error_or_a_trace() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("capsule");
+    fs::write(&source, b"payload").await.unwrap();
+    let transfer = CheckpointTransfer {
+        method: TransferMethod::Put,
+        url: "http://127.0.0.1:1/CANARY-SYNTHETIC-CAPABILITY-TOKEN".into(),
+        headers: Vec::new(),
+        length: 7,
+        checksum: STANDARD.encode([0u8; 32]),
+        expires_at_ms: 0,
+    };
+    let client = reqwest::Client::builder().build().unwrap();
+    let error = super::https::upload_transfer(&client, &transfer, &source)
+        .await
+        .unwrap_err();
+    for rendered in [
+        error.to_string(),
+        format!("{error:?}"),
+        format!("{transfer:?}"),
+    ] {
+        assert!(
+            !rendered.contains("CANARY-SYNTHETIC-CAPABILITY-TOKEN"),
+            "a capability URL leaked: {rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_transfer_is_off_by_default_and_keeps_the_inline_path() {
+    let fixture = fixture_with(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (_, length, blake3, sha256) = write_capsule(directory.path(), 0x33, b"inline").await;
+    let output = resumable_output();
+    // A deployment whose store is only reachable through the coordinator
+    // (the Vercel loopback bridge) is refused a direct capability.
+    assert!(
+        transfer_grant(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            upload_claim(
+                &fixture,
+                length,
+                blake3.clone(),
+                sha256.clone(),
+                output_digest(&output),
+            ),
+        )
+        .await
+        .is_none()
+    );
+
+    // The inline path still moves the capsule through the coordinator.
+    let capsule = vec![b'i'; 32 * 1024];
+    let (capsule_base64, capsule_zstd) = encode_capsule(&capsule[..]).await.unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64,
+        capsule_zstd,
+        capsule_out_of_band: None,
+    };
+    let (response, ok) = finish(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        &completion,
+    )
+    .await;
+    assert!(ok, "inline finish refused: {response}");
+    assert_eq!(fixture.store.object_keys().len(), 1);
+
+    // A resume of that object is inline too, because it carries no checksum.
+    let reopened = TaskState::open(&fixture.config, None).await.unwrap();
+    let claim = Uuid::new_v4().to_string();
+    let worker = format!("https-{claim}");
+    reopened
+        .claim_start(&fixture.task, &claim, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    WorkerTurnBinding::launch(&reopened, &fixture.task, &claim, &worker)
+        .await
+        .unwrap();
+    let key = SecretKey::generate();
+    let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
+    register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let offer = worker_turn::offer(
+        &fixture.config,
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+    )
+    .await
+    .unwrap()
+    .expect("an offer");
+    let handle = offer.checkpoint.as_ref().unwrap();
+    assert!(!handle.out_of_band);
+    assert!(handle.sha256.is_none());
+    assert_eq!(handle.digest, blake3::hash(&capsule).to_hex().to_string());
 }
 
 #[tokio::test]
 async fn a_duplicate_completion_is_idempotent() {
     let fixture = fixture().await;
     let directory = tempfile::tempdir().unwrap();
-    let (source, length, digest) = write_capsule(directory.path(), 0x33, b"duplicate").await;
+    let (source, length, blake3, sha256) =
+        write_capsule(directory.path(), 0x44, b"duplicate").await;
     let output = resumable_output();
     let output_digest = output_digest(&output);
     let transfer = transfer_grant(
@@ -663,7 +890,13 @@ async fn a_duplicate_completion_is_idempotent() {
         &fixture.worker,
         &fixture.grant,
         &fixture.key,
-        upload_claim(&fixture, length, digest.clone(), output_digest.clone()),
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
     )
     .await
     .unwrap();
@@ -678,7 +911,8 @@ async fn a_duplicate_completion_is_idempotent() {
         capsule_zstd: false,
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
-            digest,
+            blake3,
+            sha256,
             output_digest,
         }),
     };
@@ -714,7 +948,7 @@ async fn a_duplicate_completion_is_idempotent() {
 async fn a_missing_object_fails_a_granted_download() {
     let fixture = fixture().await;
     let directory = tempfile::tempdir().unwrap();
-    let (source, length, digest) = write_capsule(directory.path(), 0x44, b"gone").await;
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0x55, b"gone").await;
     let output = resumable_output();
     let output_digest = output_digest(&output);
     let transfer = transfer_grant(
@@ -723,7 +957,13 @@ async fn a_missing_object_fails_a_granted_download() {
         &fixture.worker,
         &fixture.grant,
         &fixture.key,
-        upload_claim(&fixture, length, digest.clone(), output_digest.clone()),
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
     )
     .await
     .unwrap();
@@ -738,7 +978,8 @@ async fn a_missing_object_fails_a_granted_download() {
         capsule_zstd: false,
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
-            digest: digest.clone(),
+            blake3,
+            sha256: sha256.clone(),
             output_digest,
         }),
     };
@@ -795,14 +1036,7 @@ async fn a_missing_object_fails_a_granted_download() {
         &worker,
         &grant,
         &key,
-        TransferClaim {
-            task: fixture.task.clone(),
-            turn: offer.turn.clone(),
-            direction: TransferDirection::Download,
-            length,
-            digest,
-            output_digest: None,
-        },
+        download_claim(&fixture, &offer.turn, length, sha256),
     )
     .await
     .unwrap();
@@ -814,4 +1048,163 @@ async fn a_missing_object_fails_a_granted_download() {
             .is_err()
     );
     assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn a_lost_upload_acknowledgement_is_a_safe_replay() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0x66, b"replay").await;
+    let output = resumable_output();
+    let capability = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(&fixture, length, blake3, sha256, output_digest(&output)),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &capability, &source)
+        .await
+        .unwrap();
+    let before = fixture.store.object_keys();
+    assert_eq!(before.len(), 1);
+    // A retry after the acknowledgement was lost finds the object already there.
+    // The provider refuses to overwrite, and that is treated as an already-stored
+    // replay rather than a failure.
+    super::https::upload_transfer(&client, &capability, &source)
+        .await
+        .unwrap();
+    assert_eq!(fixture.store.object_keys(), before);
+}
+
+#[tokio::test]
+async fn a_conflicting_replay_is_refused_and_keeps_the_recorded_checkpoint() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let client = reqwest::Client::builder().build().unwrap();
+
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0x77, b"first").await;
+    let capability = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    super::https::upload_transfer(&client, &capability, &source)
+        .await
+        .unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256,
+            output_digest: output_digest.clone(),
+        }),
+    };
+    assert!(
+        finish(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            &completion,
+        )
+        .await
+        .1
+    );
+    let recorded = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .clone()
+        .unwrap();
+    let events = fixture.state.events(&fixture.task).await.unwrap().len();
+
+    // A different capture of the same turn cannot be granted, and a completion
+    // claiming it is refused: the recorded checkpoint is not replaced.
+    let (_, other_length, other_blake3, other_sha256) =
+        write_capsule(directory.path(), 0x78, b"second").await;
+    assert!(
+        transfer_grant(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            upload_claim(
+                &fixture,
+                other_length,
+                other_blake3.clone(),
+                other_sha256.clone(),
+                output_digest.clone(),
+            ),
+        )
+        .await
+        .is_none()
+    );
+    let conflicting = Completion {
+        task: fixture.task.clone(),
+        output: resumable_output(),
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length: other_length,
+            blake3: other_blake3,
+            sha256: other_sha256,
+            output_digest,
+        }),
+    };
+    assert!(
+        !finish(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            &conflicting,
+        )
+        .await
+        .1
+    );
+    assert_eq!(
+        fixture.state.events(&fixture.task).await.unwrap().len(),
+        events
+    );
+    assert_eq!(
+        fixture
+            .state
+            .get(&fixture.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .facts
+            .capsule_path
+            .as_deref(),
+        Some(recorded.as_str())
+    );
 }
