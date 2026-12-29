@@ -81,9 +81,13 @@ max = 2
 The tick now returns `provisioning` (with a `retry_after_ms` the wake adapter
 schedules) instead of waiting. `enqueue.mjs` receives `ALTITUDE_WORKER_NAME`,
 `ALTITUDE_WORKER_TOKEN` and `ALTITUDE_MASTER_TICKET`, publishes one
-`{version, worker, grant, url}` message to the deployment's existing queue, and
-exits. It must be idempotent on the worker name: publish a message keyed on it, or
-drop a duplicate, so a retry or a cold restart cannot start two VMs.
+`{version, deployment, worker, grant, url}` message to the deployment's existing
+queue, and exits. The topic and deployment are explicit — set
+`ALTITUDE_PROVISION_TOPIC` and `VERCEL_DEPLOYMENT_ID` in the coordinator
+environment (optionally `ALTITUDE_QUEUE_REGION`) — so nothing is published to a
+silently auto-created topic, and the consumer refuses a message from another
+deployment. It must be idempotent on the worker name: publish a message keyed on
+it, or drop a duplicate, so a retry or a cold restart cannot start two VMs.
 
 The queue's consumer — a separate function with a longer timeout than the tick —
 uses `provisionConsumer` from `enqueue.mjs`: it reads the native record with
@@ -97,7 +101,9 @@ const workerState = nativeWorkerState({
   binary: '/app/bin/altitude', config: '/state/serve.toml', dataDir: '/state',
 });
 export async function consumeProvision(request) {
-  return provisionConsumer({ hooks, workerState })(request);
+  return provisionConsumer({
+    hooks, workerState, deployment: process.env.VERCEL_DEPLOYMENT_ID,
+  })(request);
 }
 ```
 
@@ -112,14 +118,19 @@ worker. No queue message needs to carry task state: the native store decides whi
 claim is due, and the worker grant only authorizes the one named VM.
 
 `nativeWorkerState` is how the consumer knows a request no longer waits for a
-worker. It runs `altitude serve state` and reads the same record the release path
-owns: a task whose `start_claim.owner` is the name wants it (`wanted`); a task
-holding it is `active`; a task that finished and still owes a release is
-`releasing`; and a name none of them mention is `gone`. `provisionConsumer`
-provisions `wanted`, leaves `active`/`releasing` to the running turn and the
-native release path, and runs `deprovision` for `gone`, so a request for a stopped
-or removed task cannot leave an orphan VM. An unreadable store is treated as
-`active`, so doubt never releases a sandbox a live task might need.
+worker. It runs `altitude serve state` (bounded by a timeout) and reads the same
+record the release path owns: a task whose `start_claim.owner` is the name wants it
+(`wanted`); a task holding it is `active`; a task that finished and still owes a
+release is `releasing`; and a name none of them mention is `gone`.
+`provisionConsumer` provisions `wanted`, leaves `active`/`releasing` to the running
+turn and the native release path, and runs `deprovision` for `gone`.
+
+Because the task can be removed while the slow `provision` runs, the consumer
+re-reads the record after provisioning and releases the VM only if it is now
+definitely `gone` — `active`, `releasing` or still `wanted` is acknowledged. A
+read that fails, times out or is not a task list throws, so the delivery is
+retried rather than a sandbox released on doubt or a possibly orphaned delivery
+acknowledged.
 
 What the deployment must still own:
 

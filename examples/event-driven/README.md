@@ -221,10 +221,13 @@ after the hook accepted, altitude does not know how to reach the deployer's queu
 The consumer must decide from the native record, not from the message: the Vercel
 recipe's `enqueue.mjs` shows the check (`nativeWorkerState`, then
 `provisionConsumer`) that provisions only a worker a task still claims, drops a
-request whose task is gone, and releases the named VM if it already made one. A
-consumer that gives up should destroy the named worker; the operator reconciles
-the task with `altitude serve once --json` reads and the native `serve once
-fail-stopped-worker` path.
+request whose task is gone, and releases the named VM. Because a task can be
+removed while the slow provision runs, the consumer re-reads the record after it
+and releases the VM only when it is definitely gone; a read that fails, times out
+or is not a task list throws, so the delivery is retried rather than a sandbox
+released on doubt or an orphan acknowledged. A consumer that gives up should
+destroy the named worker; the operator reconciles the task with `altitude serve
+once --json` reads and the native `serve once fail-stopped-worker` path.
 - **It does not bound a request's age.** Every wake retries until the worker's
 turn starts or the task leaves the queue. A deployment that wants a deadline must
 implement it in the enqueue hook or the consumer.
