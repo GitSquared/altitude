@@ -54,6 +54,21 @@ CREATE TABLE IF NOT EXISTS task_intake (
     PRIMARY KEY (operator_id, delivery_id)
 );
 
+-- A tracker session admits one task. The issue binding is about the issue and only
+-- while the task is active, so a redelivery after the task settled founded a second
+-- task. A delegation is identified by the session the tracker opened for it; this row
+-- is written in the same transaction as the task, keyed by the authorized workspace,
+-- operator and session, so two delivery ids for one session converge on one task and
+-- another operator never captures it.
+CREATE TABLE IF NOT EXISTS tracker_session_admission (
+    workspace_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    admitted_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, operator_id, session_id)
+);
+
 -- The single invocation that may recover or prepare work against this store. The
 -- local `Instance` file lock fences one machine's data directory; it fences nothing
 -- on a shared store, so a one-shot takes this owner before it recovers anything. There
@@ -103,6 +118,19 @@ CREATE TABLE IF NOT EXISTS linear_installation (
     credentials TEXT NOT NULL,
     revision BIGINT NOT NULL DEFAULT 1,
     needs_reinstall BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at_ms BIGINT NOT NULL
+);
+
+-- The Linear delivery queue and its reporting cursor, one opaque JSON document per
+-- coordinator. The resident keeps this in a per-boot file; on the coordinator's
+-- external store it survives a cold boot, so a delivery already recorded is not
+-- recorded again and a report already written is not written again. `revision` is
+-- the fence: a writer that read an older document than the one stored is refused
+-- rather than allowed to overwrite it.
+CREATE TABLE IF NOT EXISTS linear_ledger (
+    ledger_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 1,
     updated_at_ms BIGINT NOT NULL
 );
 

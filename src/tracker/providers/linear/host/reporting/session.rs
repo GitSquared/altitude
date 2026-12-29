@@ -51,6 +51,7 @@ impl RemoteTracker {
         self.upsert_report(Cursor {
             issue_id: Some(issue.id.clone()),
             issue_identifier: issue.identifier.clone(),
+            workspace_id: self.config.automation.workspace_id().to_owned(),
             discussion: None,
             session: Some(session_id.clone()),
             owner: owner.to_owned(),

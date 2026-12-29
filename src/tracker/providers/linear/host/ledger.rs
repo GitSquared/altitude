@@ -113,6 +113,11 @@ pub(super) struct Cursor {
     pub(super) issue_id: Option<String>,
     #[serde(default)]
     pub(super) issue_identifier: String,
+    // The Linear workspace this report is bound to, kept beside the owner and session
+    // so a durable admission matches all three and a foreign workspace is never
+    // answered with this cursor.
+    #[serde(default)]
+    pub(super) workspace_id: String,
     #[serde(default)]
     pub(super) discussion: Option<Discussion>,
     pub(super) session: Option<String>,

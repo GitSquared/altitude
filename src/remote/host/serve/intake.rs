@@ -35,7 +35,10 @@ use crate::{
                 AgentSessionEvent, LinearAutomation, WebhookError, parse_agent_session_event,
                 verify_signature,
             },
-            host::{FRESH_DELEGATION_MS, credentials_path},
+            host::{
+                FRESH_DELEGATION_MS, credentials_path,
+                ledger_store::{self, DurableLedger},
+            },
             installation::{self, DurableInstallation},
             oauth::AppCredentials,
         },
@@ -107,6 +110,9 @@ pub(super) struct LinearIntake {
     // The durable installation, when `[store]` selects an external backend. Absent, the
     // intake reads the local file the running host refreshes.
     installation: Option<DurableInstallation>,
+    // The coordinator's durable Linear ledger, when `[store]` selects an external
+    // backend. Absent, the intake keeps no durable delivery/reporting cursor.
+    ledger: Option<DurableLedger>,
 }
 
 struct Authorized {
@@ -152,11 +158,23 @@ impl LinearIntake {
             ),
             None => None,
         };
+        let ledger = match settings.external_store() {
+            Some(store) => Some(
+                DurableLedger::open(
+                    store,
+                    &ledger_store::ledger_id(config).map_err(io::Error::other)?,
+                )
+                .await
+                .map_err(io::Error::other)?,
+            ),
+            None => None,
+        };
         Ok(Self {
             config: config.clone(),
             settings: settings.clone(),
             state,
             installation,
+            ledger,
         })
     }
 
@@ -309,21 +327,41 @@ impl LinearIntake {
         // workspace and operator have all been checked. A retry is answered here, so
         // it never reads the mutable issue description, and another operator's
         // delivery id is not answered with a receipt that is not theirs.
-        match self.state.intake_committed(&owner, delivery_id).await {
-            Ok(Some(commit)) if commit.request == request => {
-                return Ok(Authorization::Done(IntakeOutcome::Replayed {
-                    task_id: commit.task_id,
-                }));
-            }
+        if let Some(commit) = match self.state.intake_committed(&owner, delivery_id).await {
+            Ok(Some(commit)) if commit.request == request => Some(commit),
             Ok(Some(_)) => {
                 return Err(IntakeRefusal::Rejected(
                     "this delivery id already names a different Linear delegation".to_owned(),
                 ));
             }
-            Ok(None) => {}
+            Ok(None) => None,
             Err(error) => {
                 return Err(IntakeRefusal::Unavailable(error.to_string()));
             }
+        } {
+            // The task is already durable, but the cursor seed is a second write: a
+            // refusal or a crash between them left no cursor, so the replay path seeds
+            // it too. An existing cursor is never rewritten, so this cannot reset
+            // reporting that already advanced.
+            self.ensure_cursor(&event, &owner, &author, &commit.task_id)
+                .await?;
+            return Ok(Authorization::Done(IntakeOutcome::Replayed {
+                task_id: commit.task_id,
+            }));
+        }
+        // A delegation the durable ledger already has in play is the same work even if
+        // the tracker gave the retry a new delivery id: answering with the task that
+        // exists is what stops a cold boot founding a second one. The match is bound to
+        // the workspace and owner, and a cursor that has since finished still answers,
+        // because a completed delegation is not work to start again. The store's own
+        // delivery receipt above is authoritative for the delivery id itself.
+        if let Some(ledger) = &self.ledger
+            && let Some(task_id) = ledger
+                .report_for_admission(&event.organization_id, &owner, &event.agent_session.id)
+                .await
+                .map_err(IntakeRefusal::Unavailable)?
+        {
+            return Ok(Authorization::Done(IntakeOutcome::Replayed { task_id }));
         }
         Ok(Authorization::Proceed(Box::new(Authorized {
             event,
@@ -470,7 +508,40 @@ impl LinearIntake {
             )
             .await
             .map_err(intake_refusal)?;
+        // Record the reporting cursor only after the task is durable, and never
+        // overwrite one that exists: a replay can neither lose reporting nor reset a
+        // cursor that already advanced.
+        self.ensure_cursor(event, owner, author, &receipt.task_id)
+            .await?;
         Ok(outcome(receipt))
+    }
+
+    // The durable seed both the fresh admission and the replay path run. It is
+    // idempotent and bound to the workspace, owner and session, so the second path
+    // recovering a crash cannot create a second cursor or reset an existing one.
+    async fn ensure_cursor(
+        &self,
+        event: &AgentSessionEvent,
+        owner: &str,
+        tracker_user_id: &str,
+        task_id: &str,
+    ) -> Result<(), IntakeRefusal> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(());
+        };
+        let admission = ledger_store::CursorAdmission {
+            workspace_id: &event.organization_id,
+            owner,
+            session: &event.agent_session.id,
+            issue_id: event.agent_session.issue_id.as_deref().unwrap_or_default(),
+            tracker_user_id,
+            task_id,
+        };
+        ledger
+            .ensure_cursor(&admission, installation::now_ms())
+            .await
+            .map_err(IntakeRefusal::Unavailable)
+            .map(|_| ())
     }
 }
 

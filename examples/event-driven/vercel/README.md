@@ -150,6 +150,10 @@ Keep the following values in the deployment's secret configuration:
   these settings. Never include a private operator key.
 - The dedicated Postgres connection, private Blob store ID, a stable Blob
   prefix, explicit Vercel project/team IDs and pinned worker image/config.
+- If the Linear webhook is enabled, the application's client ID and its client
+  and webhook signing secrets, under the environment names the `[linear]`
+  section reads. The client ID and public URL may live in the recipe; the two
+  secrets are deployment variables the recipe names and never writes down.
 
 For example, the shared server-side module for the HTTP handler and the
 trusted queue route can be this small:
@@ -177,6 +181,17 @@ const invoke = coldInvocation({
   storeId: process.env.BLOB_STORE_ID,
   prefix: 'altitude/your-coordinator',
   getOidcToken: getVercelOidcToken,
+  // Optional: emit [linear] and read its two secrets from the deployment env.
+  linear: {
+    clientId: process.env.ALTITUDE_LINEAR_CLIENT_ID,
+    publicUrl: 'https://your-coordinator.example',
+    clientSecretEnv: 'ALTITUDE_LINEAR_CLIENT_SECRET',
+    webhookSecretEnv: 'ALTITUDE_LINEAR_WEBHOOK_SECRET',
+  },
+  coordinatorEnv: {
+    ALTITUDE_LINEAR_CLIENT_SECRET: process.env.LINEAR_CLIENT_SECRET,
+    ALTITUDE_LINEAR_WEBHOOK_SECRET: process.env.LINEAR_WEBHOOK_SECRET,
+  },
 });
 const queue = new QueueClient({
   region: 'fra1',
@@ -223,19 +238,27 @@ for its configured worker-hook timeouts. A crashed store owner is not
 automatically cleared.
 
 This example covers the native CLI path. Enabling the Linear webhook uses the
-same `serve once --json` handler: add `[linear]` (client ID, public URL and the
-secret environment names) to the coordinator's `serve.toml`, create the table
+same `serve once --json` handler: pass `linear` to `coldInvocation` (or add
+`[linear]` to the coordinator's `serve.toml` by hand), naming the two secret
+environment variables rather than writing the secrets down, create the tables
 with `altitude serve store init`, and install or import the authorized app once
 with `altitude serve connect linear` from a machine that reaches the database.
 With `[store] kind = "postgres"` that command writes the installation into the
 `linear_installation` row instead of a per-invocation file, importing an
 existing local `oauth.json` if there is one; a cold boot rereads the same
 installation and refreshes the token only when it is due, under a lock one
-installation shares. The `[linear]` secrets and the token pair stay on the
-coordinator and never reach a worker. The signed synthetic delegation,
-mock-review, reporting and reply journey across independent cold boots against
-one durable installation is the next slice; this recipe proves the installation
-and credential path, not that full lifecycle.
+installation shares. The same store holds the Linear ledger: a signed
+delegation is committed once (the store's delivery receipt), the reporting
+cursor for the task it founded is seeded in `linear_ledger`, and a redelivered
+delegation for that session is answered with the task already in play rather
+than founding a second. The `[linear]` secrets and the token pair stay on the
+coordinator and never reach a worker. The `serve.toml` file the recipe writes
+contains the secret environment variable names, not their values; the test in
+`invocation.test.mjs` asserts it refuses an inline secret or a non-HTTPS public
+URL. The one-shot invocation that reads the seeded cursor to post a task's
+status back to Linear is the remaining recipe slice; the store now persists the
+cursor it will read, and the delegation/refusal journey is proven on both
+stores.
 
 The local tests use the published native binary to show that valid signed
 input reaches the enrolled project and external-store path after separate

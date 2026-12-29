@@ -79,6 +79,35 @@ on the binary to verify the caller's signed proofs. Layer infrastructure access
 controls on top as needed. A private platform login does **not** substitute for
 native operator authorization. See `altitude remote --help` for optional HTTPS
 transport authentication.
+## Idempotency and recovery
+
+A Linear webhook is delivered at least once, and altitude does not claim exactly
+once for the effects it has on Linear. Two different guarantees are at work.
+
+- **Admission is exactly once per delivery.** A signed delegation is committed in
+  one transaction that also writes a `task_intake` row keyed by the operator and the
+  `linear-delivery` id, so a retry whose acknowledgement was lost answers with the
+  same task instead of founding a second. The Postgres store's unique key is the
+  authority, not the coordinator's memory. With an external store the intake also
+  seeds a reporting cursor in `linear_ledger` and answers a redelivered delegation
+  for a session already in play with that task, even when the retry carries a new
+  delivery id.
+- **Remote effects are at least once and are made idempotent by identity.** A status,
+  a thread, or a comment is written under a stable id derived from the task, the
+  event and its position, so a write that is repeated after a crash lands on the same
+  object rather than a second one. The reporting cursor advances only after a report
+  is written, so a crash between the two repeats the write on the next boot, never
+  skips it. Linear remains the authority for whether an object already exists; a
+  provider that renames or deletes one is not something altitude can undo.
+
+Recovery is re-read, not replay. A cold boot rereads the external store's
+installation, its ledger, and the task log; a refresh that is not due does nothing;
+a refresh whose write lost a race is refused by the revision fence and retried. A
+crash between the provider call and the store write leaves the old token pair for a
+later boot, which relies on the provider's own grace for the old refresh token. A
+crashed store owner is not cleared automatically; `serve store reconcile` with an
+ownership proof is the only path.
+
 ## Verify locally
 
 ```sh

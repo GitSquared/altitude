@@ -82,6 +82,7 @@ impl RemoteTracker {
         self.upsert_report(Cursor {
             issue_id: None,
             issue_identifier: String::new(),
+            workspace_id: self.config.automation.workspace_id().to_owned(),
             discussion: Some(Discussion {
                 root_comment_id: root_comment_id.to_owned(),
                 document_content_id: document.document_content_id.clone(),

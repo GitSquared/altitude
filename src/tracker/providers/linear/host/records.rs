@@ -1,6 +1,6 @@
 use super::ledger::{Cursor, HeldMessage, Ledger, TerminatedSession};
 use crate::tracker::{IssueReference, TrackerKind};
-use std::sync::MutexGuard;
+use std::sync::{MutexGuard, atomic::Ordering};
 
 use crate::tracker::held_accounts;
 
@@ -23,7 +23,15 @@ impl RemoteTracker {
     }
 
     pub(super) fn persist(&self, ledger: &Ledger) -> Result<(), String> {
-        persist(&self.config.storage_path, ledger)
+        match &self.config.ledger {
+            LedgerStore::File(path) => persist(path, ledger),
+            // A durable ledger is written once per pass, so a change only marks it
+            // dirty here; `flush` owns the write.
+            LedgerStore::Durable(_) => {
+                self.ledger_dirty.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn settle(&self, issue_id: &str) -> Result<(), String> {
