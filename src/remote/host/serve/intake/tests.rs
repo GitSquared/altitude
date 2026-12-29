@@ -12,6 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -1119,8 +1120,7 @@ use tokio::{net::TcpListener, time::sleep};
 
 use crate::tracker::providers::linear::host::DeliveryAck;
 use axum::{
-    Router,
-    body::Bytes,
+    Json, Router,
     extract::State,
     response::{IntoResponse, Response},
     routing::post,
@@ -1192,19 +1192,49 @@ impl Drop for ProviderFixture {
         }
     }
 }
-
-async fn fixture_graphql(State(state): State<Arc<Mutex<ProviderState>>>, body: Bytes) -> Response {
-    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let query = request
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let variables = request.get("variables").cloned().unwrap_or(Value::Null);
-    let data = fixture_data(&state, query, &variables);
-    axum::Json(json!({ "data": data })).into_response()
+// The request shape a test's local provider reads. Typed rather than a bare
+// `Value`: a concrete type with only the fields the fixture needs is the parser's
+// validation, so a crafted body cannot ask the fixture for anything more.
+#[derive(Default, Deserialize)]
+struct FixtureRequest {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    variables: FixtureVariables,
 }
 
-fn fixture_data(state: &Arc<Mutex<ProviderState>>, query: &str, variables: &Value) -> Value {
+#[derive(Default, Deserialize)]
+struct FixtureVariables {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    input: FixtureInput,
+}
+
+#[derive(Default, Deserialize)]
+struct FixtureInput {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "stateId")]
+    state_id: Option<String>,
+}
+
+async fn fixture_graphql(
+    State(state): State<Arc<Mutex<ProviderState>>>,
+    Json(request): Json<FixtureRequest>,
+) -> Response {
+    let data = fixture_data(&state, &request.query, &request.variables);
+    Json(json!({ "data": data })).into_response()
+}
+
+fn fixture_data(
+    state: &Arc<Mutex<ProviderState>>,
+    query: &str,
+    variables: &FixtureVariables,
+) -> Value {
+    let id = variables.id.as_deref();
+    let input_id = variables.input.id.as_deref();
+    let input_state = variables.input.state_id.as_deref();
     if query.starts_with("query IssueDelegation") {
         return json!({"issue": {
             "id": "issue-1",
@@ -1225,11 +1255,7 @@ fn fixture_data(state: &Arc<Mutex<ProviderState>>, query: &str, variables: &Valu
         }});
     }
     if query.starts_with("mutation CreateComment") {
-        let id = variables
-            .pointer("/input/id")
-            .and_then(Value::as_str)
-            .unwrap_or("comment")
-            .to_owned();
+        let id = input_id.unwrap_or("comment").to_owned();
         state
             .lock()
             .expect("the fixture lock")
@@ -1239,10 +1265,7 @@ fn fixture_data(state: &Arc<Mutex<ProviderState>>, query: &str, variables: &Valu
         return json!({"commentCreate": {"success": true, "comment": {"id": id}}});
     }
     if query.starts_with("query CommentExists") {
-        let id = variables
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let id = id.unwrap_or_default();
         let held = state
             .lock()
             .expect("the fixture lock")
@@ -1260,11 +1283,7 @@ fn fixture_data(state: &Arc<Mutex<ProviderState>>, query: &str, variables: &Valu
         };
     }
     if query.starts_with("mutation ResolveComment") {
-        let id = variables
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let id = id.unwrap_or_default().to_owned();
         state
             .lock()
             .expect("the fixture lock")
@@ -1279,20 +1298,12 @@ fn fixture_data(state: &Arc<Mutex<ProviderState>>, query: &str, variables: &Valu
         return json!({"commentUpdate": {"success": true}});
     }
     if query.starts_with("mutation CreateAgentActivity") {
-        let id = variables
-            .pointer("/input/id")
-            .and_then(Value::as_str)
-            .unwrap_or("activity")
-            .to_owned();
+        let id = input_id.unwrap_or("activity").to_owned();
         state.lock().expect("the fixture lock").activities.push(id);
         return json!({"agentActivityCreate": {"success": true, "agentActivity": {"id": "a"}}});
     }
     if query.starts_with("mutation UpdateIssueState") {
-        let id = variables
-            .pointer("/input/stateId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let id = input_state.unwrap_or_default().to_owned();
         state.lock().expect("the fixture lock").statuses.push(id);
         return json!({"issueUpdate": {"success": true}});
     }
