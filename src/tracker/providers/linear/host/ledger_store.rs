@@ -9,7 +9,6 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 use crate::config::Config;
-use crate::remote::host::serve::settings::ServeSettings;
 use crate::task::store::{StoreSettings, postgres_pool};
 
 use super::ledger::{Cursor, Ledger};
@@ -38,7 +37,7 @@ pub(super) enum SaveOutcome {
 }
 
 impl DurableLedger {
-    pub(super) async fn open(settings: &StoreSettings, ledger_id: &str) -> Result<Self, String> {
+    pub(crate) async fn open(settings: &StoreSettings, ledger_id: &str) -> Result<Self, String> {
         let pool = postgres_pool(settings)
             .await
             .map_err(|error| error.to_string())?;
@@ -143,76 +142,150 @@ pub(crate) fn ledger_id(config: &Config) -> Result<String, String> {
     Ok(config.identity().map_err(|error| error.to_string())?.id)
 }
 
-/// Record that a task taken from a delegation is being reported, on the coordinator's
-/// external store. This is the cold-boot seed the resident writes to its own ledger:
-/// a later reporting pass reads it to know where the task speaks, and a redelivered
-/// delegation finds the work already in play instead of founding a second task.
-pub(crate) async fn seed_report(
-    settings: &ServeSettings,
-    ledger_id: &str,
-    session: &str,
-    issue_id: &str,
-    owner: &str,
-    tracker_user_id: &str,
-    task_id: &str,
-) -> Result<(), String> {
-    let Some(store) = settings.external_store() else {
-        return Ok(());
-    };
-    let durable = DurableLedger::open(store, ledger_id).await?;
-    let (mut ledger, revision) = match durable.load().await? {
-        LoadOutcome::Found { ledger, revision } => (ledger, revision),
-        LoadOutcome::Absent => (Ledger::default(), 0),
-    };
-    ledger.cursors.retain(|report| report.task_id != task_id);
-    ledger.cursors.push(Cursor {
-        issue_id: Some(issue_id.to_owned()),
-        issue_identifier: String::new(),
-        discussion: None,
-        session: Some(session.to_owned()),
-        owner: owner.to_owned(),
-        tracker_user_id: tracker_user_id.to_owned(),
-        task_id: task_id.to_owned(),
-        created_at_ms: super::now_ms(),
-        reported_events: 0,
-        finished: false,
-        failed_at: None,
-        failed_attempts: 0,
-        last_status: None,
-        unhooked_at: None,
-        activities: 0,
-        activity_line: None,
-        session_written_at_ms: 0,
-        held_message: None,
-    });
-    match durable.save(&ledger, revision, super::now_ms()).await? {
-        SaveOutcome::Written { .. } => Ok(()),
-        SaveOutcome::Stale { current } => Err(format!(
-            "the Linear ledger changed on another host (revision {current}); retry"
-        )),
-    }
+/// What a durable admission knows about the session it is claiming reporting for.
+pub(crate) struct CursorAdmission<'a> {
+    pub(crate) workspace_id: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) session: &'a str,
+    pub(crate) issue_id: &'a str,
+    pub(crate) tracker_user_id: &'a str,
+    pub(crate) task_id: &'a str,
 }
 
-/// The task a delegation already founded in the durable ledger, if the work is still
-/// in play. A cold boot that receives the same delegation under a new delivery id
-/// answers with this task instead of founding a second.
-pub(crate) async fn report_task_for_session(
-    settings: &ServeSettings,
-    ledger_id: &str,
-    session: &str,
-) -> Result<Option<String>, String> {
-    let Some(store) = settings.external_store() else {
-        return Ok(None);
-    };
-    let durable = DurableLedger::open(store, ledger_id).await?;
-    let LoadOutcome::Found { ledger, .. } = durable.load().await? else {
-        return Ok(None);
-    };
-    Ok(ledger
-        .cursors
-        .iter()
-        .find(|report| report.session.as_deref() == Some(session) && !report.finished)
-        .map(|report| report.task_id.clone()))
+pub(crate) enum CursorOutcome {
+    Created,
+    Existing,
+}
+
+impl DurableLedger {
+    /// The task this workspace, owner and session already has a reporting cursor for,
+    /// if any. Any cursor matches, finished or not: a delegation Linear delivered
+    /// again is the work already recorded, and a second task would be a second
+    /// conversation on the same issue.
+    pub(crate) async fn report_for_admission(
+        &self,
+        workspace_id: &str,
+        owner: &str,
+        session: &str,
+    ) -> Result<Option<String>, String> {
+        let LoadOutcome::Found { ledger, .. } = self.load().await? else {
+            return Ok(None);
+        };
+        Ok(ledger
+            .cursors
+            .iter()
+            .find(|cursor| {
+                cursor.workspace_id == workspace_id
+                    && cursor.owner == owner
+                    && cursor.session.as_deref() == Some(session)
+            })
+            .map(|cursor| cursor.task_id.clone()))
+    }
+
+    /// Ensure a reporting cursor for an authorized delegation, atomically and
+    /// idempotently. Under an advisory lock on the ledger row, a cursor is inserted
+    /// only when no matching `(workspace, owner, session)` exists; an existing cursor
+    /// is returned untouched, so a replay can neither reset an advanced cursor nor
+    /// lose reporting. The caller seeds after the task is durable and on every replay
+    /// path, so a crash between the two writes is recovered by the retry rather than
+    /// leaving the task unreported.
+    pub(crate) async fn ensure_cursor(
+        &self,
+        admission: &CursorAdmission<'_>,
+        now_ms: i64,
+    ) -> Result<CursorOutcome, String> {
+        let mut transaction = self.pool.begin().await.map_err(|error| error.to_string())?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&*self.ledger_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+        let row = sqlx::query_as::<_, (String, i64)>(
+            "SELECT body, revision FROM linear_ledger WHERE ledger_id = $1 FOR UPDATE",
+        )
+        .bind(&*self.ledger_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+        let (mut ledger, revision) = match row {
+            Some((body, revision)) => (
+                serde_json::from_str(&body)
+                    .map_err(|_| "the stored Linear ledger is not readable".to_owned())?,
+                revision,
+            ),
+            None => (Ledger::default(), 0),
+        };
+        if ledger.cursors.iter().any(|cursor| {
+            cursor.workspace_id == admission.workspace_id
+                && cursor.owner == admission.owner
+                && cursor.session.as_deref() == Some(admission.session)
+        }) {
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(CursorOutcome::Existing);
+        }
+        ledger.cursors.push(Cursor {
+            issue_id: Some(admission.issue_id.to_owned()),
+            issue_identifier: String::new(),
+            workspace_id: admission.workspace_id.to_owned(),
+            discussion: None,
+            session: Some(admission.session.to_owned()),
+            owner: admission.owner.to_owned(),
+            tracker_user_id: admission.tracker_user_id.to_owned(),
+            task_id: admission.task_id.to_owned(),
+            created_at_ms: now_ms,
+            reported_events: 0,
+            finished: false,
+            failed_at: None,
+            failed_attempts: 0,
+            last_status: None,
+            unhooked_at: None,
+            activities: 0,
+            activity_line: None,
+            session_written_at_ms: 0,
+            held_message: None,
+        });
+        let body = serde_json::to_string(&ledger)
+            .map_err(|_| "could not encode the Linear ledger".to_owned())?;
+        if revision == 0 {
+            sqlx::query(
+                "INSERT INTO linear_ledger (ledger_id, body, revision, updated_at_ms) \
+                 VALUES ($1, $2, 1, $3) ON CONFLICT (ledger_id) DO NOTHING",
+            )
+            .bind(&*self.ledger_id)
+            .bind(&body)
+            .bind(now_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+        } else {
+            let updated = sqlx::query(
+                "UPDATE linear_ledger SET body = $2, revision = revision + 1, updated_at_ms = $3 \
+                 WHERE ledger_id = $1 AND revision = $4",
+            )
+            .bind(&*self.ledger_id)
+            .bind(&body)
+            .bind(now_ms)
+            .bind(revision)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+            if updated.rows_affected() == 0 {
+                transaction.rollback().await.ok();
+                return Err(
+                    "the Linear ledger changed on another host while a cursor was seeded; retry"
+                        .to_owned(),
+                );
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(CursorOutcome::Created)
+    }
 }
 
 #[cfg(test)]
@@ -229,7 +302,7 @@ mod tests {
 
     use super::super::ledger::{Delivery, Ledger, ReactionInput, StoredEvent};
     use super::super::{LedgerStore, RemoteTracker, RemoteTrackerConfig};
-    use super::{DurableLedger, LoadOutcome, SaveOutcome};
+    use super::{CursorAdmission, CursorOutcome, DurableLedger, LoadOutcome, SaveOutcome};
 
     async fn isolated_pool() -> Option<(PgPool, PgPool, String)> {
         let url = env::var("ALTITUDE_TEST_POSTGRES").ok()?;
@@ -287,6 +360,142 @@ mod tests {
             emoji: "eyes".to_owned(),
             actor_id: "user-1".to_owned(),
         })
+    }
+
+    fn admission<'a>(
+        workspace: &'a str,
+        owner: &'a str,
+        session: &'a str,
+        task: &'a str,
+    ) -> CursorAdmission<'a> {
+        CursorAdmission {
+            workspace_id: workspace,
+            owner,
+            session,
+            issue_id: "issue-1",
+            tracker_user_id: "tracker-user-1",
+            task_id: task,
+        }
+    }
+
+    // The operator's regression: a replay must not reset a cursor that has already
+    // advanced, and the session match must be bound to the owner and the workspace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seeding_is_idempotent_owner_bound_and_never_resets_an_advanced_cursor() {
+        let Some((admin, pool, schema)) = isolated_pool().await else {
+            return;
+        };
+        let ledger = DurableLedger::from_pool(pool.clone(), "coordinator-1");
+        assert!(matches!(
+            ledger
+                .ensure_cursor(
+                    &admission("workspace-1", "owner-1", "session-1", "task-1"),
+                    1
+                )
+                .await
+                .unwrap(),
+            CursorOutcome::Created
+        ));
+        assert!(matches!(
+            ledger
+                .ensure_cursor(
+                    &admission("workspace-1", "owner-1", "session-1", "task-1"),
+                    2
+                )
+                .await
+                .unwrap(),
+            CursorOutcome::Existing
+        ));
+        // A report pass advanced the cursor; a replay must leave it alone.
+        let LoadOutcome::Found {
+            ledger: mut stored,
+            revision,
+        } = ledger.load().await.unwrap()
+        else {
+            panic!("the row is there");
+        };
+        assert_eq!(stored.cursors.len(), 1);
+        stored.cursors[0].reported_events = 7;
+        stored.cursors[0].activities = 3;
+        assert!(matches!(
+            ledger.save(&stored, revision, 3).await.unwrap(),
+            SaveOutcome::Written { .. }
+        ));
+        assert!(matches!(
+            ledger
+                .ensure_cursor(
+                    &admission("workspace-1", "owner-1", "session-1", "task-1"),
+                    4
+                )
+                .await
+                .unwrap(),
+            CursorOutcome::Existing
+        ));
+        let LoadOutcome::Found { ledger: stored, .. } = ledger.load().await.unwrap() else {
+            panic!("the row is there");
+        };
+        assert_eq!(stored.cursors.len(), 1);
+        assert_eq!(stored.cursors[0].reported_events, 7);
+        assert_eq!(stored.cursors[0].activities, 3);
+        // The match is bound to the workspace and the owner, not the session alone.
+        assert_eq!(
+            ledger
+                .report_for_admission("workspace-1", "owner-1", "session-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("task-1")
+        );
+        assert_eq!(
+            ledger
+                .report_for_admission("workspace-1", "owner-2", "session-1")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            ledger
+                .report_for_admission("workspace-2", "owner-1", "session-1")
+                .await
+                .unwrap(),
+            None
+        );
+
+        drop(ledger);
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("the fixture schema is dropped");
+    }
+
+    // Two cold boots seeding the same session at once converge on one cursor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_seeding_creates_exactly_one_cursor() {
+        let Some((admin, pool, schema)) = isolated_pool().await else {
+            return;
+        };
+        let ledger = DurableLedger::from_pool(pool.clone(), "coordinator-1");
+        let first = admission("workspace-1", "owner-1", "session-1", "task-1");
+        let second = admission("workspace-1", "owner-1", "session-1", "task-1");
+        let (left, right) = tokio::join!(
+            ledger.ensure_cursor(&first, 1),
+            ledger.ensure_cursor(&second, 1),
+        );
+        let created = matches!(left.unwrap(), CursorOutcome::Created)
+            ^ matches!(right.unwrap(), CursorOutcome::Created);
+        assert!(created, "exactly one of the two seeds creates the cursor");
+        let LoadOutcome::Found { ledger: stored, .. } = ledger.load().await.unwrap() else {
+            panic!("the row is there");
+        };
+        assert_eq!(stored.cursors.len(), 1);
+
+        drop(ledger);
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("the fixture schema is dropped");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

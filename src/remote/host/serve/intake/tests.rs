@@ -614,6 +614,185 @@ async fn intake_journey_postgres() {
         panic!("postgres intake journey: {error}");
     }
 }
+
+// A Postgres fixture for the intake regressions: one isolated schema, the store
+// pointed at it through `options=-csearch_path`, and a signed operator seeded.
+struct PostgresFixture {
+    admin: sqlx::PgPool,
+    schema: String,
+    variable: String,
+    root: tempfile::TempDir,
+    intake: LinearIntake,
+    owner: String,
+    secret: String,
+}
+
+impl PostgresFixture {
+    async fn cursor_task(&self, session: &str) -> Option<String> {
+        self.intake
+            .ledger
+            .as_ref()
+            .expect("an external store")
+            .report_for_admission(WORKSPACE, &self.owner, session)
+            .await
+            .expect("read the ledger")
+    }
+
+    async fn cleanup(self) {
+        let PostgresFixture {
+            admin,
+            schema,
+            variable,
+            root,
+            intake,
+            ..
+        } = self;
+        drop(intake);
+        drop(root);
+        unsafe { env::remove_var(&variable) };
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("the fixture schema is dropped");
+    }
+}
+
+async fn postgres_fixture() -> Option<PostgresFixture> {
+    use sqlx::postgres::PgConnectOptions;
+    let url = env::var("ALTITUDE_TEST_POSTGRES").ok()?;
+    let admin = sqlx::PgPool::connect(&url)
+        .await
+        .expect("the fixture server");
+    let schema = format!("altitude_alt112_intake_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .expect("a fixture schema");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let dsn = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    dsn.parse::<PgConnectOptions>()
+        .expect("the isolated DSN is a postgres DSN");
+    let variable = format!(
+        "ALTITUDE_TEST_POSTGRES_ALT112_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    // SAFETY: the Postgres regression tests run with one thread; the variable is
+    // unique to this fixture and removed before the schema is dropped.
+    unsafe { env::set_var(&variable, &dsn) };
+    let root = tempfile::tempdir().expect("a temp root");
+    let secret = uuid::Uuid::new_v4().to_string();
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(variable.clone()),
+    };
+    let (intake, owner) = setup(root.path(), store, &secret)
+        .await
+        .expect("the postgres intake");
+    Some(PostgresFixture {
+        admin,
+        schema,
+        variable,
+        root,
+        intake,
+        owner,
+        secret,
+    })
+}
+
+// The crash window the review named: the task is durable, then the cursor seed is
+// refused. The exact retry must recover the cursor rather than answering Replayed
+// with no reporting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seed_refused_after_the_task_is_durable_is_recovered_by_the_exact_retry() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {}.refuse_ledger() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refuse the ledger write'; END $$",
+        fixture.schema
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("a refusing function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER refuse_ledger BEFORE INSERT OR UPDATE ON {}.linear_ledger \
+         FOR EACH ROW EXECUTE FUNCTION {}.refuse_ledger()",
+        fixture.schema, fixture.schema
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("a refusing trigger");
+
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let body = delegation(USER_A, "session-1", "issue-1");
+    match commit(&fixture.intake, &fake, "delivery-1", &body, &secret).await {
+        Err(IntakeRefusal::Unavailable(_)) => {}
+        Ok(_) => panic!("a refused seed should not be acknowledged"),
+        Err(_) => panic!("a refused seed should be unavailable"),
+    }
+    assert_eq!(task_ids(&fixture.intake).await.len(), 1);
+    assert_eq!(fixture.cursor_task("session-1").await, None);
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER refuse_ledger ON {}.linear_ledger",
+        fixture.schema
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("drop the trigger");
+    let task_id = match commit(&fixture.intake, &fake, "delivery-1", &body, &secret)
+        .await
+        .map_err(reason)
+        .expect("the retry is accepted")
+    {
+        IntakeOutcome::Replayed { task_id } => task_id,
+        IntakeOutcome::Committed { .. } => panic!("the exact retry founded a second task"),
+        IntakeOutcome::Ignored { .. } => panic!("the exact retry was ignored"),
+    };
+    assert_eq!(
+        fixture.cursor_task("session-1").await.as_deref(),
+        Some(task_id.as_str())
+    );
+    assert_eq!(task_ids(&fixture.intake).await, vec![task_id]);
+    fixture.cleanup().await;
+}
+
+// Two delivery ids for one session, at once: the store's binding and the ledger's
+// advisory lock must converge on one task and one cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_distinct_delivery_ids_for_one_session_found_one_task_and_cursor() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let body = delegation(USER_A, "session-1", "issue-1");
+    let (left, right) = tokio::join!(
+        commit(&fixture.intake, &fake, "delivery-a", &body, &secret),
+        commit(&fixture.intake, &fake, "delivery-b", &body, &secret),
+    );
+    let task = |outcome: Result<IntakeOutcome, String>| match outcome {
+        Ok(IntakeOutcome::Committed { task_id }) | Ok(IntakeOutcome::Replayed { task_id }) => {
+            task_id
+        }
+        Ok(IntakeOutcome::Ignored { .. }) => panic!("a delegation was ignored"),
+        Err(_) => panic!("a delegation was refused"),
+    };
+    let negotiated = task(left.map_err(reason));
+    assert_eq!(
+        task(right.map_err(reason)),
+        negotiated,
+        "the two delivery ids must resolve to one task"
+    );
+    assert_eq!(task_ids(&fixture.intake).await, vec![negotiated.clone()]);
+    assert_eq!(
+        fixture.cursor_task("session-1").await.as_deref(),
+        Some(negotiated.as_str())
+    );
+    fixture.cleanup().await;
+}
 fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> Output {
     let executable = env::current_exe().expect("test executable");
     let binary = executable

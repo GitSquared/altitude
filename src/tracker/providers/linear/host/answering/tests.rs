@@ -199,6 +199,7 @@ async fn tracker(root: &Path, task_id: &str) -> Arc<RemoteTracker> {
         .upsert_report(Cursor {
             issue_id: Some(ISSUE.to_owned()),
             issue_identifier: "ALT-83".to_owned(),
+            workspace_id: "workspace".to_owned(),
             discussion: None,
             session: Some(SESSION.to_owned()),
             owner: OPERATOR.to_owned(),
