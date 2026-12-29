@@ -104,8 +104,11 @@ static LINEAR: Guide = Guide {
             title: "Install it on the remote",
             items: &[
                 Item::Text(
-                    "Run this on the remote. It prints the URLs this machine expects, installs \
-                     the app, and saves the credential there, which is the only machine that holds it.",
+                    "Run this from a machine that can reach the remote's store. It prints the \
+                     URLs this machine expects, installs the app, and saves the credential. With \
+                     the default SQLite store that is a file on this host; with [store] postgres \
+                     it is a row in the durable store, and an existing local file is imported \
+                     there rather than signing in again.",
                 ),
                 Item::Code("altitude serve connect linear"),
             ],
