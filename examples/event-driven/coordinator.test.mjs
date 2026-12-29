@@ -99,6 +99,20 @@ test('a retry hint schedules a delayed wake, and an idle tick does not', async (
   });
   await deferred.tick();
   assert.deepEqual(wakes, [{ delaySeconds: 30 }]);
+  // A due-now hint is a hint too: the smallest bounded delay, never dropped.
+  const due = coordinator({
+    invoke: async () => ({ code: 0, document: { version: 1, status: 'idle', retry_after_ms: 0 } }),
+    wake: async options => { wakes.push(options); },
+  });
+  await due.tick();
+  assert.deepEqual(wakes[1], { delaySeconds: 1 });
+  // A very long native backoff is capped below any sane queue TTL.
+  const long = coordinator({
+    invoke: async () => ({ code: 0, document: { version: 1, status: 'idle', retry_after_ms: 10_000_000 } }),
+    wake: async options => { wakes.push(options); },
+  });
+  await long.tick();
+  assert.deepEqual(wakes[2], { delaySeconds: 540 });
   const quiet = coordinator({
     invoke: async () => ({ code: 0, document: { version: 1, status: 'idle' } }),
     wake: () => { throw Error('an idle tick with no retry must not wake'); },

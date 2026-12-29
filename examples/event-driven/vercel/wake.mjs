@@ -1,5 +1,17 @@
 import { coordinator } from '../coordinator.mjs';
 
+// Vercel Queues holds a delayed message only for its TTL, and the delay must be
+// inside it with room to be delivered. Keep the largest scheduled delay a margin
+// below the retention, so a long native backoff is delivered rather than dropped.
+const RETENTION_SECONDS = 600;
+const DELIVERY_MARGIN_SECONDS = 60;
+const MAX_DELAY_SECONDS = RETENTION_SECONDS - DELIVERY_MARGIN_SECONDS;
+
+function wakeDelay(value) {
+  if (!Number.isFinite(value) || value <= 0) return 2;
+  return Math.min(MAX_DELAY_SECONDS, Math.max(1, Math.ceil(value)));
+}
+
 // Each deployment has its own queue topic/scope. Messages only wake the real
 // native task store; a message cannot instruct the coordinator to run a task.
 export function queuedCoordinator({ invoke, queue, topic, deployment }) {
@@ -11,8 +23,8 @@ export function queuedCoordinator({ invoke, queue, topic, deployment }) {
     wake: async options => {
       // The native pass may say when to come back; the queue holds the hint until then.
       await queue.send(topic, message, {
-        retentionSeconds: 600,
-        delaySeconds: Number.isSafeInteger(options?.delaySeconds) && options.delaySeconds > 0 ? options.delaySeconds : 2,
+        retentionSeconds: RETENTION_SECONDS,
+        delaySeconds: wakeDelay(options?.delaySeconds),
       });
     },
   });

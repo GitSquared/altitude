@@ -34,3 +34,32 @@ test('a durable wake is only a deployment-scoped hint and failed ticks retry', a
   assert.equal(requests.length,4);
   assert.deepEqual(requests[3],{version:1,request:{type:'tick'}});
 });
+
+// The TTL is the queue's, so the adapter is where the native retry hint becomes an
+// actual delayed send. A due-now hint (0) and a very long backoff both become a
+// bounded nonzero delay safely inside the retention; a genuinely idle tick sends
+// nothing.
+test('the actual wake send keeps a due or long backoff inside the TTL', async () => {
+  const sends = [];
+  const documents = [
+    { code: 0, document: { version: 1, status: 'idle', retry_after_ms: 0 } },
+    { code: 0, document: { version: 1, status: 'idle', retry_after_ms: 10_000_000 } },
+    { code: 0, document: { version: 1, status: 'idle' } },
+  ];
+  let index = 0;
+  const topic = 'test-wake', deployment = 'dpl_fixture';
+  const client = queuedCoordinator({
+    topic, deployment,
+    queue: { async send(_name, _body, options) { sends.push(options); } },
+    invoke: async () => documents[index++],
+  });
+  const message = { version: 1, deployment };
+  for (let i = 0; i < documents.length; i += 1) await client.consume(message, { topicName: topic });
+  assert.equal(sends.length, 2, 'an idle tick with no hint must not send');
+  assert.deepEqual(sends[0], { retentionSeconds: 600, delaySeconds: 1 });
+  assert.deepEqual(sends[1], { retentionSeconds: 600, delaySeconds: 540 });
+  assert.ok(
+    sends.every(options => options.delaySeconds > 0 && options.delaySeconds < options.retentionSeconds),
+    'every scheduled delay must be a bounded nonzero value inside the TTL',
+  );
+});

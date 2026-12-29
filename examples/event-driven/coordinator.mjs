@@ -22,7 +22,11 @@ const wakeReceipts = new Set([
   'worker_recorded', 'worker_turn_declined', 'worker_probe_recorded',
 ]);
 const continueTicks = new Set(['queued', 'settled', 'rested', 'paused', 'completed', 'failed']);
-const MAX_RETRY_SECONDS = 900;
+// The longest delay the adapter will ask a queue to hold. A deployment whose wake
+// retains messages for less than this must lower it; the Vercel adapter clamps again
+// to its own TTL. A finite `retry_after_ms`, including 0 for due-now, is a reason to
+// come back, so it is never dropped.
+const MAX_RETRY_SECONDS = 540;
 const envelope = request => ({ version: 1, request });
 const response = (status, document) => Response.json(document, {
   status, headers: { 'cache-control': 'no-store' },
@@ -155,9 +159,10 @@ export function coordinator({ invoke, wake }) {
     const document = result.document;
     if (continueTicks.has(document.status)) {
       await wake();
-    } else if (Number.isFinite(document.retry_after_ms) && document.retry_after_ms > 0) {
+    } else if (Number.isFinite(document.retry_after_ms)) {
       // A one-shot pass that deferred a delivery or was refused by the provider says
-      // how long to wait. The queue schedules that wake, so an idle tick never spins.
+      // how long to wait; 0 is due now. The queue schedules the wake, bounded to a
+      // nonzero delay, so an idle tick never spins and a due hint is never dropped.
       const delaySeconds = Math.max(1, Math.min(MAX_RETRY_SECONDS, Math.ceil(document.retry_after_ms / 1000)));
       await wake({ delaySeconds });
     }

@@ -134,7 +134,11 @@ deadline and a report the provider refused gives a short bounded retry; the tick
 carries that as `retry_after_ms` and the adapter schedules a delayed queue wake for
 it. A delivery refused once is therefore retried by a later wake with no new
 webhook, and an idle tick never spins: with nothing pending it carries no deadline
-and only an event runs the next pass. The one-shot never sleeps itself.
+and only an event runs the next pass. A due-now hint (0) is still a hint and gets
+the smallest bounded delay; a long native backoff is capped. The deployment's wake
+must retain a message longer than the largest delay it will be asked to hold: the
+Vercel adapter keeps its 600-second retention and caps the delay at 540, so a long
+backoff cannot outlive the message. The one-shot never sleeps itself.
 
 What the cold pass deliberately does not do:
 
