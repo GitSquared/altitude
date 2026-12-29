@@ -312,12 +312,10 @@ impl CheckpointStore for S3Store {
             let (method, http_method, headers): (TransferMethod, &str, Vec<(String, String)>) =
                 match direction {
                     TransferDirection::Upload => {
-                        let length = artifact.length.to_string();
                         (
                             TransferMethod::Put,
                             "PUT",
                             vec![
-                                ("content-length".to_owned(), length),
                                 ("if-none-match".to_owned(), "*".to_owned()),
                                 // The provider rejects a body whose SHA-256 does
                                 // not match this; it is validated, not stored
