@@ -4,7 +4,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { coldInvocation } from './invocation.mjs';
+import { coldInvocation, serveToml } from './invocation.mjs';
 import { createBlobBridge } from './blob.mjs';
 import { coordinator } from '../coordinator.mjs';
 
@@ -30,6 +30,49 @@ function proof(operator, audience, project) {
 }
 const invokeSubmit = value => new Request('https://coordinator.example/operator/submit',
   {method:'POST', body:JSON.stringify(value)});
+
+test('the recipe wires [linear] from deployer-provided secret environment names', () => {
+  const base = {
+    workerUrl: 'https://coordinator.example/worker', maxWorkers: 2,
+    checkpoint: { endpoint: 'https://blob.example', bucket: 'b', region: 'r', prefix: 'p' },
+  };
+  const wired = serveToml({ ...base, linear: {
+    clientId: 'client-1', publicUrl: 'https://coordinator.example',
+    clientSecretEnv: 'LINEAR_CLIENT_SECRET', webhookSecretEnv: 'LINEAR_WEBHOOK_SECRET',
+  } });
+  assert.match(wired, /\[linear\]/);
+  assert.match(wired, /client_id = "client-1"/);
+  assert.match(wired, /public_url = "https:\/\/coordinator\.example"/);
+  assert.match(wired, /client_secret_env = "LINEAR_CLIENT_SECRET"/);
+  assert.match(wired, /webhook_secret_env = "LINEAR_WEBHOOK_SECRET"/);
+  // No secret value is ever written into the file the deployment owns.
+  assert.doesNotMatch(wired, /secret\s*=\s*"(?![A-Z_]+_SECRET")/);
+  // A deployment that has not enabled Linear emits no section at all.
+  assert.doesNotMatch(serveToml(base), /\[linear\]/);
+});
+
+test('the recipe refuses an inline Linear secret or a bad public URL', () => {
+  const base = {
+    workerUrl: 'https://coordinator.example/worker', maxWorkers: 1,
+    checkpoint: { endpoint: 'https://blob.example', bucket: 'b', region: 'r', prefix: 'p' },
+  };
+  assert.throws(
+    () => serveToml({ ...base, linear: { clientId: 'c', publicUrl: 'https://c.example', clientSecret: 'shh' } }),
+    /environment/,
+  );
+  assert.throws(
+    () => serveToml({ ...base, linear: { clientId: 'c', publicUrl: 'http://c.example' } }),
+    /HTTPS/,
+  );
+  assert.throws(
+    () => serveToml({ ...base, linear: { clientId: '', publicUrl: 'https://c.example' } }),
+    /clientId/,
+  );
+  assert.throws(
+    () => serveToml({ ...base, linear: { clientId: 'c', publicUrl: 'https://c.example', clientSecretEnv: 'not valid' } }),
+    /environment variable/,
+  );
+});
 
 test('native authentication and enrolled project survive independent cold coordinator invocations', {skip:!process.env.ALTITUDE_TEST_BINARY}, async () => {
   const root = await mkdtemp(join(tmpdir(), 'altitude-cold-test-'));

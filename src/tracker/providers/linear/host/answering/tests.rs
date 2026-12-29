@@ -182,17 +182,18 @@ async fn store(root: &Path) -> TaskStore {
     TaskStore::new(&database)
 }
 
-fn tracker(root: &Path, task_id: &str) -> Arc<RemoteTracker> {
+async fn tracker(root: &Path, task_id: &str) -> Arc<RemoteTracker> {
     let automation = LinearAutomation::new("token", "workspace", "app-user").expect("automation");
-    let tracker = RemoteTracker::new(RemoteTrackerConfig {
+    let tracker = RemoteTracker::open(RemoteTrackerConfig {
         automation: Arc::new(automation),
         webhook_secret: b"secret".to_vec(),
         oauth_client_id: "client-1".to_owned(),
-        storage_path: root.join("ledger.json"),
+        ledger: super::super::LedgerStore::File(root.join("ledger.json")),
         attachments_dir: root.join("attachments"),
         operators_dir: root.join("operators"),
         host_label: "test-host".to_owned(),
     })
+    .await
     .expect("tracker");
     tracker
         .upsert_report(Cursor {
@@ -319,7 +320,7 @@ async fn a_replayed_prompt_after_receipt_eviction_writes_nothing() {
     let store = store(root.path()).await;
     let task = store.create(draft(), None, &[]).await.expect("create");
     pause(&store, &task.id).await;
-    let tracker = tracker(root.path(), &task.id);
+    let tracker = tracker(root.path(), &task.id).await;
     let host = FakeHost {
         store: store.clone(),
     };
@@ -355,7 +356,7 @@ async fn a_replay_does_not_answer_a_newer_question() {
     let store = store(root.path()).await;
     let task = store.create(draft(), None, &[]).await.expect("create");
     pause(&store, &task.id).await;
-    let tracker = tracker(root.path(), &task.id);
+    let tracker = tracker(root.path(), &task.id).await;
     let host = FakeHost {
         store: store.clone(),
     };
@@ -396,7 +397,7 @@ async fn a_prompt_without_an_activity_id_is_not_deduplicated() {
     let store = store(root.path()).await;
     let task = store.create(draft(), None, &[]).await.expect("create");
     pause(&store, &task.id).await;
-    let tracker = tracker(root.path(), &task.id);
+    let tracker = tracker(root.path(), &task.id).await;
     let host = FakeHost {
         store: store.clone(),
     };

@@ -3,7 +3,10 @@ pub use setup::connect_remote;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,10 +27,13 @@ mod delegation;
 mod delivery;
 mod intake;
 mod ledger;
+pub(crate) mod ledger_store;
 mod records;
 mod reporting;
 mod setup;
 mod webhook;
+
+use ledger_store::{DurableLedger, LoadOutcome, SaveOutcome};
 
 const STALE_DELEGATION_MS: i64 = 48 * 60 * 60 * 1000;
 
@@ -69,14 +75,25 @@ const MAX_TERMINATED: usize = 1024;
 
 const WEBHOOK_MAX_AGE: Duration = Duration::from_secs(300);
 
-pub struct RemoteTrackerConfig {
-    pub automation: Arc<LinearAutomation>,
-    pub webhook_secret: Vec<u8>,
-    pub oauth_client_id: String,
-    pub storage_path: PathBuf,
-    pub attachments_dir: PathBuf,
-    pub operators_dir: PathBuf,
-    pub host_label: String,
+/// Where the delivery queue and reporting cursor are kept. The resident writes a
+/// per-boot file; a coordinator with an external store reads and writes one durable
+/// document so a cold boot does not start from an empty cursor.
+// The durable variant is built by the cold-boot reporting pass; the one-shot intake
+// seeds the same cursor on the store today.
+#[allow(dead_code)]
+pub(crate) enum LedgerStore {
+    File(PathBuf),
+    Durable(Arc<DurableLedger>),
+}
+
+pub(crate) struct RemoteTrackerConfig {
+    pub(crate) automation: Arc<LinearAutomation>,
+    pub(crate) webhook_secret: Vec<u8>,
+    pub(crate) oauth_client_id: String,
+    pub(crate) ledger: LedgerStore,
+    pub(crate) attachments_dir: PathBuf,
+    pub(crate) operators_dir: PathBuf,
+    pub(crate) host_label: String,
 }
 
 use intake::webhook as intake_webhook;
@@ -86,6 +103,11 @@ pub struct RemoteTracker {
     config: RemoteTrackerConfig,
     queue_notices: Mutex<HashMap<String, QueueNotice>>,
     ledger: Mutex<Ledger>,
+    // The revision the in-memory ledger was read or last written at, and whether it
+    // holds a change the durable store has not been told about. A file backend
+    // writes on every mutation and leaves both at their defaults.
+    ledger_revision: AtomicI64,
+    ledger_dirty: AtomicBool,
     notify: Notify,
     // When this process started. It names the activities it publishes, so a restart
     // cannot reuse an id Linear already has and be folded into something nobody saw.
@@ -265,17 +287,56 @@ fn now_ms() -> i64 {
 }
 
 impl RemoteTracker {
-    pub fn new(config: RemoteTrackerConfig) -> Result<Arc<Self>, String> {
-        let ledger = Ledger::load(&config.storage_path)?;
+    pub async fn open(config: RemoteTrackerConfig) -> Result<Arc<Self>, String> {
+        let (ledger, revision) = match &config.ledger {
+            LedgerStore::File(path) => (Ledger::load(path)?, 0),
+            LedgerStore::Durable(store) => match store.load().await? {
+                LoadOutcome::Found { ledger, revision } => (ledger, revision),
+                LoadOutcome::Absent => (Ledger::default(), 0),
+            },
+        };
         Ok(Arc::new(Self {
             config,
             queue_notices: Mutex::new(HashMap::new()),
             ledger: Mutex::new(ledger),
+            ledger_revision: AtomicI64::new(revision),
+            ledger_dirty: AtomicBool::new(false),
             refusals: Mutex::new(HashMap::new()),
             notify: Notify::new(),
             started_at_ms: now_ms(),
             delivered: AtomicBool::new(false),
         }))
+    }
+
+    /// Write a durable-ledger change. A file backend already wrote on the mutation;
+    /// a durable one is written once per pass so a cold boot does not leave a whole
+    /// pass of cursor advances behind. A fenced write that lost a race reports it so
+    /// the caller can retry rather than overwrite a newer cursor.
+    pub(super) async fn flush(&self) -> Result<(), String> {
+        let LedgerStore::Durable(store) = &self.config.ledger else {
+            return Ok(());
+        };
+        if !self.ledger_dirty.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let ledger = self.lock()?.clone();
+        let expected = self.ledger_revision.load(Ordering::SeqCst);
+        match store.save(&ledger, expected, now_ms()).await {
+            Ok(SaveOutcome::Written { revision }) => {
+                self.ledger_revision.store(revision, Ordering::SeqCst);
+                Ok(())
+            }
+            Ok(SaveOutcome::Stale { current }) => {
+                self.ledger_dirty.store(true, Ordering::SeqCst);
+                Err(format!(
+                    "the Linear ledger changed on another host (revision {current}); retry"
+                ))
+            }
+            Err(error) => {
+                self.ledger_dirty.store(true, Ordering::SeqCst);
+                Err(error)
+            }
+        }
     }
 
     pub fn webhook_router(self: &Arc<Self>) -> Router {
@@ -297,6 +358,9 @@ impl RemoteTracker {
         self.verify_sessions(host.as_ref()).await;
         loop {
             let due = self.pass(host.as_ref()).await;
+            if let Err(error) = self.flush().await {
+                tracing::error!(%error, "could not persist the Linear ledger");
+            }
             let done_at = Instant::now();
             match due {
                 Some(at) => {

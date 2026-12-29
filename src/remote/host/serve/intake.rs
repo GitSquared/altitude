@@ -35,7 +35,7 @@ use crate::{
                 AgentSessionEvent, LinearAutomation, WebhookError, parse_agent_session_event,
                 verify_signature,
             },
-            host::{FRESH_DELEGATION_MS, credentials_path},
+            host::{FRESH_DELEGATION_MS, credentials_path, ledger_store},
             installation::{self, DurableInstallation},
             oauth::AppCredentials,
         },
@@ -107,6 +107,10 @@ pub(super) struct LinearIntake {
     // The durable installation, when `[store]` selects an external backend. Absent, the
     // intake reads the local file the running host refreshes.
     installation: Option<DurableInstallation>,
+    // The coordinator's durable Linear ledger, when `[store]` selects an external
+    // backend, and the identity it is scoped to. Absent, the intake keeps no durable
+    // delivery/reporting cursor.
+    ledger_id: Option<String>,
 }
 
 struct Authorized {
@@ -152,11 +156,16 @@ impl LinearIntake {
             ),
             None => None,
         };
+        let ledger_id = match settings.external_store() {
+            Some(_) => Some(ledger_store::ledger_id(config).map_err(io::Error::other)?),
+            None => None,
+        };
         Ok(Self {
             config: config.clone(),
             settings: settings.clone(),
             state,
             installation,
+            ledger_id,
         })
     }
 
@@ -325,6 +334,21 @@ impl LinearIntake {
                 return Err(IntakeRefusal::Unavailable(error.to_string()));
             }
         }
+        // A delegation the durable ledger already has in play is the same work even if
+        // the tracker gave the retry a new delivery id: answering with the task that
+        // exists is what stops a cold boot founding a second one. The store's own
+        // delivery receipt above is authoritative for the delivery id itself.
+        if let Some(ledger_id) = &self.ledger_id
+            && let Some(task_id) = ledger_store::report_task_for_session(
+                &self.settings,
+                ledger_id,
+                &event.agent_session.id,
+            )
+            .await
+            .map_err(IntakeRefusal::Unavailable)?
+        {
+            return Ok(Authorization::Done(IntakeOutcome::Replayed { task_id }));
+        }
         Ok(Authorization::Proceed(Box::new(Authorized {
             event,
             owner,
@@ -470,6 +494,21 @@ impl LinearIntake {
             )
             .await
             .map_err(intake_refusal)?;
+        // Record the reporting cursor only after the task is durable, so a retry that
+        // finds no cursor yet admits it rather than answering with a task nothing wrote.
+        if let Some(ledger_id) = &self.ledger_id {
+            ledger_store::seed_report(
+                &self.settings,
+                ledger_id,
+                session_id,
+                issue_id,
+                owner,
+                author,
+                &receipt.task_id,
+            )
+            .await
+            .map_err(IntakeRefusal::Unavailable)?;
+        }
         Ok(outcome(receipt))
     }
 }

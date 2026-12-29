@@ -12,7 +12,7 @@ use crate::tracker::providers::linear::automation::LinearAutomation;
 use crate::tracker::providers::linear::oauth;
 use crate::tracker::providers::linear::settings::LinearSettings;
 
-use super::RemoteTracker;
+use super::{LedgerStore, RemoteTracker};
 
 pub struct LinearRuntime {
     automation: Arc<LinearAutomation>,
@@ -71,15 +71,16 @@ pub async fn connect(
         fingerprint = %fingerprint(&webhook_secret),
         "Linear webhook secret loaded"
     );
-    let tracker = RemoteTracker::new(super::RemoteTrackerConfig {
+    let tracker = RemoteTracker::open(super::RemoteTrackerConfig {
         automation: Arc::clone(&automation),
         webhook_secret: webhook_secret.into_bytes(),
         oauth_client_id: settings.client_id.clone(),
-        storage_path: config.data_dir().join("trackers/linear/deliveries.json"),
+        ledger: LedgerStore::File(config.data_dir().join("trackers/linear/deliveries.json")),
         attachments_dir: config.attachments_dir(),
         operators_dir: config.data_dir().join("operators"),
         host_label: whoami::hostname().unwrap_or_else(|_| "remote".to_owned()),
-    })?;
+    })
+    .await?;
     let settings = settings.clone();
     let path = credentials_path.to_owned();
     let refreshed_automation = Arc::clone(&automation);

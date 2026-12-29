@@ -17,10 +17,11 @@ use sha2::Sha256;
 
 use super::super::worker_turn::MAX_FINISH_ENVELOPE_BYTES;
 use super::*;
-use crate::{
-    task::store::{StoreKind, StoreSettings, init_store},
-    tracker::{IssueScope, IssueSummary, providers::linear::settings::LinearSettings},
+use crate::task::store::{AcceptOutcome, ReplyOutcome, StoreKind, StoreSettings, init_store};
+use crate::task::{
+    TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, ThreadAuthor, ThreadKind,
 };
+use crate::tracker::{IssueScope, IssueSummary, providers::linear::settings::LinearSettings};
 
 const APP_USER: &str = "app-user-1";
 const CLIENT_ID: &str = "client-1";
@@ -310,9 +311,102 @@ async fn commit(
         .await
 }
 
+fn paused() -> TaskHistoryEvent {
+    TaskHistoryEvent::ExecutionPaused {
+        execution_status: TaskExecutionStatus::Paused,
+        has_sandbox: false,
+        has_capsule: false,
+        execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
+        capsule_path: String::new(),
+    }
+}
+
+// The operator half of the journey, over the same store a cold boot reopens: a
+// question is raised and paused on, one reply is recorded and its replay is the same
+// message, a reused id for a different message is refused, and the review that ends
+// the work is accepted once and then recognised as already accepted.
+async fn review_and_reply(intake: &LinearIntake, task_id: &str, owner: &str) -> Result<(), String> {
+    let state = &intake.state;
+    let (_, question) = state
+        .open_thread(
+            task_id,
+            ThreadKind::BlockingQuestion,
+            "A question",
+            "Which way should this go?",
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .append_events(task_id, &[paused()])
+        .await
+        .map_err(|error| error.to_string())?;
+    match state
+        .reply(owner, task_id, &question, "reply-1", "this way")
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        ReplyOutcome::Recorded(_) => {}
+        _ => return Err("the operator reply was not recorded".to_owned()),
+    }
+    match state
+        .reply(owner, task_id, &question, "reply-1", "this way")
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        ReplyOutcome::Recorded(_) => {}
+        _ => return Err("the replayed reply was not recognised".to_owned()),
+    }
+    match state
+        .reply(owner, task_id, &question, "reply-1", "a different message")
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        ReplyOutcome::Refused(_) => {}
+        _ => return Err("a conflicting reply id was not refused".to_owned()),
+    }
+    // The reply woke the task; a review ends only from the operator's own pause, so
+    // the question is resolved and the task is put back to waiting first.
+    state
+        .resolve_thread(task_id, &question, ThreadAuthor::Operator, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    state
+        .append_events(task_id, &[paused()])
+        .await
+        .map_err(|error| error.to_string())?;
+    let (_, review) = state
+        .open_thread(
+            task_id,
+            ThreadKind::ReadyForReview,
+            "Review",
+            "Please review the work.",
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    match state
+        .accept_review_as(owner, task_id, &review)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        AcceptOutcome::Accepted => {}
+        _ => return Err("the review was not accepted".to_owned()),
+    }
+    match state
+        .accept_review_as(owner, task_id, &review)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        AcceptOutcome::AlreadyAccepted => {}
+        _ => return Err("the replayed acceptance was not recognised".to_owned()),
+    }
+    Ok(())
+}
+
 async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
     let secret = uuid::Uuid::new_v4().to_string();
-    let (intake, _owner) = setup(root, store, &secret).await?;
+    let (intake, owner) = setup(root, store, &secret).await?;
     let fake = Fake::eligible();
     let body = delegation(USER_A, "session-1", "issue-1");
 
@@ -329,6 +423,7 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
             fake.reads()
         ));
     }
+    review_and_reply(&intake, &task_id, &owner).await?;
     if task_ids(&intake).await != vec![task_id.clone()] {
         return Err("a fresh delegation founded more than one task".to_owned());
     }
@@ -426,6 +521,33 @@ async fn journey(root: &Path, store: StoreSettings) -> Result<(), String> {
         Err(IntakeRefusal::Forbidden(_)) => {}
         _ => return Err("an issue no project routes was not refused".to_owned()),
     }
+    // A cold boot: a fresh store handle over the same database reads the accepted
+    // task back and sees the operator's one reply, not a second from the replay.
+    let reopened = TaskState::open(&intake.config, intake.settings.store.as_ref())
+        .await
+        .map_err(|error| error.to_string())?;
+    let accepted = reopened
+        .get(&task_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some_and(|task| task.facts.accepted);
+    if !accepted {
+        return Err("a cold boot did not read the accepted task back".to_owned());
+    }
+    let replies = reopened
+        .events(&task_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .iter()
+        .filter(|(_, event)| {
+            matches!(event, TaskHistoryEvent::ThreadMessagePosted { id: Some(id), .. } if id == "reply-1")
+        })
+        .count();
+    if replies != 1 {
+        return Err(format!(
+            "the reply appears {replies} times after the replay"
+        ));
+    }
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -441,6 +563,55 @@ async fn intake_journey_sqlite() {
     .await
     {
         panic!("sqlite intake journey: {error}");
+    }
+}
+
+// The same journey on the external store, in a schema of its own so the destructive
+// fixture reset can never touch a shared database (the ALT-84 lesson). The store's
+// connection names the schema through `options=-csearch_path`, so the ledger and the
+// installation the intake opens read the same isolated schema as the task log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intake_journey_postgres() {
+    use sqlx::postgres::PgConnectOptions;
+    let Ok(url) = env::var("ALTITUDE_TEST_POSTGRES") else {
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url)
+        .await
+        .expect("the fixture server");
+    let schema = format!("altitude_alt112_intake_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .expect("a fixture schema");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let dsn = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    // The DSN parses before it is handed to the intake's own connections.
+    dsn.parse::<PgConnectOptions>()
+        .expect("the isolated DSN is a postgres DSN");
+    let variable = format!(
+        "ALTITUDE_TEST_POSTGRES_ALT112_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    // SAFETY: the Postgres journey runs with one thread; no other thread reads this
+    // unique variable, and it is removed before the schema is dropped.
+    unsafe { env::set_var(&variable, &dsn) };
+    let root = tempfile::tempdir().expect("a temp root");
+    let result = journey(
+        root.path(),
+        StoreSettings {
+            kind: StoreKind::Postgres,
+            url_env: Some(variable.clone()),
+        },
+    )
+    .await;
+    unsafe { env::remove_var(&variable) };
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .expect("the fixture schema is dropped");
+    if let Err(error) = result {
+        panic!("postgres intake journey: {error}");
     }
 }
 fn once_cli(root: &Path, args: &[&str], input: &[u8]) -> Output {

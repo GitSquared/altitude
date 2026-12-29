@@ -106,6 +106,19 @@ CREATE TABLE IF NOT EXISTS linear_installation (
     updated_at_ms BIGINT NOT NULL
 );
 
+-- The Linear delivery queue and its reporting cursor, one opaque JSON document per
+-- coordinator. The resident keeps this in a per-boot file; on the coordinator's
+-- external store it survives a cold boot, so a delivery already recorded is not
+-- recorded again and a report already written is not written again. `revision` is
+-- the fence: a writer that read an older document than the one stored is refused
+-- rather than allowed to overwrite it.
+CREATE TABLE IF NOT EXISTS linear_ledger (
+    ledger_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 1,
+    updated_at_ms BIGINT NOT NULL
+);
+
 -- A single bounded read-only command/result slot. Occupancy does not imply
 -- reachability over Iroh or permission to run arbitrary worker commands.
 CREATE TABLE IF NOT EXISTS worker_probe (
