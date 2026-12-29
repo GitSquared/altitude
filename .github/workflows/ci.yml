@@ -99,7 +99,7 @@ jobs:
 
       - name: Smoke test event-driven coordinator adapter
         if: runner.os == 'Linux'
-        run: ALTITUDE_TEST_BINARY=target/debug/altitude node --test examples/event-driven/coordinator.test.mjs examples/event-driven/vercel/worker.test.mjs examples/event-driven/vercel/blob.test.mjs examples/event-driven/vercel/invocation.test.mjs examples/event-driven/vercel/wake.test.mjs
+        run: ALTITUDE_TEST_BINARY=target/debug/altitude node --test examples/event-driven/coordinator.test.mjs examples/event-driven/vercel/worker.test.mjs examples/event-driven/vercel/blob.test.mjs examples/event-driven/vercel/invocation.test.mjs examples/event-driven/vercel/wake.test.mjs examples/event-driven/vercel/enqueue.test.mjs
 
       - name: Smoke test
         run: ./target/debug/altitude --version

@@ -201,10 +201,12 @@ adds a queue hand-off before them and changes nothing about them.
 A tick whose task holds a launch claim and no sandbox reports `provisioning`
 (never `dispatched`) and re-runs the enqueue hook, so a lost or delayed hand-off
 is retried by a later wake instead of being mistaken for an active worker. The
-worker's own callbacks wake ticks sooner once the turn really starts; a task that
-has accepted a turn is no longer a provisioning request. An enqueue hook that
-exits non-zero fails the invocation retryably and leaves the claim in place, so
-the next wake tries again rather than stranding the task.
+`provisioning` retry is what keeps the coordinator coming back while the VM
+starts; the worker's `worker_admitted` and `worker_turn_started` callbacks are not
+wakes, so a task that has accepted a turn stops being a provisioning request and
+waits for the finish receipt (`worker_recorded`) to settle it. An enqueue hook
+that exits non-zero fails the invocation retryably and leaves the claim in place,
+so the next wake tries again rather than stranding the task.
 
 The turn is bounded by the native binding: the offer, the acceptance and the
 finish all name the same task, claim, coordinator, worker key and sandbox, and a
@@ -216,10 +218,13 @@ second turn.
 
 - **It cannot cancel a recorded request.** If the task is stopped or removed
 after the hook accepted, altitude does not know how to reach the deployer's queue.
-The consumer must drop a request whose task is gone, and release the named VM if
-it already made one. A consumer that gives up should destroy the named worker;
-the operator reconciles the task with `altitude serve once --json` reads and the
-native `serve once fail-stopped-worker` path.
+The consumer must decide from the native record, not from the message: the Vercel
+recipe's `enqueue.mjs` shows the check (`nativeWorkerState`, then
+`provisionConsumer`) that provisions only a worker a task still claims, drops a
+request whose task is gone, and releases the named VM if it already made one. A
+consumer that gives up should destroy the named worker; the operator reconciles
+the task with `altitude serve once --json` reads and the native `serve once
+fail-stopped-worker` path.
 - **It does not bound a request's age.** Every wake retries until the worker's
 turn starts or the task leaves the queue. A deployment that wants a deadline must
 implement it in the enqueue hook or the consumer.

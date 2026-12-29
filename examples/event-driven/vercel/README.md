@@ -73,7 +73,7 @@ an `enqueue` hook, which the deployment wires to its own durable queue:
 https_url = "https://your-coordinator.example/worker"
 provision = "node /app/vercel/worker.mjs provision"
 deprovision = "node /app/vercel/worker.mjs deprovision"
-enqueue = "node /app/vercel/enqueue.mjs"
+enqueue = "node /app/vercel/enqueue.mjs enqueue"
 enqueue_timeout_secs = 30
 max = 2
 ```
@@ -81,25 +81,48 @@ max = 2
 The tick now returns `provisioning` (with a `retry_after_ms` the wake adapter
 schedules) instead of waiting. `enqueue.mjs` receives `ALTITUDE_WORKER_NAME`,
 `ALTITUDE_WORKER_TOKEN` and `ALTITUDE_MASTER_TICKET`, publishes one
-`{worker, grant, url}` message to the deployment's existing queue, and exits. It
-must be idempotent on the worker name: publish a message keyed on it, or drop a
-duplicate, so a retry or a cold restart cannot start two VMs.
+`{version, worker, grant, url}` message to the deployment's existing queue, and
+exits. It must be idempotent on the worker name: publish a message keyed on it, or
+drop a duplicate, so a retry or a cold restart cannot start two VMs.
 
 The queue's consumer — a separate function with a longer timeout than the tick —
-reads that message and calls `provision` (or `hooks.provision({worker, grant,
-url})` directly) with no deadline pressure. The VM then dials back to `/worker`
-and the native callbacks run exactly one turn; the wake adapter already wakes on
-`worker_admitted`, `worker_turn_started` and `worker_recorded`. A provision whose
-acknowledgement is lost, or a VM that never starts, is retried by the next
-`provisioning` tick rather than mistaken for a live worker. No queue message needs
-to carry task state: the native store decides which claim is due, and the worker
-grant only authorizes the one named VM.
+uses `provisionConsumer` from `enqueue.mjs`: it reads the native record with
+`nativeWorkerState` before it acts, then runs `hooks.provision({worker, grant,
+url})` with no deadline pressure.
+
+```js
+import { provisionConsumer, nativeWorkerState } from './enqueue.mjs';
+
+const workerState = nativeWorkerState({
+  binary: '/app/bin/altitude', config: '/state/serve.toml', dataDir: '/state',
+});
+export async function consumeProvision(request) {
+  return provisionConsumer({ hooks, workerState })(request);
+}
+```
+
+The VM then dials back to `/worker`, and the native callbacks run exactly one
+turn. Be precise about the wakes: `wakeReceipts` wakes on `worker_recorded`,
+`worker_turn_declined` and `worker_probe_recorded`, not on `worker_admitted` or
+`worker_turn_started`. What keeps a cold coordinator coming back while the VM
+starts is the `provisioning` tick's `retry_after_ms`, and what settles the turn is
+`worker_recorded`. A provision whose acknowledgement is lost, or a VM that never
+starts, is retried by the next `provisioning` tick rather than mistaken for a live
+worker. No queue message needs to carry task state: the native store decides which
+claim is due, and the worker grant only authorizes the one named VM.
+
+`nativeWorkerState` is how the consumer knows a request no longer waits for a
+worker. It runs `altitude serve state` and reads the same record the release path
+owns: a task whose `start_claim.owner` is the name wants it (`wanted`); a task
+holding it is `active`; a task that finished and still owes a release is
+`releasing`; and a name none of them mention is `gone`. `provisionConsumer`
+provisions `wanted`, leaves `active`/`releasing` to the running turn and the
+native release path, and runs `deprovision` for `gone`, so a request for a stopped
+or removed task cannot leave an orphan VM. An unreadable store is treated as
+`active`, so doubt never releases a sandbox a live task might need.
 
 What the deployment must still own:
 
-- A request whose task is stopped before the VM joins cannot be cancelled by
-  altitude. The consumer should drop a message whose worker is no longer claimed
-  and stop the named VM if it already made one.
 - The consumer needs the same `ALTITUDE_VERCEL_*`, `VERCEL_OIDC_TOKEN` and
   `ALTITUDE_VERCEL_WORKER_CONFIG` values as the coordinator, scoped to the same
   project and team.
