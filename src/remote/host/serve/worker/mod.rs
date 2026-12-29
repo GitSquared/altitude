@@ -316,6 +316,9 @@ pub(super) mod https;
 mod master_caches;
 mod service;
 
+#[cfg(test)]
+mod checkpoint_transfer_tests;
+
 use service::Narrator;
 
 fn local_capacity() -> WorkerReport {

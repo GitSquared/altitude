@@ -1,10 +1,13 @@
 use std::{io, os::unix::net::UnixListener, path::Path, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
+    io::{AsyncReadExt, AsyncWriteExt},
     signal::unix::{SignalKind, signal},
     time::{self, MissedTickBehavior},
 };
@@ -16,6 +19,7 @@ use crate::{
     isolation::{self, IsolationEngine, TestbedIsolation, private_directory},
     task::{
         Delivery, TaskDraft, TaskExecutionStatus, TaskHistoryEvent, TaskState,
+        checkpoint::{CheckpointTransfer, TransferDirection, TransferMethod},
         store::{WorkerOutput, WorkerQuestion},
     },
 };
@@ -26,8 +30,8 @@ use super::super::{
     settings::ServeSettings,
     worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
     worker_turn::{
-        CheckpointHandle, Completion, Decision, MAX_FINISH_ENVELOPE_BYTES, Offer, decode_capsule,
-        encode_capsule,
+        CheckpointHandle, Completion, Decision, MAX_FINISH_ENVELOPE_BYTES, Offer, OutOfBandCapsule,
+        TransferClaim, decode_capsule, encode_capsule,
     },
     workers::HEARTBEAT_INTERVAL,
 };
@@ -57,6 +61,7 @@ struct Message {
     capsule_zstd: bool,
     digest: Option<String>,
     length: Option<u64>,
+    transfer: Option<CheckpointTransfer>,
 }
 
 fn valid_sandbox_id(id: &str) -> bool {
@@ -81,6 +86,9 @@ pub(in crate::remote::host::serve) fn endpoint(value: &str) -> io::Result<Url> {
 
 struct ClientAdmission<'a> {
     client: Client,
+    // Checkpoint bytes never pass through the admission client: they stream
+    // straight to the store the coordinator scoped a capability for.
+    transfer_client: Client,
     endpoint: Url,
     worker: &'a str,
     grant: &'a str,
@@ -176,6 +184,43 @@ impl ClientAdmission<'_> {
             return Err(bad_response());
         }
         Ok(reply)
+    }
+
+    /// Ask the coordinator for a single-object capability for this turn's
+    /// checkpoint. `Ok(None)` means the configured store has no out-of-band
+    /// transport and the caller must fall back to the inline bounded path.
+    async fn transfer(&self, claim: TransferClaim) -> io::Result<Option<CheckpointTransfer>> {
+        let operation = claim.operation();
+        let challenge = self
+            .request(&Request::Challenge {
+                worker: self.worker.into(),
+                operation,
+            })
+            .await?;
+        let (Some(id), Some(coordinator)) = (challenge.id, challenge.coordinator) else {
+            return Err(bad_response());
+        };
+        if challenge.status != "worker_challenge" || id.is_nil() {
+            return Err(bad_response());
+        }
+        let key = self.key.public();
+        let signature = self
+            .key
+            .sign(&claim.signing_bytes(id, coordinator, self.worker, key)?);
+        let reply = self
+            .request(&Request::Transfer {
+                worker: self.worker.into(),
+                id,
+                key,
+                signature,
+                claim,
+            })
+            .await?;
+        match reply.status.as_str() {
+            "worker_transfer" => reply.transfer.ok_or_else(bad_response).map(Some),
+            "worker_refused" => Ok(None),
+            _ => Err(bad_response()),
+        }
     }
 
     async fn finish(&self, completion: &Completion, turn: &str) -> io::Result<()> {
@@ -355,8 +400,14 @@ pub(super) async fn run(
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(io::Error::other)?;
+    let transfer_client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(60 * 60))
+        .build()
+        .map_err(io::Error::other)?;
     let admission = ClientAdmission {
         client,
+        transfer_client,
         endpoint,
         worker,
         grant,
@@ -410,6 +461,116 @@ pub(super) async fn run(
     }
 }
 
+pub(super) async fn capsule_digest(path: &Path) -> io::Result<(u64, String, String)> {
+    let mut file = File::open(path).await?;
+    let mut blake3 = blake3::Hasher::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut length = 0u64;
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        length += read as u64;
+        blake3.update(&buffer[..read]);
+        sha256.update(&buffer[..read]);
+    }
+    Ok((
+        length,
+        blake3.finalize().to_hex().to_string(),
+        STANDARD.encode(sha256.finalize()),
+    ))
+}
+
+/// A reqwest error keeps the capability URL it was sent to, which is a
+/// short-lived bearer secret. Never let it reach a log or a stored error.
+fn transfer_error(error: reqwest::Error) -> io::Error {
+    io::Error::other(error.without_url())
+}
+
+pub(super) async fn upload_transfer(
+    client: &Client,
+    transfer: &CheckpointTransfer,
+    path: &Path,
+) -> io::Result<()> {
+    if transfer.method != TransferMethod::Put {
+        return Err(bad_response());
+    }
+    let file = File::open(path).await?;
+    let length = file.metadata().await?.len();
+    if length != transfer.length {
+        return Err(io::Error::other(
+            "the checkpoint changed before it was uploaded",
+        ));
+    }
+    let mut request = client.request(reqwest::Method::PUT, &transfer.url);
+    for (name, value) in &transfer.headers {
+        request = request.header(name, value);
+    }
+    let response = request
+        .header("content-length", length)
+        .body(reqwest::Body::from(file))
+        .send()
+        .await
+        .map_err(transfer_error)?;
+    let status = response.status();
+    // A replay against an object that is already there is not a failure: the
+    // coordinator still validates the committed bytes, and the key is derived
+    // from the checkpoint's identity, so an existing object is the same one.
+    if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Ok(());
+    }
+    if !status.is_success() {
+        return Err(io::Error::other(format!(
+            "the checkpoint store refused the upload with {status}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) async fn download_transfer(
+    client: &Client,
+    transfer: &CheckpointTransfer,
+    destination: &Path,
+) -> io::Result<()> {
+    if transfer.method != TransferMethod::Get {
+        return Err(bad_response());
+    }
+    let mut response = client
+        .get(&transfer.url)
+        .send()
+        .await
+        .map_err(transfer_error)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(io::Error::other(format!(
+            "the checkpoint store refused the download with {status}"
+        )));
+    }
+    let mut file = File::create(destination).await?;
+    let mut sha256 = Sha256::new();
+    let mut length = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(transfer_error)? {
+        length += chunk.len() as u64;
+        if length > transfer.length {
+            return Err(io::Error::other(
+                "the checkpoint store returned more bytes than were granted",
+            ));
+        }
+        sha256.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    let checksum = STANDARD.encode(sha256.finalize());
+    if length != transfer.length || checksum != transfer.checksum {
+        return Err(io::Error::other(
+            "the restored checkpoint did not match its grant",
+        ));
+    }
+    Ok(())
+}
+
 async fn run_turn(
     admission: &ClientAdmission<'_>,
     base: &Config,
@@ -438,15 +599,8 @@ async fn run_turn(
     // existing output instead of restaging the input over it.
     if !local_launch_claimed(&state, &task_id).await? {
         if let Some(handle) = &offer.checkpoint
-            && let Err(error) = restore_checkpoint(
-                admission,
-                &config,
-                &state,
-                &task_id,
-                handle,
-                offer.opening.as_deref(),
-            )
-            .await
+            && let Err(error) =
+                restore_checkpoint(admission, &config, &state, &task_id, offer, handle).await
         {
             if offer.revision.is_some() {
                 admission.confirm_decision(offer, false).await?;
@@ -525,13 +679,51 @@ async fn run_turn(
     if path.parent() != Some(config.capsules_dir().as_path()) {
         return Err(bad_response());
     }
-    let (capsule_base64, capsule_zstd) = encode_capsule(File::open(path).await?).await?;
-    Ok(Completion {
-        task: offer.task.clone(),
-        output,
-        capsule_base64,
-        capsule_zstd,
-    })
+    let (length, digest, sha256) = capsule_digest(path).await?;
+    let output_digest = blake3::hash(&serde_json::to_vec(&output)?)
+        .to_hex()
+        .to_string();
+    match admission
+        .transfer(TransferClaim {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            direction: TransferDirection::Upload,
+            length,
+            checksum: sha256.clone(),
+            digest: Some(digest.clone()),
+            output_digest: Some(output_digest.clone()),
+        })
+        .await?
+    {
+        Some(transfer) => {
+            if transfer.length != length || transfer.checksum != sha256 {
+                return Err(bad_response());
+            }
+            upload_transfer(&admission.transfer_client, &transfer, path).await?;
+            Ok(Completion {
+                task: offer.task.clone(),
+                output,
+                capsule_base64: String::new(),
+                capsule_zstd: false,
+                capsule_out_of_band: Some(OutOfBandCapsule {
+                    length,
+                    blake3: digest,
+                    sha256,
+                    output_digest,
+                }),
+            })
+        }
+        None => {
+            let (capsule_base64, capsule_zstd) = encode_capsule(File::open(path).await?).await?;
+            Ok(Completion {
+                task: offer.task.clone(),
+                output,
+                capsule_base64,
+                capsule_zstd,
+                capsule_out_of_band: None,
+            })
+        }
+    }
 }
 
 fn turn_config(base: &Config, turn: &str) -> Config {
@@ -589,8 +781,8 @@ async fn restore_checkpoint(
     config: &Config,
     state: &TaskState,
     task_id: &str,
+    offer: &Offer,
     handle: &CheckpointHandle,
-    opening: Option<&str>,
 ) -> io::Result<()> {
     // A retry after a staging that did not reach the launch must not fetch or append a
     // second time: the journal already names the checkpoint it restored. The turn's
@@ -598,35 +790,61 @@ async fn restore_checkpoint(
     if checkpoint_staged(state, task_id).await? {
         return Ok(());
     }
-    let reply = admission.checkpoint().await?;
-    let (Some(encoded), Some(digest), Some(length)) =
-        (reply.capsule_base64, reply.digest, reply.length)
-    else {
-        return Err(bad_response());
-    };
-    let Some(data) = decode_capsule(&encoded, reply.capsule_zstd).await else {
-        return Err(bad_response());
-    };
-    if data.len() as u64 != length
-        || digest != handle.digest
-        || length != handle.length
-        || blake3::hash(&data).to_hex().to_string() != digest
-    {
-        return Err(bad_response());
-    }
     let directory = config.capsules_dir();
     fs::create_dir_all(&directory).await?;
     let path = directory.join(format!("resume-{}.capsule", Uuid::new_v4()));
-    fs::write(&path, &data).await?;
+    if handle.out_of_band {
+        let Some(expected) = handle.sha256.as_deref() else {
+            return Err(bad_response());
+        };
+        let Some(transfer) = admission
+            .transfer(TransferClaim {
+                task: offer.task.clone(),
+                turn: offer.turn.clone(),
+                direction: TransferDirection::Download,
+                length: handle.length,
+                checksum: expected.to_owned(),
+                digest: None,
+                output_digest: None,
+            })
+            .await?
+        else {
+            return Err(io::Error::other(
+                "the coordinator no longer offers this checkpoint out of band",
+            ));
+        };
+        if transfer.length != handle.length || transfer.checksum != expected {
+            return Err(bad_response());
+        }
+        download_transfer(&admission.transfer_client, &transfer, &path).await?;
+    } else {
+        let reply = admission.checkpoint().await?;
+        let (Some(encoded), Some(digest), Some(length)) =
+            (reply.capsule_base64, reply.digest, reply.length)
+        else {
+            return Err(bad_response());
+        };
+        let Some(data) = decode_capsule(&encoded, reply.capsule_zstd).await else {
+            return Err(bad_response());
+        };
+        if data.len() as u64 != length
+            || digest != handle.digest
+            || length != handle.length
+            || blake3::hash(&data).to_hex().to_string() != digest
+        {
+            return Err(bad_response());
+        }
+        fs::write(&path, &data).await?;
+    }
     let mut events = vec![TaskHistoryEvent::CapsuleSaved {
         has_sandbox: false,
         has_capsule: true,
         capsule_path: path.to_string_lossy().into_owned(),
     }];
-    if let Some(opening) = opening {
+    if let Some(opening) = offer.opening.as_ref() {
         events.push(TaskHistoryEvent::ExecutionQueued {
             execution_status: TaskExecutionStatus::Pending,
-            opening: Some(opening.to_owned()),
+            opening: Some(opening.clone()),
         });
     }
     state

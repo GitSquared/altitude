@@ -843,7 +843,9 @@ pub(super) fn checkpoint_stores(
             bucket = %checkpoints.bucket,
             "parking portable checkpoints in an object store"
         );
-        stores = stores.with_blob(Arc::new(store));
+        stores = stores
+            .with_blob(Arc::new(store))
+            .with_out_of_band(checkpoints.out_of_band);
     }
     Ok(stores)
 }

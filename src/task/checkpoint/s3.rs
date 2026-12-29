@@ -7,11 +7,12 @@ use std::{
 use aws_credential_types::Credentials;
 use aws_sigv4::{
     http_request::{
-        PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
-        UriPathNormalizationMode, sign,
+        PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+        SigningSettings, UriPathNormalizationMode, sign,
     },
     sign::v4,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use reqwest::{Body, StatusCode};
 use sha2::{Digest, Sha256};
@@ -20,7 +21,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
-use super::{CheckpointRef, CheckpointStore, CheckpointStoreError};
+use super::{
+    CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer,
+    CommittedCheckpoint, TransferArtifact, TransferDirection, TransferMethod,
+};
+use crate::vcs::now_ms;
 
 #[derive(Clone)]
 pub(crate) struct S3Config {
@@ -199,6 +204,59 @@ impl S3Store {
             .collect())
     }
 
+    /// A presigned URL for exactly one object and operation. The signature is
+    /// scoped to the method, key, expiry and the headers the worker must send,
+    /// so the capability cannot be replayed against another object or widened.
+    fn presign(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        lifetime_secs: u64,
+    ) -> Result<String, CheckpointStoreError> {
+        let identity = Credentials::new(
+            self.config.access_key_id.clone(),
+            self.config.secret_access_key.clone(),
+            self.config.session_token.clone(),
+            None,
+            "altitude",
+        )
+        .into();
+        let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::NoHeader;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        settings.signature_location = SignatureLocation::QueryParams;
+        settings.expires_in = Some(Duration::from_secs(lifetime_secs));
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+        let signable = SignableRequest::new(
+            method,
+            url,
+            headers.iter().copied(),
+            SignableBody::UnsignedPayload,
+        )
+        .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+        let (instructions, _signature) = sign(signable, &params.into())
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?
+            .into_parts();
+        let mut presigned = url::Url::parse(url)
+            .map_err(|error| CheckpointStoreError::new(format!("{url}: {error}")))?;
+        {
+            let mut query = presigned.query_pairs_mut();
+            for (name, value) in instructions.params() {
+                query.append_pair(name, value);
+            }
+        }
+        Ok(presigned.to_string())
+    }
+
     fn request(
         &self,
         method: &str,
@@ -227,6 +285,117 @@ impl CheckpointStore for S3Store {
 
     fn name(&self) -> &str {
         "s3"
+    }
+
+    fn reference_for(&self, key: &str) -> Result<CheckpointRef, CheckpointStoreError> {
+        Ok(CheckpointRef::Blob {
+            store: "s3".to_owned(),
+            key: self.reference_key(&self.object_key(key)),
+            checksum: None,
+        })
+    }
+
+    fn authorize_transfer(
+        &self,
+        direction: TransferDirection,
+        reference: &CheckpointRef,
+        artifact: &TransferArtifact,
+        lifetime_secs: u64,
+    ) -> BoxFuture<'static, Result<Option<CheckpointTransfer>, CheckpointStoreError>> {
+        let store = self.clone();
+        let reference = reference.clone();
+        let artifact = artifact.clone();
+        Box::pin(async move {
+            if lifetime_secs == 0 {
+                return Ok(None);
+            }
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let address = store.address(&object_key)?.url;
+            let (method, http_method, headers): (TransferMethod, &str, Vec<(String, String)>) =
+                match direction {
+                    TransferDirection::Upload => {
+                        (
+                            TransferMethod::Put,
+                            "PUT",
+                            vec![
+                                ("if-none-match".to_owned(), "*".to_owned()),
+                                // The provider rejects a body whose SHA-256 does
+                                // not match this; it is validated, not stored
+                                // metadata.
+                                (
+                                    "x-amz-checksum-sha256".to_owned(),
+                                    artifact.checksum.clone(),
+                                ),
+                            ],
+                        )
+                    }
+                    TransferDirection::Download => (TransferMethod::Get, "GET", Vec::new()),
+                };
+            let signed: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let url = store.presign(http_method, &address, &signed, lifetime_secs)?;
+            Ok(Some(CheckpointTransfer {
+                method,
+                url,
+                headers,
+                length: artifact.length,
+                checksum: artifact.checksum.clone(),
+                expires_at_ms: now_ms() + lifetime_secs as i64 * 1000,
+            }))
+        })
+    }
+
+    fn committed(
+        &self,
+        reference: &CheckpointRef,
+    ) -> BoxFuture<'static, Result<Option<CommittedCheckpoint>, CheckpointStoreError>> {
+        let store = self.clone();
+        let reference = reference.clone();
+        Box::pin(async move {
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let address = store.address(&object_key)?;
+            let signed = store.signed_headers(
+                "HEAD",
+                &address.url,
+                &[("x-amz-checksum-mode", "ENABLED")],
+                SignableBody::empty(),
+            )?;
+            let response = store
+                .request("HEAD", &address.url, signed)
+                .header("x-amz-checksum-mode", "ENABLED")
+                .send()
+                .await
+                .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", address.url)))?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(CheckpointStoreError::new(format!(
+                    "the store answered a checkpoint HEAD with {status}"
+                )));
+            }
+            let header = |name: &str| -> Option<String> {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let Some(length) = header("content-length").and_then(|value| value.parse::<u64>().ok())
+            else {
+                return Ok(None);
+            };
+            // An object stored before out-of-band existed, or by a provider that
+            // does not enforce a checksum, carries none: the caller falls back to
+            // reading it inline rather than trusting user metadata.
+            let Some(checksum) = header("x-amz-checksum-sha256") else {
+                return Ok(None);
+            };
+            Ok(Some(CommittedCheckpoint { length, checksum }))
+        })
     }
 
     fn put(
@@ -289,6 +458,7 @@ impl CheckpointStore for S3Store {
             Ok(CheckpointRef::Blob {
                 store: "s3".to_owned(),
                 key: store.reference_key(&object_key),
+                checksum: None,
             })
         })
     }
@@ -302,8 +472,21 @@ impl CheckpointStore for S3Store {
         Box::pin(async move {
             let object_key = store.object_key_of(&reference)?.to_owned();
             let destination = store.local_path(&reference)?;
+            let checksum = reference.checksum().cloned();
             if destination.exists() {
-                return Ok(destination);
+                match &checksum {
+                    Some(checksum) => {
+                        // A checksum-bearing cached copy is verified before it is
+                        // trusted; a stale or corrupted one is dropped and fetched
+                        // again rather than returned as if it were the checkpoint.
+                        if verify_file(&destination, checksum).await.is_ok() {
+                            return Ok(destination);
+                        }
+                        tracing::warn!(path = %destination.display(), "a cached checkpoint did not match its recorded checksum; fetching it again");
+                        let _ = remove_file(&destination).await;
+                    }
+                    None => return Ok(destination),
+                }
             }
             let address = store.address(&object_key)?;
             let signed = store.signed_headers("GET", &address.url, &[], SignableBody::empty())?;
@@ -331,6 +514,14 @@ impl CheckpointStore for S3Store {
                 CheckpointStoreError::new(format!("{}: {error}", store.staging.display()))
             })?;
             write_body(response, &partial).await?;
+            // A checksum-bearing reference is verified here too, so the resident and
+            // any shared reader see the same integrity the HTTPS worker does.
+            if let Some(checksum) = &checksum
+                && let Err(error) = verify_file(&partial, checksum).await
+            {
+                let _ = remove_file(&partial).await;
+                return Err(error);
+            }
             rename(&partial, &destination).await.map_err(|error| {
                 CheckpointStoreError::new(format!("{}: {error}", destination.display()))
             })?;
@@ -372,6 +563,58 @@ impl CheckpointStore for S3Store {
             Ok(())
         })
     }
+}
+
+/// Check a file against a durable manifest by streaming it: the length, the
+/// blake3 identity and, when recorded, the provider SHA-256. It allocates only a
+/// fixed buffer, so a several-GB artifact costs no more than a small one.
+async fn verify_file(
+    path: &Path,
+    checksum: &CheckpointChecksum,
+) -> Result<(), CheckpointStoreError> {
+    let mismatch = || {
+        CheckpointStoreError::new(format!(
+            "{} did not match its recorded checksum",
+            path.display()
+        ))
+    };
+    let mut file = File::open(path)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
+    if file
+        .metadata()
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?
+        .len()
+        != checksum.length
+    {
+        return Err(mismatch());
+    }
+    let mut blake3 = blake3::Hasher::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        blake3.update(&buffer[..read]);
+        if checksum.sha256.is_some() {
+            sha256.update(&buffer[..read]);
+        }
+    }
+    if blake3.finalize().to_hex().to_string() != checksum.blake3 {
+        return Err(mismatch());
+    }
+    if let Some(expected) = &checksum.sha256
+        && STANDARD.encode(sha256.finalize()) != *expected
+    {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 async fn file_sha256(path: &Path) -> Result<String, CheckpointStoreError> {
