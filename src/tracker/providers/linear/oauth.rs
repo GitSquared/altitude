@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fmt, fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
@@ -25,9 +25,33 @@ use super::automation::LinearAutomation;
 use super::settings::LinearSettings;
 use crate::tracker::TrackerError;
 
-const TOKEN_URL: &str = "https://api.linear.app/oauth/token";
+pub(crate) const TOKEN_URL: &str = "https://api.linear.app/oauth/token";
 
-const REFRESH_MARGIN_MS: i64 = 300_000;
+pub(crate) const REFRESH_MARGIN_MS: i64 = 300_000;
+
+/// Why a token request did not produce a usable pair. The distinction is the whole
+/// point: a transient failure may pass on the next cold boot, while a refusal means
+/// the authorization is gone and retrying the same refresh can never work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenFailure {
+    Transient(String),
+    Revoked(String),
+    Malformed(String),
+}
+
+impl TokenFailure {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Transient(message) | Self::Revoked(message) | Self::Malformed(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for TokenFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct AppCredentials {
@@ -93,24 +117,9 @@ impl AppCredentials {
         if self.expires_at_ms > chrono::Utc::now().timestamp_millis() + REFRESH_MARGIN_MS {
             return Ok(false);
         }
-        let secret = settings.client_secret()?;
-        let response = exchange(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &self.refresh_token),
-            ("client_id", &settings.client_id),
-            ("client_secret", &secret),
-        ])
-        .await?;
-        let candidate = Self {
-            access_token: response.access_token,
-            refresh_token: response
-                .refresh_token
-                .unwrap_or_else(|| self.refresh_token.clone()),
-            expires_at_ms: expiry(response.expires_in)?,
-            workspace_id: self.workspace_id.clone(),
-            workspace_name: self.workspace_name.clone(),
-            app_user_id: self.app_user_id.clone(),
-        };
+        let candidate = refresh_pair(settings, self)
+            .await
+            .map_err(|error| error.to_string())?;
         candidate
             .client()
             .await
@@ -122,6 +131,10 @@ impl AppCredentials {
 
     pub fn access_token(&self) -> &str {
         &self.access_token
+    }
+
+    pub fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
     }
 
     fn save(&self, path: &Path) -> Result<(), String> {
@@ -171,26 +184,68 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|_| "could not initialize Linear sign-in".into())
 }
 
-async fn exchange(fields: &[(&str, &str)]) -> Result<TokenResponse, String> {
-    let response = http_client()?
+async fn exchange(fields: &[(&str, &str)]) -> Result<TokenResponse, TokenFailure> {
+    let response = http_client()
+        .map_err(TokenFailure::Transient)?
         .post(TOKEN_URL)
         .form(fields)
         .send()
         .await
-        .map_err(|_| "Linear did not answer the sign-in request")?;
-    if !response.status().is_success() {
-        return Err(
-            "Linear rejected the sign-in request; check the app settings and try again".into(),
-        );
+        .map_err(|_| TokenFailure::Transient("Linear did not answer the sign-in request".into()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(classify(status));
     }
-    let token: TokenResponse = response
-        .json()
-        .await
-        .map_err(|_| "Linear returned an invalid sign-in response")?;
+    let token: TokenResponse = response.json().await.map_err(|_| {
+        TokenFailure::Malformed("Linear returned an invalid sign-in response".into())
+    })?;
     if token.access_token.is_empty() || token.expires_in == 0 {
-        return Err("Linear returned an incomplete sign-in response".into());
+        return Err(TokenFailure::Malformed(
+            "Linear returned an incomplete sign-in response".into(),
+        ));
     }
     Ok(token)
+}
+
+fn classify(status: reqwest::StatusCode) -> TokenFailure {
+    if matches!(status.as_u16(), 400 | 401 | 403) {
+        TokenFailure::Revoked(
+            "Linear refused the sign-in request; the app authorization may have been withdrawn"
+                .into(),
+        )
+    } else {
+        TokenFailure::Transient(format!(
+            "Linear answered the sign-in request with HTTP {status}"
+        ))
+    }
+}
+
+/// A fresh access/refresh pair for one app, with the pair's identity preserved and
+/// the old refresh token kept when Linear does not rotate it. Nothing is written here:
+/// a durable caller persists the returned pair before it validates it, so a rotation
+/// is never lost to a later failure.
+pub(crate) async fn refresh_pair(
+    settings: &LinearSettings,
+    current: &AppCredentials,
+) -> Result<AppCredentials, TokenFailure> {
+    let secret = settings.client_secret().map_err(TokenFailure::Transient)?;
+    let response = exchange(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &current.refresh_token),
+        ("client_id", &settings.client_id),
+        ("client_secret", &secret),
+    ])
+    .await?;
+    Ok(AppCredentials {
+        access_token: response.access_token,
+        refresh_token: response
+            .refresh_token
+            .unwrap_or_else(|| current.refresh_token.clone()),
+        expires_at_ms: expiry(response.expires_in).map_err(TokenFailure::Malformed)?,
+        workspace_id: current.workspace_id.clone(),
+        workspace_name: current.workspace_name.clone(),
+        app_user_id: current.app_user_id.clone(),
+    })
 }
 
 struct AppInstall {
@@ -257,7 +312,8 @@ async fn install(settings: &LinearSettings, code: &str) -> Result<AppCredentials
         ("client_id", &settings.client_id),
         ("client_secret", &secret),
     ])
-    .await?;
+    .await
+    .map_err(|error| error.to_string())?;
     let response = http_client()?
         .post("https://api.linear.app/graphql")
         .bearer_auth(&token.access_token)

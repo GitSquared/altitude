@@ -28,6 +28,15 @@ https_url = "https://your-coordinator.example/worker"
 provision = "/app/provision-worker"
 deprovision = "/app/deprovision-worker"
 max = 8
+
+# Route Linear delegations to the same handler. The installation lives in the
+# Postgres store, not a per-invocation file; install or import it once with
+# `altitude serve connect linear` from a machine that reaches the database.
+# [linear]
+# client_id = "<the application's client ID>"
+# public_url = "https://your-coordinator.example"
+# client_secret = "<the application's client secret>"
+# webhook_secret = "<the application's webhook signing secret>"
 ```
 
 The scripts receive `ALTITUDE_WORKER_NAME`, `ALTITUDE_WORKER_TOKEN`, and
@@ -70,7 +79,6 @@ on the binary to verify the caller's signed proofs. Layer infrastructure access
 controls on top as needed. A private platform login does **not** substitute for
 native operator authorization. See `altitude remote --help` for optional HTTPS
 transport authentication.
-
 ## Verify locally
 
 ```sh

@@ -1,4 +1,6 @@
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction, types::Json};
+use std::error::Error;
+
+use sqlx::{FromRow, PgPool, Sqlite, SqlitePool, Transaction, types::Json};
 
 use crate::id;
 use crate::project::Project;
@@ -46,6 +48,16 @@ pub(crate) use journey::{
 pub use journey::{StoreKind, StoreSettings, TaskState};
 pub use owner::StoreOwner;
 pub(crate) use reply::{ReplyContinuation, ReplyOutcome};
+
+// A pool onto the external store selected by `[store]`, for state that is not a task:
+// the Linear installation a cold boot rereads. It is the same connection the task
+// store uses, so a caller that already holds a `TaskState` still reaches one database.
+pub(crate) async fn postgres_pool(settings: &StoreSettings) -> Result<PgPool, Box<dyn Error>> {
+    Ok(postgres_state::PostgresState::connect(settings)
+        .await?
+        .pool()
+        .clone())
+}
 
 #[derive(FromRow)]
 struct TaskRow {

@@ -1,0 +1,369 @@
+use std::{
+    env, fs,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use serde_json::json;
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use tokio::time::sleep;
+
+use super::*;
+use crate::config::Config;
+use crate::remote::host::serve::settings::ServeSettings;
+use crate::tracker::providers::linear::host::credentials_path;
+use crate::tracker::providers::linear::settings::LinearSettings;
+
+const CLIENT_ID: &str = "client-1";
+const WORKSPACE: &str = "workspace-1";
+const APP_USER: &str = "app-user-1";
+
+fn credentials(access: &str, refresh: &str, expires_at_ms: i64) -> AppCredentials {
+    serde_json::from_value(json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_at_ms": expires_at_ms,
+        "workspace_id": WORKSPACE,
+        "workspace_name": "Workspace",
+        "app_user_id": APP_USER,
+    }))
+    .expect("a Linear credential")
+}
+
+#[derive(Clone, Copy)]
+enum Behavior {
+    Rotate,
+    Revoked,
+    Transient,
+}
+
+struct FakeRefresher {
+    calls: AtomicUsize,
+    behavior: Mutex<Behavior>,
+}
+
+impl FakeRefresher {
+    fn new(behavior: Behavior) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            behavior: Mutex::new(behavior),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TokenRefresher for FakeRefresher {
+    async fn refresh(&self, _current: &AppCredentials) -> Result<AppCredentials, TokenFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let behavior = *self.behavior.lock().expect("the behavior lock");
+        match behavior {
+            Behavior::Rotate => {
+                // Widen the window so a competing invocation really meets the lock.
+                sleep(Duration::from_millis(50)).await;
+                Ok(credentials(
+                    "fresh-access",
+                    "fresh-refresh",
+                    now_ms() + 3_600_000,
+                ))
+            }
+            Behavior::Revoked => Err(TokenFailure::Revoked("refused".into())),
+            Behavior::Transient => Err(TokenFailure::Transient("network".into())),
+        }
+    }
+}
+
+#[test]
+fn refresh_is_due_only_inside_the_margin() {
+    assert!(!is_due(10_000, 0, 5_000));
+    assert!(is_due(4_000, 0, 5_000));
+    assert!(is_due(5_000, 0, 5_000));
+    assert!(!is_due(5_001, 0, 5_000));
+}
+
+async fn isolated_postgres() -> Option<(PgPool, String, DurableInstallation)> {
+    let url = env::var("ALTITUDE_TEST_POSTGRES").ok()?;
+    let admin = PgPool::connect(&url).await.expect("the fixture server");
+    let schema = format!("altitude_alt111_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .expect("a fixture schema");
+    let search_path = schema.clone();
+    let options: PgConnectOptions = url.parse().expect("a postgres DSN");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET search_path TO {search_path}"
+                )))
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .expect("a pool for the fixture schema");
+    sqlx::raw_sql(include_str!("../../../../task/store/postgres_schema.sql"))
+        .execute(&pool)
+        .await
+        .expect("the fixture schema");
+    Some((admin, schema, DurableInstallation::from_pool(pool)))
+}
+
+async fn drop_schema(admin: &PgPool, schema: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(admin)
+        .await
+        .expect("the fixture schema is dropped");
+}
+
+fn serve_settings() -> ServeSettings {
+    ServeSettings {
+        tracker: Some(LinearSettings {
+            client_id: CLIENT_ID.to_owned(),
+            public_url: "https://alt111.example.com".to_owned(),
+            listen: "127.0.0.1:0".to_owned(),
+            client_secret: Some("fixture-secret".to_owned()),
+            webhook_secret: None,
+            client_secret_env: "ALT111_CLIENT_SECRET".to_owned(),
+            webhook_secret_env: "ALT111_WEBHOOK_SECRET".to_owned(),
+        }),
+        ..ServeSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn a_cold_boot_reads_the_imported_installation_without_the_file() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    let root = tempfile::tempdir().expect("a temp root");
+    let config = Config::at(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("cache"),
+    );
+    let path = credentials_path(&config);
+    fs::create_dir_all(path.parent().expect("a parent")).expect("the credential directory");
+    let file = credentials("file-access", "file-refresh", now_ms() + 3_600_000);
+    fs::write(&path, serde_json::to_vec(&file).expect("encoded")).expect("the local file");
+    let settings = serve_settings();
+
+    let first = intake_credentials(&durable, &config, &settings)
+        .await
+        .expect("the first boot");
+    assert_eq!(first.access_token(), "file-access");
+    assert!(
+        durable.load(CLIENT_ID).await.expect("read").is_some(),
+        "the local file was imported into the durable store"
+    );
+
+    // The file is gone on the next cold boot; the durable installation answers.
+    fs::remove_file(&path).expect("remove the file");
+    let second = intake_credentials(&durable, &config, &settings)
+        .await
+        .expect("the cold boot");
+    assert_eq!(second.access_token(), "file-access");
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_refresh_rotates_once_and_fences() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    let expired = credentials("old-access", "old-refresh", now_ms() - 1_000);
+    durable
+        .save(CLIENT_ID, &expired, InstallEdge::Insert, now_ms())
+        .await
+        .expect("seed the installation");
+    let refresher = FakeRefresher::new(Behavior::Rotate);
+    let (left, right) = tokio::join!(
+        durable.refresh(CLIENT_ID, &refresher, now_ms()),
+        durable.refresh(CLIENT_ID, &refresher, now_ms()),
+    );
+    let left = left.expect("the left refresh");
+    let right = right.expect("the right refresh");
+    assert_eq!(refresher.calls(), 1, "one refresh between two invocations");
+    let refreshed = matches!(&left, RefreshOutcome::Refreshed { .. }) as usize
+        + matches!(&right, RefreshOutcome::Refreshed { .. }) as usize;
+    assert_eq!(refreshed, 1, "exactly one invocation rotated the pair");
+    let revision = match (&left, &right) {
+        (RefreshOutcome::Refreshed { revision }, _)
+        | (_, RefreshOutcome::Refreshed { revision }) => *revision,
+        _ => unreachable!("one invocation refreshed"),
+    };
+    assert_eq!(revision, 2, "the rotation advanced the fence");
+    let stored = durable
+        .load(CLIENT_ID)
+        .await
+        .expect("read the installation")
+        .expect("installed");
+    assert_eq!(stored.credentials.access_token(), "fresh-access");
+    assert_eq!(stored.revision, 2, "the rotation advanced the fence");
+    assert!(!stored.needs_reinstall);
+
+    // A writer whose read is older than the stored pair cannot overwrite it.
+    let stale = durable
+        .save(
+            CLIENT_ID,
+            &credentials("stale-access", "stale-refresh", now_ms() + 3_600_000),
+            InstallEdge::Match(1),
+            now_ms(),
+        )
+        .await
+        .expect("a fenced write");
+    assert!(matches!(stale, SaveOutcome::Stale { current: 2 }));
+    assert_eq!(
+        durable
+            .load(CLIENT_ID)
+            .await
+            .expect("read")
+            .expect("installed")
+            .credentials
+            .access_token(),
+        "fresh-access"
+    );
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn a_refused_refresh_is_recorded_and_not_retried() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    durable
+        .save(
+            CLIENT_ID,
+            &credentials("old-access", "old-refresh", now_ms() - 1_000),
+            InstallEdge::Insert,
+            now_ms(),
+        )
+        .await
+        .expect("seed the installation");
+    let refresher = FakeRefresher::new(Behavior::Revoked);
+    assert!(matches!(
+        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        Ok(RefreshOutcome::Revoked)
+    ));
+    assert_eq!(refresher.calls(), 1);
+    let stored = durable
+        .load(CLIENT_ID)
+        .await
+        .expect("read")
+        .expect("installed");
+    assert!(stored.needs_reinstall);
+    // Once recorded, a later boot fails closed without asking the provider again.
+    assert!(matches!(
+        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        Ok(RefreshOutcome::Revoked)
+    ));
+    assert_eq!(refresher.calls(), 1, "a recorded refusal is not retried");
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn a_transient_refresh_leaves_the_pair_for_a_later_boot() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    durable
+        .save(
+            CLIENT_ID,
+            &credentials("old-access", "old-refresh", now_ms() - 1_000),
+            InstallEdge::Insert,
+            now_ms(),
+        )
+        .await
+        .expect("seed the installation");
+    let refresher = FakeRefresher::new(Behavior::Transient);
+    assert!(matches!(
+        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        Ok(RefreshOutcome::Failed { .. })
+    ));
+    let stored = durable
+        .load(CLIENT_ID)
+        .await
+        .expect("read")
+        .expect("installed");
+    assert_eq!(stored.revision, 1, "a failed exchange wrote nothing");
+    assert_eq!(stored.credentials.access_token(), "old-access");
+    assert!(!stored.needs_reinstall);
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn insert_leaves_an_existing_installation_and_replace_advances_it() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    assert!(matches!(
+        durable
+            .save(
+                CLIENT_ID,
+                &credentials("first", "first-refresh", now_ms() + 3_600_000),
+                InstallEdge::Insert,
+                now_ms()
+            )
+            .await,
+        Ok(SaveOutcome::Written { revision: 1 })
+    ));
+    assert!(matches!(
+        durable
+            .save(
+                CLIENT_ID,
+                &credentials("second", "second-refresh", now_ms() + 3_600_000),
+                InstallEdge::Insert,
+                now_ms()
+            )
+            .await,
+        Ok(SaveOutcome::AlreadyInstalled)
+    ));
+    assert_eq!(
+        durable
+            .load(CLIENT_ID)
+            .await
+            .expect("read")
+            .expect("installed")
+            .credentials
+            .access_token(),
+        "first",
+        "an insert never clobbers the installed pair"
+    );
+    assert!(matches!(
+        durable
+            .save(
+                CLIENT_ID,
+                &credentials("second", "second-refresh", now_ms() + 3_600_000),
+                InstallEdge::Match(1),
+                now_ms()
+            )
+            .await,
+        Ok(SaveOutcome::Written { revision: 2 })
+    ));
+    assert_eq!(
+        durable
+            .load(CLIENT_ID)
+            .await
+            .expect("read")
+            .expect("installed")
+            .credentials
+            .access_token(),
+        "second"
+    );
+    drop_schema(&admin, &schema).await;
+}

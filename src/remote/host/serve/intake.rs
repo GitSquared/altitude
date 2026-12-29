@@ -14,7 +14,7 @@
 // Nothing here takes the store's execution owner or grows a worker; a later
 // `serve once` tick claims the task and advances it.
 
-use std::{error::Error, fs::File, io::Read, path::Path, sync::Arc};
+use std::{error::Error, fs::File, io, io::Read, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
@@ -36,6 +36,7 @@ use crate::{
                 verify_signature,
             },
             host::{FRESH_DELEGATION_MS, credentials_path},
+            installation::{self, DurableInstallation},
             oauth::AppCredentials,
         },
     },
@@ -103,6 +104,9 @@ pub(super) struct LinearIntake {
     config: Config,
     settings: ServeSettings,
     state: TaskState,
+    // The durable installation, when `[store]` selects an external backend. Absent, the
+    // intake reads the local file the running host refreshes.
+    installation: Option<DurableInstallation>,
 }
 
 struct Authorized {
@@ -133,10 +137,19 @@ impl LinearIntake {
         settings: &ServeSettings,
     ) -> Result<Self, Box<dyn Error>> {
         let state = TaskState::open(config, settings.store.as_ref()).await?;
+        let installation = match settings.external_store() {
+            Some(store) => Some(
+                DurableInstallation::open(store)
+                    .await
+                    .map_err(io::Error::other)?,
+            ),
+            None => None,
+        };
         Ok(Self {
             config: config.clone(),
             settings: settings.clone(),
             state,
+            installation,
         })
     }
 
@@ -149,8 +162,15 @@ impl LinearIntake {
         // The app and workspace a request is authorized against come from the current
         // credential, not the signed body, so a request for another app or workspace
         // cannot authorize itself.
-        let credentials = AppCredentials::load(&credentials_path(&self.config))
-            .map_err(IntakeRefusal::Unavailable)?;
+        let credentials = match &self.installation {
+            Some(durable) => {
+                installation::intake_credentials(durable, &self.config, &self.settings)
+                    .await
+                    .map_err(IntakeRefusal::Unavailable)?
+            }
+            None => AppCredentials::load(&credentials_path(&self.config))
+                .map_err(IntakeRefusal::Unavailable)?,
+        };
         let source = LinearAutomation::new(
             credentials.access_token(),
             &credentials.workspace_id,

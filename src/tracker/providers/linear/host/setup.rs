@@ -3,7 +3,13 @@ use std::{error::Error, io, path::Path, time::SystemTime};
 use crate::{
     remote::serve::settings::ServeSettings,
     tracker::providers::linear::settings::LinearSettings,
-    tracker::{Guide, Item, Step, TrackerKind, providers::linear::oauth},
+    tracker::{
+        Guide, Item, Step, TrackerKind,
+        providers::linear::{
+            installation::{self, DurableInstallation, InstallEdge, SaveOutcome},
+            oauth,
+        },
+    },
 };
 
 use crate::remote::console::{ask, bold, field, has_terminal, paragraph, prose};
@@ -24,6 +30,12 @@ pub async fn connect_remote(
     };
 
     print_report(&linear, settings_path)?;
+    if let Some(store) = settings.external_store() {
+        let durable = DurableInstallation::open(store)
+            .await
+            .map_err(io::Error::other)?;
+        return connect_durable(&durable, &linear, credentials_path, guide).await;
+    }
     match oauth::installed(credentials_path) {
         Some(installed) => replace(&linear, credentials_path, &installed).await,
         None => {
@@ -123,6 +135,134 @@ async fn replace(
         .map_err(io::Error::other)?;
     print_installed(&credentials, credentials_path);
     Ok(())
+}
+
+async fn connect_durable(
+    durable: &DurableInstallation,
+    linear: &LinearSettings,
+    credentials_path: &Path,
+    guide: &Guide,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(installed) = durable
+        .load(&linear.client_id)
+        .await
+        .map_err(io::Error::other)?
+    {
+        println!(
+            "\n{}",
+            bold("Already installed in this remote's durable store:")
+        );
+        field("workspace", workspace(&installed.credentials));
+        if !has_terminal() {
+            println!("\nRun this from a terminal to replace the installation.");
+            return Ok(());
+        }
+        if !ask("Replace it with a fresh install? [y/N]", false)? {
+            return Ok(());
+        }
+        let credentials = oauth::connect(linear.clone(), credentials_path)
+            .await
+            .map_err(io::Error::other)?;
+        // Fence the replace against a refresh that landed while the operator was
+        // signing in: a stale revision is retried at the current one, never clobbered.
+        let mut expected = installed.revision;
+        for _ in 0..4 {
+            match durable
+                .save(
+                    &linear.client_id,
+                    &credentials,
+                    InstallEdge::Match(expected),
+                    installation::now_ms(),
+                )
+                .await
+                .map_err(io::Error::other)?
+            {
+                SaveOutcome::Written { revision } => {
+                    print_installed_durable(&credentials, revision);
+                    return Ok(());
+                }
+                SaveOutcome::Stale { current } => expected = current,
+                SaveOutcome::AlreadyInstalled => {
+                    unreachable!("a fenced replace always finds the row")
+                }
+            }
+        }
+        Err("the Linear installation is changing too quickly; try again".into())
+    } else if let Some(imported) = oauth::installed(credentials_path) {
+        match durable
+            .save(
+                &linear.client_id,
+                &imported.credentials,
+                InstallEdge::Insert,
+                installation::now_ms(),
+            )
+            .await
+            .map_err(io::Error::other)?
+        {
+            SaveOutcome::Written { revision } => {
+                println!("\n{}", bold("Imported the existing local installation:"));
+                field("workspace", workspace(&imported.credentials));
+                field(
+                    "saved",
+                    format!("the [store] database (revision {revision})"),
+                );
+                println!();
+                Ok(())
+            }
+            SaveOutcome::AlreadyInstalled => {
+                println!("\nThe durable store was installed by another invocation.");
+                Ok(())
+            }
+            SaveOutcome::Stale { .. } => unreachable!("an insert is not fenced"),
+        }
+    } else {
+        print_guide(guide);
+        if !ask(
+            "Press enter to open Linear's install page · it waits up to 15 minutes",
+            true,
+        )? {
+            println!("\nNothing was installed.");
+            return Ok(());
+        }
+        let credentials = oauth::connect(linear.clone(), credentials_path)
+            .await
+            .map_err(io::Error::other)?;
+        match durable
+            .save(
+                &linear.client_id,
+                &credentials,
+                InstallEdge::Insert,
+                installation::now_ms(),
+            )
+            .await
+            .map_err(io::Error::other)?
+        {
+            SaveOutcome::Written { revision } => {
+                print_installed_durable(&credentials, revision);
+                Ok(())
+            }
+            SaveOutcome::AlreadyInstalled => {
+                println!("\nThe durable store was installed by another invocation.");
+                Ok(())
+            }
+            SaveOutcome::Stale { .. } => unreachable!("an insert is not fenced"),
+        }
+    }
+}
+
+fn print_installed_durable(credentials: &oauth::AppCredentials, revision: i64) {
+    println!("\n{}", bold("Installed in this remote's durable store:"));
+    field("workspace", workspace(credentials));
+    field(
+        "saved",
+        format!("the [store] database (revision {revision})"),
+    );
+    println!();
+    paragraph(
+        "Every cold boot reads this same installation. The token refreshes when it is due, \
+         under a lock one installation shares, and never on boot alone. The token pair \
+         never reaches a worker.",
+    );
 }
 
 fn print_installed(credentials: &oauth::AppCredentials, credentials_path: &Path) {

@@ -222,10 +222,20 @@ limit; give the function more time than that and size resources/concurrency
 for its configured worker-hook timeouts. A crashed store owner is not
 automatically cleared.
 
-This example covers the native CLI path. Enabling the Linear webhook also
-requires durable installation/OAuth credentials beyond the per-invocation
-files here; this recipe does not enable Linear OAuth or claim that a
-serverless tracker installation has been migrated.
+This example covers the native CLI path. Enabling the Linear webhook uses the
+same `serve once --json` handler: add `[linear]` (client ID, public URL and the
+secret environment names) to the coordinator's `serve.toml`, create the table
+with `altitude serve store init`, and install or import the authorized app once
+with `altitude serve connect linear` from a machine that reaches the database.
+With `[store] kind = "postgres"` that command writes the installation into the
+`linear_installation` row instead of a per-invocation file, importing an
+existing local `oauth.json` if there is one; a cold boot rereads the same
+installation and refreshes the token only when it is due, under a lock one
+installation shares. The `[linear]` secrets and the token pair stay on the
+coordinator and never reach a worker. The signed synthetic delegation,
+mock-review, reporting and reply journey across independent cold boots against
+one durable installation is the next slice; this recipe proves the installation
+and credential path, not that full lifecycle.
 
 The local tests use the published native binary to show that valid signed
 input reaches the enrolled project and external-store path after separate

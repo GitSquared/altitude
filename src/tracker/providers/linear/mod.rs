@@ -8,6 +8,7 @@ use std::{
 pub(crate) mod auth;
 pub(crate) mod automation;
 pub(crate) mod host;
+pub(crate) mod installation;
 pub(crate) mod oauth;
 pub(crate) mod settings;
 pub(crate) mod setup;

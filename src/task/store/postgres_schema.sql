@@ -90,6 +90,22 @@ CREATE TABLE IF NOT EXISTS worker_admission (
     operation TEXT,
     PRIMARY KEY (worker, coordinator)
 );
+-- The Linear app installation and its rotating OAuth token pair. On the
+-- coordinator's external store so a cold boot reads the same authorization
+-- instead of a per-invocation file. `client_id` names the app; `credentials` is
+-- the opaque token pair as JSON and is never logged. `revision` fences a refresh
+-- so a writer that read an older pair cannot overwrite a newer one, and
+-- `needs_reinstall` records a revoked authorization so a cold boot fails closed
+-- instead of retrying a refresh the provider will always refuse.
+CREATE TABLE IF NOT EXISTS linear_installation (
+    client_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    credentials TEXT NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 1,
+    needs_reinstall BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at_ms BIGINT NOT NULL
+);
+
 -- A single bounded read-only command/result slot. Occupancy does not imply
 -- reachability over Iroh or permission to run arbitrary worker commands.
 CREATE TABLE IF NOT EXISTS worker_probe (
