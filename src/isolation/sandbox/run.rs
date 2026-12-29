@@ -269,6 +269,9 @@ fn drop_persistent_cache_mounts(plan: &mut SandboxPlan, config: &Config) {
         .retain(|mount| cache_project_of(config, &mount.host_path).is_none());
     plan.managed_files
         .retain(|(path, _)| cache_project_of(config, path).is_none());
+    // A cache's note is overmounted from the file dropped above.
+    plan.read_only_files
+        .retain(|mount| cache_project_of(config, &mount.host_path).is_none());
     plan.options.caches.clear();
 }
 
@@ -367,6 +370,21 @@ pub(crate) fn add_git_identity_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit;
+
+    #[test]
+    fn a_plan_without_its_project_caches_still_prepares() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = testkit::config(temp.path());
+        let mut project = Project::profile_build();
+        project.caches = vec!["~/.cache/pnpm".to_owned()];
+        let mut plan = SandboxPlan::compose(&config, project, Vec::new()).unwrap();
+
+        drop_persistent_cache_mounts(&mut plan, &config);
+
+        plan.initialize(&config).unwrap();
+        assert!(plan.options.mounts.is_empty());
+    }
 
     #[test]
     fn a_zero_grant_mount_is_read_only() {
