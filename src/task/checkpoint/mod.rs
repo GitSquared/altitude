@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +102,21 @@ pub(crate) enum CheckpointRef {
         key: String,
         checksum: Option<CheckpointChecksum>,
     },
+    /// A fragment that named our manifest but did not decode. It is a distinct
+    /// variant so every integrity path fails closed rather than silently reading
+    /// it as a legacy, unverified reference.
+    Malformed {
+        store: String,
+        key: String,
+        fragment: String,
+    },
+}
+
+/// Whether a `#` fragment is one of ours. The encoder always writes `blake3`
+/// first, so any pair named `blake3` is a manifest attempt that must decode or
+/// be refused; anything else is part of a legacy object name.
+fn looks_like_manifest(fragment: &str) -> bool {
+    fragment == "blake3" || fragment.starts_with("blake3=") || fragment.contains("&blake3=")
 }
 
 impl CheckpointChecksum {
@@ -118,9 +134,36 @@ impl CheckpointChecksum {
         for pair in fragment.split('&') {
             let (name, value) = pair.split_once('=')?;
             match name {
-                "blake3" => blake3 = Some(value.to_owned()),
-                "length" => length = value.parse::<u64>().ok(),
-                "sha256" => sha256 = Some(value.to_owned()),
+                "blake3" => {
+                    if blake3.is_some()
+                        || value.len() != 64
+                        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return None;
+                    }
+                    blake3 = Some(value.to_owned());
+                }
+                "length" => {
+                    if length.is_some() {
+                        return None;
+                    }
+                    let parsed = value.parse::<u64>().ok()?;
+                    if parsed == 0 {
+                        return None;
+                    }
+                    length = Some(parsed);
+                }
+                "sha256" => {
+                    if sha256.is_some()
+                        || STANDARD
+                            .decode(value)
+                            .map(|bytes| bytes.len() != 32)
+                            .unwrap_or(true)
+                    {
+                        return None;
+                    }
+                    sha256 = Some(value.to_owned());
+                }
                 _ => return None,
             }
         }
@@ -143,14 +186,27 @@ impl CheckpointRef {
                 letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '-'
             })
         {
-            let (key, checksum) = match rest.split_once('#') {
-                Some((key, fragment)) => (key, CheckpointChecksum::decode(fragment)),
-                None => (rest, None),
-            };
+            let store = scheme.to_owned();
+            if let Some((key, fragment)) = rest.split_once('#')
+                && looks_like_manifest(fragment)
+            {
+                return match CheckpointChecksum::decode(fragment) {
+                    Some(checksum) => Self::Blob {
+                        store,
+                        key: key.to_owned(),
+                        checksum: Some(checksum),
+                    },
+                    None => Self::Malformed {
+                        store,
+                        key: key.to_owned(),
+                        fragment: fragment.to_owned(),
+                    },
+                };
+            }
             return Self::Blob {
-                store: scheme.to_owned(),
-                key: key.to_owned(),
-                checksum,
+                store,
+                key: rest.to_owned(),
+                checksum: None,
             };
         }
         Self::Local(PathBuf::from(reference))
@@ -159,7 +215,7 @@ impl CheckpointRef {
     pub(crate) fn checksum(&self) -> Option<&CheckpointChecksum> {
         match self {
             Self::Blob { checksum, .. } => checksum.as_ref(),
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Malformed { .. } => None,
         }
     }
 
@@ -171,7 +227,7 @@ impl CheckpointRef {
                 key,
                 checksum: Some(checksum),
             },
-            local => local,
+            other => other,
         }
     }
 
@@ -185,6 +241,7 @@ impl CheckpointRef {
                 .next()
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned),
+            Self::Malformed { .. } => None,
         }
     }
 }
@@ -204,6 +261,11 @@ impl fmt::Display for CheckpointRef {
                 }
                 Ok(())
             }
+            Self::Malformed {
+                store,
+                key,
+                fragment,
+            } => write!(formatter, "{store}:{key}#{fragment}"),
         }
     }
 }
@@ -393,8 +455,14 @@ impl Checkpoints {
         &self,
         reference: &CheckpointRef,
     ) -> Result<Option<&Arc<dyn CheckpointStore>>, CheckpointStoreError> {
-        let CheckpointRef::Blob { store, .. } = reference else {
-            return Ok(None);
+        let store = match reference {
+            CheckpointRef::Blob { store, .. } => store,
+            CheckpointRef::Malformed { .. } => {
+                return Err(CheckpointStoreError::new(format!(
+                    "{reference} is a malformed checkpoint reference"
+                )));
+            }
+            CheckpointRef::Local(_) => return Ok(None),
         };
         match &self.blob {
             Some(blob) if blob.name() == store => Ok(Some(blob)),
@@ -402,5 +470,76 @@ impl Checkpoints {
                 "no configured checkpoint store holds {reference}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    use super::{CheckpointChecksum, CheckpointRef};
+
+    fn checksum(sha256: Option<String>) -> CheckpointChecksum {
+        CheckpointChecksum {
+            blake3: "a".repeat(64),
+            sha256,
+            length: 7,
+        }
+    }
+
+    #[test]
+    fn a_valid_manifest_round_trips() {
+        for sha256 in [None, Some(STANDARD.encode([0u8; 32]))] {
+            let reference = CheckpointRef::Blob {
+                store: "s3".into(),
+                key: "identity/task-1".into(),
+                checksum: Some(checksum(sha256)),
+            };
+            let rendered = reference.to_string();
+            assert_eq!(CheckpointRef::parse(&rendered), reference);
+            assert_eq!(
+                CheckpointRef::parse(&rendered).file_name().as_deref(),
+                Some("task-1")
+            );
+        }
+    }
+
+    #[test]
+    fn a_recognized_but_malformed_manifest_fails_closed() {
+        let hex = "a".repeat(64);
+        let cases = [
+            format!("s3:identity/task-1#blake3={}&length=7", "zz".repeat(32)),
+            format!("s3:identity/task-1#blake3={}", &hex[..63]),
+            format!("s3:identity/task-1#blake3={hex}&length=0"),
+            format!("s3:identity/task-1#blake3={hex}"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&blake3={hex}"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&unknown=1"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&sha256=not-base64"),
+        ];
+        for case in cases {
+            let reference = CheckpointRef::parse(&case);
+            assert!(
+                matches!(reference, CheckpointRef::Malformed { .. }),
+                "{case} parsed as {reference:?}"
+            );
+            assert!(reference.checksum().is_none());
+            assert!(reference.file_name().is_none());
+            // The original string survives so a refusal names what it refused.
+            assert_eq!(reference.to_string(), case);
+        }
+    }
+
+    #[test]
+    fn a_legacy_hash_in_an_object_name_is_preserved() {
+        let reference = CheckpointRef::parse("s3:identity/name#revision");
+        match &reference {
+            CheckpointRef::Blob { key, checksum, .. } => {
+                assert_eq!(key, "identity/name#revision");
+                assert!(checksum.is_none());
+            }
+            other => panic!("expected a blob, got {other:?}"),
+        }
+        assert_eq!(reference.to_string(), "s3:identity/name#revision");
+        assert_eq!(CheckpointRef::parse(&reference.to_string()), reference);
     }
 }

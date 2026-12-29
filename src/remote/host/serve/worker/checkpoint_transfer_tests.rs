@@ -35,14 +35,15 @@ use crate::{
     task::{
         TaskDraft, TaskExecutionStatus, TaskState,
         checkpoint::{
-            CheckpointStore as _, CheckpointTransfer, S3Config, S3Store, TransferArtifact,
-            TransferDirection, TransferMethod,
+            CheckpointRef, CheckpointStore as _, CheckpointTransfer, S3Config, S3Store,
+            TransferArtifact, TransferDirection, TransferMethod,
         },
         store::{WorkerOutput, WorkerTurnBinding},
     },
 };
 
 use super::super::{
+    run,
     settings::{CheckpointSettings, ServeSettings, WorkersSettings},
     worker_https::{self, Operation, Request, signing_bytes},
     worker_turn::{self, Completion, OutOfBandCapsule, TransferClaim, encode_capsule},
@@ -84,6 +85,15 @@ impl FakeStore {
                 checksum: Some(checksum),
             },
         );
+    }
+
+    /// Serve bytes under an unchanged checksum, as a lying or corrupted provider
+    /// would: the metadata still says the original, the body does not.
+    fn overwrite(&self, key: &str, bytes: Vec<u8>, checksum: Option<String>) {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), Object { bytes, checksum });
     }
 }
 
@@ -1489,4 +1499,94 @@ async fn a_sigv4_checking_endpoint_accepts_a_presigned_transfer() {
         .await
         .unwrap();
     assert_eq!(fs::read(&restored).await.unwrap(), body);
+}
+
+#[tokio::test]
+async fn a_checksum_bearing_reference_is_verified_on_get() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0xab, b"verified").await;
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let capability = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &capability, &source)
+        .await
+        .unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256: sha256.clone(),
+            output_digest,
+        }),
+    };
+    assert!(
+        finish(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            &completion,
+        )
+        .await
+        .1
+    );
+    let reference = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .unwrap();
+    let parsed = CheckpointRef::parse(&reference);
+    assert!(parsed.checksum().is_some());
+    let stores = run::checkpoint_stores(&fixture.config, &fixture.settings).unwrap();
+
+    // A clean get verifies and returns the artifact.
+    let first = stores.get(&parsed).await.unwrap();
+    assert_eq!(
+        fs::read(&first).await.unwrap(),
+        fs::read(&source).await.unwrap()
+    );
+
+    // A corrupted cached copy is dropped and fetched again, not trusted.
+    fs::write(&first, b"corrupted cache").await.unwrap();
+    let second = stores.get(&parsed).await.unwrap();
+    assert_eq!(
+        fs::read(&second).await.unwrap(),
+        fs::read(&source).await.unwrap()
+    );
+
+    // A provider that serves bytes which do not match the durable manifest is
+    // refused, even when its own metadata still claims the original checksum.
+    let bare = reference.split('#').next().unwrap();
+    let object_key = bare.split_once('/').map(|(_, key)| key.to_owned()).unwrap();
+    fixture
+        .store
+        .overwrite(&object_key, b"a different object".to_vec(), Some(sha256));
+    let _ = fs::remove_file(&second).await;
+    assert!(stores.get(&parsed).await.is_err());
 }

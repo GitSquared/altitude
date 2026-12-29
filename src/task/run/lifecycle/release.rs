@@ -548,7 +548,7 @@ where
     pub(crate) async fn remove_checkpoint(&self, reference: &str) -> Result<(), TaskRecorderError> {
         let reference = CheckpointRef::parse(reference);
         match &reference {
-            CheckpointRef::Blob { .. } => self
+            CheckpointRef::Blob { .. } | CheckpointRef::Malformed { .. } => self
                 .checkpoints
                 .remove(&reference)
                 .await

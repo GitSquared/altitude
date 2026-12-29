@@ -845,9 +845,21 @@ pub(super) async fn transfer(
                 return Ok(None);
             };
             let reference = CheckpointRef::parse(reference);
+            // The capability is signed for the durable manifest, never for the
+            // caller's numbers: a download claim whose size or SHA differs is
+            // refused rather than granted a capability for another object.
+            let Some(durable) = reference.checksum().cloned() else {
+                return Ok(None);
+            };
+            let Some(sha256) = durable.sha256.clone() else {
+                return Ok(None);
+            };
+            if claim.length != durable.length || claim.checksum != sha256 {
+                return Ok(None);
+            }
             let artifact = TransferArtifact {
-                length: claim.length,
-                checksum: claim.checksum.clone(),
+                length: durable.length,
+                checksum: sha256,
             };
             Ok(stores
                 .authorize_transfer(

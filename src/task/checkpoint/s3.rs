@@ -12,6 +12,7 @@ use aws_sigv4::{
     },
     sign::v4,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use reqwest::{Body, StatusCode};
 use sha2::{Digest, Sha256};
@@ -21,8 +22,8 @@ use tokio::{
 };
 
 use super::{
-    CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer, CommittedCheckpoint,
-    TransferArtifact, TransferDirection, TransferMethod,
+    CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer,
+    CommittedCheckpoint, TransferArtifact, TransferDirection, TransferMethod,
 };
 use crate::vcs::now_ms;
 
@@ -471,8 +472,21 @@ impl CheckpointStore for S3Store {
         Box::pin(async move {
             let object_key = store.object_key_of(&reference)?.to_owned();
             let destination = store.local_path(&reference)?;
+            let checksum = reference.checksum().cloned();
             if destination.exists() {
-                return Ok(destination);
+                match &checksum {
+                    Some(checksum) => {
+                        // A checksum-bearing cached copy is verified before it is
+                        // trusted; a stale or corrupted one is dropped and fetched
+                        // again rather than returned as if it were the checkpoint.
+                        if verify_file(&destination, checksum).await.is_ok() {
+                            return Ok(destination);
+                        }
+                        tracing::warn!(path = %destination.display(), "a cached checkpoint did not match its recorded checksum; fetching it again");
+                        let _ = remove_file(&destination).await;
+                    }
+                    None => return Ok(destination),
+                }
             }
             let address = store.address(&object_key)?;
             let signed = store.signed_headers("GET", &address.url, &[], SignableBody::empty())?;
@@ -500,6 +514,14 @@ impl CheckpointStore for S3Store {
                 CheckpointStoreError::new(format!("{}: {error}", store.staging.display()))
             })?;
             write_body(response, &partial).await?;
+            // A checksum-bearing reference is verified here too, so the resident and
+            // any shared reader see the same integrity the HTTPS worker does.
+            if let Some(checksum) = &checksum
+                && let Err(error) = verify_file(&partial, checksum).await
+            {
+                let _ = remove_file(&partial).await;
+                return Err(error);
+            }
             rename(&partial, &destination).await.map_err(|error| {
                 CheckpointStoreError::new(format!("{}: {error}", destination.display()))
             })?;
@@ -541,6 +563,58 @@ impl CheckpointStore for S3Store {
             Ok(())
         })
     }
+}
+
+/// Check a file against a durable manifest by streaming it: the length, the
+/// blake3 identity and, when recorded, the provider SHA-256. It allocates only a
+/// fixed buffer, so a several-GB artifact costs no more than a small one.
+async fn verify_file(
+    path: &Path,
+    checksum: &CheckpointChecksum,
+) -> Result<(), CheckpointStoreError> {
+    let mismatch = || {
+        CheckpointStoreError::new(format!(
+            "{} did not match its recorded checksum",
+            path.display()
+        ))
+    };
+    let mut file = File::open(path)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
+    if file
+        .metadata()
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?
+        .len()
+        != checksum.length
+    {
+        return Err(mismatch());
+    }
+    let mut blake3 = blake3::Hasher::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        blake3.update(&buffer[..read]);
+        if checksum.sha256.is_some() {
+            sha256.update(&buffer[..read]);
+        }
+    }
+    if blake3.finalize().to_hex().to_string() != checksum.blake3 {
+        return Err(mismatch());
+    }
+    if let Some(expected) = &checksum.sha256
+        && STANDARD.encode(sha256.finalize()) != *expected
+    {
+        return Err(mismatch());
+    }
+    Ok(())
 }
 
 async fn file_sha256(path: &Path) -> Result<String, CheckpointStoreError> {
