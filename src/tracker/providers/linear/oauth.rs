@@ -120,12 +120,13 @@ impl AppCredentials {
         let candidate = refresh_pair(settings, self)
             .await
             .map_err(|error| error.to_string())?;
-        candidate
-            .client()
-            .await
-            .map_err(|error| error.to_string())?;
+        // The provider has already rotated the pair, so persist and adopt it before
+        // any validation: a failure after this point must not lose the new token.
         candidate.save(path)?;
         *self = candidate;
+        if let Err(error) = self.client().await {
+            tracing::warn!(%error, "the rotated Linear credential did not verify; it was saved");
+        }
         Ok(true)
     }
 
@@ -135,6 +136,11 @@ impl AppCredentials {
 
     pub fn expires_at_ms(&self) -> i64 {
         self.expires_at_ms
+    }
+
+    #[cfg(test)]
+    pub fn refresh_token(&self) -> &str {
+        &self.refresh_token
     }
 
     fn save(&self, path: &Path) -> Result<(), String> {
@@ -194,7 +200,8 @@ async fn exchange(fields: &[(&str, &str)]) -> Result<TokenResponse, TokenFailure
         .map_err(|_| TokenFailure::Transient("Linear did not answer the sign-in request".into()))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(classify(status));
+        let body = response.text().await.unwrap_or_default();
+        return Err(classify(status, &body));
     }
     let token: TokenResponse = response.json().await.map_err(|_| {
         TokenFailure::Malformed("Linear returned an invalid sign-in response".into())
@@ -207,17 +214,36 @@ async fn exchange(fields: &[(&str, &str)]) -> Result<TokenResponse, TokenFailure
     Ok(token)
 }
 
-fn classify(status: reqwest::StatusCode) -> TokenFailure {
-    if matches!(status.as_u16(), 400 | 401 | 403) {
-        TokenFailure::Revoked(
-            "Linear refused the sign-in request; the app authorization may have been withdrawn"
-                .into(),
-        )
-    } else {
-        TokenFailure::Transient(format!(
-            "Linear answered the sign-in request with HTTP {status}"
-        ))
+fn classify(status: reqwest::StatusCode, body: &str) -> TokenFailure {
+    // Only the provider's own `invalid_grant` says the authorization is gone. A bad
+    // client secret or a malformed request is a configuration problem that a retry
+    // and an operator fix can answer, so it is not recorded as revoked. No part of
+    // the response body reaches the message, so it cannot carry a token into a log.
+    match oauth_error_code(body).as_deref() {
+        Some("invalid_grant") => {
+            TokenFailure::Revoked("Linear refused the token grant: invalid_grant".into())
+        }
+        Some("invalid_client") | Some("unauthorized_client") => TokenFailure::Transient(
+            "Linear rejected the app credentials; check client_id and client_secret".into(),
+        ),
+        Some("invalid_request") | Some("unsupported_grant_type") => TokenFailure::Transient(
+            "Linear rejected the token request; check the OAuth configuration".into(),
+        ),
+        Some(_) => TokenFailure::Transient(format!(
+            "Linear refused the token request with HTTP {status}"
+        )),
+        None => TokenFailure::Transient(format!(
+            "Linear answered the token request with HTTP {status}"
+        )),
     }
+}
+
+fn oauth_error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 /// A fresh access/refresh pair for one app, with the pair's identity preserved and
@@ -420,4 +446,60 @@ pub async fn connect(settings: LinearSettings, path: &Path) -> Result<AppCredent
         .ok_or("Linear sign-in listener stopped before completion")??;
     credentials.save(path)?;
     Ok(credentials)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_invalid_grant_is_revoked() {
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        assert!(matches!(
+            classify(status, r#"{"error":"invalid_grant"}"#),
+            TokenFailure::Revoked(_)
+        ));
+        assert!(matches!(
+            classify(status, r#"{"error":"invalid_client"}"#),
+            TokenFailure::Transient(_)
+        ));
+        assert!(matches!(
+            classify(status, r#"{"error":"invalid_request"}"#),
+            TokenFailure::Transient(_)
+        ));
+        assert!(matches!(
+            classify(status, "not json"),
+            TokenFailure::Transient(_)
+        ));
+        assert!(matches!(
+            classify(reqwest::StatusCode::INTERNAL_SERVER_ERROR, ""),
+            TokenFailure::Transient(_)
+        ));
+    }
+
+    #[test]
+    fn a_token_never_reaches_a_failure_message() {
+        let canary = "canary-token-do-not-log";
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        for body in [
+            format!(r#"{{"error":"invalid_grant","error_description":"{canary}"}}"#),
+            format!(r#"{{"error":"invalid_client","error_description":"{canary}"}}"#),
+            format!(r#"{{"error":"unrecognized","detail":"{canary}"}}"#),
+            canary.to_owned(),
+        ] {
+            let failure = classify(status, &body);
+            let text = format!("{failure} {failure:?}");
+            assert!(!text.contains(canary), "a token reached a log: {text}");
+        }
+    }
+
+    #[test]
+    fn oauth_error_code_reads_only_the_standard_field() {
+        assert_eq!(
+            oauth_error_code(r#"{"error":"invalid_grant"}"#).as_deref(),
+            Some("invalid_grant")
+        );
+        assert_eq!(oauth_error_code("{}"), None);
+        assert_eq!(oauth_error_code("not json"), None);
+    }
 }

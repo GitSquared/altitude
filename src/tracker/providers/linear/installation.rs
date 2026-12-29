@@ -139,6 +139,11 @@ impl DurableInstallation {
         Self { pool }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn load(&self, client_id: &str) -> Result<Option<StoredInstallation>, String> {
         let row = sqlx::query_as::<_, InstallationRow>(
             "SELECT credentials, revision, needs_reinstall FROM linear_installation \
@@ -251,15 +256,20 @@ impl DurableInstallation {
         let next = match refresher.refresh(&stored.credentials).await {
             Ok(next) => next,
             Err(TokenFailure::Revoked(_)) => {
-                sqlx::query(
-                    "UPDATE linear_installation SET needs_reinstall = TRUE, updated_at_ms = $2 \
-                     WHERE client_id = $1",
+                let marked = sqlx::query_scalar::<_, i64>(
+                    "UPDATE linear_installation SET needs_reinstall = TRUE, revision = revision + 1, \
+                     updated_at_ms = $2 WHERE client_id = $1 AND revision = $3 RETURNING revision",
                 )
                 .bind(client_id)
                 .bind(now_ms)
-                .execute(&mut *transaction)
+                .bind(stored.revision)
+                .fetch_optional(&mut *transaction)
                 .await
                 .map_err(|error| error.to_string())?;
+                if marked.is_none() {
+                    transaction.rollback().await.ok();
+                    return Ok(RefreshOutcome::Stale);
+                }
                 transaction
                     .commit()
                     .await
@@ -318,19 +328,22 @@ fn credentials_workspace(credentials: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The credential the one-shot intake authorizes against. On an external store it is
-/// the durable installation, imported once from the local file when the store is
-/// empty, refreshed only when due. Everywhere else it is the file, unchanged.
-pub async fn intake_credentials(
+fn tracker_of(settings: &ServeSettings) -> Result<&LinearSettings, String> {
+    settings
+        .tracker
+        .as_ref()
+        .ok_or_else(|| "this machine has no Linear app configured".to_owned())
+}
+
+/// The installation as it stands right now, without refreshing: imported once from
+/// the local file when the store is empty. Authentication and authorization read
+/// this, so no network work happens before a signed request has been checked.
+pub async fn current_credentials(
     durable: &DurableInstallation,
     config: &Config,
     settings: &ServeSettings,
 ) -> Result<AppCredentials, String> {
-    let tracker = settings
-        .tracker
-        .as_ref()
-        .ok_or_else(|| "this machine has no Linear app configured".to_owned())?;
-    let client_id = tracker.client_id.as_str();
+    let client_id = tracker_of(settings)?.client_id.as_str();
     if durable.load(client_id).await?.is_none()
         && let Some(installed) = oauth::installed(&credentials_path(config))
     {
@@ -343,6 +356,26 @@ pub async fn intake_credentials(
             )
             .await?;
     }
+    durable
+        .load(client_id)
+        .await?
+        .map(|stored| stored.credentials)
+        .ok_or_else(|| {
+            "the Linear app is not installed in this durable store; run `altitude serve connect \
+         linear` with this store configured"
+                .to_owned()
+        })
+}
+
+/// Refresh the installation only now that the request is authorized, and only when the
+/// token is due. A revoked authorization refuses; a transient failure refuses this
+/// request and leaves the stored pair for a later boot.
+pub async fn refresh_credentials(
+    durable: &DurableInstallation,
+    settings: &ServeSettings,
+) -> Result<AppCredentials, String> {
+    let tracker = tracker_of(settings)?;
+    let client_id = tracker.client_id.as_str();
     let refresher = OAuthRefresher::new(tracker.clone());
     match durable.refresh(client_id, &refresher, now_ms()).await? {
         RefreshOutcome::NotInstalled => {

@@ -118,6 +118,13 @@ struct Authorized {
     delivery_id: String,
 }
 
+// Authentication and authorization finish before any provider call: a request that is
+// not signed, foreign, or from a non-operator is refused without a token refresh.
+enum Authorization {
+    Proceed(Box<Authorized>),
+    Done(IntakeOutcome),
+}
+
 pub(super) enum IntakeOutcome {
     Committed { task_id: String },
     Replayed { task_id: String },
@@ -164,12 +171,33 @@ impl LinearIntake {
         // cannot authorize itself.
         let credentials = match &self.installation {
             Some(durable) => {
-                installation::intake_credentials(durable, &self.config, &self.settings)
+                installation::current_credentials(durable, &self.config, &self.settings)
                     .await
                     .map_err(IntakeRefusal::Unavailable)?
             }
             None => AppCredentials::load(&credentials_path(&self.config))
                 .map_err(IntakeRefusal::Unavailable)?,
+        };
+        let authorized = match self
+            .authorize(
+                &credentials.workspace_id,
+                &credentials.app_user_id,
+                delivery_id,
+                signature,
+                body,
+            )
+            .await?
+        {
+            Authorization::Done(outcome) => return Ok(outcome),
+            Authorization::Proceed(authorized) => authorized,
+        };
+        // Only now, with the request authenticated and authorized, does a due token
+        // refresh touch the provider: the eligibility reads below need the fresh token.
+        let credentials = match &self.installation {
+            Some(durable) => installation::refresh_credentials(durable, &self.settings)
+                .await
+                .map_err(IntakeRefusal::Unavailable)?,
+            None => credentials,
         };
         let source = LinearAutomation::new(
             credentials.access_token(),
@@ -177,17 +205,10 @@ impl LinearIntake {
             &credentials.app_user_id,
         )
         .map_err(|error| IntakeRefusal::Unavailable(error.to_string()))?;
-        self.commit_with(
-            &credentials.workspace_id,
-            &credentials.app_user_id,
-            &source,
-            delivery_id,
-            signature,
-            body,
-        )
-        .await
+        self.admit(&authorized, &source).await
     }
 
+    #[cfg(test)]
     async fn commit_with<S: DelegationSource + ?Sized>(
         &self,
         workspace: &str,
@@ -197,6 +218,23 @@ impl LinearIntake {
         signature: &str,
         body: &[u8],
     ) -> Result<IntakeOutcome, IntakeRefusal> {
+        match self
+            .authorize(workspace, app_user, delivery_id, signature, body)
+            .await?
+        {
+            Authorization::Done(outcome) => Ok(outcome),
+            Authorization::Proceed(authorized) => self.admit(&authorized, source).await,
+        }
+    }
+
+    async fn authorize(
+        &self,
+        workspace: &str,
+        app_user: &str,
+        delivery_id: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<Authorization, IntakeRefusal> {
         if body.len() > MAX_BODY_BYTES {
             return Err(IntakeRefusal::Rejected(TOO_LARGE.to_owned()));
         }
@@ -214,9 +252,9 @@ impl LinearIntake {
         let event = match parse_agent_session_event(body) {
             Ok(event) => event,
             Err(WebhookError::UnsupportedEvent(_)) => {
-                return Ok(IntakeOutcome::Ignored {
+                return Ok(Authorization::Done(IntakeOutcome::Ignored {
                     reason: "not an agent session event",
-                });
+                }));
             }
             Err(error) => {
                 return Err(IntakeRefusal::Rejected(format!(
@@ -225,9 +263,9 @@ impl LinearIntake {
             }
         };
         if event.action != "created" {
-            return Ok(IntakeOutcome::Ignored {
+            return Ok(Authorization::Done(IntakeOutcome::Ignored {
                 reason: "not a delegation-create",
-            });
+            }));
         }
         if event.oauth_client_id != tracker.client_id {
             return Err(IntakeRefusal::Forbidden(
@@ -264,9 +302,9 @@ impl LinearIntake {
         // delivery id is not answered with a receipt that is not theirs.
         match self.state.intake_committed(&owner, delivery_id).await {
             Ok(Some(commit)) if commit.request == request => {
-                return Ok(IntakeOutcome::Replayed {
+                return Ok(Authorization::Done(IntakeOutcome::Replayed {
                     task_id: commit.task_id,
-                });
+                }));
             }
             Ok(Some(_)) => {
                 return Err(IntakeRefusal::Rejected(
@@ -278,18 +316,14 @@ impl LinearIntake {
                 return Err(IntakeRefusal::Unavailable(error.to_string()));
             }
         }
-        self.admit(
-            &Authorized {
-                event,
-                owner,
-                author,
-                app_user: app_user.to_owned(),
-                request,
-                delivery_id: delivery_id.to_owned(),
-            },
-            source,
-        )
-        .await
+        Ok(Authorization::Proceed(Box::new(Authorized {
+            event,
+            owner,
+            author,
+            app_user: app_user.to_owned(),
+            request,
+            delivery_id: delivery_id.to_owned(),
+        })))
     }
 
     async fn admit<S: DelegationSource + ?Sized>(

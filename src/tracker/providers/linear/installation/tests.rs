@@ -83,6 +83,39 @@ impl TokenRefresher for FakeRefresher {
     }
 }
 
+// A provider that always rotates and records the refresh token each call was given,
+// so a restart can be checked to present the token that is still stored.
+struct RecordingRefresher {
+    seen: Mutex<Vec<String>>,
+}
+
+impl RecordingRefresher {
+    fn new() -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().expect("the seen lock").clone()
+    }
+}
+
+#[async_trait]
+impl TokenRefresher for RecordingRefresher {
+    async fn refresh(&self, current: &AppCredentials) -> Result<AppCredentials, TokenFailure> {
+        self.seen
+            .lock()
+            .expect("the seen lock")
+            .push(current.refresh_token().to_owned());
+        Ok(credentials(
+            "recovered-access",
+            "recovered-refresh",
+            now_ms() + 3_600_000,
+        ))
+    }
+}
+
 #[test]
 fn refresh_is_due_only_inside_the_margin() {
     assert!(!is_due(10_000, 0, 5_000));
@@ -163,7 +196,7 @@ async fn a_cold_boot_reads_the_imported_installation_without_the_file() {
     fs::write(&path, serde_json::to_vec(&file).expect("encoded")).expect("the local file");
     let settings = serve_settings();
 
-    let first = intake_credentials(&durable, &config, &settings)
+    let first = current_credentials(&durable, &config, &settings)
         .await
         .expect("the first boot");
     assert_eq!(first.access_token(), "file-access");
@@ -174,7 +207,7 @@ async fn a_cold_boot_reads_the_imported_installation_without_the_file() {
 
     // The file is gone on the next cold boot; the durable installation answers.
     fs::remove_file(&path).expect("remove the file");
-    let second = intake_credentials(&durable, &config, &settings)
+    let second = current_credentials(&durable, &config, &settings)
         .await
         .expect("the cold boot");
     assert_eq!(second.access_token(), "file-access");
@@ -364,6 +397,81 @@ async fn insert_leaves_an_existing_installation_and_replace_advances_it() {
             .credentials
             .access_token(),
         "second"
+    );
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test]
+async fn a_failed_write_after_rotation_recovers_on_restart_with_the_old_token() {
+    let Some((admin, schema, durable)) = isolated_postgres().await else {
+        return;
+    };
+    durable
+        .save(
+            CLIENT_ID,
+            &credentials("old-access", "old-refresh", now_ms() - 1_000),
+            InstallEdge::Insert,
+            now_ms(),
+        )
+        .await
+        .expect("seed the installation");
+    let refresher = RecordingRefresher::new();
+
+    // The provider rotates, but the database write fails before it commits. Nothing
+    // is atomic across the provider and the store, so the old pair is expected to
+    // remain and the recovery depends on the provider's old-token grace.
+    sqlx::raw_sql(
+        r#"
+CREATE OR REPLACE FUNCTION altitude_fail_linear_update() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN RAISE EXCEPTION 'simulated write failure'; END $$;
+CREATE TRIGGER altitude_fail_linear_update BEFORE UPDATE ON linear_installation
+FOR EACH ROW EXECUTE FUNCTION altitude_fail_linear_update();
+"#,
+    )
+    .execute(durable.pool())
+    .await
+    .expect("the failure trigger");
+    assert!(
+        durable
+            .refresh(CLIENT_ID, &refresher, now_ms())
+            .await
+            .is_err(),
+        "the write must fail"
+    );
+
+    let stored = durable
+        .load(CLIENT_ID)
+        .await
+        .expect("read")
+        .expect("installed");
+    assert_eq!(stored.revision, 1, "no partial write landed");
+    assert_eq!(stored.credentials.refresh_token(), "old-refresh");
+    assert!(!stored.needs_reinstall);
+
+    // Restart after the failed write. The provider still accepts the stored token
+    // (grace), so the pair is recovered and persisted.
+    sqlx::query("DROP TRIGGER altitude_fail_linear_update ON linear_installation")
+        .execute(durable.pool())
+        .await
+        .expect("drop the trigger");
+    assert!(matches!(
+        durable.refresh(CLIENT_ID, &refresher, now_ms()).await,
+        Ok(RefreshOutcome::Refreshed { revision: 2 })
+    ));
+    assert_eq!(
+        refresher.seen(),
+        vec!["old-refresh".to_owned(), "old-refresh".to_owned()],
+        "both the failed and the recovery attempt presented the stored token"
+    );
+    assert_eq!(
+        durable
+            .load(CLIENT_ID)
+            .await
+            .expect("read")
+            .expect("installed")
+            .credentials
+            .refresh_token(),
+        "recovered-refresh"
     );
     drop_schema(&admin, &schema).await;
 }
