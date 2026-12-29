@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::task::{
     NewThread, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
     TaskHistoryEvent, ThreadKind, TurnOutcome,
-    checkpoint::{CheckpointRef, Checkpoints},
+    checkpoint::{CheckpointChecksum, CheckpointRef, Checkpoints},
 };
 
 use super::{
@@ -266,7 +266,7 @@ impl WorkerTurnBinding<'_> {
         let turn_id = self.turn_id();
         let key = self.checkpoint_key(&turn_id, receipt);
         if !self.is_current(state).await? {
-            return Ok(if self.checkpoint_committed(state, receipt).await? {
+            return Ok(if self.checkpoint_committed(state, receipt, None).await? {
                 SettleOutcome::AlreadySettled
             } else {
                 SettleOutcome::Refused
@@ -303,34 +303,54 @@ impl WorkerTurnBinding<'_> {
             return Ok(SettleOutcome::Refused);
         };
         let reference = checkpoints.put(artifact, &key, true).await?;
+        // Carry the verified artifact with the reference, so a later cold boot
+        // restores against what was checked here and not against a fresh read.
+        let reference = reference.with_checksum(CheckpointChecksum {
+            blake3: receipt.digest.to_hex().to_string(),
+            sha256: None,
+            length: receipt.length,
+        });
         // Never remove the artifact here after a refused/ambiguous append: an
         // overlapping exact replay may have committed the same reference.
         let batch = self.settle_events(&turn_id, &reference, output);
         let outcome = self.settle(state, &batch).await?;
-        self.normalize_settle(state, &receipt, outcome).await
+        self.normalize_settle(state, &receipt, None, outcome).await
     }
 
     /// Commit a checkpoint the worker already stored out of band. The bytes are
     /// the provider's responsibility now; the coordinator records only the
-    /// reference after validating the provider's committed metadata itself.
+    /// reference, together with the provider checksum it verified, after
+    /// validating the provider's committed metadata itself.
     pub(crate) async fn commit_out_of_band(
         &self,
         state: &TaskState,
         reference: &CheckpointRef,
         receipt: &WorkerCheckpointReceipt,
+        sha256: &str,
         output: &WorkerOutput,
     ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
         if !self.is_current(state).await? {
-            return Ok(if self.checkpoint_committed(state, receipt).await? {
-                SettleOutcome::AlreadySettled
-            } else {
-                SettleOutcome::Refused
-            });
+            return Ok(
+                if self
+                    .checkpoint_committed(state, receipt, Some(sha256))
+                    .await?
+                {
+                    SettleOutcome::AlreadySettled
+                } else {
+                    SettleOutcome::Refused
+                },
+            );
         }
         let turn_id = self.turn_id();
-        let batch = self.settle_events(&turn_id, reference, output);
+        let reference = reference.clone().with_checksum(CheckpointChecksum {
+            blake3: receipt.digest.to_hex().to_string(),
+            sha256: Some(sha256.to_owned()),
+            length: receipt.length,
+        });
+        let batch = self.settle_events(&turn_id, &reference, output);
         let outcome = self.settle(state, &batch).await?;
-        self.normalize_settle(state, receipt, outcome).await
+        self.normalize_settle(state, receipt, Some(sha256), outcome)
+            .await
     }
 
     fn settle_events(
@@ -401,12 +421,13 @@ impl WorkerTurnBinding<'_> {
         &self,
         state: &TaskState,
         receipt: &WorkerCheckpointReceipt,
+        sha256: Option<&str>,
         outcome: SettleOutcome,
     ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
         if matches!(
             outcome,
             SettleOutcome::AlreadySettled | SettleOutcome::Refused
-        ) && self.checkpoint_committed(state, receipt).await?
+        ) && self.checkpoint_committed(state, receipt, sha256).await?
         {
             return Ok(SettleOutcome::AlreadySettled);
         }
@@ -443,31 +464,56 @@ impl WorkerTurnBinding<'_> {
         &self,
         state: &TaskState,
         receipt: &WorkerCheckpointReceipt,
+        sha256: Option<&str>,
     ) -> Result<bool, TaskError> {
         if receipt.length == 0 {
             return Ok(false);
         }
         let turn_id = self.turn_id();
         let key = self.checkpoint_key(&turn_id, receipt);
+        let blake3 = receipt.digest.to_hex().to_string();
         let events = state.events(self.task).await?;
         Ok(events.windows(2).any(|pair| {
-            matches!(
+            let ended = matches!(
                 &pair[0].1,
                 TaskHistoryEvent::TurnEnded {
                     turn_id: ended,
                     outcome: TurnOutcome::AwaitingOperator | TurnOutcome::Continued,
                     exit_code: Some(0),
                 } if ended == &turn_id
-            ) && matches!(
-                &pair[1].1,
+            );
+            if !ended {
+                return false;
+            }
+            let capsule_path = match &pair[1].1 {
                 TaskHistoryEvent::ExecutionPaused {
                     execution_status: TaskExecutionStatus::Paused,
                     has_sandbox: false,
                     has_capsule: true,
                     execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
                     capsule_path,
-                } | TaskHistoryEvent::CapsuleSaved {has_sandbox:false,has_capsule:true,capsule_path} if CheckpointRef::parse(capsule_path).file_name().as_deref() == Some(key.as_str())
-            )
+                }
+                | TaskHistoryEvent::CapsuleSaved {
+                    has_sandbox: false,
+                    has_capsule: true,
+                    capsule_path,
+                } => capsule_path,
+                _ => return false,
+            };
+            let reference = CheckpointRef::parse(capsule_path);
+            if reference.file_name().as_deref() != Some(key.as_str()) {
+                return false;
+            }
+            match reference.checksum() {
+                Some(checksum) => {
+                    checksum.blake3 == blake3
+                        && checksum.length == receipt.length
+                        && checksum.sha256.as_deref() == sha256
+                }
+                // A record written before the checksum existed: the key match is
+                // all there is, and only an inline claim has no provider sha256.
+                None => sha256.is_none(),
+            }
         }))
     }
 
@@ -924,20 +970,25 @@ mod tests {
         let loser = if one_won { competing } else { receipt };
         assert!(
             scope
-                .checkpoint_committed(&reopened, &winner)
+                .checkpoint_committed(&reopened, &winner, None)
                 .await
                 .unwrap()
         );
-        assert!(!scope.checkpoint_committed(&reopened, &loser).await.unwrap());
+        assert!(
+            !scope
+                .checkpoint_committed(&reopened, &loser, None)
+                .await
+                .unwrap()
+        );
         assert!(
             !wrong_worker
-                .checkpoint_committed(&reopened, &winner)
+                .checkpoint_committed(&reopened, &winner, None)
                 .await
                 .unwrap()
         );
         assert!(
             !wrong_sandbox
-                .checkpoint_committed(&reopened, &winner)
+                .checkpoint_committed(&reopened, &winner, None)
                 .await
                 .unwrap()
         );

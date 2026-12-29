@@ -450,42 +450,71 @@ async fn checkpoint_handle(
 ) -> Result<Option<CheckpointHandle>, Box<dyn Error>> {
     let stores = checkpoint_stores(config, settings)?;
     let reference = CheckpointRef::parse(reference);
-    // Prefer the provider's own committed metadata: the coordinator then never
-    // reads the bytes, however large the workspace is.
-    let committed = stores.committed(&reference).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "a checkpoint's committed metadata could not be read");
-        None
-    });
-    if let Some(committed) = committed {
-        let lifetime_secs = settings
-            .checkpoints
-            .as_ref()
-            .map(|checkpoints| checkpoints.transfer_lifetime_secs)
-            .unwrap_or(0);
-        let artifact = TransferArtifact {
-            length: committed.length,
-            checksum: committed.checksum.clone(),
-        };
-        if stores
-            .authorize_transfer(
-                TransferDirection::Download,
-                &reference,
-                &artifact,
-                lifetime_secs,
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
+    let out_of_band = settings
+        .checkpoints
+        .as_ref()
+        .is_some_and(|checkpoints| checkpoints.out_of_band);
+    let lifetime_secs = settings
+        .checkpoints
+        .as_ref()
+        .map(|checkpoints| checkpoints.transfer_lifetime_secs)
+        .unwrap_or(0);
+    // The durable record is the expected value. A fresh read can only confirm it;
+    // it never becomes the thing a restore trusts.
+    if let Some(checksum) = reference.checksum() {
+        if let Some(sha256) = checksum.sha256.clone() {
+            // Out of band: the provider's committed metadata must still match the
+            // durable checksum, and a capability must be issuable. There is no
+            // inline fallback, because an inline restore would trust a fresh read.
+            if !out_of_band {
+                return Ok(None);
+            }
+            let committed = match stores.committed(&reference).await {
+                Ok(Some(committed)) => committed,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    tracing::warn!(%error, "a durable checkpoint's provider metadata could not be read");
+                    return Ok(None);
+                }
+            };
+            if committed.length != checksum.length || committed.checksum != sha256 {
+                return Ok(None);
+            }
+            let artifact = TransferArtifact {
+                length: checksum.length,
+                checksum: sha256.clone(),
+            };
+            if stores
+                .authorize_transfer(
+                    TransferDirection::Download,
+                    &reference,
+                    &artifact,
+                    lifetime_secs,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return Ok(None);
+            }
             return Ok(Some(CheckpointHandle {
                 digest: String::new(),
-                length: committed.length,
-                sha256: Some(committed.checksum),
+                length: checksum.length,
+                sha256: Some(sha256),
                 out_of_band: true,
             }));
         }
+        // Inline: the durable blake3 is what the worker verifies its restored
+        // bytes against, not a hash this offer computed.
+        return Ok(Some(CheckpointHandle {
+            digest: checksum.blake3.clone(),
+            length: checksum.length,
+            sha256: None,
+            out_of_band: false,
+        }));
     }
+    // A record written before the checksum existed: read it and take its hash.
     let path = match stores.get(&reference).await {
         Ok(path) => path,
         Err(error) => {
@@ -586,6 +615,15 @@ pub(super) async fn finish(
     if inline == completion.capsule_out_of_band.is_some() {
         return Ok(None);
     }
+    // An out-of-band completion is only a deployment that explicitly enabled it.
+    if completion.capsule_out_of_band.is_some()
+        && !settings
+            .checkpoints
+            .as_ref()
+            .is_some_and(|checkpoints| checkpoints.out_of_band)
+    {
+        return Ok(None);
+    }
     let binding = WorkerTurnBinding {
         task: &completion.task,
         claim,
@@ -637,7 +675,17 @@ pub(super) async fn finish(
             Some(data),
         )
     };
-    if binding.checkpoint_committed(state, &receipt).await? {
+    if binding
+        .checkpoint_committed(
+            state,
+            &receipt,
+            completion
+                .capsule_out_of_band
+                .as_ref()
+                .map(|out_of_band| out_of_band.sha256.as_str()),
+        )
+        .await?
+    {
         return Ok(Some(binding.turn_id()));
     }
     if !binding.is_current(state).await? {
@@ -657,7 +705,13 @@ pub(super) async fn finish(
                 return Ok(None);
             }
             binding
-                .commit_out_of_band(state, &reference, &receipt, &completion.output)
+                .commit_out_of_band(
+                    state,
+                    &reference,
+                    &receipt,
+                    &out_of_band.sha256,
+                    &completion.output,
+                )
                 .await
                 .map_err(io::Error::other)?
         }

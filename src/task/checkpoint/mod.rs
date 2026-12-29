@@ -80,29 +80,99 @@ pub(crate) struct TransferArtifact {
     pub checksum: String,
 }
 
+/// The durable proof that a checkpoint reference names the artifact it was
+/// recorded with. It travels inside the reference string, so the existing
+/// event log and its projection persist it without a schema change; a reference
+/// written before it existed parses with no checksum and keeps the old path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckpointChecksum {
+    /// blake3 hex, the identity used for the object key and an inline restore.
+    pub blake3: String,
+    /// base64url SHA-256 the provider committed and enforces, for out-of-band.
+    pub sha256: Option<String>,
+    pub length: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CheckpointRef {
     Local(PathBuf),
-    Blob { store: String, key: String },
+    Blob {
+        store: String,
+        key: String,
+        checksum: Option<CheckpointChecksum>,
+    },
+}
+
+impl CheckpointChecksum {
+    fn encode(&self) -> String {
+        let mut fragment = format!("blake3={}&length={}", self.blake3, self.length);
+        if let Some(sha256) = &self.sha256 {
+            fragment.push_str("&sha256=");
+            fragment.push_str(sha256);
+        }
+        fragment
+    }
+
+    fn decode(fragment: &str) -> Option<Self> {
+        let (mut blake3, mut length, mut sha256) = (None, None, None);
+        for pair in fragment.split('&') {
+            let (name, value) = pair.split_once('=')?;
+            match name {
+                "blake3" => blake3 = Some(value.to_owned()),
+                "length" => length = value.parse::<u64>().ok(),
+                "sha256" => sha256 = Some(value.to_owned()),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            blake3: blake3?,
+            length: length?,
+            sha256,
+        })
+    }
 }
 
 impl CheckpointRef {
     pub(crate) fn parse(reference: &str) -> Self {
         // A scheme is a lowercase word before a colon; a Unix path has no colon at all
         // and a Windows drive is a single letter, so neither is mistaken for a store.
-        if let Some((scheme, key)) = reference.split_once(':')
+        if let Some((scheme, rest)) = reference.split_once(':')
             && scheme.len() > 1
-            && !key.is_empty()
+            && !rest.is_empty()
             && scheme.chars().all(|letter| {
                 letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '-'
             })
         {
+            let (key, checksum) = match rest.split_once('#') {
+                Some((key, fragment)) => (key, CheckpointChecksum::decode(fragment)),
+                None => (rest, None),
+            };
             return Self::Blob {
                 store: scheme.to_owned(),
                 key: key.to_owned(),
+                checksum,
             };
         }
         Self::Local(PathBuf::from(reference))
+    }
+
+    pub(crate) fn checksum(&self) -> Option<&CheckpointChecksum> {
+        match self {
+            Self::Blob { checksum, .. } => checksum.as_ref(),
+            Self::Local(_) => None,
+        }
+    }
+
+    /// Carry the durable proof of the artifact with the reference.
+    pub(crate) fn with_checksum(self, checksum: CheckpointChecksum) -> Self {
+        match self {
+            Self::Blob { store, key, .. } => Self::Blob {
+                store,
+                key,
+                checksum: Some(checksum),
+            },
+            local => local,
+        }
     }
 
     pub(crate) fn file_name(&self) -> Option<String> {
@@ -123,7 +193,17 @@ impl fmt::Display for CheckpointRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local(path) => formatter.write_str(&path.to_string_lossy()),
-            Self::Blob { store, key } => write!(formatter, "{store}:{key}"),
+            Self::Blob {
+                store,
+                key,
+                checksum,
+            } => {
+                write!(formatter, "{store}:{key}")?;
+                if let Some(checksum) = checksum {
+                    write!(formatter, "#{}", checksum.encode())?;
+                }
+                Ok(())
+            }
         }
     }
 }

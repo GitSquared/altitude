@@ -34,7 +34,10 @@ use crate::{
     project::Project,
     task::{
         TaskDraft, TaskExecutionStatus, TaskState,
-        checkpoint::{CheckpointTransfer, TransferDirection, TransferMethod},
+        checkpoint::{
+            CheckpointStore as _, CheckpointTransfer, S3Config, S3Store, TransferArtifact,
+            TransferDirection, TransferMethod,
+        },
         store::{WorkerOutput, WorkerTurnBinding},
     },
 };
@@ -68,6 +71,19 @@ impl FakeStore {
 
     fn object_keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Put a different, itself-valid object at a key, as a provider would if the
+    /// artifact behind a reference were replaced.
+    fn replace(&self, key: &str, bytes: Vec<u8>) {
+        let checksum = STANDARD.encode(Sha256::digest(&bytes));
+        self.objects.lock().unwrap().insert(
+            key.to_owned(),
+            Object {
+                bytes,
+                checksum: Some(checksum),
+            },
+        );
     }
 }
 
@@ -996,10 +1012,12 @@ async fn a_missing_object_fails_a_granted_download() {
 
     let task = fixture.state.get(&fixture.task).await.unwrap().unwrap();
     let reference = task.facts.capsule_path.unwrap();
-    let object_key = reference
-        .split_once('/')
-        .map(|(_, key)| key.to_owned())
-        .unwrap();
+    assert!(
+        reference.contains("sha256="),
+        "the durable reference carries the provider checksum: {reference}"
+    );
+    let bare = reference.split('#').next().unwrap();
+    let object_key = bare.split_once('/').map(|(_, key)| key.to_owned()).unwrap();
 
     let claim = Uuid::new_v4().to_string();
     let worker = format!("https-{claim}");
@@ -1207,4 +1225,268 @@ async fn a_conflicting_replay_is_refused_and_keeps_the_recorded_checkpoint() {
             .as_deref(),
         Some(recorded.as_str())
     );
+}
+
+#[tokio::test]
+async fn a_replaced_provider_object_is_refused_after_cold_boot() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0x88, b"original").await;
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let capability = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &capability, &source)
+        .await
+        .unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256: sha256.clone(),
+            output_digest,
+        }),
+    };
+    assert!(
+        finish(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            &completion,
+        )
+        .await
+        .1
+    );
+
+    let reference = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .unwrap();
+    assert!(
+        reference.contains(&sha256),
+        "the durable reference carries the checked sha256: {reference}"
+    );
+    let bare = reference.split('#').next().unwrap();
+    let object_key = bare.split_once('/').map(|(_, key)| key.to_owned()).unwrap();
+    // A different, itself-valid object now sits behind the recorded reference.
+    fixture.store.replace(
+        &object_key,
+        b"a different but valid provider object".to_vec(),
+    );
+
+    // Cold boot. The offer compares the provider's metadata against the durable
+    // checksum and refuses, rather than trusting whatever the object now holds.
+    let reopened = TaskState::open(&fixture.config, None).await.unwrap();
+    let claim = Uuid::new_v4().to_string();
+    let worker = format!("https-{claim}");
+    reopened
+        .claim_start(&fixture.task, &claim, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    WorkerTurnBinding::launch(&reopened, &fixture.task, &claim, &worker)
+        .await
+        .unwrap();
+    let key = SecretKey::generate();
+    let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
+    register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let offer = worker_turn::offer(
+        &fixture.config,
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(offer.is_none(), "a replaced object must not be offered");
+}
+
+#[tokio::test]
+async fn a_duplicate_finish_with_a_conflicting_sha_is_refused() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, length, blake3, sha256) = write_capsule(directory.path(), 0x99, b"conflict").await;
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let capability = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &capability, &source)
+        .await
+        .unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3: blake3.clone(),
+            sha256,
+            output_digest: output_digest.clone(),
+        }),
+    };
+    assert!(
+        finish(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            &completion,
+        )
+        .await
+        .1
+    );
+    let events = fixture.state.events(&fixture.task).await.unwrap().len();
+
+    // Same receipt (same blake3, length and output digest, so the same recorded
+    // key) but a different provider SHA: the durable manifest does not match, so
+    // the duplicate is refused instead of acknowledged.
+    let conflicting = Completion {
+        task: fixture.task.clone(),
+        output: resumable_output(),
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256: STANDARD.encode([0xAB; 32]),
+            output_digest,
+        }),
+    };
+    assert!(
+        !finish(
+            &fixture.config,
+            &fixture.settings,
+            &fixture.worker,
+            &fixture.grant,
+            &fixture.key,
+            &conflicting,
+        )
+        .await
+        .1
+    );
+    assert_eq!(
+        fixture.state.events(&fixture.task).await.unwrap().len(),
+        events
+    );
+    let reference = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .unwrap();
+    assert!(reference.contains("sha256="));
+}
+
+// A real SigV4-checking endpoint (versitygw) reached only when the environment
+// names one, so CI needs nothing installed. It proves the presigned URL and the
+// signed checksum header are accepted by a verifier rather than only by the
+// in-tree fake, which does not check the signature.
+#[tokio::test]
+async fn a_sigv4_checking_endpoint_accepts_a_presigned_transfer() {
+    let Ok(endpoint) = env::var("ALTITUDE_TEST_S3_ENDPOINT") else {
+        return;
+    };
+    let bucket = env::var("ALTITUDE_TEST_S3_BUCKET").unwrap_or_else(|_| "altitude-fixture".into());
+    let region = env::var("ALTITUDE_TEST_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let access_key_id = env::var("ALTITUDE_TEST_S3_ACCESS_KEY").unwrap();
+    let secret_access_key = env::var("ALTITUDE_TEST_S3_SECRET_KEY").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = S3Store::new(
+        S3Config {
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            session_token: None,
+            path_style: true,
+            prefix: Some("altitude".into()),
+            reference_label: None,
+        },
+        directory.path().to_owned(),
+    )
+    .unwrap();
+    let source = directory.path().join("capsule");
+    let body = b"a signed capability proof payload".to_vec();
+    fs::write(&source, &body).await.unwrap();
+    let checksum = STANDARD.encode(Sha256::digest(&body));
+    let reference = store.reference_for("sigv4-proof").unwrap();
+    let artifact = TransferArtifact {
+        length: body.len() as u64,
+        checksum: checksum.clone(),
+    };
+    let client = reqwest::Client::builder().build().unwrap();
+    let upload = store
+        .authorize_transfer(TransferDirection::Upload, &reference, &artifact, 300)
+        .await
+        .unwrap()
+        .expect("an upload capability");
+    super::https::upload_transfer(&client, &upload, &source)
+        .await
+        .unwrap();
+    let committed = store
+        .committed(&reference)
+        .await
+        .unwrap()
+        .expect("the provider committed metadata");
+    assert_eq!(committed.length, body.len() as u64);
+    assert_eq!(committed.checksum, checksum);
+    let download = store
+        .authorize_transfer(TransferDirection::Download, &reference, &artifact, 300)
+        .await
+        .unwrap()
+        .expect("a download capability");
+    let restored = directory.path().join("restored");
+    super::https::download_transfer(&client, &download, &restored)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&restored).await.unwrap(), body);
 }

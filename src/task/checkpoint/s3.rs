@@ -290,6 +290,7 @@ impl CheckpointStore for S3Store {
         Ok(CheckpointRef::Blob {
             store: "s3".to_owned(),
             key: self.reference_key(&self.object_key(key)),
+            checksum: None,
         })
     }
 
@@ -456,6 +457,7 @@ impl CheckpointStore for S3Store {
             Ok(CheckpointRef::Blob {
                 store: "s3".to_owned(),
                 key: store.reference_key(&object_key),
+                checksum: None,
             })
         })
     }
