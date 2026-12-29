@@ -846,6 +846,104 @@ async fn another_operator_does_not_capture_an_active_session_task() {
     fixture.cleanup().await;
 }
 
+// A redelegation that reuses the operator's active task must bind its new session in
+// the same transaction, so a failed cursor seed and a later completion cannot let a
+// different delivery id for that session found a second task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_active_task_binds_its_new_session_even_when_the_seed_fails() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let first = delegation(USER_A, "session-1", "issue-1");
+    let IntakeOutcome::Committed { task_id: task } =
+        commit(&fixture.intake, &fake, "delivery-1", &first, &secret)
+            .await
+            .map_err(reason)
+            .expect("the first delegation")
+    else {
+        panic!("the first delegation did not commit")
+    };
+
+    // The redelegation reuses the active task, and its cursor seed is refused.
+    refuse_ledger(&fixture.admin, &fixture.schema).await;
+    let redelegate = delegation(USER_A, "session-2", "issue-1");
+    match commit(&fixture.intake, &fake, "delivery-2", &redelegate, &secret).await {
+        Err(IntakeRefusal::Unavailable(_)) => {}
+        _ => panic!("a refused seed should be unavailable"),
+    }
+    assert_eq!(task_ids(&fixture.intake).await, vec![task.clone()]);
+    allow_ledger(&fixture.admin, &fixture.schema).await;
+    fixture
+        .intake
+        .state
+        .append_events(
+            &task,
+            &[TaskHistoryEvent::TaskCompleted {
+                execution_status: TaskExecutionStatus::Completed,
+            }],
+        )
+        .await
+        .expect("complete the task");
+
+    // The reused session's new delivery id is the same task.
+    let task_id = match commit(&fixture.intake, &fake, "delivery-3", &redelegate, &secret)
+        .await
+        .map_err(reason)
+        .expect("the redelivery is accepted")
+    {
+        IntakeOutcome::Replayed { task_id } => task_id,
+        IntakeOutcome::Committed { .. } => panic!("the reused session founded a second task"),
+        IntakeOutcome::Ignored { .. } => panic!("the redelivery was ignored"),
+    };
+    assert_eq!(task_id, task);
+    assert_eq!(task_ids(&fixture.intake).await, vec![task]);
+    fixture.cleanup().await;
+}
+
+// A task admitted before the session table existed has no admission row; its owner
+// must still redelegate it rather than being refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_migration_active_task_is_still_reused_by_its_owner() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let first = delegation(USER_A, "session-1", "issue-1");
+    let IntakeOutcome::Committed { task_id: task } =
+        commit(&fixture.intake, &fake, "delivery-1", &first, &secret)
+            .await
+            .map_err(reason)
+            .expect("the first delegation")
+    else {
+        panic!("the first delegation did not commit")
+    };
+    // A task founded before the session table existed has no admission row.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {}.tracker_session_admission",
+        fixture.schema
+    )))
+    .execute(&fixture.admin)
+    .await
+    .expect("clear the session rows");
+
+    let redelegate = delegation(USER_A, "session-2", "issue-1");
+    let task_id = match commit(&fixture.intake, &fake, "delivery-2", &redelegate, &secret)
+        .await
+        .map_err(reason)
+        .expect("the redelegation is accepted")
+    {
+        IntakeOutcome::Replayed { task_id } => task_id,
+        IntakeOutcome::Committed { .. } => panic!("a pre-migration task was not reused"),
+        IntakeOutcome::Ignored { .. } => panic!("the redelegation was ignored"),
+    };
+    assert_eq!(task_id, task);
+    assert_eq!(task_ids(&fixture.intake).await, vec![task]);
+    fixture.cleanup().await;
+}
+
 // Two delivery ids for one session, at once: the store's binding and the ledger's
 // advisory lock must converge on one task and one cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -284,8 +284,10 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         // the issue binding is about the issue and only while the task is active, and
         // another operator's active task is not this delivery's to capture. A delivery
         // with no session keeps the issue binding exactly as before.
-        let admitted = match tracker_binding(arrival) {
-            Some(reference) => match tracker_session(arrival) {
+        let reference = tracker_binding(arrival);
+        let session = tracker_session(arrival);
+        let admitted = match reference {
+            Some(reference) => match session {
                 Some(session) => {
                     match Self::session_admitted_task(
                         &mut transaction,
@@ -301,15 +303,15 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
                             .await?
                             .map(|task| task.id)
                         {
-                            // The operator's own work on the issue: a redelegation that
-                            // replaces it rather than founding a second task.
+                            // The operator's own work on the issue, taken from the
+                            // task's founding event rather than a new admission row, so
+                            // a task admitted before the session table existed is still
+                            // this operator's to redelegate.
                             Some(active)
-                                if Self::task_admitted_by(
-                                    &mut transaction,
-                                    &active,
-                                    &operator_id,
-                                )
-                                .await? =>
+                                if Self::task_operator(&mut transaction, &active)
+                                    .await?
+                                    .as_deref()
+                                    == Some(operator_id.as_str()) =>
                             {
                                 Some(active)
                             }
@@ -330,6 +332,19 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
             None => None,
         };
         if let Some(existing) = admitted {
+            // Bind this delivery's session to the task it reused as well as to one it
+            // founded: a reused active task leaves this session unbound otherwise, and a
+            // later completion would let a redelivery found a second one.
+            if let (Some(reference), Some(session)) = (reference, session) {
+                Self::record_session_admission(
+                    &mut transaction,
+                    &reference.workspace_id,
+                    &operator_id,
+                    session,
+                    &existing,
+                )
+                .await?;
+            }
             Self::record_intake(
                 &mut transaction,
                 &operator_id,
@@ -345,9 +360,7 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
             });
         }
         let task_id = Self::insert_task(&mut transaction, draft, None, arrival).await?;
-        if let Some(reference) = tracker_binding(arrival)
-            && let Some(session) = tracker_session(arrival)
-        {
+        if let (Some(reference), Some(session)) = (reference, session) {
             Self::record_session_admission(
                 &mut transaction,
                 &reference.workspace_id,
@@ -535,23 +548,22 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         Ok(())
     }
 
-    // Whether this task was admitted for this operator through a session, which is
-    // what tells a same-operator redelegation apart from another operator's work.
-    async fn task_admitted_by(
+    // The operator a task was founded for, read from its founding event rather than a
+    // session-admission row: a task admitted before the session table existed still has
+    // an owner, and that owner is the one who may redelegate it.
+    async fn task_operator(
         transaction: &mut Transaction<'_, Sqlite>,
         task_id: &str,
-        operator_id: &str,
-    ) -> Result<bool, TaskError> {
-        let found: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM tracker_session_admission \
-             WHERE task_id = ?1 AND operator_id = ?2 LIMIT 1",
+    ) -> Result<Option<String>, TaskError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT json_extract(payload, '$.data.operator_id') FROM task_event_logs \
+             WHERE task_id = ?1 AND event_type = 'intent_expressed' \
+             ORDER BY sequence ASC LIMIT 1",
         )
         .bind(task_id)
-        .bind(operator_id)
         .fetch_optional(&mut **transaction)
         .await
-        .map_err(TaskError::Database)?;
-        Ok(found.is_some())
+        .map_err(TaskError::Database)
     }
 
     async fn active_bound_task(
