@@ -1,4 +1,4 @@
-use std::{error::Error, io, path::Path, sync::Arc};
+use std::{error::Error, io, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     body::{Bytes, to_bytes},
@@ -17,7 +17,7 @@ use crate::{
     logging,
     task::{
         Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskRecorder, TaskRunner, TaskState,
-        TurnRest, is_due,
+        TurnRest, is_due, store::StoreOwner,
     },
 };
 
@@ -38,7 +38,7 @@ pub(super) async fn run(
     if let Some(path) = &args.linear_request {
         return admit_request(config, settings, args, path).await;
     }
-    let report = tick(config, settings, listen).await?;
+    let (report, _retry) = tick(config, settings, listen).await?;
     if !matches!(report, Report::LocalBusy { .. }) {
         println!("{}", report.line());
     }
@@ -49,14 +49,14 @@ pub(super) async fn tick(
     config: &Config,
     settings: &ServeSettings,
     listen: Option<&str>,
-) -> Result<Report, Box<dyn Error>> {
+) -> Result<(Report, Option<Duration>), Box<dyn Error>> {
     // This file lock fences one machine's data directory and nothing else. On a shared
     // store it does not make this process the only owner, so the store's own invocation
     // owner below is what makes recovery and worker work safe.
     let _instance = match instance::Instance::claim(&config.database_path()) {
         Ok(instance) => instance,
         Err(error @ instance::ClaimError::InUse { .. }) => {
-            return Ok(Report::LocalBusy { error });
+            return Ok((Report::LocalBusy { error }, None));
         }
         Err(error) => return Err(error.into()),
     };
@@ -69,9 +69,12 @@ pub(super) async fn tick(
         // Another process holds the store. Refuse before a sandbox is grown or anything
         // is recovered, and name what the operator has to reconcile: there is no
         // takeover by expiry, because an expired row cannot show the holder is gone.
-        return Ok(Report::StoreBusy {
-            holder: store.held_owner().await?.map(|(holder, _)| holder),
-        });
+        return Ok((
+            Report::StoreBusy {
+                holder: store.held_owner().await?.map(|(holder, _)| holder),
+            },
+            None,
+        ));
     };
     // A cold coordinator reports to the tracker around the turn it takes: before, so
     // a reply that arrived since the last invocation is recorded and can put a task
@@ -79,11 +82,25 @@ pub(super) async fn tick(
     // turn produced reaches the issue in the same invocation. The resident runs the
     // same passes from its own loop; a one-shot runs exactly one and flushes the
     // durable ledger when it is done.
+    //
+    // Every failure after the owner is taken releases it first. A stranded owner is
+    // fail-closed and needs the operator to reconcile, so an ordinary credential or
+    // database error must not leave one behind.
     let coordinator = if settings.tracker.is_some() {
-        intake::LinearIntake::open(config, settings)
-            .await?
-            .coordinator_tracker()
-            .await?
+        let built = match intake::LinearIntake::open(config, settings).await {
+            Ok(intake) => intake.coordinator_tracker(true).await,
+            Err(error) => Err(error),
+        };
+        match built {
+            Ok(coordinator) => coordinator,
+            Err(error) => {
+                return Err(release_before(
+                    owner,
+                    format!("the Linear coordinator could not be opened: {error}").into(),
+                )
+                .await);
+            }
+        }
     } else {
         None
     };
@@ -91,10 +108,11 @@ pub(super) async fn tick(
     if let (Some(tracker), Some(reporting_host)) = (&coordinator, &reporting_host)
         && let Err(error) = tracker.run_once(reporting_host).await
     {
-        owner.release().await;
-        return Err(
+        return Err(release_before(
+            owner,
             format!("the Linear reporting pass did not finish before the turn: {error}").into(),
-        );
+        )
+        .await);
     }
     // A remote configured with [workers] owns no sandbox runtime: it grows one
     // disposable host through the operator's scripts and drives the claimed task on
@@ -107,16 +125,7 @@ pub(super) async fn tick(
     } else if settings.workers.is_some() {
         let workers = match once_workers::start(config, settings, listen).await {
             Ok(workers) => workers,
-            Err(error) => {
-                // No task has been claimed. Don't leave a stale owner if the CLI
-                // exits before the asynchronous Drop cleanup can run.
-                if let Err(release) = owner.release_checked().await {
-                    return Err(
-                        format!("{error}; could not release the task store: {release}").into(),
-                    );
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(release_before(owner, error).await),
         };
         work(config, settings, store, workers.isolation()).await
     } else {
@@ -129,19 +138,45 @@ pub(super) async fn tick(
             }
         }
     };
-    // Give the owner back on a graceful exit. A crash leaves the row for the operator to
-    // reconcile, which is the point of a fail-closed owner.
+    // The pass after the turn rereads the ledger, so its deadline is the one the
+    // caller schedules: a deferred delivery or a report the provider refused is a
+    // reason to come back, and a one-shot never sleeps itself. The owner is given
+    // back checked on every path, so a graceful failure leaves the store free.
     let reporting = match (&coordinator, &reporting_host) {
         (Some(tracker), Some(reporting_host)) => tracker.run_once(reporting_host).await,
-        _ => Ok(()),
+        _ => Ok(None),
     };
-    owner.release().await;
-    if let Err(error) = reporting {
-        return Err(
-            format!("the Linear reporting pass did not finish after the turn: {error}").into(),
-        );
+    let released = owner.release_checked().await;
+    let retry = match reporting {
+        Ok(retry) => {
+            released.map_err(|error| -> Box<dyn Error> {
+                format!("could not release the task store: {error}").into()
+            })?;
+            retry
+        }
+        Err(error) => {
+            return Err(match released {
+                Ok(()) => {
+                    format!("the Linear reporting pass did not finish after the turn: {error}")
+                        .into()
+                }
+                Err(release) => format!(
+                    "the Linear reporting pass did not finish after the turn: {error}; could not \
+                     release the task store: {release}"
+                )
+                .into(),
+            });
+        }
+    };
+    let report = report?;
+    Ok((report, retry))
+}
+
+async fn release_before(owner: StoreOwner, error: Box<dyn Error>) -> Box<dyn Error> {
+    match owner.release_checked().await {
+        Ok(()) => error,
+        Err(release) => format!("{error}; could not release the task store: {release}").into(),
     }
-    report
 }
 
 async fn admit_request(

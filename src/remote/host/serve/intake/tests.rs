@@ -1136,6 +1136,11 @@ struct ProviderState {
     activities: Vec<String>,
     // Every workflow state the tracker moved the issue to.
     statuses: Vec<String>,
+    // Every GraphQL call the fixture answered, to prove a refused event reaches none.
+    calls: usize,
+    // How many of the next activity calls the fixture refuses, and how many it has.
+    refuse_activities: usize,
+    refused: usize,
 }
 
 // A local Linear GraphQL server. It answers the operations a reporting pass issues
@@ -1181,6 +1186,29 @@ impl ProviderFixture {
             .statuses
             .clone()
     }
+
+    fn activities(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("the fixture lock")
+            .activities
+            .clone()
+    }
+
+    fn calls(&self) -> usize {
+        self.state.lock().expect("the fixture lock").calls
+    }
+
+    fn refused(&self) -> usize {
+        self.state.lock().expect("the fixture lock").refused
+    }
+
+    fn refuse_next_activities(&self, count: usize) {
+        self.state
+            .lock()
+            .expect("the fixture lock")
+            .refuse_activities = count;
+    }
 }
 
 impl Drop for ProviderFixture {
@@ -1223,6 +1251,19 @@ async fn fixture_graphql(
     State(state): State<Arc<Mutex<ProviderState>>>,
     Json(request): Json<FixtureRequest>,
 ) -> Response {
+    state.lock().expect("the fixture lock").calls += 1;
+    // A test may force the provider to refuse the next activities, to prove the pass
+    // reports the retry and a later tick progresses without a new webhook.
+    if request.query.starts_with("mutation CreateAgentActivity") {
+        let mut held = state.lock().expect("the fixture lock");
+        if held.refuse_activities > 0 {
+            held.refuse_activities -= 1;
+            held.refused += 1;
+            drop(held);
+            return Json(json!({"errors": [{"message": "the provider refused the activity"}]}))
+                .into_response();
+        }
+    }
     let data = fixture_data(&state, &request.query, &request.variables);
     Json(json!({ "data": data })).into_response()
 }
@@ -1326,11 +1367,15 @@ fn fixture_data(
 }
 
 fn prompted(session: &str, activity: &str, body: &str) -> Vec<u8> {
+    prompted_in(WORKSPACE, session, activity, body)
+}
+
+fn prompted_in(workspace: &str, session: &str, activity: &str, body: &str) -> Vec<u8> {
     let timestamp = chrono::Utc::now().timestamp_millis() as f64;
     serde_json::to_vec(&json!({
         "type": "AgentSessionEvent",
         "action": "prompted",
-        "organizationId": WORKSPACE,
+        "organizationId": workspace,
         "appUserId": APP_USER,
         "oauthClientId": CLIENT_ID,
         "webhookId": format!("webhook-{activity}"),
@@ -1338,7 +1383,7 @@ fn prompted(session: &str, activity: &str, body: &str) -> Vec<u8> {
         "agentSession": {
             "id": session,
             "appUserId": APP_USER,
-            "organizationId": WORKSPACE,
+            "organizationId": workspace,
             "creatorId": USER_A,
             "creator": {"id": USER_A, "name": "Operator"},
             "issueId": "issue-1",
@@ -1360,7 +1405,7 @@ fn prompted(session: &str, activity: &str, body: &str) -> Vec<u8> {
 // cursor and the installation rather than anything held in process memory.
 async fn cold_invocation(intake: &LinearIntake) -> (Arc<RemoteTracker>, StoreWork) {
     let tracker = intake
-        .coordinator_tracker()
+        .coordinator_tracker(true)
         .await
         .expect("a coordinator tracker")
         .expect("the durable ledger is external");
@@ -1713,14 +1758,22 @@ async fn the_tick_command_runs_the_bounded_linear_pass() {
     let duplicate = once_cli(root, &["--json"], reply_envelope("reply-1").as_bytes());
     assert_eq!(machine_result(&duplicate, true)["status"], "duplicate");
 
-    // The next cold pass answers the queued reply. A later turn's report is not what
-    // this test is about, so the pass is run in process rather than through another
-    // tick, which would also try to run the task it just resumed.
-    let (tracker, work) = cold_invocation(&fixture.intake).await;
-    tracker
-        .run_once(&work)
+    // The next cold pass answers the queued reply. This test is about the delivery,
+    // not the turn, so the task is marked carried from another machine: it is not due,
+    // the tick claims nothing, and the pass still records the reply.
+    fixture
+        .intake
+        .state
+        .append_events(
+            &task_id,
+            &[TaskHistoryEvent::TaskArrivedFrom {
+                address: "another-machine".to_owned(),
+            }],
+        )
         .await
-        .expect("the reply is answered");
+        .expect("the task is carried");
+    let answering = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&answering, true)["status"], "idle");
     assert_eq!(replies_recorded(&fixture.intake, &task_id).await, 1);
     let read = fixture
         .intake
@@ -1735,7 +1788,196 @@ async fn the_tick_command_runs_the_bounded_linear_pass() {
         1,
         "answering the reply posted the question again"
     );
+    // A replay of the same cold tick writes nothing new.
+    let activities_after_answer = provider.activities();
+    let replay_answer = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&replay_answer, true)["status"], "idle");
+    assert_eq!(provider.activities(), activities_after_answer);
+
+    // The task waits again, and the pass reports the pause. A provider that refuses the
+    // report surfaces a bounded retry deadline; the next tick, with no new webhook,
+    // progresses and clears it. A paused task has no keepalive to mask the short retry.
+    fixture
+        .intake
+        .state
+        .append_events(&task_id, &[paused()])
+        .await
+        .expect("the task waits again");
+    provider.refuse_next_activities(2);
+    let refused = once_cli(root, &["--json"], tick);
+    let refused = machine_result(&refused, true);
+    assert_eq!(refused["status"], "idle");
+    assert!(
+        refused["retry_after_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms > 0 && ms < 60_000),
+        "a refused report did not surface a short retry: {refused}"
+    );
+    assert!(provider.refused() >= 1, "the provider refused nothing");
+    let recovered = once_cli(root, &["--json"], tick);
+    let recovered = machine_result(&recovered, true);
+    assert_eq!(recovered["status"], "idle");
+    assert!(
+        recovered.get("retry_after_ms").is_none(),
+        "the refused report did not clear: {recovered}"
+    );
+    assert!(
+        provider.activities().len() > activities_after_answer.len(),
+        "the pause was never reported after the retry"
+    );
 
     drop(provider);
+    fixture.cleanup().await;
+}
+
+// A failure after the store owner is taken must give it back. A missing Linear secret
+// is an ordinary configuration error; if the owner row is stranded, every later
+// invocation is refused as a busy store and the operator must reconcile by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_coordinator_initialization_releases_the_store_owner() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    let mut broken = settings(Some(store.clone()), &fixture.secret);
+    // The webhook secret names an environment variable that is not set, so building
+    // the coordinator fails after the tick has already taken the store owner.
+    broken.tracker = Some(LinearSettings {
+        client_id: CLIENT_ID.to_owned(),
+        public_url: format!("https://{WORKSPACE}.example.com"),
+        listen: "127.0.0.1:0".to_owned(),
+        client_secret: Some("fixture-secret".to_owned()),
+        webhook_secret: None,
+        client_secret_env: "ALTITUDE_TEST_UNSET_CLIENT".to_owned(),
+        webhook_secret_env: "ALTITUDE_TEST_UNSET_WEBHOOK".to_owned(),
+    });
+    let failed = super::super::once::tick(&fixture.intake.config, &broken, None).await;
+    assert!(
+        failed.is_err(),
+        "a missing webhook secret should fail the tick"
+    );
+    // A new process reads the store back and finds the owner row gone.
+    let reopened = TaskState::open(&fixture.intake.config, Some(&store))
+        .await
+        .expect("the store reopens");
+    assert!(
+        reopened
+            .held_owner()
+            .await
+            .expect("the owner row")
+            .is_none(),
+        "a failed initialization stranded the store owner"
+    );
+    let owner = reopened
+        .acquire_owner("a-second-invocation")
+        .await
+        .expect("the store is reachable")
+        .expect("the owner was released");
+    owner
+        .release_checked()
+        .await
+        .expect("the second invocation releases");
+    fixture.cleanup().await;
+}
+
+// A signed delivery from another workspace is not this coordinator's to record, and
+// deciding that must reach no provider: no credential refresh and no API call before
+// the event is known to be this machine's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ignored_foreign_delivery_makes_no_provider_call() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let provider = ProviderFixture::start().await;
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    let intake = LinearIntake::open(
+        &fixture.intake.config,
+        &settings(Some(store), &fixture.secret),
+    )
+    .await
+    .expect("the intake opens");
+
+    let calls_before = provider.calls();
+    let foreign = prompted_in("another-workspace", "session-x", "activity-x", "hello");
+    let signature = sign(&fixture.secret, &foreign);
+    // The route's first half: a delegation-create is the intake's, and this is not one,
+    // so the intake ignores it without a provider call.
+    assert!(matches!(
+        intake
+            .commit("delivery-x", &signature, &foreign)
+            .await
+            .map_err(reason),
+        Ok(IntakeOutcome::Ignored { .. })
+    ));
+    // The route's second half: classify before any due refresh. The foreign event is
+    // refused, and the provider was never asked for anything.
+    let tracker = intake
+        .coordinator_tracker(false)
+        .await
+        .expect("a tracker without a refresh")
+        .expect("the durable ledger is external");
+    assert!(matches!(
+        tracker.accept_delivery(Some(&signature), &foreign),
+        DeliveryAck::Ignored(_) | DeliveryAck::Rejected(_)
+    ));
+    assert_eq!(
+        provider.calls(),
+        calls_before,
+        "an ignored foreign delivery reached the provider"
+    );
+
+    drop(tracker);
+    drop(provider);
+    fixture.cleanup().await;
+}
+
+// The same release, across processes: a real invocation fails its coordinator setup
+// and leaves, then a second real invocation takes the store. Were the owner stranded
+// the second would be refused as store_busy for as long as the row lived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_process_acquires_the_store_after_a_failed_initialization() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let root = fixture.root.path();
+    let store = StoreSettings {
+        kind: StoreKind::Postgres,
+        url_env: Some(fixture.variable.clone()),
+    };
+    let mut broken = settings(Some(store.clone()), &fixture.secret);
+    broken.tracker = Some(LinearSettings {
+        client_id: CLIENT_ID.to_owned(),
+        public_url: format!("https://{WORKSPACE}.example.com"),
+        listen: "127.0.0.1:0".to_owned(),
+        client_secret: Some("fixture-secret".to_owned()),
+        webhook_secret: None,
+        client_secret_env: "ALTITUDE_TEST_UNSET_CLIENT".to_owned(),
+        webhook_secret_env: "ALTITUDE_TEST_UNSET_WEBHOOK".to_owned(),
+    });
+    write(
+        &config(root).serve_settings_path(),
+        &toml::to_string(&broken).expect("serve.toml"),
+    );
+    let tick = br#"{"version":1,"request":{"type":"tick"}}"#;
+    let failed = once_cli(root, &["--json"], tick);
+    assert!(
+        !failed.status.success(),
+        "a missing webhook secret should fail the tick: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // The next invocation reads a free store: no store_busy, just an idle pass.
+    write(
+        &config(root).serve_settings_path(),
+        &toml::to_string(&settings(Some(store), &fixture.secret)).expect("serve.toml"),
+    );
+    let recovered = once_cli(root, &["--json"], tick);
+    assert_eq!(machine_result(&recovered, true)["status"], "idle");
     fixture.cleanup().await;
 }

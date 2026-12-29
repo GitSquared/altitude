@@ -28,16 +28,6 @@ impl StoreOwner {
         }
     }
 
-    pub async fn release(self) {
-        if let Some(inner) = self.postgres {
-            let _ =
-                sqlx::query("DELETE FROM store_invocation WHERE id = 'invocation' AND owner = $1")
-                    .bind(&inner.owner)
-                    .execute(&inner.pool)
-                    .await;
-        }
-    }
-
     pub(crate) fn retain_on_drop(&mut self) {
         if let Some(inner) = &mut self.postgres {
             inner.retained = true;

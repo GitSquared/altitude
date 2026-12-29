@@ -8,7 +8,13 @@ export function queuedCoordinator({ invoke, queue, topic, deployment }) {
   const message = { version: 1, deployment };
   const altitude = coordinator({
     invoke,
-    wake: async () => { await queue.send(topic, message, { retentionSeconds: 600, delaySeconds: 2 }); },
+    wake: async options => {
+      // The native pass may say when to come back; the queue holds the hint until then.
+      await queue.send(topic, message, {
+        retentionSeconds: 600,
+        delaySeconds: Number.isSafeInteger(options?.delaySeconds) && options.delaySeconds > 0 ? options.delaySeconds : 2,
+      });
+    },
   });
   async function consume(payload, metadata) {
     if (metadata?.topicName !== topic || !payload || Object.keys(payload).sort().join(',') !== 'deployment,version' ||

@@ -125,9 +125,16 @@ wakes the queue, which runs the tick that answers it.
 Concurrency is the store owner plus the ledger's revision fence. One invocation
 owns the store at a time, so two ticks do not recover or work beside each other; a
 write that a concurrent pass has already moved past is reported stale and retried
-rather than overwriting the newer cursor. A delivery the provider keeps refusing is
-deferred with backoff, and a pass that cannot finish fails the invocation so the
-queue retries it.
+rather than overwriting the newer cursor. Every failure after the owner is taken
+gives it back checked, so an ordinary credential, configuration or database error
+does not strand the row and force the operator to reconcile it by hand.
+
+The pass returns when its next work is due. A deferred delivery gives its backoff
+deadline and a report the provider refused gives a short bounded retry; the tick
+carries that as `retry_after_ms` and the adapter schedules a delayed queue wake for
+it. A delivery refused once is therefore retried by a later wake with no new
+webhook, and an idle tick never spins: with nothing pending it carries no deadline
+and only an event runs the next pass. The one-shot never sleeps itself.
 
 What the cold pass deliberately does not do:
 

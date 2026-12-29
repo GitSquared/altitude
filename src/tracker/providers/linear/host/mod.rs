@@ -385,7 +385,16 @@ impl RemoteTracker {
         self.adopt_bound_tasks(host).await;
         let notice = self.report_queue_place(host).await;
         self.report_activity(host).await;
-        self.poll_reports(host).await;
+        let reports_failed = self.poll_reports(host).await;
+        // A report the provider refused is a reason to come back: a cold pass has no
+        // next tick of its own, so the deadline is the caller's. The wait is the
+        // delivery retry's, bounded by the same ceiling.
+        let retry = if reports_failed {
+            let at = Instant::now() + RETRY;
+            Some(retry.map_or(at, |held: Instant| held.min(at)))
+        } else {
+            retry
+        };
         // Last, so whatever the passes above wrote counts as the session not being quiet.
         let keepalive = self.keep_sessions_working(host).await;
         [retry, notice, keepalive].into_iter().flatten().min()
@@ -394,10 +403,14 @@ impl RemoteTracker {
     /// One bounded pass over the durable ledger, for a coordinator that is not
     /// resident. It processes queued deliveries, adopts bound tasks and writes every
     /// pending report, then flushes the ledger so the next cold invocation reads the
-    /// advanced cursor back. It takes no run loop and no timer: the caller decides
-    /// when to run it, and a resident never uses it.
-    pub async fn run_once(&self, host: &dyn DelegatedWork) -> Result<(), String> {
-        let _ = self.pass(host).await;
-        self.flush().await
+    /// advanced cursor back. It returns how long the caller should wait before the
+    /// next pass, when a deferred delivery or a refused report left work behind; the
+    /// caller schedules the wake, because a one-shot never sleeps itself. `None` means
+    /// nothing is pending and only an event (a delivery, a reply, a wake hint) should
+    /// run the next pass.
+    pub async fn run_once(&self, host: &dyn DelegatedWork) -> Result<Option<Duration>, String> {
+        let due = self.pass(host).await;
+        self.flush().await?;
+        Ok(due.map(|at| at.saturating_duration_since(Instant::now())))
     }
 }

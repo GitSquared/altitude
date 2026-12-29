@@ -652,7 +652,8 @@ impl RemoteTracker {
         }
     }
 
-    pub(super) async fn poll_reports(&self, host: &dyn DelegatedWork) {
+    pub(super) async fn poll_reports(&self, host: &dyn DelegatedWork) -> bool {
+        let mut failed = false;
         for report in self.cursors().into_iter().filter(|report| !report.finished) {
             // A task the operator removed is no longer work: stop writing about
             // it rather than reporting a history that will never advance. A task
@@ -735,8 +736,10 @@ impl RemoteTracker {
             }
             if let Err(error) = self.sync_report(host, &report).await {
                 tracing::warn!(task = %report.task_id, %error, "task updates remain queued");
+                failed = true;
             }
         }
+        failed
     }
 }
 

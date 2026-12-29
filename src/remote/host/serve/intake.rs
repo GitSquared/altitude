@@ -185,8 +185,15 @@ impl LinearIntake {
     /// pass advances is the one a later invocation reads back. None when `[store]`
     /// is not external, because a reporting pass needs the durable ledger and the
     /// resident file path already has a running tracker.
+    ///
+    /// `refresh` is false for the delivery route, which only records a signed event:
+    /// it authorizes and classifies against the credentials as they stand, so an
+    /// ignored or foreign delivery never causes a due refresh — and so a provider
+    /// call — before it has been decided it is this coordinator's to record. The
+    /// reporting pass sets it true, because its writes need a live token.
     pub(super) async fn coordinator_tracker(
         &self,
+        refresh: bool,
     ) -> Result<Option<Arc<RemoteTracker>>, Box<dyn Error>> {
         let (Some(installation), Some(ledger)) = (&self.installation, &self.ledger) else {
             return Ok(None);
@@ -200,14 +207,18 @@ impl LinearIntake {
             installation::current_credentials(installation, &self.config, &self.settings)
                 .await
                 .map_err(io::Error::other)?;
-        let credentials = installation::refresh_credentials(
-            installation,
-            &self.settings,
-            &credentials.workspace_id,
-            &credentials.app_user_id,
-        )
-        .await
-        .map_err(io::Error::other)?;
+        let credentials = if refresh {
+            installation::refresh_credentials(
+                installation,
+                &self.settings,
+                &credentials.workspace_id,
+                &credentials.app_user_id,
+            )
+            .await
+            .map_err(io::Error::other)?
+        } else {
+            credentials
+        };
         let automation = Arc::new(
             LinearAutomation::new(
                 credentials.access_token(),

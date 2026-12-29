@@ -244,7 +244,17 @@ async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Bo
                     unreachable!("operator commands handled before initialization")
                 }
                 Command::Tick => {
-                    report(once::tick(&config, &settings, args.listen.as_deref()).await?)
+                    let (outcome, retry) =
+                        once::tick(&config, &settings, args.listen.as_deref()).await?;
+                    let (mut value, success) = report(outcome);
+                    // The caller owns the wake: a one-shot never sleeps itself. A
+                    // deferred delivery or a refused report says how long to wait
+                    // before the next pass, so the queue can schedule it instead of
+                    // spinning on an idle tick.
+                    if let Some(retry) = retry {
+                        value["retry_after_ms"] = json!(retry.as_millis() as u64);
+                    }
+                    (value, success)
                 }
                 Command::Worker { grant, request } => {
                     worker_https::execute(&config, &settings, &grant, request).await?
@@ -268,7 +278,7 @@ async fn execute(args: &ServeArgs, command: Command) -> Result<(Value, bool), Bo
                         // wake is what answers it. The intake has already verified
                         // the signature, so this records rather than trusts.
                         Ok(IntakeOutcome::Ignored { reason }) => {
-                            match intake.coordinator_tracker().await? {
+                            match intake.coordinator_tracker(false).await? {
                                 Some(tracker) => {
                                     match tracker.accept_delivery(Some(&signature), &body) {
                                         // The delivery is in memory until it is flushed:
