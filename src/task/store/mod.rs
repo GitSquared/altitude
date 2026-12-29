@@ -280,24 +280,83 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
                 created: false,
             });
         }
-        if let Some(reference) = tracker_binding(arrival)
-            && let Some(existing) = Self::active_bound_task(&mut transaction, reference).await?
-        {
+        // A session-bound delegation is identified by its session, not by the issue:
+        // the issue binding is about the issue and only while the task is active, and
+        // another operator's active task is not this delivery's to capture. A delivery
+        // with no session keeps the issue binding exactly as before.
+        let admitted = match tracker_binding(arrival) {
+            Some(reference) => match tracker_session(arrival) {
+                Some(session) => {
+                    match Self::session_admitted_task(
+                        &mut transaction,
+                        &reference.workspace_id,
+                        &operator_id,
+                        session,
+                    )
+                    .await?
+                    {
+                        // The session's own task, whether or not it is still active.
+                        Some(task) => Some(task),
+                        None => match Self::active_bound_task(&mut transaction, reference)
+                            .await?
+                            .map(|task| task.id)
+                        {
+                            // The operator's own work on the issue: a redelegation that
+                            // replaces it rather than founding a second task.
+                            Some(active)
+                                if Self::task_admitted_by(
+                                    &mut transaction,
+                                    &active,
+                                    &operator_id,
+                                )
+                                .await? =>
+                            {
+                                Some(active)
+                            }
+                            // Another operator's work is not this delivery's to take.
+                            Some(_) => {
+                                return Err(TaskError::OperationRejected(
+                                    "the issue this delegation names is already being worked by another operator",
+                                ));
+                            }
+                            None => None,
+                        },
+                    }
+                }
+                None => Self::active_bound_task(&mut transaction, reference)
+                    .await?
+                    .map(|task| task.id),
+            },
+            None => None,
+        };
+        if let Some(existing) = admitted {
             Self::record_intake(
                 &mut transaction,
                 &operator_id,
                 &delivery.id,
-                &existing.id,
+                &existing,
                 request,
             )
             .await?;
             transaction.commit().await.map_err(TaskError::Database)?;
             return Ok(IntakeReceipt {
-                task_id: existing.id,
+                task_id: existing,
                 created: false,
             });
         }
         let task_id = Self::insert_task(&mut transaction, draft, None, arrival).await?;
+        if let Some(reference) = tracker_binding(arrival)
+            && let Some(session) = tracker_session(arrival)
+        {
+            Self::record_session_admission(
+                &mut transaction,
+                &reference.workspace_id,
+                &operator_id,
+                session,
+                &task_id,
+            )
+            .await?;
+        }
         Self::record_intake(
             &mut transaction,
             &operator_id,
@@ -432,6 +491,67 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
         .await
         .map_err(TaskError::Database)?;
         Ok(())
+    }
+
+    async fn session_admitted_task(
+        transaction: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        operator_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>, TaskError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT task_id FROM tracker_session_admission \
+             WHERE workspace_id = ?1 AND operator_id = ?2 AND session_id = ?3",
+        )
+        .bind(workspace_id)
+        .bind(operator_id)
+        .bind(session_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)
+    }
+
+    async fn record_session_admission(
+        transaction: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        operator_id: &str,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<(), TaskError> {
+        sqlx::query(
+            "INSERT INTO tracker_session_admission \
+             (workspace_id, operator_id, session_id, task_id, admitted_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (workspace_id, operator_id, session_id) DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(operator_id)
+        .bind(session_id)
+        .bind(task_id)
+        .bind(now_ms())
+        .execute(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(())
+    }
+
+    // Whether this task was admitted for this operator through a session, which is
+    // what tells a same-operator redelegation apart from another operator's work.
+    async fn task_admitted_by(
+        transaction: &mut Transaction<'_, Sqlite>,
+        task_id: &str,
+        operator_id: &str,
+    ) -> Result<bool, TaskError> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM tracker_session_admission \
+             WHERE task_id = ?1 AND operator_id = ?2 LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(operator_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(found.is_some())
     }
 
     async fn active_bound_task(
@@ -579,6 +699,18 @@ WHERE tasks.id = ?1 AND tasks.removed_at_ms IS NULL
 fn tracker_binding(events: &[TaskHistoryEvent]) -> Option<&IssueReference> {
     events.iter().find_map(|event| match event {
         TaskHistoryEvent::TrackerIssueBound { issue, .. } => Some(&issue.issue.reference),
+        _ => None,
+    })
+}
+
+// The session a delegation was made in, when the tracker opened one for it. A task
+// founded for a session is that session's one task, whether or not it is still active.
+fn tracker_session(events: &[TaskHistoryEvent]) -> Option<&str> {
+    events.iter().find_map(|event| match event {
+        TaskHistoryEvent::TrackerIssueBound {
+            delegation: Some(session),
+            ..
+        } => Some(session.as_str()),
         _ => None,
     })
 }

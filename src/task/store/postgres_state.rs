@@ -888,13 +888,56 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
     ) -> Result<IntakeReceipt, TaskError> {
         let operator_id = draft.operator_id.clone();
         let task_id = id::task();
+        let session = super::tracker_session(arrival);
         let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
-        let bound = match super::tracker_binding(arrival) {
-            Some(reference) => {
+        let bound = match (super::tracker_binding(arrival), session) {
+            // A session-bound delegation is identified by its session, not by the
+            // issue: the issue binding is about the issue and only while the task is
+            // active, and another operator's active task is not this delivery's to
+            // capture.
+            (Some(reference), Some(session)) => {
+                Self::lock_session(&mut transaction, reference, &operator_id, session).await?;
+                match Self::session_admitted_task(
+                    &mut transaction,
+                    &reference.workspace_id,
+                    &operator_id,
+                    session,
+                )
+                .await?
+                {
+                    // The session's own task, whether or not it is still active.
+                    Some(task) => Some(task),
+                    None => {
+                        Self::lock_issue_binding(&mut transaction, reference).await?;
+                        match Self::active_bound_task(&mut transaction, reference).await? {
+                            // The operator's own work on the issue: a redelegation that
+                            // replaces it rather than founding a second task.
+                            Some(active)
+                                if Self::task_admitted_by(
+                                    &mut transaction,
+                                    &active,
+                                    &operator_id,
+                                )
+                                .await? =>
+                            {
+                                Some(active)
+                            }
+                            // Another operator's work is not this delivery's to take.
+                            Some(_) => {
+                                return Err(TaskError::OperationRejected(
+                                    "the issue this delegation names is already being worked by another operator",
+                                ));
+                            }
+                            None => None,
+                        }
+                    }
+                }
+            }
+            (Some(reference), None) => {
                 Self::lock_issue_binding(&mut transaction, reference).await?;
                 Self::active_bound_task(&mut transaction, reference).await?
             }
-            None => None,
+            (None, _) => None,
         };
         let binding_task_id = bound.clone().unwrap_or_else(|| task_id.clone());
         let inserted: Option<(String,)> = sqlx::query_as(
@@ -941,6 +984,18 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
             });
         }
         Self::insert_task(&mut transaction, &task_id, draft, arrival).await?;
+        if let Some(reference) = super::tracker_binding(arrival)
+            && let Some(session) = session
+        {
+            Self::record_session_admission(
+                &mut transaction,
+                &reference.workspace_id,
+                &operator_id,
+                session,
+                &task_id,
+            )
+            .await?;
+        }
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(IntakeReceipt {
             task_id,
@@ -1055,6 +1110,82 @@ WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
             }
         }
         Ok(None)
+    }
+
+    async fn lock_session(
+        connection: &mut sqlx::PgConnection,
+        reference: &IssueReference,
+        operator_id: &str,
+        session_id: &str,
+    ) -> Result<(), TaskError> {
+        let key = format!("{}:{}:{}", reference.workspace_id, operator_id, session_id);
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut *connection)
+            .await
+            .map_err(TaskError::Database)?;
+        Ok(())
+    }
+
+    async fn session_admitted_task(
+        connection: &mut sqlx::PgConnection,
+        workspace_id: &str,
+        operator_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>, TaskError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT task_id FROM tracker_session_admission \
+             WHERE workspace_id = $1 AND operator_id = $2 AND session_id = $3",
+        )
+        .bind(workspace_id)
+        .bind(operator_id)
+        .bind(session_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(TaskError::Database)
+    }
+
+    async fn record_session_admission(
+        connection: &mut sqlx::PgConnection,
+        workspace_id: &str,
+        operator_id: &str,
+        session_id: &str,
+        task_id: &str,
+    ) -> Result<(), TaskError> {
+        sqlx::query(
+            "INSERT INTO tracker_session_admission \
+             (workspace_id, operator_id, session_id, task_id, admitted_at_ms) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (workspace_id, operator_id, session_id) DO NOTHING",
+        )
+        .bind(workspace_id)
+        .bind(operator_id)
+        .bind(session_id)
+        .bind(task_id)
+        .bind(now_ms())
+        .execute(&mut *connection)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(())
+    }
+
+    // Whether this task was admitted for this operator through a session, which is
+    // what tells a same-operator redelegation apart from another operator's work.
+    async fn task_admitted_by(
+        connection: &mut sqlx::PgConnection,
+        task_id: &str,
+        operator_id: &str,
+    ) -> Result<bool, TaskError> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM tracker_session_admission \
+             WHERE task_id = $1 AND operator_id = $2 LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(operator_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(found.is_some())
     }
 
     async fn insert_task(

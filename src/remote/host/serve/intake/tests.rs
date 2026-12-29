@@ -699,6 +699,34 @@ async fn postgres_fixture() -> Option<PostgresFixture> {
     })
 }
 
+// A ledger write refused after the task is already durable is the crash window the
+// review named.
+async fn refuse_ledger(admin: &sqlx::PgPool, schema: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.refuse_ledger() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refuse the ledger write'; END $$"
+    )))
+    .execute(admin)
+    .await
+    .expect("a refusing function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER refuse_ledger BEFORE INSERT OR UPDATE ON {schema}.linear_ledger \
+         FOR EACH ROW EXECUTE FUNCTION {schema}.refuse_ledger()"
+    )))
+    .execute(admin)
+    .await
+    .expect("a refusing trigger");
+}
+
+async fn allow_ledger(admin: &sqlx::PgPool, schema: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER refuse_ledger ON {schema}.linear_ledger"
+    )))
+    .execute(admin)
+    .await
+    .expect("drop the trigger");
+}
+
 // The crash window the review named: the task is durable, then the cursor seed is
 // refused. The exact retry must recover the cursor rather than answering Replayed
 // with no reporting.
@@ -707,22 +735,7 @@ async fn a_seed_refused_after_the_task_is_durable_is_recovered_by_the_exact_retr
     let Some(fixture) = postgres_fixture().await else {
         return;
     };
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION {}.refuse_ledger() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN RAISE EXCEPTION 'refuse the ledger write'; END $$",
-        fixture.schema
-    )))
-    .execute(&fixture.admin)
-    .await
-    .expect("a refusing function");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TRIGGER refuse_ledger BEFORE INSERT OR UPDATE ON {}.linear_ledger \
-         FOR EACH ROW EXECUTE FUNCTION {}.refuse_ledger()",
-        fixture.schema, fixture.schema
-    )))
-    .execute(&fixture.admin)
-    .await
-    .expect("a refusing trigger");
+    refuse_ledger(&fixture.admin, &fixture.schema).await;
 
     let secret = fixture.secret.clone();
     let fake = Fake::eligible();
@@ -735,13 +748,7 @@ async fn a_seed_refused_after_the_task_is_durable_is_recovered_by_the_exact_retr
     assert_eq!(task_ids(&fixture.intake).await.len(), 1);
     assert_eq!(fixture.cursor_task("session-1").await, None);
 
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP TRIGGER refuse_ledger ON {}.linear_ledger",
-        fixture.schema
-    )))
-    .execute(&fixture.admin)
-    .await
-    .expect("drop the trigger");
+    allow_ledger(&fixture.admin, &fixture.schema).await;
     let task_id = match commit(&fixture.intake, &fake, "delivery-1", &body, &secret)
         .await
         .map_err(reason)
@@ -756,6 +763,86 @@ async fn a_seed_refused_after_the_task_is_durable_is_recovered_by_the_exact_retr
         Some(task_id.as_str())
     );
     assert_eq!(task_ids(&fixture.intake).await, vec![task_id]);
+    fixture.cleanup().await;
+}
+
+// After the cursor seed failed and the task settled, a new delivery id for the same
+// session is still the session's own task: the durable session admission answers it,
+// not the cursor and not the active issue binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_delivery_after_a_failed_seed_and_completion_does_not_found_a_second_task() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    refuse_ledger(&fixture.admin, &fixture.schema).await;
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let body = delegation(USER_A, "session-1", "issue-1");
+    match commit(&fixture.intake, &fake, "delivery-1", &body, &secret).await {
+        Err(IntakeRefusal::Unavailable(_)) => {}
+        _ => panic!("a refused seed should be unavailable"),
+    }
+    let tasks = task_ids(&fixture.intake).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(fixture.cursor_task("session-1").await, None);
+    allow_ledger(&fixture.admin, &fixture.schema).await;
+    fixture
+        .intake
+        .state
+        .append_events(
+            &tasks[0],
+            &[TaskHistoryEvent::TaskCompleted {
+                execution_status: TaskExecutionStatus::Completed,
+            }],
+        )
+        .await
+        .expect("complete the task");
+
+    let task_id = match commit(&fixture.intake, &fake, "delivery-2", &body, &secret)
+        .await
+        .map_err(reason)
+        .expect("the redelivery is accepted")
+    {
+        IntakeOutcome::Replayed { task_id } => task_id,
+        IntakeOutcome::Committed { .. } => panic!("a redelivery founded a second task"),
+        IntakeOutcome::Ignored { .. } => panic!("a redelivery was ignored"),
+    };
+    assert_eq!(task_id, tasks[0]);
+    assert_eq!(task_ids(&fixture.intake).await, tasks);
+    fixture.cleanup().await;
+}
+
+// A second operator delegating the same issue must not be answered with the first
+// operator's active task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_operator_does_not_capture_an_active_session_task() {
+    let Some(fixture) = postgres_fixture().await else {
+        return;
+    };
+    let secret = fixture.secret.clone();
+    let fake = Fake::eligible();
+    let body = delegation(USER_A, "session-a", "issue-1");
+    let IntakeOutcome::Committed { task_id: first } =
+        commit(&fixture.intake, &fake, "delivery-a", &body, &secret)
+            .await
+            .map_err(reason)
+            .expect("owner A's delegation")
+    else {
+        panic!("owner A did not commit")
+    };
+    let owner_b = second_owner(fixture.root.path());
+    seed_operator(&fixture.intake.config, &owner_b, USER_B);
+    let other = delegation(USER_B, "session-b", "issue-1");
+    match commit(&fixture.intake, &fake, "delivery-b", &other, &secret).await {
+        // A refusal is acceptable — the issue is another operator's — but never
+        // owner A's task.
+        Ok(IntakeOutcome::Committed { task_id }) | Ok(IntakeOutcome::Replayed { task_id }) => {
+            assert_ne!(task_id, first, "owner B captured owner A's task");
+        }
+        Ok(IntakeOutcome::Ignored { .. }) => panic!("owner B's delegation was ignored"),
+        Err(_) => {}
+    }
+    assert_eq!(task_ids(&fixture.intake).await, vec![first]);
     fixture.cleanup().await;
 }
 

@@ -152,6 +152,7 @@ pub(crate) struct CursorAdmission<'a> {
     pub(crate) task_id: &'a str,
 }
 
+#[derive(Debug)]
 pub(crate) enum CursorOutcome {
     Created,
     Existing,
@@ -250,16 +251,28 @@ impl DurableLedger {
         let body = serde_json::to_string(&ledger)
             .map_err(|_| "could not encode the Linear ledger".to_owned())?;
         if revision == 0 {
-            sqlx::query(
+            let inserted = sqlx::query_scalar::<_, i64>(
                 "INSERT INTO linear_ledger (ledger_id, body, revision, updated_at_ms) \
-                 VALUES ($1, $2, 1, $3) ON CONFLICT (ledger_id) DO NOTHING",
+                 VALUES ($1, $2, 1, $3) ON CONFLICT (ledger_id) DO NOTHING \
+                 RETURNING revision",
             )
             .bind(&*self.ledger_id)
             .bind(&body)
             .bind(now_ms)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
+            if inserted.is_none() {
+                // Another writer — a reporting pass saving the whole document —
+                // created the row between this read and this insert. The cursor was
+                // not written, so this is not a created cursor and the caller retries
+                // rather than reporting Created over a lost write.
+                transaction.rollback().await.ok();
+                return Err(
+                    "the Linear ledger was created concurrently while a cursor was seeded; retry"
+                        .to_owned(),
+                );
+            }
         } else {
             let updated = sqlx::query(
                 "UPDATE linear_ledger SET body = $2, revision = revision + 1, updated_at_ms = $3 \
@@ -489,6 +502,50 @@ mod tests {
             panic!("the row is there");
         };
         assert_eq!(stored.cursors.len(), 1);
+
+        drop(ledger);
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("the fixture schema is dropped");
+    }
+
+    // The review named the insert's `ON CONFLICT DO NOTHING` path: a reporting pass
+    // may create the ledger row between the seed's read and its insert, and claiming
+    // Created over a lost write would drop the cursor. A row that reads at revision
+    // zero is exactly that shape — present at insert, absent to the seed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_absent_ledger_insert_reports_a_concurrent_write_as_stale() {
+        let Some((admin, pool, schema)) = isolated_pool().await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO linear_ledger (ledger_id, body, revision, updated_at_ms) \
+             VALUES ($1, $2, 0, 0)",
+        )
+        .bind("coordinator-1")
+        .bind("{}")
+        .execute(&pool)
+        .await
+        .expect("a zero-revision row");
+        let ledger = DurableLedger::from_pool(pool.clone(), "coordinator-1");
+        let error = ledger
+            .ensure_cursor(
+                &admission("workspace-1", "owner-1", "session-1", "task-1"),
+                1,
+            )
+            .await
+            .expect_err("a lost insert is not a created cursor");
+        assert!(error.contains("concurrently"), "{error}");
+        // The lost write left no cursor behind.
+        assert_eq!(
+            ledger
+                .report_for_admission("workspace-1", "owner-1", "session-1")
+                .await
+                .unwrap(),
+            None
+        );
 
         drop(ledger);
         pool.close().await;

@@ -54,6 +54,21 @@ CREATE TABLE IF NOT EXISTS task_intake (
     PRIMARY KEY (operator_id, delivery_id)
 );
 
+-- A tracker session admits one task. The issue binding is about the issue and only
+-- while the task is active, so a redelivery after the task settled founded a second
+-- task. A delegation is identified by the session the tracker opened for it; this row
+-- is written in the same transaction as the task, keyed by the authorized workspace,
+-- operator and session, so two delivery ids for one session converge on one task and
+-- another operator never captures it.
+CREATE TABLE IF NOT EXISTS tracker_session_admission (
+    workspace_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    admitted_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, operator_id, session_id)
+);
+
 -- The single invocation that may recover or prepare work against this store. The
 -- local `Instance` file lock fences one machine's data directory; it fences nothing
 -- on a shared store, so a one-shot takes this owner before it recovers anything. There
