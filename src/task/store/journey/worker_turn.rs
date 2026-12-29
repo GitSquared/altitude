@@ -305,6 +305,40 @@ impl WorkerTurnBinding<'_> {
         let reference = checkpoints.put(artifact, &key, true).await?;
         // Never remove the artifact here after a refused/ambiguous append: an
         // overlapping exact replay may have committed the same reference.
+        let batch = self.settle_events(&turn_id, &reference, output);
+        let outcome = self.settle(state, &batch).await?;
+        self.normalize_settle(state, &receipt, outcome).await
+    }
+
+    /// Commit a checkpoint the worker already stored out of band. The bytes are
+    /// the provider's responsibility now; the coordinator records only the
+    /// reference after validating the provider's committed metadata itself.
+    pub(crate) async fn commit_out_of_band(
+        &self,
+        state: &TaskState,
+        reference: &CheckpointRef,
+        receipt: &WorkerCheckpointReceipt,
+        output: &WorkerOutput,
+    ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
+        if !self.is_current(state).await? {
+            return Ok(if self.checkpoint_committed(state, receipt).await? {
+                SettleOutcome::AlreadySettled
+            } else {
+                SettleOutcome::Refused
+            });
+        }
+        let turn_id = self.turn_id();
+        let batch = self.settle_events(&turn_id, reference, output);
+        let outcome = self.settle(state, &batch).await?;
+        self.normalize_settle(state, receipt, outcome).await
+    }
+
+    fn settle_events(
+        &self,
+        turn_id: &str,
+        reference: &CheckpointRef,
+        output: &WorkerOutput,
+    ) -> Vec<TaskHistoryEvent> {
         let mut batch = Vec::new();
         if let Some(model) = &output.model {
             batch.push(TaskHistoryEvent::AgentModelObserved {
@@ -330,7 +364,7 @@ impl WorkerTurnBinding<'_> {
         }
         let waiting = !output.questions.is_empty();
         batch.push(TaskHistoryEvent::TurnEnded {
-            turn_id: turn_id.clone(),
+            turn_id: turn_id.to_owned(),
             outcome: if waiting {
                 TurnOutcome::AwaitingOperator
             } else {
@@ -360,11 +394,19 @@ impl WorkerTurnBinding<'_> {
         batch.push(TaskHistoryEvent::SandboxReleasing {
             sandbox_id: self.sandbox.into(),
         });
-        let outcome = self.settle(state, &batch).await?;
+        batch
+    }
+
+    async fn normalize_settle(
+        &self,
+        state: &TaskState,
+        receipt: &WorkerCheckpointReceipt,
+        outcome: SettleOutcome,
+    ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
         if matches!(
             outcome,
             SettleOutcome::AlreadySettled | SettleOutcome::Refused
-        ) && self.checkpoint_committed(state, &receipt).await?
+        ) && self.checkpoint_committed(state, receipt).await?
         {
             return Ok(SettleOutcome::AlreadySettled);
         }
@@ -375,7 +417,11 @@ impl WorkerTurnBinding<'_> {
         })
     }
 
-    fn checkpoint_key(&self, turn_id: &str, receipt: &WorkerCheckpointReceipt) -> String {
+    pub(crate) fn checkpoint_key(
+        &self,
+        turn_id: &str,
+        receipt: &WorkerCheckpointReceipt,
+    ) -> String {
         let mut key_hash = blake3::Hasher::new_derive_key("altitude worker checkpoint key v1");
         key_hash.update(turn_id.as_bytes());
         key_hash.update(receipt.digest.as_bytes());

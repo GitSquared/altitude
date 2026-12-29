@@ -32,7 +32,7 @@ use crate::{
     config::Config,
     task::{
         Task, TaskExecutionMode, TaskHistoryEvent, TaskState,
-        checkpoint::CheckpointRef,
+        checkpoint::{CheckpointRef, CheckpointTransfer, TransferArtifact, TransferDirection},
         store::{SettleOutcome, WorkerCheckpointReceipt, WorkerOutput, WorkerTurnBinding},
         tasks_waiting_for_room,
     },
@@ -71,6 +71,10 @@ pub(super) struct CheckpointHandle {
     // blake3, hex.
     pub digest: String,
     pub length: u64,
+    // True when the worker should fetch the bytes straight from the configured
+    // store through a capability instead of the inline bounded path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_band: bool,
 }
 impl Offer {
     fn new(task: &Task, worker: &str, fresh: bool) -> Option<Self> {
@@ -132,9 +136,58 @@ impl Offer {
 pub(super) struct Completion {
     pub task: String,
     pub output: WorkerOutput,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub capsule_base64: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capsule_zstd: bool,
+    // Set instead of the inline bytes when the worker moved the checkpoint
+    // straight to the configured store. The coordinator validates the store's
+    // committed metadata against these, then records only the reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_out_of_band: Option<OutOfBandCapsule>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OutOfBandCapsule {
+    pub length: u64,
+    pub digest: String,
+    pub output_digest: String,
+}
+
+/// One direction of a checkpoint transfer, signed by the worker so the
+/// coordinator can bind the capability to the exact turn and artifact.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransferClaim {
+    pub task: String,
+    pub turn: String,
+    pub direction: TransferDirection,
+    pub length: u64,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_digest: Option<String>,
+}
+
+impl TransferClaim {
+    pub(super) fn operation(&self) -> super::worker_https::Operation {
+        match self.direction {
+            TransferDirection::Upload => super::worker_https::Operation::CheckpointUpload,
+            TransferDirection::Download => super::worker_https::Operation::CheckpointDownload,
+        }
+    }
+
+    pub(super) fn signing_bytes(
+        &self,
+        id: Uuid,
+        audience: EndpointId,
+        worker: &str,
+        key: EndpointId,
+    ) -> io::Result<Vec<u8>> {
+        let mut bytes = worker_https::signing_bytes(id, audience, worker, self.operation(), key);
+        bytes.extend_from_slice(blake3::hash(&serde_json::to_vec(self)?).as_bytes());
+        Ok(bytes)
+    }
 }
 impl Completion {
     pub(super) fn signing_bytes(
@@ -384,7 +437,43 @@ async fn checkpoint_handle(
     reference: &str,
 ) -> Result<Option<CheckpointHandle>, Box<dyn Error>> {
     let stores = checkpoint_stores(config, settings)?;
-    let path = match stores.get(&CheckpointRef::parse(reference)).await {
+    let reference = CheckpointRef::parse(reference);
+    // Prefer the provider's own committed metadata: the coordinator then never
+    // reads the bytes, however large the workspace is.
+    let committed = stores.committed(&reference).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "a checkpoint's committed metadata could not be read");
+        None
+    });
+    if let Some(committed) = committed {
+        let lifetime_secs = settings
+            .checkpoints
+            .as_ref()
+            .map(|checkpoints| checkpoints.transfer_lifetime_secs)
+            .unwrap_or(0);
+        let artifact = TransferArtifact {
+            length: committed.length,
+            digest: committed.digest.clone(),
+        };
+        if stores
+            .authorize_transfer(
+                TransferDirection::Download,
+                &reference,
+                &artifact,
+                lifetime_secs,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(Some(CheckpointHandle {
+                digest: committed.digest,
+                length: committed.length,
+                out_of_band: true,
+            }));
+        }
+    }
+    let path = match stores.get(&reference).await {
         Ok(path) => path,
         Err(error) => {
             tracing::warn!(%error, %reference, "a checkpoint could not be read for an offer");
@@ -395,6 +484,7 @@ async fn checkpoint_handle(
     Ok(Some(CheckpointHandle {
         digest: blake3::hash(&data).to_hex().to_string(),
         length: data.len() as u64,
+        out_of_band: false,
     }))
 }
 
@@ -478,6 +568,10 @@ pub(super) async fn finish(
     {
         return Ok(None);
     }
+    let inline = !completion.capsule_base64.is_empty();
+    if inline == completion.capsule_out_of_band.is_some() {
+        return Ok(None);
+    }
     let binding = WorkerTurnBinding {
         task: &completion.task,
         claim,
@@ -487,14 +581,38 @@ pub(super) async fn finish(
         worker_key: key,
         sandbox: worker,
     };
-    let Some(data) = decode_capsule(&completion.capsule_base64, completion.capsule_zstd).await
-    else {
-        return Ok(None);
-    };
-    let receipt = WorkerCheckpointReceipt {
-        digest: blake3::hash(&data),
-        length: data.len() as u64,
-        output_digest: blake3::hash(&serde_json::to_vec(&completion.output)?),
+    let output_digest = blake3::hash(&serde_json::to_vec(&completion.output)?);
+    let (receipt, inline_data) = if let Some(out_of_band) = &completion.capsule_out_of_band {
+        let Some(digest) = blake3::Hash::from_hex(&out_of_band.digest).ok() else {
+            return Ok(None);
+        };
+        if out_of_band.length == 0
+            || out_of_band.output_digest != output_digest.to_hex().to_string()
+            || out_of_band.length > max_checkpoint_bytes(settings)
+        {
+            return Ok(None);
+        }
+        (
+            WorkerCheckpointReceipt {
+                digest,
+                length: out_of_band.length,
+                output_digest,
+            },
+            None,
+        )
+    } else {
+        let Some(data) = decode_capsule(&completion.capsule_base64, completion.capsule_zstd).await
+        else {
+            return Ok(None);
+        };
+        (
+            WorkerCheckpointReceipt {
+                digest: blake3::hash(&data),
+                length: data.len() as u64,
+                output_digest,
+            },
+            Some(data),
+        )
     };
     if binding.checkpoint_committed(state, &receipt).await? {
         return Ok(Some(binding.turn_id()));
@@ -503,18 +621,158 @@ pub(super) async fn finish(
         return Ok(None);
     }
     let stores = checkpoint_stores(config, settings)?;
-    fs::create_dir_all(stores.staging_dir())?;
-    let mut staged = NamedTempFile::new_in(stores.staging_dir())?;
-    staged.write_all(&data)?;
-    let outcome = binding
-        .stage_and_commit(state, &stores, staged, &receipt, &completion.output)
-        .await
-        .map_err(io::Error::other)?;
+    let outcome = match &completion.capsule_out_of_band {
+        Some(out_of_band) => {
+            let turn = binding.turn_id();
+            let reference = stores.reference_for(&binding.checkpoint_key(&turn, &receipt))?;
+            // The provider's own committed metadata is the proof the bytes are
+            // there; a worker's word is not.
+            let Some(committed) = stores.committed(&reference).await? else {
+                return Ok(None);
+            };
+            if committed.length != out_of_band.length || committed.digest != out_of_band.digest {
+                return Ok(None);
+            }
+            binding
+                .commit_out_of_band(state, &reference, &receipt, &completion.output)
+                .await
+                .map_err(io::Error::other)?
+        }
+        None => {
+            let Some(data) = inline_data else {
+                return Ok(None);
+            };
+            fs::create_dir_all(stores.staging_dir())?;
+            let mut staged = NamedTempFile::new_in(stores.staging_dir())?;
+            staged.write_all(&data)?;
+            binding
+                .stage_and_commit(state, &stores, staged, &receipt, &completion.output)
+                .await
+                .map_err(io::Error::other)?
+        }
+    };
     Ok(matches!(
         outcome,
         SettleOutcome::Settled | SettleOutcome::AlreadySettled
     )
     .then(|| binding.turn_id()))
+}
+
+fn max_checkpoint_bytes(settings: &ServeSettings) -> u64 {
+    settings
+        .checkpoints
+        .as_ref()
+        .map(|checkpoints| checkpoints.max_checkpoint_bytes)
+        .unwrap_or(u64::MAX)
+}
+
+pub(super) async fn transfer(
+    config: &Config,
+    settings: &ServeSettings,
+    state: &TaskState,
+    worker: &str,
+    audience: &str,
+    key: &str,
+    claim: &TransferClaim,
+) -> Result<Option<CheckpointTransfer>, Box<dyn Error>> {
+    let Some(claim_id) = claim_id(worker) else {
+        return Ok(None);
+    };
+    if !valid_name(&claim.task)
+        || claim.length == 0
+        || claim.length > max_checkpoint_bytes(settings)
+    {
+        return Ok(None);
+    }
+    let binding = WorkerTurnBinding {
+        task: &claim.task,
+        claim: claim_id,
+        claim_owner: worker,
+        coordinator: audience,
+        worker,
+        worker_key: key,
+        sandbox: worker,
+    };
+    if binding.turn_id() != claim.turn {
+        return Ok(None);
+    }
+    // An upload happens while the turn runs; a restore happens before the
+    // worker accepts it, so a valid pre-launch revision is enough to grant a
+    // download. Neither is a foreign caller choosing an object.
+    let authorized = binding.is_current(state).await?
+        || (matches!(claim.direction, TransferDirection::Download)
+            && binding.prelaunch_revision(state).await?.is_some());
+    if !authorized {
+        return Ok(None);
+    }
+    let stores = checkpoint_stores(config, settings)?;
+    // Without a configured blob store a worker falls back to the bounded inline
+    // path rather than failing the turn.
+    if !stores.has_blob() {
+        return Ok(None);
+    }
+    let lifetime_secs = settings
+        .checkpoints
+        .as_ref()
+        .map(|checkpoints| checkpoints.transfer_lifetime_secs)
+        .unwrap_or(0);
+    match claim.direction {
+        TransferDirection::Upload => {
+            let (Some(output_digest), Ok(digest)) = (
+                claim.output_digest.as_deref(),
+                blake3::Hash::from_hex(&claim.digest),
+            ) else {
+                return Ok(None);
+            };
+            let Ok(output_digest) = blake3::Hash::from_hex(output_digest) else {
+                return Ok(None);
+            };
+            let receipt = WorkerCheckpointReceipt {
+                digest,
+                length: claim.length,
+                output_digest,
+            };
+            let turn = binding.turn_id();
+            let reference = stores.reference_for(&binding.checkpoint_key(&turn, &receipt))?;
+            let artifact = TransferArtifact {
+                length: claim.length,
+                digest: receipt.digest.to_hex().to_string(),
+            };
+            Ok(stores
+                .authorize_transfer(
+                    TransferDirection::Upload,
+                    &reference,
+                    &artifact,
+                    lifetime_secs,
+                )
+                .await?)
+        }
+        TransferDirection::Download => {
+            // The coordinator resolves the object from the task's own recorded
+            // checkpoint, never from the caller.
+            let Some(task) = state.in_play().await?.into_iter().find(|task| {
+                task.id == claim.task && task.facts.sandbox_id.as_deref() == Some(worker)
+            }) else {
+                return Ok(None);
+            };
+            let Some(reference) = task.facts.capsule_path.as_deref() else {
+                return Ok(None);
+            };
+            let reference = CheckpointRef::parse(reference);
+            let artifact = TransferArtifact {
+                length: claim.length,
+                digest: claim.digest.clone(),
+            };
+            Ok(stores
+                .authorize_transfer(
+                    TransferDirection::Download,
+                    &reference,
+                    &artifact,
+                    lifetime_secs,
+                )
+                .await?)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -689,6 +947,7 @@ mod tests {
             output: WorkerOutput::default(),
             capsule_base64,
             capsule_zstd,
+            capsule_out_of_band: None,
         };
         let settings = ServeSettings::default();
         assert_eq!(

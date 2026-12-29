@@ -84,6 +84,17 @@ fn default_secret_access_key_env() -> String {
     "AWS_SECRET_ACCESS_KEY".to_owned()
 }
 
+// The largest checkpoint a worker may move through the configured store. The
+// inline HTTPS path keeps its own much smaller ceiling; this only bounds the
+// out-of-band one. It defaults to S3's own single-request limit.
+fn default_max_checkpoint_bytes() -> u64 {
+    5 * 1024 * 1024 * 1024
+}
+
+fn default_transfer_lifetime_secs() -> u64 {
+    5 * 60
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CheckpointSettings {
     pub endpoint: String,
@@ -103,6 +114,12 @@ pub struct CheckpointSettings {
     // Keep references written under existing configurations readable after a downgrade.
     #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
     pub reference_label: Option<String>,
+    // Out-of-band transfer: how large a checkpoint may be and how long a
+    // single-object capability the coordinator grants stays valid.
+    #[serde(default = "default_max_checkpoint_bytes")]
+    pub max_checkpoint_bytes: u64,
+    #[serde(default = "default_transfer_lifetime_secs")]
+    pub transfer_lifetime_secs: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -233,10 +250,17 @@ listen = "{listen}"
 # Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment.
 # Set AWS_SESSION_TOKEN for temporary AWS credentials.
 # Use path_style = true for an endpoint that needs path-style addressing.
+# A worker moves a large checkpoint straight to and from this store through a
+# short-lived, single-object capability the coordinator grants; the worker is
+# given no static bucket credential and the bytes never pass through the
+# coordinator. max_checkpoint_bytes bounds what a single checkpoint may hold;
+# transfer_lifetime_secs bounds how long one capability stays valid.
 # [checkpoints]
 # endpoint = "https://s3.us-east-1.amazonaws.com"
 # bucket = "altitude-checkpoints"
 # region = "us-east-1"
+# max_checkpoint_bytes = 5368709120
+# transfer_lifetime_secs = 300
 
 # Task state: try Postgres with altitude serve once.
 # Set DATABASE_URL and run altitude serve store init to prepare the database.

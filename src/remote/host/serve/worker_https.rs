@@ -25,6 +25,8 @@ pub(super) enum Operation {
     ProbePoll,
     ProbeFinish,
     Checkpoint,
+    CheckpointUpload,
+    CheckpointDownload,
     TurnStatus,
     Finish,
     Accept,
@@ -39,6 +41,8 @@ impl Operation {
             Self::ProbePoll => "probe_poll",
             Self::ProbeFinish => "probe_finish",
             Self::Checkpoint => "checkpoint",
+            Self::CheckpointUpload => "checkpoint_upload",
+            Self::CheckpointDownload => "checkpoint_download",
             Self::TurnStatus => "turn_status",
             Self::Finish => "finish",
             Self::Accept => "accept",
@@ -83,6 +87,13 @@ pub(super) enum Request {
         key: EndpointId,
         signature: Signature,
         subject: TurnSubject,
+    },
+    Transfer {
+        worker: String,
+        id: Uuid,
+        key: EndpointId,
+        signature: Signature,
+        claim: super::worker_turn::TransferClaim,
     },
 }
 
@@ -206,6 +217,7 @@ pub(super) async fn execute(
             worker, decision, ..
         } => (worker, decision.operation()),
         Request::TurnStatusProof { worker, .. } => (worker, Operation::TurnStatus),
+        Request::Transfer { worker, claim, .. } => (worker, claim.operation()),
     };
     let refused = || (json!({"status": "worker_refused"}), false);
     if !valid_name(worker) || grant.len() != 64 {
@@ -363,6 +375,62 @@ pub(super) async fn execute(
                 (json!({"status": "worker_turn_current"}), true)
             } else {
                 refused()
+            }
+        }
+        Request::Transfer {
+            id,
+            key,
+            signature,
+            claim,
+            ..
+        } => {
+            if id.is_nil()
+                || claim.length == 0
+                || settings
+                    .workers
+                    .as_ref()
+                    .and_then(|w| w.https_url.as_ref())
+                    .is_none()
+                || claim.digest.len() != 64
+                || claim
+                    .output_digest
+                    .as_deref()
+                    .is_some_and(|digest| digest.len() != 64)
+                || key
+                    .verify(
+                        &claim.signing_bytes(*id, coordinator, worker, *key)?,
+                        signature,
+                    )
+                    .is_err()
+            {
+                return Ok(refused());
+            }
+            if let Some(maximum) = settings
+                .checkpoints
+                .as_ref()
+                .map(|c| c.max_checkpoint_bytes)
+                && claim.length > maximum
+            {
+                return Ok(refused());
+            }
+            let state = TaskState::open(config, settings.store.as_ref()).await?;
+            let endpoint = key.to_string();
+            if !state
+                .prove_worker_challenge(&scope, &id.to_string(), &endpoint)
+                .await?
+            {
+                return Ok(refused());
+            }
+            match super::worker_turn::transfer(
+                config, settings, &state, worker, &audience, &endpoint, claim,
+            )
+            .await?
+            {
+                Some(transfer) => (
+                    json!({"status": "worker_transfer", "transfer": transfer}),
+                    true,
+                ),
+                None => refused(),
             }
         }
         Request::Prove {

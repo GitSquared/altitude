@@ -7,8 +7,8 @@ use std::{
 use aws_credential_types::Credentials;
 use aws_sigv4::{
     http_request::{
-        PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
-        UriPathNormalizationMode, sign,
+        PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+        SigningSettings, UriPathNormalizationMode, sign,
     },
     sign::v4,
 };
@@ -20,7 +20,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
-use super::{CheckpointRef, CheckpointStore, CheckpointStoreError};
+use super::{
+    CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer, CommittedCheckpoint,
+    TransferArtifact, TransferDirection, TransferMethod,
+};
+use crate::vcs::now_ms;
 
 #[derive(Clone)]
 pub(crate) struct S3Config {
@@ -199,6 +203,59 @@ impl S3Store {
             .collect())
     }
 
+    /// A presigned URL for exactly one object and operation. The signature is
+    /// scoped to the method, key, expiry and the headers the worker must send,
+    /// so the capability cannot be replayed against another object or widened.
+    fn presign(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        lifetime_secs: u64,
+    ) -> Result<String, CheckpointStoreError> {
+        let identity = Credentials::new(
+            self.config.access_key_id.clone(),
+            self.config.secret_access_key.clone(),
+            self.config.session_token.clone(),
+            None,
+            "altitude",
+        )
+        .into();
+        let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::NoHeader;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        settings.signature_location = SignatureLocation::QueryParams;
+        settings.expires_in = Some(Duration::from_secs(lifetime_secs));
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.config.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+        let signable = SignableRequest::new(
+            method,
+            url,
+            headers.iter().copied(),
+            SignableBody::UnsignedPayload,
+        )
+        .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+        let (instructions, _signature) = sign(signable, &params.into())
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?
+            .into_parts();
+        let mut presigned = url::Url::parse(url)
+            .map_err(|error| CheckpointStoreError::new(format!("{url}: {error}")))?;
+        {
+            let mut query = presigned.query_pairs_mut();
+            for (name, value) in instructions.params() {
+                query.append_pair(name, value);
+            }
+        }
+        Ok(presigned.to_string())
+    }
+
     fn request(
         &self,
         method: &str,
@@ -227,6 +284,108 @@ impl CheckpointStore for S3Store {
 
     fn name(&self) -> &str {
         "s3"
+    }
+
+    fn reference_for(&self, key: &str) -> Result<CheckpointRef, CheckpointStoreError> {
+        Ok(CheckpointRef::Blob {
+            store: "s3".to_owned(),
+            key: self.reference_key(&self.object_key(key)),
+        })
+    }
+
+    fn authorize_transfer(
+        &self,
+        direction: TransferDirection,
+        reference: &CheckpointRef,
+        artifact: &TransferArtifact,
+        lifetime_secs: u64,
+    ) -> BoxFuture<'static, Result<Option<CheckpointTransfer>, CheckpointStoreError>> {
+        let store = self.clone();
+        let reference = reference.clone();
+        let artifact = artifact.clone();
+        Box::pin(async move {
+            if lifetime_secs == 0 {
+                return Ok(None);
+            }
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let address = store.address(&object_key)?.url;
+            let (method, http_method, headers): (TransferMethod, &str, Vec<(String, String)>) =
+                match direction {
+                    TransferDirection::Upload => {
+                        let length = artifact.length.to_string();
+                        (
+                            TransferMethod::Put,
+                            "PUT",
+                            vec![
+                                ("content-length".to_owned(), length),
+                                ("if-none-match".to_owned(), "*".to_owned()),
+                                (
+                                    "x-amz-meta-altitude-blake3".to_owned(),
+                                    artifact.digest.clone(),
+                                ),
+                            ],
+                        )
+                    }
+                    TransferDirection::Download => (TransferMethod::Get, "GET", Vec::new()),
+                };
+            let signed: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let url = store.presign(http_method, &address, &signed, lifetime_secs)?;
+            Ok(Some(CheckpointTransfer {
+                method,
+                url,
+                headers,
+                length: artifact.length,
+                digest: artifact.digest.clone(),
+                expires_at_ms: now_ms() + lifetime_secs as i64 * 1000,
+            }))
+        })
+    }
+
+    fn committed(
+        &self,
+        reference: &CheckpointRef,
+    ) -> BoxFuture<'static, Result<Option<CommittedCheckpoint>, CheckpointStoreError>> {
+        let store = self.clone();
+        let reference = reference.clone();
+        Box::pin(async move {
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let address = store.address(&object_key)?;
+            let signed = store.signed_headers("HEAD", &address.url, &[], SignableBody::empty())?;
+            let response = store
+                .request("HEAD", &address.url, signed)
+                .send()
+                .await
+                .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", address.url)))?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(CheckpointStoreError::new(format!(
+                    "the store answered a checkpoint HEAD with {status}"
+                )));
+            }
+            let header = |name: &str| -> Option<String> {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let Some(length) = header("content-length").and_then(|value| value.parse::<u64>().ok())
+            else {
+                return Ok(None);
+            };
+            // An object stored before out-of-band existed carries no checksum
+            // metadata; the caller falls back to reading it inline.
+            let Some(digest) = header("x-amz-meta-altitude-blake3") else {
+                return Ok(None);
+            };
+            Ok(Some(CommittedCheckpoint { length, digest }))
+        })
     }
 
     fn put(
