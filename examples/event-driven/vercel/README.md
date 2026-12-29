@@ -61,6 +61,52 @@ and provider state before recovery. Release exits successfully only if a fresh
 lookup shows the exact disposable VM stopped or absent; auth failures, still-stopping
 VMs, and ambiguous provider responses leave the native obligation pending.
 
+### Async provisioning when the VM is slower than the invocation
+
+`Sandbox.create` can take longer than the coordinator's function deadline. A tick
+that runs the provision hook inline is killed with the VM half-made, and the
+native start claim is left with no worker to answer it. The recipe opts out with
+an `enqueue` hook, which the deployment wires to its own durable queue:
+
+```toml
+[workers]
+https_url = "https://your-coordinator.example/worker"
+provision = "node /app/vercel/worker.mjs provision"
+deprovision = "node /app/vercel/worker.mjs deprovision"
+enqueue = "node /app/vercel/enqueue.mjs"
+enqueue_timeout_secs = 30
+max = 2
+```
+
+The tick now returns `provisioning` (with a `retry_after_ms` the wake adapter
+schedules) instead of waiting. `enqueue.mjs` receives `ALTITUDE_WORKER_NAME`,
+`ALTITUDE_WORKER_TOKEN` and `ALTITUDE_MASTER_TICKET`, publishes one
+`{worker, grant, url}` message to the deployment's existing queue, and exits. It
+must be idempotent on the worker name: publish a message keyed on it, or drop a
+duplicate, so a retry or a cold restart cannot start two VMs.
+
+The queue's consumer — a separate function with a longer timeout than the tick —
+reads that message and calls `provision` (or `hooks.provision({worker, grant,
+url})` directly) with no deadline pressure. The VM then dials back to `/worker`
+and the native callbacks run exactly one turn; the wake adapter already wakes on
+`worker_admitted`, `worker_turn_started` and `worker_recorded`. A provision whose
+acknowledgement is lost, or a VM that never starts, is retried by the next
+`provisioning` tick rather than mistaken for a live worker. No queue message needs
+to carry task state: the native store decides which claim is due, and the worker
+grant only authorizes the one named VM.
+
+What the deployment must still own:
+
+- A request whose task is stopped before the VM joins cannot be cancelled by
+  altitude. The consumer should drop a message whose worker is no longer claimed
+  and stop the named VM if it already made one.
+- The consumer needs the same `ALTITUDE_VERCEL_*`, `VERCEL_OIDC_TOKEN` and
+  `ALTITUDE_VERCEL_WORKER_CONFIG` values as the coordinator, scoped to the same
+  project and team.
+- Release (`deprovision`) is still run inline by the tick after a turn. A slow
+  `stop()` needs the same queue treatment; the native obligation stays pending
+  until a fresh lookup shows the VM stopped or absent.
+
 ## Verify
 
 ```sh
@@ -230,10 +276,11 @@ Keep the callback protected as an infrastructure route and use the SDK to
 validate and receive actual queue messages; never expose `altitude.consume`
 or `altitude.tick` directly to an ordinary HTTP caller. Use one deployment
 scope and topic, and a trusted periodic tick for missed wakeups and
-future-due work. Alert on repeated native failures. No queue message contains
-a task, grant, operator proof or credential. Native task state decides
-which work is due, not the queue. The coordinator child has a 260-second
-limit; give the function more time than that and size resources/concurrency
+future-due work. Alert on repeated native failures. A wake message contains
+no task, grant, operator proof or credential; an async provision message
+carries only the worker's own name, URL and scoped grant. Native task state
+decides which work is due, not the queue. The coordinator child has a
+260-second limit; give the function more time than that and size resources/concurrency
 for its configured worker-hook timeouts. A crashed store owner is not
 automatically cleared.
 

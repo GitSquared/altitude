@@ -340,6 +340,9 @@ fn report(report: Report) -> (Value, bool) {
         Report::Dispatched { task_id } => {
             (json!({"status": "dispatched", "task_id": task_id}), true)
         }
+        Report::Provisioning { task_id } => {
+            (json!({"status": "provisioning", "task_id": task_id}), true)
+        }
         Report::LocalBusy { .. } | Report::StoreBusy { .. } => {
             (json!({"status": "store_busy"}), false)
         }
@@ -494,5 +497,70 @@ mod tests {
         );
         assert!(!root.join("serve.toml").exists());
         assert!(!root.join("serve/altitude.db").exists());
+    }
+
+    // The real tick entry point must return `provisioning` with a retry deadline
+    // instead of waiting for a slow provision, and it must have run the idempotent
+    // enqueue hook. This is the cold-coordinator deadline contract at the boundary a
+    // deployment's adapter reads.
+    #[tokio::test]
+    async fn a_cold_tick_records_an_async_provision_and_returns_a_retry() {
+        use crate::agent::AgentKind;
+        use crate::cli::{OnceArgs, ServeArgs, ServeCommand};
+        use crate::project::Project;
+        use crate::task::{TaskDraft, TaskState};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join("enqueued");
+        fs::write(
+            root.join("serve.toml"),
+            format!(
+                "listen = \"127.0.0.1:0\"\n[workers]\n\
+                 https_url = \"https://coordinator.example/worker\"\n\
+                 provision = \"true\"\ndeprovision = \"true\"\n\
+                 enqueue = \"touch {}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let args = ServeArgs {
+            config: Some(root.join("serve.toml")),
+            listen: None,
+            data_dir: Some(root.to_owned()),
+            command: Some(ServeCommand::Once(OnceArgs {
+                json: true,
+                linear_request: None,
+                linear_signature: None,
+                linear_delivery: None,
+            })),
+        };
+        let config = base_config(&args).unwrap().serve();
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "provision me later".into(),
+                    project: Project::new("fixture"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: Some(AgentKind::Pi),
+                    agent_conversation_id: Some("conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        drop(state);
+
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert_eq!(value["status"], "provisioning");
+        assert_eq!(value["task_id"], json!(task.id));
+        assert!(value["retry_after_ms"].as_u64().unwrap() > 0);
+        assert!(marker.exists(), "the enqueue hook did not run");
     }
 }

@@ -37,8 +37,13 @@ webhook_secret_env = ${quote(webhookSecretEnv)}
 `;
 }
 
-export function serveToml({ workerUrl, maxWorkers, checkpoint, linear }) {
+export function serveToml({ workerUrl, maxWorkers, checkpoint, linear, enqueue }) {
   const hook = shellQuote(process.execPath) + ' ' + shellQuote(HOOK);
+  // Async provisioning opts out of the inline provision wait: the coordinator runs
+  // this deployer hook instead, and a deployment consumer runs `provision` later.
+  const enqueueLine = enqueue === undefined
+    ? ''
+    : `enqueue = ${quote(enqueue)}\nenqueue_timeout_secs = 30\n`;
   return `listen = "127.0.0.1:0"
 [store]
 kind = "postgres"
@@ -50,7 +55,7 @@ deprovision = ${quote(hook + ' deprovision')}
 max = ${maxWorkers}
 provision_timeout_secs = 120
 deprovision_timeout_secs = 120
-[checkpoints]
+${enqueueLine}[checkpoints]
 endpoint = ${quote(checkpoint.endpoint)}
 bucket = ${quote(checkpoint.bucket)}
 region = ${quote(checkpoint.region)}
@@ -64,7 +69,7 @@ ${linearSection(linear)}`;
 export function coldInvocation({
   binary, workerUrl, workerConfig, projectId, teamId, databaseUrl,
   identity, workerSecret, operators, bridge, storeId, prefix, getOidcToken,
-  maxWorkers = 2, coordinatorEnv = {}, temporaryRoot = tmpdir(), linear,
+  maxWorkers = 2, coordinatorEnv = {}, temporaryRoot = tmpdir(), linear, enqueue,
 } = {}) {
   const seed = Buffer.from(identity ?? '', 'base64');
   if (seed.length !== 32 || seed.toString('base64') !== identity || !key.test(workerSecret ?? ''))
@@ -94,7 +99,7 @@ export function coldInvocation({
       await mkdir(serve, { recursive: true, mode: 0o700 });
       await mkdir(home, { mode: 0o700 });
       const privateFile = (file, value) => writeFile(file, value, { mode: 0o600, flag: 'wx' });
-      await privateFile(config, serveToml({ workerUrl, maxWorkers, checkpoint: lease.settings, linear }));
+      await privateFile(config, serveToml({ workerUrl, maxWorkers, checkpoint: lease.settings, linear, enqueue }));
       await privateFile(join(serve, 'identity.key'), identity + '\n');
       await privateFile(join(serve, 'workers.secret'), workerSecret + '\n');
       for (const [id, toml] of enrolled) {

@@ -374,13 +374,28 @@ pub(super) async fn dispatch(
         return Err("the task's launch changed".into());
     }
     let grant = worker_https::mint_grant(config.data_dir(), &name)?;
+    let env = [
+        (MASTER_TICKET_ENV.to_owned(), url.to_owned()),
+        (WORKER_NAME_ENV.to_owned(), name.clone()),
+        (WORKER_TOKEN_ENV.to_owned(), grant),
+    ];
+    // An opt-in deployment hands the request to its own durable queue and returns;
+    // the worker's own authenticated callbacks later drive the turn, so a VM slower
+    // than the invocation deadline never holds the cold invocation open or strands
+    // the task. A task that has only a request recorded is reported as provisioning,
+    // never as an active worker, and a later tick re-runs the idempotent hook.
+    if let Some(enqueue) = &workers.enqueue {
+        run_script(
+            enqueue,
+            &env,
+            Duration::from_secs(workers.enqueue_timeout_secs),
+        )
+        .await?;
+        return Ok(Report::Provisioning { task_id: task.id });
+    }
     run_script(
         &workers.provision,
-        &[
-            (MASTER_TICKET_ENV.into(), url.into()),
-            (WORKER_NAME_ENV.into(), name),
-            (WORKER_TOKEN_ENV.into(), grant),
-        ],
+        &env,
         Duration::from_secs(workers.provision_timeout_secs),
     )
     .await?;
@@ -1086,5 +1101,208 @@ mod tests {
             Some(decision.turn)
         );
         assert_eq!(reopened.events(&task.id).await.unwrap().len(), events);
+    }
+
+    // A cold tick with an async enqueue hook must not run the slow provision inside
+    // the invocation: it records the request, returns `provisioning`, and leaves the
+    // turn to the worker's own authenticated callbacks. This proves the request
+    // survives a cold restart, is idempotent on the worker name, yields exactly one
+    // turn, refuses a stale callback, and releases the sandbox once the turn ends.
+    #[tokio::test]
+    async fn an_async_enqueue_decouples_provision_and_yields_one_worker_turn() {
+        use crate::task::{ThreadKind, store::WorkerQuestion};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let log = |name: &str| root.path().join(name);
+        let hook = |name: &str| format!("printf '{name}\\n' >> '{}'", log(name).display());
+        let workers = WorkersSettings {
+            https_url: Some("https://coordinator.example/worker".into()),
+            provision: hook("provision"),
+            deprovision: hook("deprovision"),
+            max: 2,
+            provision_timeout_secs: 5,
+            deprovision_timeout_secs: 5,
+            enqueue: Some(hook("enqueue")),
+            enqueue_timeout_secs: 5,
+        };
+        let settings = ServeSettings {
+            workers: Some(workers.clone()),
+            ..ServeSettings::default()
+        };
+        let url = workers.https_url.clone().unwrap();
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "run one turn".into(),
+                    project: Project::new("fixture"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: Some(AgentKind::Pi),
+                    agent_conversation_id: Some("conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let first = dispatch(&config, &state, &workers, &url).await.unwrap();
+        assert!(matches!(first, Report::Provisioning { ref task_id } if task_id == &task.id));
+        assert_eq!(fs::read_to_string(log("enqueue")).unwrap(), "enqueue\n");
+        assert!(
+            !log("provision").exists(),
+            "the slow provision ran inside the invocation"
+        );
+        let launched = state.get(&task.id).await.unwrap().unwrap().facts;
+        assert_eq!(launched.execution_status, TaskExecutionStatus::Pending);
+        assert!(!launched.has_sandbox);
+        let worker = launched.launching_sandbox_id.clone().unwrap();
+        assert_eq!(turn_starts(&state, &task.id).await, 0);
+
+        // A cold restart sees the same durable request and re-runs the idempotent
+        // hook; it must not mint a second claim or a second worker name.
+        let cold = TaskState::open(&config, None).await.unwrap();
+        let again = dispatch(&config, &cold, &workers, &url).await.unwrap();
+        assert!(matches!(again, Report::Provisioning { .. }));
+        assert_eq!(
+            fs::read_to_string(log("enqueue")).unwrap(),
+            "enqueue\nenqueue\n"
+        );
+        assert_eq!(
+            cold.get(&task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts
+                .launching_sandbox_id
+                .as_deref(),
+            Some(worker.as_str())
+        );
+        assert_eq!(turn_starts(&cold, &task.id).await, 0);
+
+        // The deployment's consumer finally starts the worker; its authenticated
+        // callbacks claim exactly one turn and finish it.
+        let (audience, key) = ("audience", "key");
+        let offered = offer(&config, &settings, &cold, &worker, audience, key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(offered.revision.is_some());
+        let decision = Decision {
+            task: offered.task.clone(),
+            turn: offered.turn.clone(),
+            revision: offered.revision,
+            accept: true,
+        };
+        assert!(
+            decide(&cold, &worker, audience, key, &decision)
+                .await
+                .unwrap()
+        );
+        assert_eq!(turn_starts(&cold, &task.id).await, 1);
+        // The exact acceptance, replayed, does not start a second turn.
+        assert!(
+            decide(&cold, &worker, audience, key, &decision)
+                .await
+                .unwrap()
+        );
+        assert_eq!(turn_starts(&cold, &task.id).await, 1);
+        // A callback bound to another key is a stale turn and is refused.
+        assert!(
+            offer(&config, &settings, &cold, &worker, audience, "other")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let completion = Completion {
+            task: task.id.clone(),
+            output: WorkerOutput {
+                questions: vec![WorkerQuestion {
+                    kind: ThreadKind::BlockingQuestion,
+                    title: "Which way?".into(),
+                    body: "Tell me which way to go.".into(),
+                }],
+                ..WorkerOutput::default()
+            },
+            capsule_base64: STANDARD.encode(b"the worker's checkpoint"),
+            capsule_zstd: false,
+            capsule_out_of_band: None,
+        };
+        let turn = finish(
+            &config,
+            &settings,
+            &cold,
+            &worker,
+            audience,
+            key,
+            &completion,
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn.as_deref(), Some(offered.turn.as_str()));
+        let settled = cold.get(&task.id).await.unwrap().unwrap().facts;
+        assert!(!settled.has_sandbox && settled.has_capsule);
+        assert_eq!(
+            settled.releasing_sandbox_id.as_deref(),
+            Some(worker.as_str())
+        );
+        let events_after_finish = cold.events(&task.id).await.unwrap().len();
+        assert_eq!(
+            finish(
+                &config,
+                &settings,
+                &cold,
+                &worker,
+                audience,
+                key,
+                &completion
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(offered.turn.as_str())
+        );
+        assert_eq!(
+            cold.events(&task.id).await.unwrap().len(),
+            events_after_finish
+        );
+
+        // Verified cleanup: the next tick runs the release hook once and records the
+        // sandbox released, so the durable obligation is discharged.
+        dispatch(&config, &cold, &workers, &url).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(log("deprovision")).unwrap(),
+            "deprovision\n"
+        );
+        assert_eq!(
+            cold.get(&task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts
+                .releasing_sandbox_id,
+            None
+        );
+        assert!(cold.events(&task.id).await.unwrap().iter().any(
+            |(_, event)| matches!(event, TaskHistoryEvent::SandboxReleased { sandbox_id } if sandbox_id == &worker)
+        ));
+    }
+
+    async fn turn_starts(state: &TaskState, task: &str) -> usize {
+        state
+            .events(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }))
+            .count()
     }
 }

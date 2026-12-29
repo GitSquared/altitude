@@ -169,6 +169,11 @@ pub(super) async fn tick(
         }
     };
     let report = report?;
+    let retry = match (retry, report.retry_after()) {
+        (Some(reporting), Some(provision)) => Some(reporting.min(provision)),
+        (Some(reporting), None) => Some(reporting),
+        (None, provision) => provision,
+    };
     Ok((report, retry))
 }
 
@@ -315,9 +320,21 @@ where
     }
 }
 
+// How long a cold tick waits before re-running an idempotent enqueue hook. The
+// worker's own callbacks wake it sooner once the turn starts; this only bounds a
+// lost or slow hand-off.
+const PROVISION_RECONCILE: Duration = Duration::from_secs(60);
+
 pub(super) enum Report {
     Idle,
     Dispatched {
+        task_id: String,
+    },
+    // The worker request is durably recorded but no worker is active yet: the
+    // deployment's own queue consumer runs the slow provision and the worker's
+    // authenticated callbacks later drive the turn. Distinct from `dispatched`,
+    // so a delayed provision is never mistaken for a live worker.
+    Provisioning {
         task_id: String,
     },
     LocalBusy {
@@ -350,6 +367,7 @@ impl Report {
         match self {
             Report::Idle => "idle".to_owned(),
             Report::Dispatched { task_id } => format!("dispatched {task_id}"),
+            Report::Provisioning { task_id } => format!("provisioning {task_id}"),
             Report::LocalBusy { .. } | Report::StoreBusy { .. } => "store_busy".to_owned(),
             Report::Rested {
                 task_id,
@@ -364,6 +382,13 @@ impl Report {
             Report::RecoveryFailed { failed } => format!("recovery_failed {failed}"),
             Report::Reconnecting { deferred } => format!("reconnecting {deferred}"),
         }
+    }
+
+    // A recorded-but-not-yet-active request is a reason to come back: the VM may
+    // still be starting, or the enqueue hook lost its hand-off. The worker's own
+    // callbacks wake the tick sooner once the turn really starts.
+    pub(super) fn retry_after(&self) -> Option<Duration> {
+        matches!(self, Report::Provisioning { .. }).then_some(PROVISION_RECONCILE)
     }
 
     pub(super) fn finish(self) -> Result<(), Box<dyn Error>> {

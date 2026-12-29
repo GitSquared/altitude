@@ -190,6 +190,8 @@ fn settings(endpoint: String, out_of_band: bool) -> ServeSettings {
             max: 4,
             provision_timeout_secs: 10,
             deprovision_timeout_secs: 10,
+            enqueue: None,
+            enqueue_timeout_secs: 30,
         }),
         checkpoints: Some(CheckpointSettings {
             endpoint,

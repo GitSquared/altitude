@@ -79,6 +79,14 @@ impl WorkerFleet {
                 "HTTPS workers require altitude serve once",
             ));
         }
+        // Async provisioning is the HTTPS callback contract: the cold tick records
+        // the request and a deployment consumer runs it, while the worker answers
+        // over HTTPS. A resident or Iroh one-shot has no such callback.
+        if settings.enqueue.is_some() {
+            return Err(io::Error::other(
+                "an async worker enqueue requires altitude serve once with https_url",
+            ));
+        }
         let secret = load_or_create_secret(&data_dir.join(SECRET_FILE))?;
         let removed = read_removed_hosts(&data_dir.join(REMOVED_FILE))?;
         Ok(Self {

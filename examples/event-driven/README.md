@@ -156,6 +156,80 @@ What the cold pass deliberately does not do:
 - Only the durable ledger defers to one write per pass. The resident file backend
   still writes on every mutation.
 
+## Async worker provisioning
+
+A cold invocation has a deadline. A deployer's VM can take longer than it, so a
+tick that runs `provision` inline can be killed before the worker it started ever
+reports in, leaving a durable start claim and nothing to drive it. The opt-in
+`enqueue` hook decouples the two.
+
+```toml
+[workers]
+https_url = "https://your-coordinator.example/worker"
+provision = "/app/provision-worker"
+deprovision = "/app/deprovision-worker"
+enqueue = "/app/enqueue-worker"
+enqueue_timeout_secs = 30
+```
+
+With `enqueue` set, a tick that claims work does **not** run `provision`. It
+commits the same native start/launch claim and worker name, mints the same worker
+grant, runs the enqueue hook, and returns `provisioning` with a bounded
+`retry_after_ms`. The hook is handed the same three variables as `provision`:
+
+```
+ALTITUDE_WORKER_NAME     the durable name this request is keyed on
+ALTITUDE_WORKER_TOKEN    the worker grant the eventual VM presents
+ALTITUDE_MASTER_TICKET   the HTTPS worker endpoint the VM calls back to
+```
+
+It must **durably record the request and return** — publish a message to the
+queue you already own, write a row, call your scheduler. It must be **idempotent
+on `ALTITUDE_WORKER_NAME`**: the same tick, a cold restart and a redelivery all
+call it again, and a second call must reconcile with the first request rather
+than start a second VM. The hook's only own obligation is that the request is
+recorded before it exits 0; the worker itself never trusts the queue.
+
+The deployment's own consumer runs `provision` when the message arrives, however
+long that takes, and the VM dials back to `https_url`. That authenticated worker
+is what drives the one turn: it registers, receives the offer, accepts it, runs,
+and finishes. Those callbacks are the existing native protocol; async provisioning
+adds a queue hand-off before them and changes nothing about them.
+
+### Retry, reconciliation and stale callbacks
+
+A tick whose task holds a launch claim and no sandbox reports `provisioning`
+(never `dispatched`) and re-runs the enqueue hook, so a lost or delayed hand-off
+is retried by a later wake instead of being mistaken for an active worker. The
+worker's own callbacks wake ticks sooner once the turn really starts; a task that
+has accepted a turn is no longer a provisioning request. An enqueue hook that
+exits non-zero fails the invocation retryably and leaves the claim in place, so
+the next wake tries again rather than stranding the task.
+
+The turn is bounded by the native binding: the offer, the acceptance and the
+finish all name the same task, claim, coordinator, worker key and sandbox, and a
+callback that names anything else is refused. A stop-race cannot settle a turn a
+different binding owns, and a replayed acceptance or finish does not start a
+second turn.
+
+### What async provisioning does not do
+
+- **It cannot cancel a recorded request.** If the task is stopped or removed
+after the hook accepted, altitude does not know how to reach the deployer's queue.
+The consumer must drop a request whose task is gone, and release the named VM if
+it already made one. A consumer that gives up should destroy the named worker;
+the operator reconciles the task with `altitude serve once --json` reads and the
+native `serve once fail-stopped-worker` path.
+- **It does not bound a request's age.** Every wake retries until the worker's
+turn starts or the task leaves the queue. A deployment that wants a deadline must
+implement it in the enqueue hook or the consumer.
+- **It does not change release.** `deprovision` still runs inline on the next tick
+after a turn records its sandbox as releasing. A provider whose release also
+takes longer than the invocation needs the same hand-off treatment.
+- **It does not make `provision` optional.** The consumer runs the same script,
+and the resident and Iroh one-shot paths keep the synchronous contract; setting
+`enqueue` without `https_url` is refused.
+
 ## Verify locally
 
 ```sh

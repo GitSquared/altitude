@@ -30,6 +30,10 @@ fn default_deprovision_timeout_secs() -> u64 {
     5 * 60
 }
 
+fn default_enqueue_timeout_secs() -> u64 {
+    30
+}
+
 fn default_project_cache_budget_mib() -> u64 {
     24 * 1024
 }
@@ -139,6 +143,16 @@ pub struct WorkersSettings {
     pub provision_timeout_secs: u64,
     #[serde(default = "default_deprovision_timeout_secs")]
     pub deprovision_timeout_secs: u64,
+    // Absent, a cold tick runs `provision` inline and waits for it: the original
+    // synchronous contract, and the only one a resident remote uses. Set, the tick
+    // runs this hook instead. It must durably record the worker request, idempotent
+    // on ALTITUDE_WORKER_NAME, and return; the deployment's own consumer runs
+    // `provision` later, so a VM slower than the invocation deadline cannot strand
+    // the task. A cold tick only reaches this hook when https_url is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueue: Option<String>,
+    #[serde(default = "default_enqueue_timeout_secs")]
+    pub enqueue_timeout_secs: u64,
 }
 
 impl WorkersSettings {
@@ -248,6 +262,10 @@ listen = "{listen}"
 # deprovision = "/etc/altitude/deprovision-worker.sh"
 # max = 8
 # https_url = "https://coordinator.example.com/worker"
+# For a cold tick whose worker takes longer than the invocation, hand the request
+# to a durable queue instead of running provision inline. The hook must record the
+# request idempotently on ALTITUDE_WORKER_NAME and return; a consumer runs provision.
+# enqueue = "/etc/altitude/enqueue-worker.sh"
 
 # Portable checkpoints: use a bucket on an S3-compatible endpoint.
 # Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment.

@@ -51,6 +51,19 @@ test('the recipe wires [linear] from deployer-provided secret environment names'
   assert.doesNotMatch(serveToml(base), /\[linear\]/);
 });
 
+test('async provisioning is opt-in and only then emits an enqueue hook', () => {
+  const base = {
+    workerUrl: 'https://coordinator.example/worker', maxWorkers: 2,
+    checkpoint: { endpoint: 'https://blob.example', bucket: 'b', region: 'r', prefix: 'p' },
+  };
+  assert.doesNotMatch(serveToml(base), /enqueue/);
+  const async = serveToml({ ...base, enqueue: 'node /app/vercel/enqueue.mjs' });
+  assert.match(async, /^enqueue = "node \/app\/vercel\/enqueue\.mjs"$/m);
+  assert.match(async, /^enqueue_timeout_secs = 30$/m);
+  // The synchronous provision hook stays configured: the consumer runs it later.
+  assert.match(async, /provision = /);
+});
+
 test('the recipe refuses an inline Linear secret or a bad public URL', () => {
   const base = {
     workerUrl: 'https://coordinator.example/worker', maxWorkers: 1,
