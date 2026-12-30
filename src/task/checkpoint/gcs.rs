@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tokio::{
     fs::{File, create_dir_all, remove_file, rename},
     io::AsyncReadExt,
+    sync::RwLock,
 };
 use url::Host;
 
@@ -64,29 +65,77 @@ pub(crate) trait AccessTokenProvider: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>>;
 }
 
+/// One SDK credential. Fetching a token from it is the only thing the store
+/// needs, so a test can stand in for the Application Default Credentials type.
+pub(super) trait Credential: Clone + Send + Sync + 'static {
+    fn fetch(&self) -> BoxFuture<'static, Result<String, CheckpointStoreError>>;
+}
+
+impl Credential for AccessTokenCredentials {
+    fn fetch(&self) -> BoxFuture<'static, Result<String, CheckpointStoreError>> {
+        let credentials = self.clone();
+        Box::pin(async move {
+            credentials
+                .access_token()
+                .await
+                .map(|token| token.token)
+                .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))
+        })
+    }
+}
+
+/// A credential kept in one shared slot. The SDK caches a token inside it, so a
+/// rejected token is only replaced by rebuilding the credential; the rebuild
+/// swaps the slot every later ordinary call reads. The lock covers the
+/// synchronous swap only, never the token request, so an await holds no lock.
+pub(super) struct RefreshingCredential<C: Credential> {
+    slot: RwLock<C>,
+    rebuild: Arc<dyn Fn() -> Result<C, CheckpointStoreError> + Send + Sync>,
+}
+
+impl<C: Credential> RefreshingCredential<C> {
+    pub(super) fn new(
+        initial: C,
+        rebuild: Arc<dyn Fn() -> Result<C, CheckpointStoreError> + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            slot: RwLock::new(initial),
+            rebuild,
+        })
+    }
+
+    pub(super) async fn fetch(&self, force_refresh: bool) -> Result<String, CheckpointStoreError> {
+        let credential = if force_refresh {
+            let fresh = (self.rebuild)()?;
+            *self.slot.write().await = fresh.clone();
+            fresh
+        } else {
+            self.slot.read().await.clone()
+        };
+        credential.fetch().await
+    }
+}
+
+fn build_application_default_credentials() -> Result<AccessTokenCredentials, CheckpointStoreError> {
+    Builder::default()
+        .with_scopes([READ_WRITE_SCOPE])
+        .build_access_token_credentials()
+        .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))
+}
+
 struct ApplicationDefaultCredentials {
-    scopes: Vec<String>,
-    credentials: AccessTokenCredentials,
+    credential: Arc<RefreshingCredential<AccessTokenCredentials>>,
 }
 
 impl ApplicationDefaultCredentials {
     fn new() -> Result<Self, CheckpointStoreError> {
-        let scopes = vec![READ_WRITE_SCOPE.to_owned()];
-        let credentials = Builder::default()
-            .with_scopes(scopes.clone())
-            .build_access_token_credentials()
-            .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))?;
+        let initial = build_application_default_credentials()?;
         Ok(Self {
-            scopes,
-            credentials,
+            credential: RefreshingCredential::new(
+                initial,
+                Arc::new(build_application_default_credentials),
+            ),
         })
-    }
-
-    fn rebuild(&self) -> Result<AccessTokenCredentials, CheckpointStoreError> {
-        Builder::default()
-            .with_scopes(self.scopes.clone())
-            .build_access_token_credentials()
-            .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))
     }
 }
 
@@ -95,26 +144,10 @@ impl AccessTokenProvider for ApplicationDefaultCredentials {
         &self,
         force_refresh: bool,
     ) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>> {
-        // The SDK caches a token until it expires, so a rejected one is not
-        // replaced by asking again. Rebuilding the credentials drops that cache,
-        // which is the only invalidation the library offers.
-        let (credentials, force) = if force_refresh {
-            (self.rebuild(), true)
-        } else {
-            (Ok(self.credentials.clone()), false)
-        };
+        let credential = self.credential.clone();
         Box::pin(async move {
-            let credentials = credentials?;
-            let token = credentials
-                .access_token()
-                .await
-                .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))?;
-            if force {
-                tracing::debug!("replaced a rejected GCS access token");
-            }
-            Ok(AccessToken {
-                secret: token.token,
-            })
+            let secret = credential.fetch(force_refresh).await?;
+            Ok(AccessToken { secret })
         })
     }
 }
@@ -276,10 +309,17 @@ impl GcsStore {
         let checksum = reference.checksum().cloned().ok_or_else(|| {
             CheckpointStoreError::new(format!("{reference} names no checksummed GCS checkpoint"))
         })?;
-        let version = checksum.version.clone().ok_or_else(|| {
-            CheckpointStoreError::new(format!("{reference} names no GCS object generation"))
+        // A GCS generation is a positive decimal; anything else is refused before
+        // it reaches a URL, and the value is never echoed back into an error.
+        let version = checksum.version.as_deref().ok_or_else(|| {
+            CheckpointStoreError::new("the checkpoint reference names no GCS object generation")
         })?;
-        Ok((checksum, version))
+        let generation = positive_generation(version).ok_or_else(|| {
+            CheckpointStoreError::new(
+                "the checkpoint reference names an invalid GCS object generation",
+            )
+        })?;
+        Ok((checksum, generation))
     }
 
     fn local_path(&self, reference: &CheckpointRef) -> Result<PathBuf, CheckpointStoreError> {
@@ -612,14 +652,22 @@ fn committed_generation(
             "the store committed a different checksum for the checkpoint",
         ));
     }
-    committed
-        .generation
-        .as_deref()
-        .filter(|generation| !generation.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            CheckpointStoreError::new("the store committed no object generation for the checkpoint")
-        })
+    let generation = committed.generation.as_deref().ok_or_else(|| {
+        CheckpointStoreError::new("the store committed no object generation for the checkpoint")
+    })?;
+    positive_generation(generation).ok_or_else(|| {
+        CheckpointStoreError::new(
+            "the store committed an invalid object generation for the checkpoint",
+        )
+    })
+}
+
+/// A GCS object generation is a positive decimal uint64. Canonicalize it so no
+/// other shape — a zero, a reflected string, a leading zero — reaches a request
+/// or the durable manifest.
+fn positive_generation(value: &str) -> Option<String> {
+    let generation = value.parse::<u64>().ok()?;
+    (generation > 0).then(|| generation.to_string())
 }
 
 fn is_loopback(url: &url::Url) -> bool {

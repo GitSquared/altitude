@@ -34,11 +34,12 @@ use tokio::{fs, net::TcpListener, task::JoinHandle};
 
 use super::{
     CheckpointRef, CheckpointStore as _, CheckpointStoreError, GcsConfig, GcsStore,
-    gcs::{AccessToken, AccessTokenProvider},
+    gcs::{AccessToken, AccessTokenProvider, Credential, RefreshingCredential},
 };
 
 const BUCKET: &str = "altitude-fixture";
 const EXPIRED_TOKEN: &str = "expired-fixture-token";
+const GENERATION_CANARY: &str = "canary-generation-secret";
 
 #[derive(Clone)]
 struct Object {
@@ -54,6 +55,8 @@ struct FakeGcs {
     // When set, an upload answers with metadata whose checksum cannot match the
     // body, as a provider that stored something else would.
     lie_on_upload: Arc<Mutex<bool>>,
+    // When set, the generation an upload reports, whatever was actually stored.
+    generation_override: Arc<Mutex<Option<String>>>,
     // When set, every request answers 500 with the received bearer token as its
     // body, as an endpoint that echoes a credential would.
     echo_bearer: Arc<Mutex<bool>>,
@@ -97,6 +100,10 @@ impl FakeGcs {
         *self.lie_on_upload.lock().unwrap() = lie;
     }
 
+    fn set_generation(&self, generation: Option<&str>) {
+        *self.generation_override.lock().unwrap() = generation.map(str::to_owned);
+    }
+
     fn set_echo(&self, echo: bool) {
         *self.echo_bearer.lock().unwrap() = echo;
     }
@@ -110,22 +117,47 @@ impl FakeGcs {
     }
 }
 
-/// A credential source that caches like an SDK does: a normal request answers
-/// the cache, and only a forced refresh drops it before the source is asked.
+#[derive(Clone)]
+struct FakeCredential {
+    secret: String,
+}
+
+impl Credential for FakeCredential {
+    fn fetch(&self) -> BoxFuture<'static, Result<String, CheckpointStoreError>> {
+        let secret = self.secret.clone();
+        Box::pin(async move { Ok(secret) })
+    }
+}
+
+/// A credential source that shares the production [`RefreshingCredential`], so a
+/// forced refresh replaces the slot later ordinary calls read, and a test can
+/// assert that a second request needs no second force.
 struct FakeTokens {
-    source: Vec<String>,
-    fetched: AtomicUsize,
-    cache: Mutex<Option<String>>,
+    credential: Arc<RefreshingCredential<FakeCredential>>,
     calls: AtomicUsize,
     forced: AtomicUsize,
 }
 
 impl FakeTokens {
     fn new(secrets: &[&str]) -> Arc<Self> {
+        let secrets: Arc<Vec<String>> = Arc::new(secrets.iter().map(|s| s.to_string()).collect());
+        let source = secrets.clone();
+        let index = Arc::new(AtomicUsize::new(0));
+        let counter = index.clone();
+        let rebuild: Arc<dyn Fn() -> Result<FakeCredential, CheckpointStoreError> + Send + Sync> =
+            Arc::new(move || {
+                let position = counter.fetch_add(1, Ordering::SeqCst);
+                let secret = source
+                    .get(position)
+                    .or_else(|| source.last())
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(FakeCredential { secret })
+            });
+        // Building the credentials takes the first source value, as ADC does.
+        let initial = rebuild().unwrap();
         Arc::new(Self {
-            source: secrets.iter().map(|secret| secret.to_string()).collect(),
-            fetched: AtomicUsize::new(0),
-            cache: Mutex::new(None),
+            credential: RefreshingCredential::new(initial, rebuild),
             calls: AtomicUsize::new(0),
             forced: AtomicUsize::new(0),
         })
@@ -138,11 +170,6 @@ impl FakeTokens {
     fn forced(&self) -> usize {
         self.forced.load(Ordering::SeqCst)
     }
-
-    /// Drop the cache as an SDK does when the token it holds has expired.
-    fn expire(&self) {
-        *self.cache.lock().unwrap() = None;
-    }
 }
 
 impl AccessTokenProvider for FakeTokens {
@@ -153,21 +180,12 @@ impl AccessTokenProvider for FakeTokens {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if force_refresh {
             self.forced.fetch_add(1, Ordering::SeqCst);
-            *self.cache.lock().unwrap() = None;
         }
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(secret) = cache.clone() {
-            return Box::pin(async move { Ok(AccessToken { secret }) });
-        }
-        let index = self.fetched.fetch_add(1, Ordering::SeqCst);
-        let secret = self
-            .source
-            .get(index)
-            .or_else(|| self.source.last())
-            .cloned()
-            .unwrap_or_default();
-        *cache = Some(secret.clone());
-        Box::pin(async move { Ok(AccessToken { secret }) })
+        let credential = self.credential.clone();
+        Box::pin(async move {
+            let secret = credential.fetch(force_refresh).await?;
+            Ok(AccessToken { secret })
+        })
     }
 }
 
@@ -247,10 +265,16 @@ async fn upload(
             generation,
         },
     );
+    let reported = state
+        .generation_override
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| generation.to_string());
     json_response(json!({
         "name": name,
         "bucket": BUCKET,
-        "generation": generation.to_string(),
+        "generation": reported,
         "size": body.len().to_string(),
         "md5Hash": committed,
     }))
@@ -349,6 +373,24 @@ fn object_key(reference: &CheckpointRef) -> String {
         .split_once('/')
         .map(|(_, key)| key.split('#').next().unwrap().to_owned())
         .unwrap()
+}
+
+/// The same reference with its recorded generation replaced, for the pinned-read
+/// cases.
+fn with_version(reference: &CheckpointRef, version: &str) -> CheckpointRef {
+    let key = reference
+        .to_string()
+        .split_once(':')
+        .unwrap()
+        .1
+        .split('#')
+        .next()
+        .unwrap()
+        .to_owned();
+    CheckpointRef::parse(&format!(
+        "gcs:{key}#blake3={}&length=1&version={version}",
+        "a".repeat(64)
+    ))
 }
 
 #[tokio::test]
@@ -483,33 +525,95 @@ async fn bytes_that_do_not_match_the_manifest_are_refused() {
 }
 
 #[tokio::test]
-async fn an_expired_token_is_refreshed_once_but_ordinary_rotation_is_not_forced() {
+async fn a_rejected_token_is_replaced_so_a_later_request_needs_no_second_force() {
     let (_, endpoint, server) = start_fake_gcs().await;
     let root = tempfile::tempdir().unwrap();
     let tokens = FakeTokens::new(&[EXPIRED_TOKEN, "fresh-token"]);
     let body = b"a capture stored across a token rotation".to_vec();
-    let reference = store(&endpoint, root.path(), tokens.clone())
+    let store = store(&endpoint, root.path(), tokens.clone());
+    let reference = store
         .put(stage(root.path(), &body).await, "task-token")
         .await
         .unwrap();
     // The first token was refused and the store asked for a forced refresh, not
     // the same cached token again; the retry is bounded to one.
     assert_eq!(tokens.forced(), 1);
-    assert!(reference.to_string().starts_with("gcs:"));
 
-    // An ordinary rotation refreshes through the provider without a forced
-    // rebuild: the store holds no token cache of its own.
-    let tokens = FakeTokens::new(&["first-token", "second-token"]);
+    // The forced refresh replaced the shared credential, so a later request on
+    // the same store is served from the fresh one without forcing again.
+    let restored = store.get(&reference).await.unwrap();
+    assert_eq!(fs::read(&restored).await.unwrap(), body);
+    assert_eq!(tokens.forced(), 1);
+    assert!(tokens.calls() >= 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_valid_token_needs_no_forced_refresh() {
+    let (_, endpoint, server) = start_fake_gcs().await;
+    let root = tempfile::tempdir().unwrap();
+    let tokens = FakeTokens::new(&["fixture-token"]);
     let store = store(&endpoint, root.path(), tokens.clone());
-    let body = b"another capture".to_vec();
-    let staged = stage(root.path(), &body).await;
-    store.put(staged, "task-rotated").await.unwrap();
-    tokens.expire();
-    let staged = stage(root.path(), &body).await;
-    let rotated = store.put(staged, "task-rotated-2").await.unwrap();
-    assert!(rotated.to_string().starts_with("gcs:"));
+    let body = b"an ordinary capture".to_vec();
+    let reference = store
+        .put(stage(root.path(), &body).await, "task-ordinary")
+        .await
+        .unwrap();
+    let _ = store.get(&reference).await.unwrap();
     assert_eq!(tokens.forced(), 0);
-    assert!(tokens.calls() >= 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_malformed_committed_generation_is_refused_without_losing_the_source() {
+    let (state, endpoint, server) = start_fake_gcs().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]));
+    for (index, generation) in ["0", "not-a-number", "", GENERATION_CANARY]
+        .iter()
+        .enumerate()
+    {
+        state.set_generation(Some(generation));
+        let staged = stage(root.path(), b"a capture").await;
+        let key = format!("task-bad-generation-{index}");
+        let error = store.put(staged.clone(), &key).await.unwrap_err();
+        if !generation.is_empty() {
+            assert!(
+                !error.to_string().contains(generation),
+                "a refused generation must not echo its value: {error}"
+            );
+        }
+        // A refused upload leaves the only copy where it is.
+        assert!(staged.exists(), "a refused generation must keep the source");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_reference_with_a_bad_generation_is_refused_without_disclosure() {
+    let (_, endpoint, server) = start_fake_gcs().await;
+    let root = tempfile::tempdir().unwrap();
+    let store = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]));
+    let reference = store
+        .put(
+            stage(root.path(), b"a pinned capture").await,
+            "task-bad-pin",
+        )
+        .await
+        .unwrap();
+    for version in ["0", "not-a-number", GENERATION_CANARY, "12&34"] {
+        let bad = with_version(&reference, version);
+        let read = store.get(&bad).await.unwrap_err();
+        assert!(
+            !read.to_string().contains(GENERATION_CANARY),
+            "a refused generation must not disclose its value: {read}"
+        );
+        let remove = store.remove(&bad).await.unwrap_err();
+        assert!(
+            !remove.to_string().contains(GENERATION_CANARY),
+            "a refused generation must not disclose its value: {remove}"
+        );
+    }
     server.abort();
 }
 
