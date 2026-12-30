@@ -1,6 +1,10 @@
 use std::{
-    fs as std_fs, io,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    fs as std_fs,
+    io::{self, Write},
+    os::unix::{
+        fs::{OpenOptionsExt, symlink},
+        net::UnixListener,
+    },
     path::{Component, Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
@@ -25,7 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     config::Config,
-    credentials::{freshness, profile_recipe, renewal},
+    credentials::{freshness, keeper, profile_recipe, renewal},
     instance,
     isolation::{
         self, IsolationEngine, ProfileRecipe, TestbedIsolation, capacity::available_bytes,
@@ -471,6 +475,7 @@ pub(super) async fn run(
         grant,
         key,
     };
+    cleanup_turn_profile_staging(base);
     let mut term = signal(SignalKind::terminate())?;
     let mut interval = time::interval(HEARTBEAT_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -873,18 +878,14 @@ async fn run_turn(
     base: &Config,
     offer: &Offer,
 ) -> io::Result<Completion> {
-    let config = turn_config(base, &offer.turn);
+    let mut config = turn_config(base, &offer.turn);
     if offer.revision.is_none() && !config.database_path().try_exists()? {
         return Err(io::Error::other(
             "this worker lost its turn journal; refusing to run the task twice",
         ));
     }
     let _instance = instance::Instance::claim(&config.database_path()).map_err(io::Error::other)?;
-    let prepared = async {
-        apply_assigned_profile(admission, base, offer).await?;
-        prepare_turn(base, &config, offer).await
-    }
-    .await;
+    let prepared = prepare_turn(base, &config, offer).await;
     let (state, task_id) = match prepared {
         Ok(prepared) => prepared,
         Err(error) if offer.revision.is_some() => {
@@ -897,32 +898,35 @@ async fn run_turn(
     // it accepts, so a checkpoint that cannot be fetched or verified is a decline rather
     // than a turn that starts from an empty workspace. The restore happens only while the
     // turn is unlaunched: a redelivery of an already-accepted turn returns the journal's
-    // existing output instead of restaging the input over it.
+    // existing output instead of restaging the input over it. The same boundary keeps a
+    // late replay from fetching a sign-in that expired after the turn was accepted.
     if !local_launch_claimed(&state, &task_id).await? {
-        if let Some(handle) = &offer.checkpoint
-            && let Err(error) =
-                restore_checkpoint(admission, &config, &state, &task_id, offer, handle).await
-        {
-            if offer.revision.is_some() {
-                admission.confirm_decision(offer, false).await?;
+        let unlaunched = async {
+            let (turn_config, overlay) =
+                apply_assigned_profile(admission, &config, base, offer).await?;
+            if let Some(handle) = &offer.checkpoint {
+                restore_checkpoint(admission, &turn_config, &state, &task_id, offer, handle)
+                    .await?;
             }
-            return Err(error);
-        }
-        let engine = TestbedIsolation::new(&config).into_worker_host();
-        let ready = async {
-            preflight_channel(&config)?;
+            let engine = TestbedIsolation::new(&turn_config).into_worker_host();
+            preflight_channel(&turn_config)?;
             let mut prepared = isolation::prepare(engine.clone());
             wait_until_ready(&mut prepared)
                 .await
-                .map_err(io::Error::other)
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>((turn_config, engine, overlay))
         }
         .await;
-        if let Err(error) = ready {
-            if offer.revision.is_some() {
-                admission.confirm_decision(offer, false).await?;
+        let (turn_config, engine, _overlay) = match unlaunched {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if offer.revision.is_some() {
+                    admission.confirm_decision(offer, false).await?;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
+        config = turn_config;
         admission.confirm_decision(offer, true).await?;
         // Once the runner records StartClaimed in this locked journal, even
         // interrupted preparation may have external effects. Only a complete
@@ -1048,9 +1052,10 @@ async fn run_turn(
 
 async fn apply_assigned_profile(
     admission: &ClientAdmission<'_>,
+    turn_config: &Config,
     base: &Config,
     offer: &Offer,
-) -> io::Result<()> {
+) -> io::Result<(Config, Option<TurnProfileOverlay>)> {
     let settings = base
         .settings_if_written()
         .ok_or_else(|| io::Error::other("missing worker project settings"))?;
@@ -1073,25 +1078,67 @@ async fn apply_assigned_profile(
     // Profiles without an access-only rendering (and deployment-managed
     // credentials such as environment keys) are not fetched or touched.
     if recipe.sign_in_without_renewal.is_none() || recipe.sign_in_file.is_none() {
-        return Ok(());
+        return Ok((turn_config.clone(), None));
     }
     let Some(delivery) = admission.profile(offer).await? else {
-        return Ok(());
+        return Ok((turn_config.clone(), None));
     };
-    write_profile_delivery(base, &recipe, &delivery).await?;
+    let (config, overlay) =
+        stage_profile_delivery(turn_config, base, &recipe, &delivery, &offer.turn).await?;
     tracing::info!(
         profile = %recipe.profile,
         turn = %offer.turn,
         "received the coordinator's access-only credential profile"
     );
-    Ok(())
+    Ok((config, Some(overlay)))
 }
 
-async fn write_profile_delivery(
+struct TurnProfileOverlay {
+    path: PathBuf,
+}
+
+impl Drop for TurnProfileOverlay {
+    fn drop(&mut self) {
+        match std_fs::remove_dir_all(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "could not remove a turn's credential profile overlay"
+                );
+            }
+        }
+    }
+}
+
+fn turn_profile_staging(base: &Config) -> PathBuf {
+    base.data_dir().join("turn-profiles")
+}
+
+fn cleanup_turn_profile_staging(base: &Config) {
+    let path = turn_profile_staging(base);
+    match std_fs::remove_dir_all(&path) {
+        Ok(()) => tracing::info!(path = %path.display(), "removed leftover turn profile overlays"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not remove leftover turn profile overlays"
+            );
+        }
+    }
+}
+
+async fn stage_profile_delivery(
+    turn_config: &Config,
     base: &Config,
     recipe: &ProfileRecipe,
     delivery: &ProfileDelivery,
-) -> io::Result<()> {
+    turn: &str,
+) -> io::Result<(Config, TurnProfileOverlay)> {
     if delivery.profile != recipe.profile || delivery.files.len() != 1 {
         return Err(bad_response());
     }
@@ -1113,8 +1160,6 @@ async fn write_profile_delivery(
         return Err(bad_response());
     }
     let contents = String::from_utf8(decoded).map_err(|_| bad_response())?;
-    // Defense in depth: the received file must already be the access-only
-    // rendering and still carry a live deadline.
     let Some(rewrite) = recipe.sign_in_without_renewal else {
         return Err(bad_response());
     };
@@ -1133,14 +1178,42 @@ async fn write_profile_delivery(
             "the delivered credential profile has expired",
         ));
     }
-    let root = base.profile_dir(&recipe.profile);
+    if Path::new(turn)
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(bad_response());
+    }
+    let root = turn_profile_staging(base).join(turn);
+    private_directory(&turn_profile_staging(base))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    match std_fs::remove_dir_all(&root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     private_directory(&root).map_err(|error| io::Error::other(error.to_string()))?;
-    let target = root.join(expected);
-    if !target.starts_with(&root) {
+    let overlay = TurnProfileOverlay { path: root.clone() };
+    let config = turn_config.clone().with_profiles_dir(root.clone());
+    for profile in keeper::profiles(base) {
+        if profile == "turn-profiles" || profile.starts_with("turn-profiles/") {
+            continue;
+        }
+        let Some(source) = base.profile_dir(&profile).parent().map(Path::to_owned) else {
+            continue;
+        };
+        if source.is_dir() {
+            copy_profile_tree(&source, &root.join(&profile))?;
+        }
+    }
+    let profile_root = config.profile_dir(&recipe.profile);
+    private_directory(&profile_root).map_err(|error| io::Error::other(error.to_string()))?;
+    let target = profile_root.join(expected);
+    if !target.starts_with(&profile_root) {
         return Err(bad_response());
     }
     if let Some(parent) = target.parent()
-        && parent != root
+        && parent != profile_root
     {
         private_directory(parent).map_err(|error| io::Error::other(error.to_string()))?;
     }
@@ -1149,17 +1222,58 @@ async fn write_profile_delivery(
         target.file_name().unwrap_or_default().to_string_lossy(),
         Uuid::new_v4()
     ));
-    let result = async {
-        fs::write(&arriving, contents.as_bytes()).await?;
-        fs::set_permissions(&arriving, std_fs::Permissions::from_mode(0o600)).await?;
-        fs::rename(&arriving, &target).await?;
-        Ok::<(), io::Error>(())
+    let write = (|| -> io::Result<()> {
+        let mut file = std_fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&arriving)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std_fs::rename(&arriving, &target)?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = std_fs::remove_file(&arriving);
+        return Err(error);
     }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(&arriving).await;
+    Ok((config, overlay))
+}
+
+fn copy_profile_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let metadata = std_fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        if let Some(parent) = target.parent() {
+            private_directory(parent).map_err(|error| io::Error::other(error.to_string()))?;
+        }
+        let link = std_fs::read_link(source)?;
+        symlink(link, target)?;
+        return Ok(());
     }
-    result
+    if metadata.is_dir() {
+        private_directory(target).map_err(|error| io::Error::other(error.to_string()))?;
+        for entry in std_fs::read_dir(source)? {
+            let entry = entry?;
+            copy_profile_tree(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if metadata.is_file() {
+        if let Some(parent) = target.parent() {
+            private_directory(parent).map_err(|error| io::Error::other(error.to_string()))?;
+        }
+        let mut source_file = std_fs::File::open(source)?;
+        let mut target_file = std_fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)?;
+        io::copy(&mut source_file, &mut target_file)?;
+        target_file.sync_all()?;
+        std_fs::set_permissions(target, metadata.permissions())?;
+    }
+    Ok(())
 }
 
 fn turn_config(base: &Config, turn: &str) -> Config {
@@ -1405,6 +1519,20 @@ fn preflight_channel(config: &Config) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::StatusCode,
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use reqwest::Url;
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::task::JoinHandle;
 
     #[tokio::test]
     async fn an_existing_journal_is_not_itself_a_launch() {
@@ -1523,9 +1651,829 @@ mod tests {
         engine.remove("sandbox".to_owned()).await.unwrap();
     }
 
+    type MockSeen = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    async fn mock_worker(
+        State((seen, coordinator)): State<(MockSeen, String)>,
+        Json(value): Json<serde_json::Value>,
+    ) -> Response {
+        seen.lock().unwrap().push(value.clone());
+        let action = value["action"].as_str().unwrap_or_default();
+        match action {
+            "challenge" => Json(serde_json::json!({
+                "version": 1,
+                "status": "worker_challenge",
+                "id": uuid::Uuid::new_v4(),
+                "coordinator": coordinator,
+            }))
+            .into_response(),
+            "decide" => {
+                let accept = value["decision"]["accept"].as_bool().unwrap_or(false);
+                Json(serde_json::json!({
+                    "version": 1,
+                    "status": if accept { "worker_turn_started" } else { "worker_turn_declined" },
+                    "turn": value["decision"]["turn"],
+                }))
+                .into_response()
+            }
+            "transfer" => Json(serde_json::json!({
+                "version": 1,
+                "status": "worker_refused",
+            }))
+            .into_response(),
+            "profile" => (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "version": 1,
+                    "status": "worker_refused",
+                })),
+            )
+                .into_response(),
+            _ => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "version": 1,
+                    "status": "worker_refused",
+                })),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn mock_coordinator() -> (Url, MockSeen, JoinHandle<()>) {
+        use tokio::net::TcpListener;
+        let seen: MockSeen = Default::default();
+        let coordinator = iroh::SecretKey::generate().public().to_string();
+        let router = Router::new()
+            .route("/worker", post(mock_worker))
+            .with_state((seen.clone(), coordinator));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let endpoint = Url::parse(&format!("http://{address}/worker")).unwrap();
+        (endpoint, seen, server)
+    }
+
+    fn mock_admission<'a>(
+        endpoint: Url,
+        worker: &'a str,
+        grant: &'a str,
+        key: &'a iroh::SecretKey,
+    ) -> super::ClientAdmission<'a> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        super::ClientAdmission {
+            client: client.clone(),
+            transfer_client: client,
+            endpoint,
+            worker,
+            grant,
+            key,
+        }
+    }
+
+    fn mock_offer(
+        root: &Path,
+        revision: Option<i64>,
+    ) -> (super::Config, super::Config, super::Offer) {
+        use crate::agent::AgentKind;
+        use std::fs;
+        let base = super::Config::at(root.join("config"), root.join("data"), root.join("cache"));
+        fs::create_dir_all(base.settings_path().parent().unwrap()).unwrap();
+        fs::write(
+            base.settings_path(),
+            "[defaults]\nagent = \"claude\"\n[[projects]]\nid = \"demo\"\nname = \"demo\"\n",
+        )
+        .unwrap();
+        let offer = super::Offer {
+            task: "task".into(),
+            project: "demo".into(),
+            intent: "Run the turn".into(),
+            agent: AgentKind::Claude,
+            conversation: "conversation".into(),
+            operator: "operator".into(),
+            worker: "https-worker".into(),
+            turn: "worker-turn".into(),
+            revision,
+            opening: None,
+            checkpoint: None,
+            transfer_algorithm: None,
+            compression: None,
+        };
+        let config = super::turn_config(&base, &offer.turn);
+        (base, config, offer)
+    }
+
     #[tokio::test]
-    async fn a_delivered_profile_writes_only_the_access_only_sign_in() {
-        use super::{Config, ProfileDelivery, write_profile_delivery};
+    async fn late_replay_serves_the_journal_without_fetching_expired_auth() {
+        use crate::credentials::freshness;
+        use crate::task::TaskHistoryEvent;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let (base, config, mut offer) = mock_offer(root.path(), Some(7));
+        let profile = base.profile_dir("agents/claude");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            profile.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "expired-access",
+                    "refreshToken": "expired-refresh",
+                    "expiresAt": freshness::now_ms() - 1_000,
+                    "refreshTokenExpiresAt": freshness::now_ms() - 1_000,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (endpoint, seen, server) = mock_coordinator().await;
+        let key = iroh::SecretKey::generate();
+        let worker = "https-worker".to_owned();
+        let grant = "a".repeat(64);
+        let admission = mock_admission(endpoint, &worker, &grant, &key);
+        let state = super::TaskState::open(&config, None).await.unwrap();
+        let (_, task_id) = super::prepare_turn(&base, &config, &offer).await.unwrap();
+        let capsule_path = config.capsules_dir().join("journal.capsule");
+        fs::create_dir_all(capsule_path.parent().unwrap()).unwrap();
+        let checkpoint = b"journal checkpoint bytes";
+        fs::write(&capsule_path, checkpoint).unwrap();
+        state
+            .append_events(
+                &task_id,
+                &[
+                    TaskHistoryEvent::StartClaimed {
+                        claim_id: "claim".into(),
+                        owner: "this-worker".into(),
+                    },
+                    TaskHistoryEvent::CapsuleSaved {
+                        has_sandbox: false,
+                        has_capsule: true,
+                        capsule_path: capsule_path.to_string_lossy().into_owned(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        offer.revision = None;
+        let completion = super::run_turn(&admission, &base, &offer).await.unwrap();
+        assert_eq!(completion.task, "task");
+        let decoded = STANDARD.decode(&completion.capsule_base64).unwrap();
+        assert_eq!(decoded, checkpoint);
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.iter().any(|request| request["action"] == "profile"),
+            "a launched late replay fetched coordinator auth"
+        );
+        assert!(seen.iter().any(|request| request["action"] == "transfer"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unlaunched_profile_failure_declines_the_fresh_turn() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let (base, _config, offer) = mock_offer(root.path(), Some(7));
+        let profile = base.profile_dir("agents/claude");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".credentials.json"), "coordinator-owned").unwrap();
+        let (endpoint, seen, server) = mock_coordinator().await;
+        let key = iroh::SecretKey::generate();
+        let worker = "https-worker".to_owned();
+        let grant = "a".repeat(64);
+        let admission = mock_admission(endpoint, &worker, &grant, &key);
+        assert!(super::run_turn(&admission, &base, &offer).await.is_err());
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|request| request["action"] == "profile"),
+            "unlaunched work never fetched its coordinator profile"
+        );
+        let declined = seen
+            .iter()
+            .any(|request| request["action"] == "decide" && request["decision"]["accept"] == false);
+        assert!(
+            declined,
+            "a fresh preparation failure did not decline the turn"
+        );
+        assert!(
+            !base
+                .cache_dir()
+                .join("turn-profiles")
+                .join(&offer.turn)
+                .exists()
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_cold_coordinators_serve_the_rotated_profile_to_a_separate_worker() {
+        use super::{
+            Config, Offer, ProfileDelivery, ServeSettings, TaskState, profile_recipe,
+            stage_profile_delivery, turn_config,
+        };
+        use crate::remote::host::serve::settings::{CredentialSettings, WorkersSettings};
+        use crate::{
+            agent::{AgentEngines, AgentKind},
+            credentials::{
+                freshness,
+                renewal::{self, RenewalOutcome},
+            },
+            project::Project,
+            remote::host::serve::worker_https::{
+                self, Operation, ProfileSubject, Request, signing_bytes,
+            },
+            task::{
+                TaskDraft,
+                store::{StoreKind, StoreSettings, WorkerTurnBinding},
+            },
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use iroh::SecretKey;
+        use sqlx::postgres::PgConnectOptions;
+        use std::{env, fs};
+
+        let Ok(url) = env::var("ALTITUDE_TEST_POSTGRES") else {
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&url)
+            .await
+            .expect("the fixture server");
+        let schema = format!("altitude_alt120_worker_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .expect("a fixture schema");
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let dsn = format!("{url}{separator}options=-csearch_path%3D{schema}");
+        dsn.parse::<PgConnectOptions>()
+            .expect("the isolated DSN is a postgres DSN");
+        let variable = format!(
+            "ALTITUDE_TEST_POSTGRES_ALT120_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        // SAFETY: the Postgres fixture runs alone and this variable is unique to it.
+        unsafe { env::set_var(&variable, &dsn) };
+        let store = StoreSettings {
+            kind: StoreKind::Postgres,
+            url_env: Some(variable.clone()),
+        };
+        let result: Result<(), String> = async {
+            let pool = sqlx::PgPool::connect(&dsn)
+                .await
+                .map_err(|error| error.to_string())?;
+            sqlx::raw_sql(include_str!("../../../../task/store/postgres_schema.sql"))
+                .execute(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            drop(pool);
+
+            let root1 = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let coordinator1 = Config::at(
+                root1.path().join("config"),
+                root1.path().join("data"),
+                root1.path().join("cache"),
+            )
+            .serve();
+            let operator = SecretKey::generate().public().to_string();
+            let profile1 = coordinator1
+                .for_operator(&operator)
+                .map_err(|error| error.to_string())?
+                .profile_dir("agents/claude");
+            fs::create_dir_all(&profile1).map_err(|error| error.to_string())?;
+            let now = freshness::now_ms();
+            let credential = |expires_at: i64, refresh_until: i64, access: &str, refresh: &str| {
+                serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": access,
+                        "refreshToken": refresh,
+                        "expiresAt": expires_at,
+                        "refreshTokenExpiresAt": refresh_until,
+                    }
+                })
+                .to_string()
+            };
+            fs::write(
+                profile1.join(".credentials.json"),
+                credential(
+                    now + 60_000,
+                    now + 7_200_000,
+                    "pg-old-access",
+                    "pg-old-refresh",
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            fs::write(
+                profile1.join(".claude.json"),
+                r#"{"unrelated":"pg-unrelated-profile-secret"}"#,
+            )
+            .map_err(|error| error.to_string())?;
+            let rotated = root1.path().join("rotated.json");
+            fs::write(
+                &rotated,
+                credential(
+                    now + 3_600_000,
+                    now + 7_200_000,
+                    "pg-renewed-access",
+                    "pg-renewed-refresh",
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            let hook = root1.path().join("rotate.sh");
+            fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\ncat '{}' > \"$ALTITUDE_CREDENTIAL_PROFILE/.credentials.json\"\n",
+                    rotated.display()
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            let settings = ServeSettings {
+                workers: Some(WorkersSettings {
+                    https_url: Some("https://coordinator.example/worker".into()),
+                    provision: "true".into(),
+                    deprovision: "true".into(),
+                    max: 2,
+                    provision_timeout_secs: 5,
+                    deprovision_timeout_secs: 5,
+                    enqueue: None,
+                    enqueue_timeout_secs: 30,
+                }),
+                credentials: Some(CredentialSettings {
+                    renew: Some(format!("sh {}", hook.display())),
+                    renew_timeout_secs: 5,
+                    pass_timeout_secs: 10,
+                }),
+                store: Some(store.clone()),
+                ..ServeSettings::default()
+            };
+            let pass = renewal::run_once(&coordinator1, &settings)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !pass.outcomes.iter().any(|(profile, outcome)| {
+                profile == "agents/claude" && matches!(outcome, RenewalOutcome::Renewed { .. })
+            }) {
+                return Err("the postgres renewal did not rotate".into());
+            }
+
+            let root2 = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let coordinator2 = Config::at(
+                root2.path().join("config"),
+                root2.path().join("data"),
+                root2.path().join("cache"),
+            )
+            .serve();
+            let scoped2 = coordinator2
+                .for_operator(&operator)
+                .map_err(|error| error.to_string())?;
+            if scoped2.profile_dir("agents/claude").exists() {
+                return Err("the second coordinator root has a credential file".into());
+            }
+            let state = TaskState::open(&coordinator2, settings.store.as_ref())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut project = Project::new("fixture");
+            project.agent = Some(AgentKind::Claude);
+            let task = state
+                .create(
+                    TaskDraft {
+                        intent: "run one claude turn".into(),
+                        project,
+                        operator_id: operator.clone(),
+                        operator_label: "Operator".into(),
+                        host: "fixture".into(),
+                        agent_kind: Some(AgentKind::Claude),
+                        agent_conversation_id: Some("conversation".into()),
+                    },
+                    None,
+                    &[],
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let claim = uuid::Uuid::new_v4().to_string();
+            let worker = format!("https-{claim}");
+            state
+                .claim_start(&task.id, &claim, &worker)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("the task claim failed")?;
+            if !WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Err("the worker turn launch failed".into());
+            }
+            let grant = worker_https::mint_grant(coordinator2.data_dir(), &worker)
+                .map_err(|error| error.to_string())?;
+            let key = SecretKey::generate();
+            let challenge = |operation| {
+                let config = coordinator2.clone();
+                let settings = settings.clone();
+                let grant = grant.clone();
+                let worker = worker.clone();
+                async move {
+                    worker_https::execute(
+                        &config,
+                        &settings,
+                        &grant,
+                        Request::Challenge { worker, operation },
+                    )
+                    .await
+                }
+            };
+            let (value, accepted) = challenge(Operation::Register)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !accepted {
+                return Err("worker registration challenge refused".into());
+            }
+            let id = uuid::Uuid::parse_str(value["id"].as_str().unwrap()).unwrap();
+            let audience: iroh::EndpointId =
+                value["coordinator"].as_str().unwrap().parse().unwrap();
+            let signature = key.sign(&signing_bytes(
+                id,
+                audience,
+                &worker,
+                Operation::Register,
+                key.public(),
+            ));
+            let (admitted, accepted) = worker_https::execute(
+                &coordinator2,
+                &settings,
+                &grant,
+                Request::Prove {
+                    worker: worker.clone(),
+                    operation: Operation::Register,
+                    id,
+                    key: key.public(),
+                    signature,
+                    receipt: None,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if !accepted {
+                return Err("worker registration refused".into());
+            }
+            let offer: Offer = serde_json::from_value(admitted["offer"].clone())
+                .map_err(|error| error.to_string())?;
+            let subject = ProfileSubject {
+                task: offer.task.clone(),
+                turn: offer.turn.clone(),
+            };
+            let (value, accepted) = challenge(Operation::Profile)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !accepted {
+                return Err("profile challenge refused".into());
+            }
+            let id = uuid::Uuid::parse_str(value["id"].as_str().unwrap()).unwrap();
+            let audience: iroh::EndpointId =
+                value["coordinator"].as_str().unwrap().parse().unwrap();
+            let signature = key.sign(&subject.signing_bytes(id, audience, &worker, key.public()));
+            let (value, accepted) = worker_https::execute(
+                &coordinator2,
+                &settings,
+                &grant,
+                Request::Profile {
+                    worker: worker.clone(),
+                    id,
+                    key: key.public(),
+                    signature,
+                    subject: subject.clone(),
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if !accepted || value["status"] != "worker_profile" {
+                return Err(format!("profile route refused: {value}"));
+            }
+            let delivery: ProfileDelivery = serde_json::from_value(value["profile"].clone())
+                .map_err(|error| error.to_string())?;
+            if delivery.profile != "agents/claude"
+                || delivery.files.len() != 1
+                || delivery.files[0].path != ".credentials.json"
+            {
+                return Err("profile route returned unexpected files".into());
+            }
+            let delivered = STANDARD
+                .decode(&delivery.files[0].contents)
+                .map_err(|error| error.to_string())?;
+            let delivered = String::from_utf8(delivered).map_err(|error| error.to_string())?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&delivered).map_err(|error| error.to_string())?;
+            if parsed["claudeAiOauth"]["accessToken"] != "pg-renewed-access" {
+                return Err("the bound worker did not receive the rotated access token".into());
+            }
+            if parsed["claudeAiOauth"].get("refreshToken").is_some()
+                || parsed["claudeAiOauth"]
+                    .get("refreshTokenExpiresAt")
+                    .is_some()
+            {
+                return Err("the delivered profile carried refresh material".into());
+            }
+            let receipts = format!("{admitted}{value}");
+            for secret in [
+                "pg-old-access",
+                "pg-old-refresh",
+                "pg-renewed-refresh",
+                "pg-unrelated-profile-secret",
+            ] {
+                if receipts.contains(secret) || delivered.contains(secret) {
+                    return Err(format!("a receipt exposed {secret}"));
+                }
+            }
+            let worker_secret = fs::read_to_string(coordinator2.data_dir().join("workers.secret"))
+                .map_err(|error| error.to_string())?;
+            if receipts.contains(worker_secret.trim()) {
+                return Err("a receipt exposed the coordinator worker secret".into());
+            }
+            let (value, accepted) = challenge(Operation::Profile)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !accepted {
+                return Err("wrong-turn profile challenge refused".into());
+            }
+            let id = uuid::Uuid::parse_str(value["id"].as_str().unwrap()).unwrap();
+            let audience: iroh::EndpointId =
+                value["coordinator"].as_str().unwrap().parse().unwrap();
+            let wrong = ProfileSubject {
+                task: offer.task.clone(),
+                turn: "worker-wrong".into(),
+            };
+            let signature = key.sign(&wrong.signing_bytes(id, audience, &worker, key.public()));
+            let (refused, accepted) = worker_https::execute(
+                &coordinator2,
+                &settings,
+                &grant,
+                Request::Profile {
+                    worker: worker.clone(),
+                    id,
+                    key: key.public(),
+                    signature,
+                    subject: wrong,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if accepted || refused["status"] != "worker_refused" {
+                return Err("the profile route accepted a wrong turn".into());
+            }
+            if [
+                "pg-old-access",
+                "pg-old-refresh",
+                "pg-renewed-refresh",
+                "pg-unrelated-profile-secret",
+            ]
+            .iter()
+            .any(|secret| refused.to_string().contains(secret))
+            {
+                return Err("the wrong-turn receipt exposed a credential".into());
+            }
+            if scoped2.profile_dir("agents/claude").exists() {
+                return Err("the second coordinator root materialized a credential file".into());
+            }
+
+            let root3 = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let worker_base = Config::at(
+                root3.path().join("config"),
+                root3.path().join("data"),
+                root3.path().join("cache"),
+            );
+            let worker_profile = worker_base.profile_dir("agents/claude");
+            fs::create_dir_all(&worker_profile).map_err(|error| error.to_string())?;
+            fs::write(
+                worker_profile.join(".claude.json"),
+                "worker-deployment-config",
+            )
+            .map_err(|error| error.to_string())?;
+            fs::write(
+                worker_profile.join(".credentials.json"),
+                "worker-deployment-credential",
+            )
+            .map_err(|error| error.to_string())?;
+            let recipe = profile_recipe("agents/claude", &AgentEngines::new())
+                .map_err(|error| error.to_string())?;
+            let (overlay_config, overlay) = stage_profile_delivery(
+                &turn_config(&worker_base, &offer.turn),
+                &worker_base,
+                &recipe,
+                &delivery,
+                &offer.turn,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let staged = fs::read_to_string(
+                overlay_config
+                    .profile_dir("agents/claude")
+                    .join(".credentials.json"),
+            )
+            .map_err(|error| error.to_string())?;
+            if !staged.contains("pg-renewed-access")
+                || staged.contains("pg-renewed-refresh")
+                || staged.contains("refreshToken")
+            {
+                return Err(
+                    "the separate worker profile did not receive the access-only token".into(),
+                );
+            }
+            if fs::read_to_string(
+                overlay_config
+                    .profile_dir("agents/claude")
+                    .join(".claude.json"),
+            )
+            .map_err(|error| error.to_string())?
+                != "worker-deployment-config"
+                || fs::read_to_string(worker_profile.join(".credentials.json"))
+                    .map_err(|error| error.to_string())?
+                    != "worker-deployment-credential"
+            {
+                return Err("staging changed deployment-owned worker profile files".into());
+            }
+            drop(overlay);
+            let persisted = fs::read_to_string(worker_profile.join(".credentials.json"))
+                .map_err(|error| error.to_string())?;
+            if persisted != "worker-deployment-credential"
+                || persisted.contains("pg-renewed-access")
+            {
+                return Err("the delivered token persisted in the worker base profile".into());
+            }
+            if worker_base
+                .data_dir()
+                .join("turn-profiles")
+                .join(&offer.turn)
+                .exists()
+            {
+                return Err("the turn overlay was not cleaned up".into());
+            }
+            Ok(())
+        }
+        .await;
+        unsafe { env::remove_var(&variable) };
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .expect("the fixture schema is dropped");
+        if let Err(error) = result {
+            panic!("postgres worker profile journey: {error}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delivered_token_turn_overlay_never_enters_the_capsule() {
+        use super::{Config, ProfileDelivery, stage_profile_delivery, turn_config};
+        use crate::{
+            agent::AgentEngines,
+            credentials::{freshness, profile_recipe},
+            isolation::{IsolationEngine, IsolationStatus, TestbedIsolation, Unwatched, prepare},
+            project::Project,
+            remote::host::serve::worker_turn::ProfileDeliveryFile,
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let profile_dir = base.profile_dir("agents/claude");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(profile_dir.join(".claude.json"), "deployment-owned").unwrap();
+        fs::write(
+            profile_dir.join(".credentials.json"),
+            "deployment-old-credential",
+        )
+        .unwrap();
+        let mut recipe = profile_recipe("agents/claude", &AgentEngines::new()).unwrap();
+        recipe.setup_command = "";
+        let now = freshness::now_ms();
+        let delivered_token = "delivered-sandbox-access-token";
+        let rendered = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": delivered_token,
+                "expiresAt": now + 3_600_000,
+                "scopes": ["user:inference"],
+            }
+        })
+        .to_string();
+        let delivery = ProfileDelivery {
+            profile: "agents/claude".into(),
+            files: vec![ProfileDeliveryFile {
+                path: ".credentials.json".into(),
+                contents: STANDARD.encode(rendered.as_bytes()),
+            }],
+        };
+        let turn = "worker-capsule";
+        let config = turn_config(&base, turn);
+        let (overlay_config, overlay) =
+            stage_profile_delivery(&config, &base, &recipe, &delivery, turn)
+                .await
+                .unwrap();
+        let engine = TestbedIsolation::new(&overlay_config).into_worker_host();
+        let mut status = prepare(engine.clone());
+        loop {
+            match &*status.borrow_and_update() {
+                IsolationStatus::Ready => break,
+                IsolationStatus::Failed(error) => {
+                    panic!("the testbed runtime did not prepare: {error}")
+                }
+                _ => {}
+            }
+            status.changed().await.unwrap();
+        }
+        engine
+            .provision(
+                "sandbox".to_owned(),
+                None,
+                Project::new("demo"),
+                vec![recipe],
+                Vec::new(),
+                &Unwatched,
+            )
+            .await
+            .unwrap();
+        let collected = root.path().join("collected-credential");
+        engine
+            .collect_file(
+                "sandbox".to_owned(),
+                "/altitude/claude/.credentials.json".into(),
+                collected.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            fs::read_to_string(&collected)
+                .unwrap()
+                .contains(delivered_token)
+        );
+        assert_eq!(
+            fs::read_to_string(profile_dir.join(".credentials.json")).unwrap(),
+            "deployment-old-credential"
+        );
+        let capsules = root.path().join("capsules");
+        engine
+            .stage_capsule(
+                "sandbox".to_owned(),
+                "turn.capsule".into(),
+                capsules.clone(),
+            )
+            .await
+            .unwrap();
+        let capsule = capsules.join("turn.capsule");
+        let archive = fs::read(&capsule).unwrap();
+        assert!(
+            !archive
+                .windows(delivered_token.len())
+                .any(|window| window == delivered_token.as_bytes()),
+            "the packed capsule carried the delivered access token"
+        );
+        let extracted = root.path().join("extracted");
+        fs::create_dir_all(&extracted).unwrap();
+        tar::Archive::new(fs::File::open(&capsule).unwrap())
+            .unpack(&extracted)
+            .unwrap();
+        let mut pending = vec![extracted];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_dir() {
+                    pending.push(path);
+                } else if kind.is_file() {
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        !bytes
+                            .windows(delivered_token.len())
+                            .any(|window| window == delivered_token.as_bytes()),
+                        "an extracted capsule file carried the delivered access token: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        engine.remove("sandbox".to_owned()).await.unwrap();
+        drop(overlay);
+        assert!(!base.data_dir().join("turn-profiles").join(turn).exists());
+        assert_eq!(
+            fs::read_to_string(profile_dir.join(".credentials.json")).unwrap(),
+            "deployment-old-credential"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delivered_profile_is_staged_in_a_private_turn_overlay_and_cleaned_up() {
+        use super::{
+            Config, ProfileDelivery, cleanup_turn_profile_staging, stage_profile_delivery,
+            turn_config,
+        };
         use crate::{
             agent::AgentEngines,
             credentials::{freshness, profile_recipe},
@@ -1562,14 +2510,20 @@ mod tests {
                 contents: STANDARD.encode(rendered.as_bytes()),
             }],
         };
-        write_profile_delivery(&base, &recipe, &delivery)
-            .await
-            .unwrap();
-        let written = fs::read_to_string(directory.join(".credentials.json")).unwrap();
+        let turn = "worker-turn";
+        let config = turn_config(&base, turn);
+        let (overlay_config, overlay) =
+            stage_profile_delivery(&config, &base, &recipe, &delivery, turn)
+                .await
+                .unwrap();
+        let overlay_root = base.data_dir().join("turn-profiles").join(turn);
+        let overlay_profile = overlay_config.profile_dir("agents/claude");
+        assert_eq!(overlay_profile, overlay_root.join("agents/claude/profile"));
+        let written = fs::read_to_string(overlay_profile.join(".credentials.json")).unwrap();
         assert!(written.contains("worker-access-token"));
         assert!(!written.contains("refreshToken"));
         assert_eq!(
-            fs::metadata(directory.join(".credentials.json"))
+            fs::metadata(overlay_profile.join(".credentials.json"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1577,16 +2531,26 @@ mod tests {
             0o600
         );
         assert_eq!(
-            fs::read_to_string(directory.join(".claude.json")).unwrap(),
+            fs::read_to_string(overlay_profile.join(".claude.json")).unwrap(),
             "deployment-owned"
         );
         assert_eq!(
-            fs::read_to_string(directory.join("unrelated.txt")).unwrap(),
+            fs::read_to_string(overlay_profile.join("unrelated.txt")).unwrap(),
             "unrelated-secret"
         );
+        assert_eq!(
+            fs::read_to_string(directory.join(".credentials.json")).unwrap(),
+            "old-worker-profile"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join(".claude.json")).unwrap(),
+            "deployment-owned"
+        );
+        drop(overlay);
+        assert!(!overlay_root.exists());
 
         // A profile that still carries renewal material or an extra unrelated file
-        // is refused and leaves the worker's current credential untouched.
+        // is refused and leaves both the deployment profile and any overlay untouched.
         let with_refresh = serde_json::json!({
             "claudeAiOauth": {
                 "accessToken": "leaked-access",
@@ -1603,7 +2567,7 @@ mod tests {
             }],
         };
         assert!(
-            write_profile_delivery(&base, &recipe, &unsafe_delivery)
+            stage_profile_delivery(&config, &base, &recipe, &unsafe_delivery, turn)
                 .await
                 .is_err()
         );
@@ -1618,12 +2582,23 @@ mod tests {
             ],
         };
         assert!(
-            write_profile_delivery(&base, &recipe, &extra_file)
+            stage_profile_delivery(&config, &base, &recipe, &extra_file, turn)
                 .await
                 .is_err()
         );
-        let unchanged = fs::read_to_string(directory.join(".credentials.json")).unwrap();
-        assert!(!unchanged.contains("leaked-access"));
-        assert!(unchanged.contains("worker-access-token"));
+        assert_eq!(
+            fs::read_to_string(directory.join(".credentials.json")).unwrap(),
+            "old-worker-profile"
+        );
+
+        // A restarted worker removes any staging left behind by an interrupted turn.
+        let stale = base
+            .data_dir()
+            .join("turn-profiles")
+            .join("worker-abandoned");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join(".credentials.json"), "stale").unwrap();
+        cleanup_turn_profile_staging(&base);
+        assert!(!stale.exists());
     }
 }

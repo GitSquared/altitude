@@ -269,8 +269,9 @@ An HTTPS worker fetches the renewed sign-in through the existing authenticated
 coordinator reads the durable `credential_profile` row on a cold invocation and
 returns only the provider's main sign-in file rendered access-only with
 `sign_in_without_renewal`: refresh material, `.claude.json`, unrelated profile
-files and coordinator secrets never travel to the worker. The worker writes that
-one file at mode 0600 into its profile directory and leaves deployment-owned
+files and coordinator secrets never travel to the worker. The worker stages that
+one file at mode 0600 in a private turn-scoped overlay, removes it on success,
+failure, decline and restart, and leaves the base profile, deployment-owned
 environment credentials and other profile files alone. Missing, expired, pending
 or terminal coordinator auth is refused rather than delivered; a worker declines
 a fresh turn it cannot authenticate. Profiles that have no access-only rendering

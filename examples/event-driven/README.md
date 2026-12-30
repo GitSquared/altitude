@@ -377,8 +377,11 @@ reaches a worker even when the coordinator has no local profile copy.
 The HTTPS response carries only the provider's main sign-in file, rendered
 strictly access-only: refresh material, `.claude.json`, unrelated profile files,
 coordinator environment values and worker/deployment secrets are not included.
-The worker writes just that file at mode 0600 over its own profile copy; it is
-never written to a task event, checkpoint or log. Missing, expired, pending or
+The worker stages just that file at mode 0600 into a private turn-scoped overlay
+of its profile copy, keeping deployment-owned files and environment credentials
+intact; the overlay is removed on success, failure, decline and restart, and the
+delivered bytes are never written into the base profile, a task event, a
+checkpoint or a log. Missing, expired, pending or
 terminal (revoked/expired/uncertain) coordinator auth fails closed for a profile
 whose recipe supports access-only rendering, and the worker declines a fresh turn
 it cannot prepare. Profiles without such a rendering, and deployments that rely
