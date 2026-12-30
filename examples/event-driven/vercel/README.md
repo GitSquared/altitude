@@ -229,26 +229,38 @@ pass_timeout_secs = 90
 `credentials: { renew: 'node /app/renew-claude.mjs', renewTimeoutSecs: 60, passTimeoutSecs: 90 }`.
 The hook receives a private temporary profile directory in
 `ALTITUDE_CREDENTIAL_PROFILE` and must update its sign-in files in place. Exit 0
-means rotated, 75 transient, 77 revoked, 78 expired; other hook exits are
-transient; output is discarded. No token is written to `serve.toml`. The pass
-budget caps total renewal work across profiles in one invocation.
+means rotated, 75 transient with an explicit no-rotation guarantee, 77 revoked, 78
+expired. The coordinator reads the staged result after any completed process,
+including non-zero exits, and preserves a changed valid rotated candidate before
+validation; any other non-zero exit, signal or timeout with no usable candidate
+is uncertain and fails closed instead of clearing pending and reusing a spent
+token. Output is discarded. No token is written to `serve.toml`. The pass budget
+caps total renewal work across profiles in one invocation.
 
 The native coordinator stores rotated profile files in the Postgres
-`credential_profile` table (initialized by `altitude serve store init`), under a
-session advisory lock and revision fence. It commits a `pending_at_ms` in-flight
-marker before calling the provider, retries the candidate commit while the
-candidate is held, and commits the rotation before validating the new deadline.
-If the commit is still unrecoverable, it leaves the pending marker and fails
-closed with a re-sign-in reason rather than reusing the possibly spent grant; a
-cold boot can restore the candidate only when a strictly newer local profile file
-is present, otherwise the marker fails closed. A cold boot with no local file
-restores the stored profile; transient failures persist a retry time and return a
-tick `retry_after_ms`; renewed/not-due credentials return the delay to their next
-due time so an idle deployment schedules a future wake. Revoked/expired grants
-persist a terminal fingerprint and are not retried until a strictly newer sign-in
-replaces the profile. The coordinator's temporary profile directory and hook copy
-are private (0700/0600) and removed after the invocation. The refresh token never
-enters the worker, checkpoint, task state, tick JSON or logs.
+`credential_profile` table (initialized by `altitude serve store init`). It uses
+short transaction-scoped lock attempts and a revision fence rather than a
+session-scoped advisory lock, so it is safe with transaction-pooling DSNs; database
+acquisition and lock attempts respect the pass deadline. Before the provider call
+it commits row ownership (`pending_at_ms`, `pending_until_ms`, `pending_owner`),
+and a concurrent invocation seeing an active claim returns retryable without a
+provider call. It retries the candidate commit while held and commits the rotation
+before validating the new deadline. If the commit remains unrecoverable, it
+attempts to record a terminal uncertain state (keeping the pending marker if that
+also fails) and fails closed with a re-sign-in reason rather than reusing the
+possibly spent grant. A cold boot can restore and commit the candidate only when
+a strictly newer local profile file is present; otherwise the pending/terminal
+uncertainty fails closed. A cold boot with no local file restores the stored
+profile; transient failures persist a retry time and return a tick `retry_after_ms`;
+renewed/not-due credentials return the delay to their next due time so an idle
+deployment schedules a future wake. Revoked/expired grants persist a terminal
+fingerprint and are not retried until a strictly newer sign-in replaces the
+profile. If a refresh result is uncertain, the coordinator quarantines a local
+credential file under `credential-renewal/quarantine/` (preserving evidence and
+bytes) instead of deleting it, and refuses to export or use it. The coordinator's
+temporary profile directory and hook copy are private (0700/0600) and removed
+after the invocation. The refresh token never enters the worker, checkpoint, task
+state, tick JSON or logs.
 
 Existing HTTPS workers still rely on deployer-provisioned profiles in their image
 or data directory; the HTTPS worker transport currently has no coordinator-profile

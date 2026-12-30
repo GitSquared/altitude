@@ -326,8 +326,10 @@ listen = "{listen}"
 # coordinator instead of provisioning a sandbox. If the coordinator image lacks a
 # supported renewal command, name a bounded deployer-owned hook. It receives a
 # private temporary profile in ALTITUDE_CREDENTIAL_PROFILE and exits 0 on rotation,
-# 75 transient, 77 revoked or 78 expired. Output is discarded; tokens stay in the
-# coordinator's store, never in serve.toml or a guest.
+# 75 transient with no rotation, 77 revoked or 78 expired; a changed valid rotated
+# result is preserved even after a non-zero exit. Other failures are uncertain and
+# fail closed. Output is discarded; tokens stay in the coordinator's store, never
+# in serve.toml or a guest.
 # [credentials]
 # renew = "/etc/altitude/renew-claude.sh"
 # renew_timeout_secs = 60

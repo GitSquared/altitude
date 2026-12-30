@@ -271,22 +271,33 @@ handed a private temporary directory (mode 0700; sign-in files mode 0600) in
 that directory in place and exit with one of:
 
 - `0`: the files now hold a renewed sign-in;
-- `75`: a transient failure (retry later without changing the stored credential);
+- `75`: a transient failure with an explicit **no-rotation guarantee** (the
+  coordinator retries later with the stored credential);
 - `77`: the provider refused the refresh grant (terminal; sign in again);
 - `78`: the grant expired or can no longer be refreshed (terminal; sign in again).
 
-A hook's other non-zero exit is treated as transient. With no hook configured,
-the coordinator runs the profile's supported renewal command directly with a
-sanitized environment (`HOME` and `TMPDIR` point at the private temporary
-profile, and the profile's own environment variables are mapped to that
-directory). The supported Claude CLI has no documented revocation exit code, so
-every non-zero command exit is treated as transient, not revoked; a terminal
-revocation comes from the hook's explicit `77`/`78` or from the credential's
-expiry/refresh window. If that command is unavailable, the result names the
-missing coordinator dependency and suggests `[credentials] renew`; no VM is
-started. Hook stdout and stderr are discarded and never logged, so a provider or
-process that prints a token cannot leak it through an error. A provider call
-timeout is treated as an uncertain result, not an ordinary transient failure.
+After any completed process, including a non-zero exit, the coordinator reads the
+private staged result before classifying it. A changed, valid sign-in candidate
+is preserved and persisted before deadline validation, so a CLI that rotates and
+writes the profile and then exits non-zero does not lose the new token. A
+completed non-zero exit with no usable changed candidate is an ambiguous lost
+result and fails closed as uncertain (unless it is the hook's explicit `75`
+no-rotation or `77`/`78` terminal indicator). A signal, timeout or successful
+exit with no usable result is also uncertain. The coordinator then keeps/reuses
+the candidate for recovery or requires a new sign-in; it never clears pending and
+retries a possibly spent token. Hook stdout and stderr are discarded and never
+logged, so a provider or process that prints a token cannot leak it through an
+error.
+
+With no hook configured, the coordinator runs the profile's supported renewal
+command directly with a sanitized environment (`HOME` and `TMPDIR` point at the
+private temporary profile, and the profile's own environment variables are mapped
+to that directory). The supported Claude CLI has no documented revocation or
+no-rotation exit code, so a non-zero command exit with no usable rotated result is
+uncertain rather than revoked or a safe transient; a stable rotated candidate
+written before the non-zero exit is preserved. If that command is unavailable
+(exit 127), the result names the missing coordinator dependency and suggests
+`[credentials] renew`; no VM is started.
 
 ### Durable state, rotation and recovery
 
@@ -300,21 +311,29 @@ upgrading). The coordinator is the only holder of the refresh material:
   only when it has a strictly later expiry than the durable row (or the row has
   none); an old or same-expiry seed never overwrites a rotated credential and can
   never clear a terminal refusal.
-- Renewal takes a per-profile advisory lock and a revision-fenced row update, so
-  concurrent invocations (including overlapping cold boots) make one provider
-  call and one rotation. A stale writer is refused and retried.
-- Before calling the external, non-idempotent provider, the coordinator commits a
-  durable `pending_at_ms` in-flight marker. After rotation it writes the candidate
-  to the private profile and retries the durable row commit while it still holds
-  the candidate. The rotated sign-in is committed **before** its deadline is
-  validated. If the commit is unrecoverable, the pending marker remains and the
-  coordinator fails closed with a precise re-sign-in reason instead of reusing a
-  possibly spent refresh token; a cold boot with a strictly newer local candidate
-  (from a persistent profile directory) can restore and commit that candidate,
-  while an ephemeral cold boot without it fails closed and never retries the old
-  grant. Perfect atomicity with an outside provider is impossible: a crash before
-  the in-flight marker is committed happens before any provider call, and a crash
-  after it leaves either the recoverable candidate or the fail-closed marker.
+- Renewal uses short transaction-scoped lock attempts (`pg_try_advisory_xact_lock`)
+  and revision-fenced row updates, never a session-scoped advisory lock, so it is
+  safe through transaction-mode Postgres poolers. Pool acquisition, lock attempts
+  and provider calls all respect the tick's pass deadline; a competing invocation
+  gets a bounded retryable outcome instead of waiting indefinitely. One committed
+  profile row is the lock owner, so concurrent invocations (including distinct
+  cold roots) make one provider call and one rotation.
+- Before calling the external, non-idempotent provider, the claiming invocation
+  commits durable ownership (`pending_at_ms`, `pending_until_ms`, `pending_owner`)
+  in the row. Another invocation seeing an unexpired claim returns retryable
+  without calling the provider; a claim left past its lease is treated as an
+  interrupted refresh and fails closed. After rotation the invocation writes the
+  candidate to the private profile and retries the fenced durable row commit while
+  it still holds the candidate. The rotated sign-in is committed **before** its
+  deadline is validated. If the commit is unrecoverable, the coordinator attempts
+  to record a terminal uncertain state, keeps the pending marker if that write also
+  fails, and returns a precise re-sign-in reason instead of reusing a possibly
+  spent refresh token. A cold boot with a strictly newer local candidate can
+  restore and commit that candidate; an ephemeral cold boot without it fails
+  closed and never retries the old grant. Perfect atomicity with an outside
+  provider is impossible: a crash before the claim is committed happens before
+  any provider call, and a crash after it leaves either the recoverable candidate
+  or the fail-closed marker.
 - Transient failures record a bounded retry time that survives a restart and are
   returned as a tick `retry_after_ms`, so the wake queue retries without spinning.
   `NotDue` and `Renewed` outcomes also return the delay until the next renewal is
@@ -325,8 +344,14 @@ upgrading). The coordinator is the only holder of the refresh material:
   does not schedule a retry for a terminal credential.
 - On a single-machine `serve once` (SQLite) the same lifecycle keeps its
   retry/terminal/in-flight metadata in a private state file under the data
-  directory and uses a per-profile file lock; the profile files themselves remain
-  the credential store.
+  directory and uses a per-profile file lock whose wait respects the pass deadline;
+  the profile files themselves remain the credential store.
+- A persistent local credential file is never deleted solely because a refresh
+  result was uncertain. Instead it is moved to a private
+  `credential-renewal/quarantine/` directory under the scoped data directory
+  (mode 0700/0600, unique names if repeated), preserving the bytes as recovery
+  evidence while refusing to export or use the stale credential. Temporary hook
+  profiles are removed normally.
 
 The tick logs only profile, scope, deadline, outcome category and redacted reason.
 Tokens never appear in arguments, environment values, logs, tick JSON, task
