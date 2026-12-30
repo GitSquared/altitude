@@ -44,7 +44,7 @@ use crate::{
 
 use super::super::{
     run,
-    settings::{CheckpointSettings, ServeSettings, WorkersSettings},
+    settings::{CheckpointKind, CheckpointSettings, ServeSettings, WorkersSettings},
     worker_https::{self, Operation, Request, signing_bytes},
     worker_turn::{self, Completion, OutOfBandCapsule, TransferClaim, encode_capsule},
 };
@@ -194,9 +194,10 @@ fn settings(endpoint: String, out_of_band: bool) -> ServeSettings {
             enqueue_timeout_secs: 30,
         }),
         checkpoints: Some(CheckpointSettings {
-            endpoint,
+            kind: CheckpointKind::S3,
+            endpoint: Some(endpoint),
             bucket: BUCKET.into(),
-            region: "us-east-1".into(),
+            region: Some("us-east-1".into()),
             access_key_id_env: ACCESS_ENV.into(),
             secret_access_key_env: SECRET_ENV.into(),
             path_style: true,
