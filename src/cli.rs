@@ -190,7 +190,10 @@ is the default task store. To try Postgres with this command, set [store] kind =
 For event-driven infrastructure, keep the same coordinator identity and operator \
 settings across invocations, and supply database and checkpoint credentials from \
 the host environment. Configure [workers] provision, deprovision, max and \
-https_url (the HTTPS endpoint workers call). See altitude serve worker --help.
+https_url (the HTTPS endpoint workers call). Set [workers] enqueue when the \
+deployer's provision outlives the invocation: the tick records the request and \
+returns, and your queue consumer runs provision later. See altitude serve worker \
+--help.
 
 Expose the native request routes through your HTTP adapter; forward the correct \
 versioned envelope to stdin without manufacturing operator or worker proofs. \
@@ -551,6 +554,17 @@ To set workers up on a remote:
     to `altitude serve once --json`; it must preserve the native signed proof.
     The provision script starts the worker but does not wait for its turn to
     finish. Never expose an unauthenticated tick route.
+
+    If your provision takes longer than the invocation, add an idempotent
+    enqueue hook instead of waiting for it:
+      enqueue = \"/etc/altitude/enqueue-worker.sh\"
+
+    The tick commits the launch claim, runs the hook with the same environment
+    as provision, and returns `provisioning` with a retry deadline. The hook
+    must durably record the request, keyed on ALTITUDE_WORKER_NAME, and your
+    queue consumer runs the provision script later. The worker's own callbacks
+    then drive the turn. A delayed or failed provision is reported as
+    provisioning, never as an active worker.
  4. Run it as an ordinary user, not root. The sandbox is an unprivileged user and
     mount namespace over the account's home, so the host needs unprivileged user
     namespaces (the kernel default on modern systems) and no more than that. Every

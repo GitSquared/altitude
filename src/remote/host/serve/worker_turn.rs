@@ -374,13 +374,28 @@ pub(super) async fn dispatch(
         return Err("the task's launch changed".into());
     }
     let grant = worker_https::mint_grant(config.data_dir(), &name)?;
+    let env = [
+        (MASTER_TICKET_ENV.to_owned(), url.to_owned()),
+        (WORKER_NAME_ENV.to_owned(), name.clone()),
+        (WORKER_TOKEN_ENV.to_owned(), grant),
+    ];
+    // An opt-in deployment hands the request to its own durable queue and returns;
+    // the worker's own authenticated callbacks later drive the turn, so a VM slower
+    // than the invocation deadline never holds the cold invocation open or strands
+    // the task. A task that has only a request recorded is reported as provisioning,
+    // never as an active worker, and a later tick re-runs the idempotent hook.
+    if let Some(enqueue) = &workers.enqueue {
+        run_script(
+            enqueue,
+            &env,
+            Duration::from_secs(workers.enqueue_timeout_secs),
+        )
+        .await?;
+        return Ok(Report::Provisioning { task_id: task.id });
+    }
     run_script(
         &workers.provision,
-        &[
-            (MASTER_TICKET_ENV.into(), url.into()),
-            (WORKER_NAME_ENV.into(), name),
-            (WORKER_TOKEN_ENV.into(), grant),
-        ],
+        &env,
         Duration::from_secs(workers.provision_timeout_secs),
     )
     .await?;
@@ -1086,5 +1101,437 @@ mod tests {
             Some(decision.turn)
         );
         assert_eq!(reopened.events(&task.id).await.unwrap().len(), events);
+    }
+
+    // The contract is a delayed provision, not a log line: the hook records the exact
+    // worker name, grant and endpoint and loses its first acknowledgement; a cold tick
+    // retries with the same values as one logical request; the delayed consumer then
+    // starts the worker through the authenticated native request boundary; the turn
+    // completes and releases once; and a stale delivery after completion cannot start
+    // a second turn.
+    #[tokio::test]
+    async fn a_delayed_async_provision_resumes_through_the_authenticated_worker_boundary() {
+        use crate::task::{ThreadKind, store::WorkerQuestion};
+        use iroh::SecretKey;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let (record, marker) = (root.path().join("requests"), root.path().join("acked"));
+        let script = root.path().join("enqueue.sh");
+        fs::write(
+            &script,
+            format!(
+                "printf '%s %s %s\\n' \"$ALTITUDE_WORKER_NAME\" \"$ALTITUDE_WORKER_TOKEN\" \
+                 \"$ALTITUDE_MASTER_TICKET\" >> '{record}'\n\
+                 if test -e '{marker}'; then exit 0; fi\n\
+                 touch '{marker}'\n\
+                 exit 1\n",
+                record = record.display(),
+                marker = marker.display(),
+            ),
+        )
+        .unwrap();
+        let (provisioned, deprovisioned) = (
+            root.path().join("provisioned"),
+            root.path().join("deprovisioned"),
+        );
+        let workers = WorkersSettings {
+            https_url: Some("https://coordinator.example/worker".into()),
+            provision: format!("printf 'provision\\n' >> '{}'", provisioned.display()),
+            deprovision: format!("printf 'deprovision\\n' >> '{}'", deprovisioned.display()),
+            max: 2,
+            provision_timeout_secs: 5,
+            deprovision_timeout_secs: 5,
+            enqueue: Some(format!("sh {}", script.display())),
+            enqueue_timeout_secs: 5,
+        };
+        let settings = ServeSettings {
+            workers: Some(workers.clone()),
+            ..ServeSettings::default()
+        };
+        let url = workers.https_url.clone().unwrap();
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "run one turn".into(),
+                    project: Project::new("fixture"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: Some(AgentKind::Pi),
+                    agent_conversation_id: Some("conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // The first tick records the exact request but loses the acknowledgement, so
+        // the durable claim is left with no active worker and the tick reports it.
+        assert!(dispatch(&config, &state, &workers, &url).await.is_err());
+        let first = fs::read_to_string(&record).unwrap();
+        let (name, grant, ticket) = request_line(&first);
+        let launched = state.get(&task.id).await.unwrap().unwrap().facts;
+        assert_eq!(
+            launched.launching_sandbox_id.as_deref(),
+            Some(name.as_str())
+        );
+        assert!(!launched.has_sandbox);
+        assert_eq!(turn_starts(&state, &task.id).await, 0);
+
+        // A cold tick retries the idempotent hook with the exact same values: two
+        // attempts, one logical request, one worker name.
+        let cold = TaskState::open(&config, None).await.unwrap();
+        assert!(matches!(
+            dispatch(&config, &cold, &workers, &url).await.unwrap(),
+            Report::Provisioning { .. }
+        ));
+        let written = fs::read_to_string(&record).unwrap();
+        let attempts: Vec<&str> = written.lines().collect();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_eq!(
+            request_line(&written),
+            (name.clone(), grant.clone(), ticket.clone())
+        );
+        assert!(
+            !provisioned.exists(),
+            "the slow provision ran inside the invocation"
+        );
+
+        // The delayed consumer starts the mock worker and presents the grant the
+        // recorded request carried, all through the authenticated request boundary.
+        let worker_key = SecretKey::generate();
+        let (id, audience) =
+            challenge(&config, &settings, &grant, &name, Operation::Register).await;
+        let signature = worker_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &name,
+            Operation::Register,
+            worker_key.public(),
+        ));
+        let (admitted, accepted) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Prove {
+                worker: name.clone(),
+                operation: Operation::Register,
+                id,
+                key: worker_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(accepted);
+        let offer: Offer = serde_json::from_value(admitted["offer"].clone()).unwrap();
+        assert_eq!(offer.worker, name);
+        assert!(offer.revision.is_some());
+
+        let (id, _) = challenge(&config, &settings, &grant, &name, Operation::Accept).await;
+        let accepted_decision = Decision {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            revision: offer.revision,
+            accept: true,
+        };
+        let signature = worker_key.sign(
+            &accepted_decision
+                .signing_bytes(id, audience, &name, worker_key.public())
+                .unwrap(),
+        );
+        let (started, accepted) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Decide {
+                worker: name.clone(),
+                id,
+                key: worker_key.public(),
+                signature,
+                decision: accepted_decision,
+            },
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(started["status"], "worker_turn_started");
+        assert_eq!(turn_starts(&cold, &task.id).await, 1);
+
+        let (id, _) = challenge(&config, &settings, &grant, &name, Operation::Finish).await;
+        let completion = Completion {
+            task: offer.task.clone(),
+            output: WorkerOutput {
+                questions: vec![WorkerQuestion {
+                    kind: ThreadKind::BlockingQuestion,
+                    title: "Which way?".into(),
+                    body: "Tell me which way to go.".into(),
+                }],
+                ..WorkerOutput::default()
+            },
+            capsule_base64: STANDARD.encode(b"the worker's checkpoint"),
+            capsule_zstd: false,
+            capsule_out_of_band: None,
+        };
+        let signature = worker_key.sign(
+            &completion
+                .signing_bytes(id, audience, &name, worker_key.public())
+                .unwrap(),
+        );
+        let (finished, accepted) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Finish {
+                worker: name.clone(),
+                id,
+                key: worker_key.public(),
+                signature,
+                completion: Box::new(completion),
+            },
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(finished["status"], "worker_recorded");
+        let settled = cold.get(&task.id).await.unwrap().unwrap().facts;
+        assert!(!settled.has_sandbox && settled.has_capsule);
+        assert_eq!(settled.releasing_sandbox_id.as_deref(), Some(name.as_str()));
+        assert_eq!(turn_starts(&cold, &task.id).await, 1);
+        assert_eq!(turn_ends(&cold, &task.id).await, 1);
+
+        // A delivery that arrives after completion cannot start a second turn: a new
+        // registration is admitted but offered nothing, and a stale acceptance is
+        // refused.
+        let (id, _) = challenge(&config, &settings, &grant, &name, Operation::Register).await;
+        let signature = worker_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &name,
+            Operation::Register,
+            worker_key.public(),
+        ));
+        let (stale, accepted) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Prove {
+                worker: name.clone(),
+                operation: Operation::Register,
+                id,
+                key: worker_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(accepted);
+        assert!(
+            stale.get("offer").is_none(),
+            "a finished worker was offered a second turn"
+        );
+        let (id, _) = challenge(&config, &settings, &grant, &name, Operation::Accept).await;
+        let stale_decision = Decision {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            revision: None,
+            accept: true,
+        };
+        let signature = worker_key.sign(
+            &stale_decision
+                .signing_bytes(id, audience, &name, worker_key.public())
+                .unwrap(),
+        );
+        let (_, accepted) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Decide {
+                worker: name.clone(),
+                id,
+                key: worker_key.public(),
+                signature,
+                decision: stale_decision,
+            },
+        )
+        .await;
+        assert!(!accepted, "a stale acceptance started a second turn");
+        assert_eq!(turn_starts(&cold, &task.id).await, 1);
+
+        // Verified cleanup: the next tick runs the release hook once and records the
+        // sandbox released, discharging the durable obligation.
+        dispatch(&config, &cold, &workers, &url).await.unwrap();
+        assert_eq!(fs::read_to_string(&deprovisioned).unwrap(), "deprovision\n");
+        assert_eq!(
+            cold.get(&task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts
+                .releasing_sandbox_id,
+            None
+        );
+        assert!(cold.events(&task.id).await.unwrap().iter().any(
+            |(_, event)| matches!(event, TaskHistoryEvent::SandboxReleased { sandbox_id } if sandbox_id == &name)
+        ));
+        // Once released, a late registration is admitted and still offered nothing.
+        let (id, _) = challenge(&config, &settings, &grant, &name, Operation::Register).await;
+        let signature = worker_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &name,
+            Operation::Register,
+            worker_key.public(),
+        ));
+        let (released, _) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Prove {
+                worker: name.clone(),
+                operation: Operation::Register,
+                id,
+                key: worker_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(released.get("offer").is_none());
+        assert_eq!(turn_starts(&cold, &task.id).await, 1);
+        assert_eq!(turn_ends(&cold, &task.id).await, 1);
+
+        // A task stopped (removed) while its worker was delayed is a request the
+        // store no longer names: the late worker is admitted and offered nothing.
+        let stopped = cold
+            .create(
+                TaskDraft {
+                    intent: "stop before the worker arrives".into(),
+                    project: Project::new("fixture"),
+                    operator_id: "operator".into(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: Some(AgentKind::Pi),
+                    agent_conversation_id: Some("stopped-conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            dispatch(&config, &cold, &workers, &url).await.unwrap(),
+            Report::Provisioning { .. }
+        ));
+        let written = fs::read_to_string(&record).unwrap();
+        let mut stopped_parts = written.lines().last().unwrap().split(' ');
+        let stopped_name = stopped_parts.next().unwrap().to_owned();
+        let stopped_grant = stopped_parts.next().unwrap().to_owned();
+        cold.remove(&stopped.id).await.unwrap();
+        let (id, _) = challenge(
+            &config,
+            &settings,
+            &stopped_grant,
+            &stopped_name,
+            Operation::Register,
+        )
+        .await;
+        let signature = worker_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &stopped_name,
+            Operation::Register,
+            worker_key.public(),
+        ));
+        let (delivered, accepted) = https(
+            &config,
+            &settings,
+            &stopped_grant,
+            worker_https::Request::Prove {
+                worker: stopped_name.clone(),
+                operation: Operation::Register,
+                id,
+                key: worker_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(accepted);
+        assert!(
+            delivered.get("offer").is_none(),
+            "a stopped task was offered a worker"
+        );
+    }
+
+    async fn https(
+        config: &Config,
+        settings: &ServeSettings,
+        grant: &str,
+        request: worker_https::Request,
+    ) -> (serde_json::Value, bool) {
+        worker_https::execute(config, settings, grant, request)
+            .await
+            .unwrap()
+    }
+
+    async fn challenge(
+        config: &Config,
+        settings: &ServeSettings,
+        grant: &str,
+        worker: &str,
+        operation: Operation,
+    ) -> (Uuid, iroh::EndpointId) {
+        let (value, accepted) = https(
+            config,
+            settings,
+            grant,
+            worker_https::Request::Challenge {
+                worker: worker.to_owned(),
+                operation,
+            },
+        )
+        .await;
+        assert!(accepted);
+        (
+            Uuid::parse_str(value["id"].as_str().unwrap()).unwrap(),
+            value["coordinator"].as_str().unwrap().parse().unwrap(),
+        )
+    }
+
+    fn request_line(written: &str) -> (String, String, String) {
+        let line = written.lines().next().expect("a recorded request");
+        let mut parts = line.split(' ');
+        (
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+        )
+    }
+
+    async fn turn_starts(state: &TaskState, task: &str) -> usize {
+        state
+            .events(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnStarted { .. }))
+            .count()
+    }
+
+    async fn turn_ends(state: &TaskState, task: &str) -> usize {
+        state
+            .events(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TurnEnded { .. }))
+            .count()
     }
 }
