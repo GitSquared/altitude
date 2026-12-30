@@ -148,3 +148,22 @@ CREATE TABLE IF NOT EXISTS worker_probe (
     result BIGINT CHECK (result IN (0, 1)),
     PRIMARY KEY (worker, coordinator)
 );
+-- One provider profile's rotating sign-in files for a one-shot coordinator. The
+-- coordinator refreshes the credential in place and persists the rotated files
+-- here before validating them; a cold invocation with an ephemeral profile
+-- directory restores them from this row. `revision` fences stale writers,
+-- `terminal` records a refused or expired grant against its fingerprint so a
+-- cold boot does not retry a refresh the provider will always fail, and
+-- `failures`/`next_attempt_at_ms` make transient backoff survive a restart.
+CREATE TABLE IF NOT EXISTS credential_profile (
+    scope TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    files TEXT NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 1,
+    terminal TEXT CHECK (terminal IS NULL OR terminal IN ('expired', 'revoked')),
+    refused_fingerprint TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at_ms BIGINT NOT NULL DEFAULT 0,
+    updated_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (scope, profile)
+);

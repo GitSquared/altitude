@@ -210,6 +210,59 @@ it exercises a 12 MiB opaque checkpoint, lost-write acknowledgement, conflicting
 replay, cold restart with unchanged store identity and new lease, and exact
 read/delete. No hosted resources are created.
 
+## Claude credential renewal without a VM
+
+A one-shot coordinator refreshes due Claude profiles on the coordinator itself
+before a tick runs work. Keep the refresh credential out of every worker image,
+worker environment and task. When the coordinator image has the supported Claude
+harness, it can run the existing renewal command directly; otherwise point
+`serve.toml` at a deployer-owned bounded hook:
+
+```toml
+[credentials]
+renew = "node /app/renew-claude.mjs"
+renew_timeout_secs = 60
+```
+
+`coldInvocation` accepts the same section as
+`credentials: { renew: 'node /app/renew-claude.mjs', renewTimeoutSecs: 60 }`.
+The hook receives a private temporary profile directory in
+`ALTITUDE_CREDENTIAL_PROFILE` and must update its sign-in files in place. Exit 0
+means rotated, 75 transient, 77 revoked, 78 expired; output is discarded. No
+token is written to `serve.toml`.
+
+The native coordinator stores rotated profile files in the Postgres
+`credential_profile` table (initialized by `altitude serve store init`), under an
+advisory lock and revision fence, before validating the new deadline. A cold boot
+restores them from Postgres; transient failures persist a retry time and return a
+tick `retry_after_ms`; revoked/expired grants persist a terminal fingerprint and
+are not retried until the sign-in changes. The coordinator's temporary profile
+directory and hook copy are private (0700/0600) and removed after the invocation.
+The refresh token never enters the worker, the checkpoint, task state, tick JSON
+or logs.
+
+To import or replace a sign-in (initial setup or after an unavoidable manual
+re-login), pass an optional deployment secret seed to `coldInvocation`:
+
+```js
+credentialSeeds: {
+  [operatorId]: {
+    'agents/claude': {
+      '.credentials.json': process.env.ALTITUDE_CLAUDE_CREDENTIALS_JSON,
+    },
+  },
+}
+```
+
+This writes the seed only into the private temporary operator profile before the
+tick; a tick imports it into Postgres when it is newer than the stored credential
+or clears a terminal refusal for the same old credential. Once the durable row is
+populated, remove the seed secret if desired. A stale seed never overwrites a
+newer rotated credential. The operator's Claude login itself remains external:
+when the refresh window ends or the grant is revoked, sign in again with the
+normal Claude Code flow on a trusted machine and update the seed or coordinator
+profile. Never commit a credential seed or pass it to a worker.
+
 ## Connect the cold-boot coordinator and durable wakes
 
 The native binary remains the task engine. The Vercel deployment supplies a

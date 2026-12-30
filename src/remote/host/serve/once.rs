@@ -12,6 +12,7 @@ use axum::{
 use crate::{
     cli::OnceArgs,
     config::Config,
+    credentials::renewal,
     instance,
     isolation::{self, IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     logging,
@@ -75,6 +76,22 @@ pub(super) async fn tick(
             },
             None,
         ));
+    };
+    let credential_retry = match renewal::run_once(config, settings).await {
+        Ok(pass) => {
+            if !pass.outcomes.is_empty() {
+                tracing::debug!(profiles = pass.outcomes.len(), "checked credential renewal");
+            }
+            pass.retry_after_ms
+                .map(|millis| Duration::from_millis(millis.max(1) as u64))
+        }
+        Err(error) => {
+            return Err(release_before(
+                owner,
+                format!("the credential renewal pass could not finish: {error}").into(),
+            )
+            .await);
+        }
     };
     // A cold coordinator reports to the tracker around the turn it takes: before, so
     // a reply that arrived since the last invocation is recorded and can put a task
@@ -174,6 +191,11 @@ pub(super) async fn tick(
         (Some(reporting), None) => Some(reporting),
         (None, provision) => provision,
     };
+    let retry = match (retry, credential_retry) {
+        (Some(current), Some(credential)) => Some(current.min(credential)),
+        (Some(current), None) => Some(current),
+        (None, credential) => credential,
+    };
     Ok((report, retry))
 }
 
@@ -262,7 +284,8 @@ where
         crate::agent_engines(),
         config.identity()?,
     )
-    .with_checkpoints(super::run::checkpoint_stores(config, settings).map_err(io::Error::other)?);
+    .with_checkpoints(super::run::checkpoint_stores(config, settings).map_err(io::Error::other)?)
+    .without_sandbox_renewal();
     // The one recovery that may run, and only under the store's invocation lease: a
     // start claim belongs to the process that wrote it, and the lease says no other
     // process is live, so a claim present here is released and a run that was

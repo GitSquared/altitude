@@ -64,6 +64,20 @@ test('async provisioning is opt-in and only then emits an enqueue hook', () => {
   assert.match(async, /provision = /);
 });
 
+test('the recipe emits the bounded credential hook without inline tokens', () => {
+  const base = {
+    workerUrl: 'https://coordinator.example/worker', maxWorkers: 1,
+    checkpoint: { endpoint: 'https://blob.example', bucket: 'b', region: 'r', prefix: 'p' },
+  };
+  assert.doesNotMatch(serveToml(base), /\[credentials\]/);
+  const wired = serveToml({ ...base, credentials: { renew: 'node /app/renew.mjs' } });
+  assert.match(wired, /\[credentials\]/);
+  assert.match(wired, /^renew = "node \/app\/renew\.mjs"$/m);
+  assert.match(wired, /^renew_timeout_secs = 60$/m);
+  assert.throws(() => serveToml({ ...base, credentials: { renew: '' } }), /hook command/);
+  assert.throws(() => serveToml({ ...base, credentials: { renew: 'true', renewTimeoutSecs: 0 } }), /timeout/);
+});
+
 test('the recipe refuses an inline Linear secret or a bad public URL', () => {
   const base = {
     workerUrl: 'https://coordinator.example/worker', maxWorkers: 1,

@@ -113,6 +113,7 @@ pub fn init(config: &Config) -> io::Result<WorkerGuard> {
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer().with_ansi(false).with_writer(writer))
-        .init();
+        .try_init()
+        .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(guard)
 }

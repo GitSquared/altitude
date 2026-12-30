@@ -288,6 +288,11 @@ where
         self
     }
 
+    pub(crate) fn without_sandbox_renewal(mut self) -> Self {
+        self.credentials = self.credentials.clone().without_sandbox_renewal();
+        self
+    }
+
     pub fn with_issue_reader(mut self, reader: Option<Arc<dyn IssueReader>>) -> Self {
         self.issue_reader = reader;
         self

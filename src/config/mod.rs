@@ -323,6 +323,15 @@ impl Config {
         self.scoped_profiles_dir().join(profile).join("profile")
     }
 
+    pub(crate) fn operator_key(&self) -> Option<&str> {
+        match &self.scope {
+            ConfigScope::Operator(directory) => {
+                directory.file_name().and_then(|name| name.to_str())
+            }
+            ConfigScope::Personal | ConfigScope::Remote => None,
+        }
+    }
+
     fn scoped_profiles_dir(&self) -> &Path {
         match &self.scope {
             ConfigScope::Operator(directory) => directory,
