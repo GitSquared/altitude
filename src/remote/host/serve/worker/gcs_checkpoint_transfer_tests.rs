@@ -1986,3 +1986,400 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
         peak = peak_rss_mib(),
     );
 }
+
+/// A reproducible latency benchmark for the native checkpoint pipeline, opt-in
+/// and never run by default CI. It builds one of three workspace fixtures
+/// (compressible source-like text, incompressible seeded entropy, or the
+/// repeating payload the multi-gigabyte proof uses), moves a real native capsule
+/// archive through the same authenticated turn protocol and a disk-backed
+/// streaming store, and prints each phase so before/after runs can be compared
+/// under identical conditions.
+///
+/// Run it in release mode. Debug-mode hashing is about an order of magnitude
+/// slower and overstates the digest phase; the earlier 2 GiB debug proof's 32.6s
+/// digest was mainly that.
+/// `cargo test --release --locked --bin altitude checkpoint_latency_benchmark -- --ignored --nocapture --test-threads=1`
+/// with `ALTITUDE_BENCH_BYTES`, `ALTITUDE_BENCH_FIXTURE` (`mixed`, `entropy`,
+/// `repeating`) and optional `ALTITUDE_BENCH_FILES`.
+///
+/// 512 MiB baseline, release, 1 vCPU loopback, 2026-12-30:
+/// - mixed: archive 536909312 B; pack 2.65s, digest 1.33s, upload 2.55s,
+///   restore 2.49s, extract 1.05s, wall 17.69s, peak RSS 39 MiB; zstd level 1
+///   ratio 0.402 in 3.11s, level 3 ratio 0.389 in 4.27s.
+/// - entropy: archive 536880640 B; pack 1.58s, digest 1.29s, upload 2.53s,
+///   restore 2.21s, extract 1.02s, wall 13.72s, peak RSS 37 MiB; zstd level 1
+///   and level 3 ratio 1.000 in 2.11s and 2.79s.
+mod benchmark {
+    use async_compression::{Level, tokio::write::ZstdEncoder};
+    use std::{env, io, iter::repeat_n, path::Path, time::Instant};
+
+    use tokio::{
+        fs::File,
+        io::{AsyncWriteExt, copy},
+        task::spawn_blocking,
+    };
+
+    use super::{super::https, *};
+
+    const WORDS: &[&str] = &[
+        "fn",
+        "let",
+        "mut",
+        "impl",
+        "struct",
+        "enum",
+        "pub",
+        "use",
+        "crate",
+        "self",
+        "match",
+        "return",
+        "if",
+        "else",
+        "for",
+        "while",
+        "task",
+        "state",
+        "worker",
+        "checkpoint",
+        "store",
+        "transfer",
+        "upload",
+        "restore",
+        "capsule",
+        "event",
+        "turn",
+        "claim",
+        "digest",
+        "provider",
+        "bucket",
+        "object",
+        "stream",
+        "buffer",
+        "error",
+        "result",
+        "option",
+        "vector",
+        "slice",
+        "iter",
+        "async",
+        "await",
+        "tokio",
+        "spawn",
+        "channel",
+        "thread",
+        "process",
+        "memory",
+        "disk",
+        "network",
+        "latency",
+        "compression",
+        "level",
+        "window",
+        "frame",
+        "checksum",
+        "manifest",
+        "session",
+        "delivery",
+        "report",
+        "journal",
+        "settlement",
+        "sandbox",
+        "profile",
+    ];
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn fill(&mut self, buffer: &mut [u8]) {
+            for chunk in buffer.chunks_mut(8) {
+                let value = self.next().to_le_bytes();
+                chunk.copy_from_slice(&value[..chunk.len()]);
+            }
+        }
+    }
+
+    fn push_u64(out: &mut Vec<u8>, mut value: u64) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&digits[at..]);
+    }
+
+    /// Source-like text that varies line by line, so it compresses about
+    /// threefold like a checkout of source files rather than to nothing.
+    fn fill_text(rng: &mut SplitMix64, out: &mut Vec<u8>, target: usize) {
+        out.clear();
+        while out.len() < target {
+            out.extend(repeat_n(b' ', (rng.next() % 5) as usize * 2));
+            out.extend_from_slice(WORDS[(rng.next() as usize) % WORDS.len()].as_bytes());
+            out.extend_from_slice(match rng.next() % 4 {
+                0 => b" = ".as_slice(),
+                1 => b".await; // ".as_slice(),
+                2 => b"(".as_slice(),
+                _ => b" => ".as_slice(),
+            });
+            push_u64(out, rng.next() & 0xffff);
+            out.push(b'\n');
+        }
+        out.truncate(target);
+    }
+
+    async fn write_fixture_file(path: &Path, size: u64, kind: &str, seed: u64) -> io::Result<()> {
+        let mut file = File::create(path).await?;
+        let mut rng = SplitMix64::new(seed);
+        let mut buffer = vec![0u8; 1 << 20];
+        let mut text = Vec::with_capacity(1 << 20);
+        let mut remaining = size;
+        let mut block = 0u64;
+        while remaining > 0 {
+            let take = remaining.min(buffer.len() as u64) as usize;
+            if kind == "entropy" || (kind == "mixed" && block % 5 == 4) {
+                rng.fill(&mut buffer[..take]);
+            } else if kind == "repeating" {
+                for (index, byte) in buffer.iter_mut().enumerate() {
+                    *byte = (index.wrapping_mul(2_654_435_761) >> 13) as u8;
+                }
+                buffer[..8].copy_from_slice(&block.to_le_bytes());
+            } else {
+                fill_text(&mut rng, &mut text, take);
+                buffer[..take].copy_from_slice(&text[..take]);
+            }
+            file.write_all(&buffer[..take]).await?;
+            block += 1;
+            remaining -= take as u64;
+        }
+        file.flush().await
+    }
+
+    /// A native capsule tree: `root` state plus a `checkout` whose project
+    /// directory holds the payload split into `files` regular files.
+    async fn build_benchmark_tree(
+        tree: &Path,
+        kind: &str,
+        target: u64,
+        files: u64,
+    ) -> io::Result<()> {
+        let root = tree.join("root");
+        let checkout = tree.join("checkout/project");
+        fs::create_dir_all(&root).await?;
+        fs::create_dir_all(&checkout).await?;
+        fs::write(root.join("state.json"), ROOT_STATE).await?;
+        fs::write(checkout.join("tracked.txt"), TRACKED_FILE).await?;
+        fs::write(checkout.join("untracked.txt"), UNTRACKED_FILE).await?;
+        let files = files.max(1);
+        let per_file = (target / files).max(1);
+        for index in 0..files {
+            let size = if index + 1 == files {
+                target - per_file * (files - 1)
+            } else {
+                per_file
+            };
+            let path = checkout.join(format!("blob-{index:04}.dat"));
+            write_fixture_file(&path, size, kind, 0x51ed_0000_u64.wrapping_add(index)).await?;
+        }
+        Ok(())
+    }
+
+    async fn compress_file(input: &Path, output: &Path, level: Level) -> io::Result<u64> {
+        let mut reader = File::open(input).await?;
+        let writer = File::create(output).await?;
+        let mut encoder = ZstdEncoder::with_quality(writer, level);
+        copy(&mut reader, &mut encoder).await?;
+        encoder.shutdown().await?;
+        Ok(std_fs::metadata(output)?.len())
+    }
+
+    #[tokio::test]
+    #[ignore = "opt-in latency benchmark: set ALTITUDE_BENCH_BYTES and run with --ignored"]
+    async fn checkpoint_latency_benchmark() {
+        let Ok(requested) = env::var("ALTITUDE_BENCH_BYTES") else {
+            eprintln!("skipping the latency benchmark; set ALTITUDE_BENCH_BYTES");
+            return;
+        };
+        let target: u64 = requested
+            .parse()
+            .unwrap_or_else(|_| panic!("ALTITUDE_BENCH_BYTES is not a byte count: {requested}"));
+        let kind = env::var("ALTITUDE_BENCH_FIXTURE").unwrap_or_else(|_| "mixed".to_owned());
+        let files: u64 = env::var("ALTITUDE_BENCH_FILES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(64);
+        let label = env::var("ALTITUDE_BENCH_LABEL").unwrap_or_else(|_| kind.clone());
+
+        let directory = tempfile::Builder::new()
+            .prefix("altitude-bench-")
+            .tempdir()
+            .unwrap();
+        let fixture = fixture_with_max(true, target.saturating_mul(4)).await;
+        preflight(&[
+            (
+                directory.path().to_owned(),
+                target.saturating_mul(4).saturating_add(STRESS_SMALL_BYTES),
+            ),
+            (
+                fixture.gcs.objects_dir.path().to_owned(),
+                target.saturating_mul(2).saturating_add(STRESS_SMALL_BYTES),
+            ),
+            (fixture.config.data_dir().to_owned(), STRESS_FIXTURE_BYTES),
+        ]);
+
+        let started = Instant::now();
+        let peak_before = peak_rss_mib();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60 * 60))
+            .build()
+            .unwrap();
+
+        let tree = directory.path().join("tree");
+        let pack_started = Instant::now();
+        build_benchmark_tree(&tree, &kind, target, files)
+            .await
+            .unwrap();
+        let archive = directory.path().join("checkpoint.capsule");
+        let tree_for_archive = tree.clone();
+        let archive_for_build = archive.clone();
+        spawn_blocking(move || build_archive(&tree_for_archive, &archive_for_build))
+            .await
+            .unwrap()
+            .unwrap();
+        let pack_secs = pack_started.elapsed().as_secs_f64();
+        let archive_len = std_fs::metadata(&archive).unwrap().len();
+
+        let compressed = directory.path().join("level.zst");
+        let level1_started = Instant::now();
+        let level1_bytes = compress_file(&archive, &compressed, Level::Fastest)
+            .await
+            .unwrap();
+        let level1_secs = level1_started.elapsed().as_secs_f64();
+        let level3_started = Instant::now();
+        let level3_bytes = compress_file(&archive, &compressed, Level::Default)
+            .await
+            .unwrap();
+        let level3_secs = level3_started.elapsed().as_secs_f64();
+        let _ = std_fs::remove_file(&compressed);
+
+        let digest_started = Instant::now();
+        let (length, blake3, checksum) = https::capsule_digest(&archive, ChecksumAlgorithm::Md5)
+            .await
+            .unwrap();
+        let digest_secs = digest_started.elapsed().as_secs_f64();
+        assert_eq!(length, archive_len);
+
+        let output = resumable_output();
+        let output_digest = output_digest(&output);
+        let upload = grant(
+            &fixture,
+            upload_claim(
+                &fixture,
+                length,
+                blake3.clone(),
+                checksum.clone(),
+                output_digest.clone(),
+            ),
+        )
+        .await
+        .expect("the coordinator grants an upload capability");
+        let upload_started = Instant::now();
+        https::upload_transfer(&client, &upload, &archive)
+            .await
+            .unwrap();
+        let upload_secs = upload_started.elapsed().as_secs_f64();
+
+        let completion = Completion {
+            task: fixture.task.clone(),
+            output,
+            capsule_base64: String::new(),
+            capsule_zstd: false,
+            capsule_out_of_band: Some(OutOfBandCapsule {
+                length,
+                blake3: blake3.clone(),
+                sha256: None,
+                md5: Some(checksum.clone()),
+                output_digest,
+            }),
+        };
+        let envelope = serde_json::to_vec(&completion).unwrap().len();
+        assert_eq!(
+            finish(&fixture, &completion).await.as_deref(),
+            Some(fixture.turn.as_str())
+        );
+
+        let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+        let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+        let download = worker_turn::transfer(
+            &fixture.settings,
+            &reopened,
+            &worker,
+            &fixture.audience,
+            &key.public().to_string(),
+            &download_claim(&fixture, &offer.turn, length, checksum.clone()),
+            &fixture.checkpoints,
+        )
+        .await
+        .unwrap()
+        .expect("the coordinator grants a download capability");
+        let restored = directory.path().join("restored.capsule");
+        let restore_started = Instant::now();
+        https::restore_out_of_band(&client, &download, &handle, &restored)
+            .await
+            .unwrap();
+        let restore_secs = restore_started.elapsed().as_secs_f64();
+        assert_eq!(std_fs::metadata(&restored).unwrap().len(), archive_len);
+
+        let restored_tree = directory.path().join("restored-tree");
+        std_fs::create_dir_all(&restored_tree).unwrap();
+        let restored_for_unpack = restored.clone();
+        let restored_tree_for_unpack = restored_tree.clone();
+        let extract_started = Instant::now();
+        spawn_blocking(move || unpack_archive(&restored_for_unpack, &restored_tree_for_unpack))
+            .await
+            .unwrap()
+            .unwrap();
+        let extract_secs = extract_started.elapsed().as_secs_f64();
+        assert_eq!(
+            std_fs::metadata(restored_tree.join("checkout/project/blob-0000.dat"))
+                .unwrap()
+                .len(),
+            (target / files).max(1)
+        );
+
+        assert_eq!(
+            finish(&fixture, &completion).await.as_deref(),
+            Some(fixture.turn.as_str())
+        );
+        assert_eq!(settlements(&fixture).await, 1, "one settlement");
+
+        println!(
+            "ALTITUDE_BENCH label={label} fixture={kind} files={files} archive_bytes={archive_len} \
+             pack_secs={pack_secs:.2} digest_secs={digest_secs:.2} upload_secs={upload_secs:.2} \
+             restore_secs={restore_secs:.2} extract_secs={extract_secs:.2} elapsed_secs={elapsed:.2} \
+             level1_ratio={level1_ratio:.3} level1_secs={level1_secs:.2} level3_ratio={level3_ratio:.3} \
+             level3_secs={level3_secs:.2} envelope_bytes={envelope} peak_rss_mib={peak:?} \
+             peak_rss_before_mib={peak_before:?}",
+            elapsed = started.elapsed().as_secs_f64(),
+            level1_ratio = level1_bytes as f64 / archive_len as f64,
+            level3_ratio = level3_bytes as f64 / archive_len as f64,
+            peak = peak_rss_mib(),
+        );
+    }
+}
