@@ -7,11 +7,7 @@ use std::{
     time::Duration,
 };
 
-use async_compression::{
-    Level,
-    tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
-    zstd::{CParameter, DParameter},
-};
+use async_compression::{Level, tokio::write::ZstdEncoder, zstd::CParameter};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use md5::Md5;
@@ -21,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tempfile::{Builder as TempBuilder, NamedTempFile};
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, copy},
     signal::unix::{SignalKind, signal},
     time::{self, MissedTickBehavior},
 };
@@ -36,8 +32,9 @@ use crate::{
     task::{
         Delivery, TaskDraft, TaskExecutionStatus, TaskHistoryEvent, TaskState,
         checkpoint::{
-            CapsuleCodec, CheckpointTransfer, ChecksumAlgorithm, ProviderChecksum,
-            TransferDirection, TransferMethod,
+            CHECKPOINT_ZSTD_WINDOW_LOG, CapsuleCodec, CheckpointTransfer, ChecksumAlgorithm,
+            ProviderChecksum, TransferDirection, TransferMethod, decompress_checkpoint,
+            ensure_disk_space,
         },
         store::{WorkerOutput, WorkerQuestion},
     },
@@ -662,24 +659,10 @@ pub(super) async fn download_transfer(
     Ok(())
 }
 
-const CHECKPOINT_ZSTD_WINDOW_LOG: u32 = 23;
 const CHECKPOINT_COMPRESSION_SAMPLE_BYTES: u64 = 1 << 20;
 
 fn shrinks_enough(compressed: u64, expanded: u64) -> bool {
     compressed.saturating_mul(8) <= expanded.saturating_mul(7)
-}
-
-fn ensure_disk_space(path: &Path, needed: u64) -> io::Result<()> {
-    let directory = path.parent().unwrap_or(path);
-    let available = available_bytes(directory).ok_or_else(|| {
-        io::Error::other("could not determine free disk space for the checkpoint")
-    })?;
-    if available < needed {
-        return Err(io::Error::other(
-            "not enough free disk space to restore the checkpoint",
-        ));
-    }
-    Ok(())
 }
 
 struct BoundedFileWriter {
@@ -820,6 +803,7 @@ pub(super) async fn prepare_out_of_band_upload(
     let mut codec = CapsuleCodec::Raw;
     let mut expanded_length = None;
     if let Some(compression) = compression
+        && compression.encode
         && let Some(temp) = compress_checkpoint_if_beneficial(source, compression.max_bytes).await?
     {
         expanded_length = Some(fs::metadata(source).await?.len());
@@ -840,63 +824,6 @@ pub(super) async fn prepare_out_of_band_upload(
         expanded_length,
         _staged: staged,
     })
-}
-
-async fn decompress_checkpoint(
-    source: &Path,
-    destination: &Path,
-    expanded_length: u64,
-) -> io::Result<()> {
-    if expanded_length == 0 {
-        return Err(io::Error::other(
-            "the checkpoint's recorded expanded length is zero",
-        ));
-    }
-    ensure_disk_space(destination, expanded_length)?;
-    let mut partial = PartialDownload::new(destination);
-    let input = BufReader::new(File::open(source).await?);
-    let decoder = ZstdDecoder::with_params(
-        input,
-        &[DParameter::window_log_max(CHECKPOINT_ZSTD_WINDOW_LOG)],
-    );
-    let mut bounded = decoder.take(expanded_length.saturating_add(1));
-    let mut output = File::create(destination).await?;
-    let mut written = 0u64;
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = bounded.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        written += read as u64;
-        if written > expanded_length {
-            return Err(io::Error::other(
-                "the restored checkpoint expanded beyond its recorded length",
-            ));
-        }
-        output.write_all(&buffer[..read]).await?;
-    }
-    output.flush().await?;
-    drop(output);
-    if written != expanded_length {
-        return Err(io::Error::other(
-            "the restored checkpoint did not expand to its recorded length",
-        ));
-    }
-    let mut input = bounded.into_inner().into_inner();
-    if !input.buffer().is_empty() {
-        return Err(io::Error::other(
-            "the restored checkpoint has trailing data after its zstd frame",
-        ));
-    }
-    let mut probe = [0u8; 1];
-    if input.read(&mut probe).await? > 0 {
-        return Err(io::Error::other(
-            "the restored checkpoint has trailing data after its zstd frame",
-        ));
-    }
-    partial.keep();
-    Ok(())
 }
 
 async fn run_turn(
@@ -1275,11 +1202,15 @@ pub(super) async fn restore_out_of_band(
                     "the restored checkpoint path has no directory",
                 ));
             };
+            ensure_disk_space(path, handle.length.saturating_add(expanded))
+                .map_err(|error| io::Error::other(error.to_string()))?;
             let stored = TempBuilder::new()
                 .prefix("checkpoint-download-")
                 .tempfile_in(parent)?;
             download_transfer(transport, transfer, stored.path(), expected).await?;
-            decompress_checkpoint(stored.path(), path, expanded).await?;
+            decompress_checkpoint(stored.path(), path, expanded, max_expanded)
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
             Ok(())
         }
     }

@@ -885,5 +885,5 @@ pub(super) fn checkpoint_stores(
                 .with_out_of_band(checkpoints.out_of_band);
         }
     }
-    Ok(stores)
+    Ok(stores.with_max_expanded_bytes(checkpoints.max_checkpoint_bytes))
 }

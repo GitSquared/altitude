@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use async_compression::{tokio::bufread::ZstdDecoder, zstd::DParameter};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use md5::Md5;
@@ -12,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
 };
+
+use crate::isolation::capacity::available_bytes;
 
 mod gcs;
 mod gcs_sign;
@@ -577,6 +580,108 @@ impl fmt::Display for CheckpointStoreError {
 
 impl Error for CheckpointStoreError {}
 
+pub(crate) const CHECKPOINT_ZSTD_WINDOW_LOG: u32 = 23;
+
+pub(crate) fn ensure_disk_space(path: &Path, needed: u64) -> Result<(), CheckpointStoreError> {
+    let mut directory = path.parent().unwrap_or(path);
+    while !directory.exists() {
+        let Some(parent) = directory.parent() else {
+            return Err(CheckpointStoreError::new(
+                "could not determine free disk space for the checkpoint",
+            ));
+        };
+        directory = parent;
+    }
+    let available = available_bytes(directory).ok_or_else(|| {
+        CheckpointStoreError::new("could not determine free disk space for the checkpoint")
+    })?;
+    if available < needed {
+        return Err(CheckpointStoreError::new(
+            "not enough free disk space to restore the checkpoint",
+        ));
+    }
+    Ok(())
+}
+
+/// Stream-decompress a verified stored checkpoint into `destination`, enforcing
+/// the declared expanded length exactly and failing closed on corruption,
+/// truncation, trailing data, an out-of-bound length, or insufficient disk.
+/// The caller has already verified the stored bytes against their checksum.
+pub(crate) async fn decompress_checkpoint(
+    source: &Path,
+    destination: &Path,
+    expanded_length: u64,
+    max_expanded: u64,
+) -> Result<(), CheckpointStoreError> {
+    if expanded_length == 0 || expanded_length > max_expanded {
+        return Err(CheckpointStoreError::new(
+            "the checkpoint's expanded length is outside its bound",
+        ));
+    }
+    ensure_disk_space(destination, expanded_length)?;
+    let mut partial = PartialFile::new(destination);
+    let input =
+        BufReader::new(File::open(source).await.map_err(|error| {
+            CheckpointStoreError::new(format!("{}: {error}", source.display()))
+        })?);
+    let decoder = ZstdDecoder::with_params(
+        input,
+        &[DParameter::window_log_max(CHECKPOINT_ZSTD_WINDOW_LOG)],
+    );
+    let mut bounded = decoder.take(expanded_length.saturating_add(1));
+    let mut output = File::create(destination).await.map_err(|error| {
+        CheckpointStoreError::new(format!("{}: {error}", destination.display()))
+    })?;
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = bounded
+            .read(&mut buffer)
+            .await
+            .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", source.display())))?;
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > expanded_length {
+            return Err(CheckpointStoreError::new(
+                "the restored checkpoint expanded beyond its recorded length",
+            ));
+        }
+        output.write_all(&buffer[..read]).await.map_err(|error| {
+            CheckpointStoreError::new(format!("{}: {error}", destination.display()))
+        })?;
+    }
+    output.flush().await.map_err(|error| {
+        CheckpointStoreError::new(format!("{}: {error}", destination.display()))
+    })?;
+    drop(output);
+    if written != expanded_length {
+        return Err(CheckpointStoreError::new(
+            "the restored checkpoint did not expand to its recorded length",
+        ));
+    }
+    let mut input = bounded.into_inner().into_inner();
+    if !input.buffer().is_empty() {
+        return Err(CheckpointStoreError::new(
+            "the restored checkpoint has trailing data after its zstd frame",
+        ));
+    }
+    let mut probe = [0u8; 1];
+    if input
+        .read(&mut probe)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", source.display())))?
+        > 0
+    {
+        return Err(CheckpointStoreError::new(
+            "the restored checkpoint has trailing data after its zstd frame",
+        ));
+    }
+    partial.keep();
+    Ok(())
+}
+
 /// Check a file against a durable manifest by streaming it: the length, the
 /// blake3 identity and, when recorded, the provider SHA-256. It allocates only a
 /// fixed buffer, so a several-GB artifact costs no more than a small one.
@@ -710,6 +815,11 @@ fn store_fingerprint(endpoint: &str, bucket: &str) -> Result<String, CheckpointS
     Ok(digest[..12].to_owned())
 }
 
+fn raw_checkpoint_path(stored: &Path) -> Option<PathBuf> {
+    let name = stored.file_name()?.to_str()?;
+    Some(stored.with_file_name(format!(".tmp-{name}.raw")))
+}
+
 pub(crate) struct Checkpoints {
     local: LocalStore,
     blob: Option<Arc<dyn CheckpointStore>>,
@@ -717,6 +827,8 @@ pub(crate) struct Checkpoints {
     // through the coordinator (a loopback bridge, a local mount) keeps the
     // bounded inline path.
     out_of_band: bool,
+    // The configured bound on a decompressed checkpoint read through `get`.
+    max_expanded_bytes: Option<u64>,
 }
 
 impl Checkpoints {
@@ -725,6 +837,7 @@ impl Checkpoints {
             local: LocalStore::new(directory),
             blob: None,
             out_of_band: false,
+            max_expanded_bytes: None,
         }
     }
 
@@ -735,6 +848,11 @@ impl Checkpoints {
 
     pub(crate) fn with_out_of_band(mut self, out_of_band: bool) -> Self {
         self.out_of_band = out_of_band;
+        self
+    }
+
+    pub(crate) fn with_max_expanded_bytes(mut self, max_expanded_bytes: u64) -> Self {
+        self.max_expanded_bytes = Some(max_expanded_bytes);
         self
     }
 
@@ -754,24 +872,89 @@ impl Checkpoints {
         }
     }
 
+    /// Read a checkpoint as the raw archive every local consumer expects. A
+    /// verified compressed stored object is streamed back to the expanded archive
+    /// under a bounded temporary name and returned; raw and local references are
+    /// returned as they are.
     pub(crate) async fn get(
         &self,
         reference: &CheckpointRef,
     ) -> Result<PathBuf, CheckpointStoreError> {
-        match self.store_for(reference)? {
-            Some(blob) => blob.get(reference).await,
-            None => self.local.get(reference).await,
-        }
+        let compressed = match reference.checksum() {
+            Some(checksum) if checksum.codec == CapsuleCodec::Zstd => {
+                let Some(expanded) = checksum.expanded_length else {
+                    return Err(CheckpointStoreError::new(format!(
+                        "{reference} is compressed but names no expanded length"
+                    )));
+                };
+                let Some(max_expanded) = self.max_expanded_bytes else {
+                    return Err(CheckpointStoreError::new(
+                        "no configured expanded checkpoint bound is available to read a compressed checkpoint",
+                    ));
+                };
+                if expanded <= checksum.length || expanded > max_expanded {
+                    return Err(CheckpointStoreError::new(format!(
+                        "{reference} has an invalid expanded length"
+                    )));
+                }
+                ensure_disk_space(self.staging_dir(), checksum.length.saturating_add(expanded))?;
+                Some((expanded, max_expanded))
+            }
+            Some(checksum) => {
+                if checksum.expanded_length.is_some() {
+                    return Err(CheckpointStoreError::new(format!(
+                        "{reference} is uncompressed but names an expanded length"
+                    )));
+                }
+                None
+            }
+            None => None,
+        };
+        let stored = match self.store_for(reference)? {
+            Some(blob) => blob.get(reference).await?,
+            None => self.local.get(reference).await?,
+        };
+        let Some((expanded, max_expanded)) = compressed else {
+            return Ok(stored);
+        };
+        let Some(raw) = raw_checkpoint_path(&stored) else {
+            return Err(CheckpointStoreError::new(format!(
+                "{} names no raw checkpoint path",
+                stored.display()
+            )));
+        };
+        let Some(directory) = raw.parent() else {
+            return Err(CheckpointStoreError::new(format!(
+                "{} has no directory",
+                raw.display()
+            )));
+        };
+        let staged = tempfile::Builder::new()
+            .prefix(".tmp-raw-")
+            .tempfile_in(directory)
+            .map_err(|error| {
+                CheckpointStoreError::new(format!("{}: {error}", directory.display()))
+            })?;
+        decompress_checkpoint(&stored, staged.path(), expanded, max_expanded).await?;
+        staged.persist(&raw).map_err(|error| {
+            CheckpointStoreError::new(format!("{}: {}", raw.display(), error.error))
+        })?;
+        Ok(raw)
     }
 
     pub(crate) async fn remove(
         &self,
         reference: &CheckpointRef,
     ) -> Result<(), CheckpointStoreError> {
-        match self.store_for(reference)? {
+        let removed = match self.store_for(reference)? {
             Some(blob) => blob.remove(reference).await,
             None => self.local.remove(reference).await,
+        };
+        if let Some(name) = reference.file_name() {
+            let raw = self.staging_dir().join(format!(".tmp-{name}.raw"));
+            let _ = std_fs::remove_file(raw);
         }
+        removed
     }
 
     /// Only the configured blob store can move a checkpoint out of band; a

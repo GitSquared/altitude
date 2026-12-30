@@ -656,7 +656,10 @@ async fn a_compressed_checkpoint_round_trips_through_the_https_endpoint() {
     let prepared = super::https::prepare_out_of_band_upload(
         &source,
         ChecksumAlgorithm::Sha256,
-        Some(worker_turn::CheckpointCompression { max_bytes: max }),
+        Some(worker_turn::CheckpointCompression {
+            encode: true,
+            max_bytes: max,
+        }),
     )
     .await
     .unwrap();

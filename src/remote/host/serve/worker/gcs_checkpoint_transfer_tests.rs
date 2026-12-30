@@ -738,7 +738,12 @@ fn settings_with(out_of_band: bool, max_checkpoint_bytes: u64, compression: bool
     }
 }
 
-fn checkpoints(endpoint: &str, staging: &Path, out_of_band: bool) -> Checkpoints {
+fn checkpoints(
+    endpoint: &str,
+    staging: &Path,
+    out_of_band: bool,
+    max_expanded: u64,
+) -> Checkpoints {
     let store = GcsStore::with_transport(
         GcsConfig {
             endpoint: endpoint.to_owned(),
@@ -755,6 +760,7 @@ fn checkpoints(endpoint: &str, staging: &Path, out_of_band: bool) -> Checkpoints
     Checkpoints::local(staging.to_owned())
         .with_blob(Arc::new(store))
         .with_out_of_band(out_of_band)
+        .with_max_expanded_bytes(max_expanded)
 }
 
 async fn fixture() -> Fixture {
@@ -783,7 +789,12 @@ async fn fixture_with_options(
     .serve();
     let (gcs, endpoint, server) = start_fake_gcs().await;
     let settings = settings_with(out_of_band, max_checkpoint_bytes, compression);
-    let checkpoints = checkpoints(&endpoint, &config.capsules_dir(), out_of_band);
+    let checkpoints = checkpoints(
+        &endpoint,
+        &config.capsules_dir(),
+        out_of_band,
+        max_checkpoint_bytes,
+    );
     let state = TaskState::open(&config, None).await.unwrap();
     let task = state
         .create(
@@ -2069,7 +2080,10 @@ async fn write_native_archive(directory: &Path, large: u64) -> PathBuf {
 }
 
 fn compression(max_bytes: u64) -> Option<worker_turn::CheckpointCompression> {
-    Some(worker_turn::CheckpointCompression { max_bytes })
+    Some(worker_turn::CheckpointCompression {
+        encode: true,
+        max_bytes,
+    })
 }
 
 async fn upload_prepared(
@@ -2395,7 +2409,10 @@ async fn finish_refuses_inconsistent_compression_metadata() {
     assert_eq!(settlements(&fixture).await, 1);
 }
 
-async fn compressed_checkpoint_for(fixture: &Fixture, workdir: &Path) -> (u64, String) {
+async fn compressed_checkpoint_for(
+    fixture: &Fixture,
+    workdir: &Path,
+) -> (Completion, u64, String, PathBuf) {
     let source = write_native_archive(workdir, 4 * 1024 * 1024).await;
     let raw_len = std_fs::metadata(&source).unwrap().len();
     let prepared = super::https::prepare_out_of_band_upload(
@@ -2424,14 +2441,14 @@ async fn compressed_checkpoint_for(fixture: &Fixture, workdir: &Path) -> (u64, S
         finish(fixture, &completion).await.as_deref(),
         Some(fixture.turn.as_str())
     );
-    (length, checksum)
+    (completion, length, checksum, source)
 }
 
 #[tokio::test]
 async fn compressed_restore_refuses_oversized_or_inconsistent_handles() {
     let fixture = fixture_with_options(true, 16 * 1024 * 1024, true).await;
     let workdir = tempfile::tempdir().unwrap();
-    let (length, checksum) = compressed_checkpoint_for(&fixture, workdir.path()).await;
+    let (_, length, checksum, _) = compressed_checkpoint_for(&fixture, workdir.path()).await;
     let (reopened, worker, key, offer) = cold_offer(&fixture).await;
     let handle = offer.checkpoint.clone().expect("a checkpoint handle");
     let download = worker_turn::transfer(
@@ -2631,6 +2648,180 @@ async fn a_truncated_or_corrupt_compressed_object_fails_closed_and_cleans_up() {
         assert!(!restored.exists(), "no partial destination is left");
         assert!(leftover_temps(restored_dir.path(), "checkpoint-download-").is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_compressed_checkpoint_restores_and_saves_raw_with_compression_off() {
+    let max = 16 * 1024 * 1024;
+    let mut fixture = fixture_with_options(true, max, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let (completion, length, checksum, source) =
+        compressed_checkpoint_for(&fixture, workdir.path()).await;
+    let source_bytes = std_fs::read(&source).unwrap();
+    fixture.settings.checkpoints.as_mut().unwrap().compression = false;
+
+    // An exact replay of a checkpoint committed while compression was on is
+    // still acknowledged after the toggle is switched off.
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    assert_eq!(
+        settlements(&fixture).await,
+        1,
+        "the replay adds no settlement"
+    );
+
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let permission = offer
+        .compression
+        .expect("the old compressed checkpoint still permits a bounded decode");
+    assert!(!permission.encode);
+    assert_eq!(permission.max_bytes, max);
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert_eq!(handle.codec, CapsuleCodec::Zstd);
+    let worker_key = key.public().to_string();
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &worker_key,
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = restored_dir.path().join("restored.capsule");
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::restore_out_of_band(
+        &client,
+        &download,
+        &handle,
+        &restored,
+        offer.compression.map(|compression| compression.max_bytes),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std_fs::read(&restored).unwrap(), source_bytes);
+
+    // Saving the continuation turn with the same offer must stay raw even though
+    // the offer carries a decode bound.
+    let prepared = super::https::prepare_out_of_band_upload(
+        &source,
+        ChecksumAlgorithm::Md5,
+        offer.compression,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Raw);
+    assert_eq!(prepared.expanded_length, None);
+    let claim = worker.strip_prefix("https-").unwrap().to_owned();
+    let binding = WorkerTurnBinding {
+        task: &fixture.task,
+        claim: &claim,
+        claim_owner: &worker,
+        coordinator: &fixture.audience,
+        worker: &worker,
+        worker_key: &worker_key,
+        sandbox: &worker,
+    };
+    let revision = offer.revision.expect("a prelaunch revision");
+    assert!(binding.accept(&reopened, Some(revision)).await.unwrap());
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let upload_claim = TransferClaim {
+        task: fixture.task.clone(),
+        turn: offer.turn.clone(),
+        direction: TransferDirection::Upload,
+        length: prepared.length,
+        checksum: prepared.checksum.clone(),
+        algorithm: ChecksumAlgorithm::Md5,
+        digest: Some(prepared.blake3.clone()),
+        output_digest: Some(output_digest.clone()),
+    };
+    let upload = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &worker_key,
+        &upload_claim,
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("an upload capability on the continuation turn");
+    super::https::upload_transfer(&client, &upload, &prepared.path)
+        .await
+        .unwrap();
+    let length = prepared.length;
+    let blake3 = prepared.blake3.clone();
+    let checksum = prepared.checksum.clone();
+    drop(prepared);
+    let raw_completion = out_of_band_completion(
+        &fixture.task,
+        output_digest,
+        length,
+        blake3,
+        checksum,
+        CapsuleCodec::Raw,
+        None,
+    );
+    assert_eq!(
+        worker_turn::finish(
+            &fixture.settings,
+            &reopened,
+            &worker,
+            &fixture.audience,
+            &worker_key,
+            &raw_completion,
+            &fixture.checkpoints,
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some(offer.turn.as_str())
+    );
+    assert_eq!(
+        settlements(&fixture).await,
+        2,
+        "the new raw checkpoint settled"
+    );
+}
+
+#[tokio::test]
+async fn a_store_get_restores_a_compressed_reference_and_remove_cleans_it() {
+    let fixture = fixture_with_options(true, 16 * 1024 * 1024, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let (_, _, _, source) = compressed_checkpoint_for(&fixture, workdir.path()).await;
+    let recorded = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .expect("a durable reference");
+    assert!(recorded.contains("codec=zstd&expanded="), "{recorded}");
+    let reference = CheckpointRef::parse(&recorded);
+    let raw = fixture.checkpoints.get(&reference).await.unwrap();
+    assert_eq!(
+        raw.file_name().and_then(|name| name.to_str()),
+        Some(
+            reference
+                .file_name()
+                .map(|name| format!(".tmp-{name}.raw"))
+                .unwrap()
+                .as_str()
+        )
+    );
+    assert_eq!(std_fs::read(&raw).unwrap(), std_fs::read(&source).unwrap());
+    fixture.checkpoints.remove(&reference).await.unwrap();
+    assert!(!raw.exists(), "removing the reference cleans the raw copy");
 }
 
 /// A reproducible latency benchmark for the native checkpoint pipeline, opt-in
@@ -2981,6 +3172,7 @@ mod benchmark {
         let compression_permission = if compress {
             fixture.settings.checkpoints.as_ref().map(|checkpoints| {
                 worker_turn::CheckpointCompression {
+                    encode: true,
                     max_bytes: checkpoints.max_checkpoint_bytes,
                 }
             })

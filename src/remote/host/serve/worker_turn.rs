@@ -82,6 +82,9 @@ pub(super) struct Offer {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckpointCompression {
+    // Whether the worker may encode a new checkpoint; decode of an existing
+    // compressed checkpoint is permitted whenever this is present.
+    pub encode: bool,
     pub max_bytes: u64,
 }
 
@@ -523,6 +526,7 @@ pub(super) async fn offer(
         .filter(|checkpoints| checkpoints.out_of_band)
         .filter(|checkpoints| checkpoints.compression || compressed_checkpoint)
         .map(|checkpoints| CheckpointCompression {
+            encode: checkpoints.compression,
             max_bytes: checkpoints.max_checkpoint_bytes,
         });
     if current.facts.has_capsule {
@@ -805,10 +809,7 @@ pub(super) async fn finish(
                 let Some(expanded) = out_of_band.expanded_length else {
                     return Ok(None);
                 };
-                if !compression_enabled(settings)
-                    || expanded <= out_of_band.length
-                    || expanded > max_checkpoint_bytes(settings)
-                {
+                if expanded <= out_of_band.length || expanded > max_checkpoint_bytes(settings) {
                     return Ok(None);
                 }
             }
@@ -848,6 +849,12 @@ pub(super) async fn finish(
         .await?
     {
         return Ok(Some(binding.turn_id()));
+    }
+    // An exact replay of a committed compressed checkpoint is acknowledged
+    // above even when compression was switched off; only a new compressed commit
+    // needs the opt-in.
+    if receipt.codec == CapsuleCodec::Zstd && !compression_enabled(settings) {
+        return Ok(None);
     }
     if !binding.is_current(state).await? {
         return Ok(None);
