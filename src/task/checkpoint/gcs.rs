@@ -695,9 +695,13 @@ impl CheckpointStore for GcsStore {
                 let _ = remove_file(&partial).await;
                 return Err(error);
             }
-            rename(&partial, &destination).await.map_err(|error| {
-                CheckpointStoreError::new(format!("{}: {error}", destination.display()))
-            })?;
+            if let Err(error) = rename(&partial, &destination).await {
+                let _ = remove_file(&partial).await;
+                return Err(CheckpointStoreError::new(format!(
+                    "{}: {error}",
+                    destination.display()
+                )));
+            }
             Ok(destination)
         })
     }

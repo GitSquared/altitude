@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    fmt,
+    fmt, fs as std_fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -570,10 +570,39 @@ async fn verify_file(
     Ok(())
 }
 
+/// Removes a half-written staging file unless the write disarms it, so a stream
+/// or IO failure never leaves a partial a later read could trust.
+struct PartialFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PartialFile {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            keep: false,
+        }
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std_fs::remove_file(&self.path);
+        }
+    }
+}
+
 async fn write_body(
     mut response: reqwest::Response,
     partial: &Path,
 ) -> Result<(), CheckpointStoreError> {
+    let mut partial_guard = PartialFile::new(partial);
     let mut file = File::create(partial)
         .await
         .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?;
@@ -591,6 +620,7 @@ async fn write_body(
     AsyncWriteExt::flush(&mut file)
         .await
         .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?;
+    partial_guard.keep();
     Ok(())
 }
 

@@ -302,7 +302,17 @@ listen = "{listen}"
 # a provider-enforced checksum; a store reachable only through the coordinator
 # (a loopback bridge, a local mount) must leave it off and keep the inline path.
 # max_checkpoint_bytes bounds what a single checkpoint may hold;
-# transfer_lifetime_secs bounds how long one capability stays valid.
+# transfer_lifetime_secs bounds how long one capability stays valid. A transfer
+# is one HTTP request: there is no multipart or byte-range resume in this build,
+# so keep max_checkpoint_bytes within the provider's single-request ceiling
+# (S3's presigned PUT stops at 5 GiB, which is the default). The capability is
+# checked when the request arrives and the worker allows the request itself up
+# to an hour, so transfer_lifetime_secs needs to cover only the wait before the
+# worker starts, not the whole transfer. A transfer that fails or expires is
+# discarded — the partial download is deleted, never staged — and the next turn
+# restores from the start under a fresh capability. Size the worker's disk for
+# the archive plus its restored copy; the coordinator itself carries only a
+# bounded payload and never the archive.
 # [checkpoints]
 # kind = "s3"
 # endpoint = "https://s3.us-east-1.amazonaws.com"
@@ -344,6 +354,7 @@ listen = "{listen}"
 # inline bounded path only when out_of_band is off.
 # max_checkpoint_bytes bounds what a single checkpoint may hold (GCS accepts a
 # larger single request, but the default keeps S3 and GCS deployments alike).
+# The single-request, expiry and resume behavior is the same as for S3 above.
 # [checkpoints]
 # kind = "gcs"
 # bucket = "altitude-checkpoints"

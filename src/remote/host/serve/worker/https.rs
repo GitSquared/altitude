@@ -1,4 +1,9 @@
-use std::{io, os::unix::net::UnixListener, path::Path, time::Duration};
+use std::{
+    fs as std_fs, io,
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
@@ -500,6 +505,35 @@ fn transfer_error(error: reqwest::Error) -> io::Error {
     io::Error::other(error.without_url())
 }
 
+/// Removes a half-written checkpoint unless the download is disarmed at the end,
+/// so a stream, IO or integrity failure never leaves a partial a later resume
+/// could stage or journal.
+struct PartialDownload {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PartialDownload {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            keep: false,
+        }
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std_fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub(super) async fn upload_transfer(
     client: &Client,
     transfer: &CheckpointTransfer,
@@ -569,6 +603,16 @@ pub(super) async fn download_transfer(
             "the checkpoint store refused the download with {status}"
         )));
     }
+    // A digest the caller names must be a well-formed BLAKE3 identity; a restore
+    // that cannot verify the bytes end to end fails before it writes anything.
+    if let Some(expected) = expected_digest
+        && blake3::Hash::from_hex(expected).is_err()
+    {
+        return Err(io::Error::other(
+            "the expected checkpoint digest is not a valid BLAKE3 identity",
+        ));
+    }
+    let mut partial = PartialDownload::new(destination);
     let mut file = File::create(destination).await?;
     let mut sha256 = Sha256::new();
     let mut md5 = Md5::new();
@@ -600,13 +644,11 @@ pub(super) async fn download_transfer(
         && checksum == transfer.checksum
         && expected_digest.is_none_or(|expected| expected == digest);
     if !matches {
-        // A partial or mismatched object must not be left where a later resume
-        // could stage or journal it.
-        let _ = fs::remove_file(destination).await;
         return Err(io::Error::other(
             "the restored checkpoint did not match its grant",
         ));
     }
+    partial.keep();
     Ok(())
 }
 
@@ -927,10 +969,20 @@ pub(super) async fn restore_out_of_band(
     {
         return Err(bad_response());
     }
-    // A GCS out-of-band handle carries the durable blake3, so the bytes are
-    // checked end to end before they are staged or journaled. An S3 handle keeps
-    // its existing wire shape (empty digest).
-    let expected = (!handle.digest.is_empty()).then_some(handle.digest.as_str());
+    // A GCS (MD5) out-of-band handle must carry the durable blake3, so the bytes
+    // are checked end to end before they are staged or journaled; a missing or
+    // malformed identity is refused rather than trusted on the provider checksum
+    // alone. An S3 (SHA-256) handle keeps its existing wire shape (empty digest).
+    let expected = if handle.digest.is_empty() {
+        if transfer.algorithm == ChecksumAlgorithm::Md5 {
+            return Err(io::Error::other(
+                "the offered checkpoint carries no durable BLAKE3 identity",
+            ));
+        }
+        None
+    } else {
+        Some(handle.digest.as_str())
+    };
     download_transfer(transport, transfer, path, expected).await
 }
 

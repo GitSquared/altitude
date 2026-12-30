@@ -3,30 +3,32 @@
 //! native worker offer, claim, finish and cold restore all run, and the worker
 //! moves a large workspace through authenticated requests. The signer is
 //! injected, so no Application Default Credentials and no live cloud exist in
-//! this sandbox; what is not verified here is Google's own server, its IAM
-//! signBlob API and a multi-GB object.
-
+//! this sandbox; what is not verified here is Google's own server and its IAM
+//! signBlob API. The opt-in `a_multi_gigabyte_checkpoint_transfers_and_restores`
+//! moves a real >=2 GiB native capsule archive through the same fixture, restores
+//! it cold and checks the restored files, and is skipped by default CI.
 use std::{
     collections::HashMap,
+    env, fs as std_fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::any,
+    routing::{any, get},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt, future::BoxFuture, stream};
 use iroh::SecretKey;
 use md5::{Digest as _, Md5};
 use ring::rand::SystemRandom;
@@ -35,7 +37,15 @@ use ring::signature::{
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::{fs, net::TcpListener, spawn, task::JoinHandle};
+use tar::{Archive, Builder};
+use tokio::{
+    fs,
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    spawn,
+    task::{JoinHandle, spawn_blocking},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -43,11 +53,11 @@ use crate::{
     config::Config,
     project::Project,
     task::{
-        TaskDraft, TaskState,
+        TaskDraft, TaskHistoryEvent, TaskState,
         checkpoint::{
             AccessToken, AccessTokenProvider, BlobSigner, CheckpointRef, CheckpointStoreError,
             CheckpointTransfer, Checkpoints, ChecksumAlgorithm, GcsConfig, GcsStore,
-            TransferDirection,
+            TransferDirection, TransferMethod,
         },
         store::{WorkerOutput, WorkerTurnBinding},
     },
@@ -87,9 +97,12 @@ yWUCgYEAkOIbF9nyDsG3R47/7lIg9tLZ98RVLCkhctkiOK+BUbh/A4Dkm1VkLajMkv3Ka7ArMv3S\
 NxDIYhi8WaSLe8qnSUZ+Ff3av19FsgZSgSG2bH/p3bjZBmxbED7XDT1msnTUQlxm7c6v3fF7eajD\
 uxQP53ZGeqzUcPjSS7Dncon6TYc=";
 
+/// One stored object: its bytes live in a file under the fixture's directory, so
+/// a multi-gigabyte checkpoint never sits in memory.
 #[derive(Clone)]
 struct GcsObject {
-    bytes: Vec<u8>,
+    path: PathBuf,
+    length: u64,
     md5: String,
     generation: u64,
 }
@@ -99,6 +112,7 @@ struct FakeGcs {
     objects: Arc<Mutex<HashMap<String, GcsObject>>>,
     generations: Arc<AtomicU64>,
     key: Arc<RsaKeyPair>,
+    objects_dir: Arc<tempfile::TempDir>,
 }
 
 impl FakeGcs {
@@ -109,6 +123,7 @@ impl FakeGcs {
             objects: Arc::new(Mutex::new(HashMap::new())),
             generations: Arc::new(AtomicU64::new(1)),
             key: Arc::new(key),
+            objects_dir: Arc::new(tempfile::tempdir().unwrap()),
         }
     }
 
@@ -116,13 +131,21 @@ impl FakeGcs {
         self.objects.lock().unwrap().keys().cloned().collect()
     }
 
-    fn replace(&self, key: &str, bytes: Vec<u8>) {
+    /// A fresh file under the fixture directory to hold one object's bytes.
+    fn object_path(&self) -> PathBuf {
+        self.objects_dir.path().join(Uuid::new_v4().to_string())
+    }
+
+    fn replace(&self, key: &str, bytes: &[u8]) {
         let generation = self.generations.fetch_add(1, Ordering::SeqCst);
-        let md5 = STANDARD.encode(Md5::digest(&bytes));
+        let md5 = STANDARD.encode(Md5::digest(bytes));
+        let path = self.object_path();
+        std_fs::write(&path, bytes).unwrap();
         self.objects.lock().unwrap().insert(
             key.to_owned(),
             GcsObject {
-                bytes,
+                path,
+                length: bytes.len() as u64,
                 md5,
                 generation,
             },
@@ -340,21 +363,58 @@ fn verify_signature(
         .map_err(|_| StatusCode::FORBIDDEN)
 }
 
+/// Write a request body to `path` while hashing it, so a multi-gigabyte upload
+/// costs one fixed buffer rather than the whole object in memory.
+async fn stream_body_to_file(body: Body, path: &Path) -> Result<(u64, String), StatusCode> {
+    let mut file = File::create(path)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut md5 = Md5::new();
+    let mut length = 0u64;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        length += chunk.len() as u64;
+        md5.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    file.flush()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((length, STANDARD.encode(md5.finalize())))
+}
+
+/// Stream a stored object back in fixed buffers, never holding it in memory.
+fn file_body(file: File) -> Body {
+    let stream = stream::try_unfold(file, |mut file| async move {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok::<_, io::Error>(None);
+        }
+        buffer.truncate(read);
+        Ok(Some((Bytes::from(buffer), file)))
+    });
+    Body::from_stream(stream)
+}
+
 async fn dispatch(
     State(gcs): State<FakeGcs>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let path = uri.path().to_owned();
     if let Some(rest) = path.strip_prefix("/storage/v1/b/") {
         return json_api(&gcs, &method, rest, &uri, &headers).await;
     }
     if let Some(rest) = path.strip_prefix("/upload/storage/v1/b/") {
-        return upload_api(&gcs, rest, &uri, &headers, &body).await;
+        return upload_api(&gcs, rest, &uri, &headers, body).await;
     }
-    signed_api(&gcs, &method, &uri, &headers, &body).await
+    signed_api(&gcs, &method, &uri, &headers, body).await
 }
 
 /// The JSON API media upload the inline (coordinator-side) path uses: a bearer
@@ -364,7 +424,7 @@ async fn upload_api(
     rest: &str,
     uri: &Uri,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Body,
 ) -> Response {
     if !authorized(headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -383,12 +443,17 @@ async fn upload_api(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let computed = STANDARD.encode(Md5::digest(body));
+    let path = gcs.object_path();
+    let (length, computed) = match stream_body_to_file(body, &path).await {
+        Ok(written) => written,
+        Err(status) => return status.into_response(),
+    };
     if let Some(supplied) = headers
         .get("content-md5")
         .and_then(|value| value.to_str().ok())
         && supplied != computed
     {
+        let _ = fs::remove_file(&path).await;
         return StatusCode::BAD_REQUEST.into_response();
     }
     if query
@@ -396,13 +461,15 @@ async fn upload_api(
         .any(|(key, value)| key == "ifGenerationMatch" && value == "0")
         && gcs.objects.lock().unwrap().contains_key(&name)
     {
+        let _ = fs::remove_file(&path).await;
         return StatusCode::PRECONDITION_FAILED.into_response();
     }
     let generation = gcs.generations.fetch_add(1, Ordering::SeqCst);
     gcs.objects.lock().unwrap().insert(
         name.clone(),
         GcsObject {
-            bytes: body.to_vec(),
+            path,
+            length,
             md5: computed.clone(),
             generation,
         },
@@ -411,7 +478,7 @@ async fn upload_api(
         "name": name,
         "bucket": BUCKET,
         "generation": generation.to_string(),
-        "size": body.len().to_string(),
+        "size": length.to_string(),
         "md5Hash": computed,
     }))
 }
@@ -452,14 +519,20 @@ async fn json_api(
                 .iter()
                 .any(|(name, value)| name == "alt" && value == "media")
             {
-                return ([("content-type", "application/octet-stream")], stored.bytes)
+                let Ok(file) = File::open(&stored.path).await else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                return (
+                    [("content-type", "application/octet-stream")],
+                    file_body(file),
+                )
                     .into_response();
             }
             json_response(json!({
                 "name": object,
                 "bucket": BUCKET,
                 "generation": stored.generation.to_string(),
-                "size": stored.bytes.len().to_string(),
+                "size": stored.length.to_string(),
                 "md5Hash": stored.md5,
             }))
         }
@@ -476,7 +549,7 @@ async fn signed_api(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Body,
 ) -> Response {
     if let Err(status) = verify_signature(gcs, method, uri, headers) {
         return status.into_response();
@@ -492,12 +565,17 @@ async fn signed_api(
     match method.as_str() {
         "PUT" => {
             // The provider validates the body against the Content-MD5 the
-            // signature bound.
-            let computed = STANDARD.encode(Md5::digest(body));
+            // signature bound, streaming it so the checkpoint is never held.
+            let file = gcs.object_path();
+            let (_, computed) = match stream_body_to_file(body, &file).await {
+                Ok(written) => written,
+                Err(status) => return status.into_response(),
+            };
             let signed_md5 = headers
                 .get("content-md5")
                 .and_then(|value| value.to_str().ok());
             if signed_md5 != Some(computed.as_str()) {
+                let _ = fs::remove_file(&file).await;
                 return StatusCode::BAD_REQUEST.into_response();
             }
             if headers
@@ -505,16 +583,22 @@ async fn signed_api(
                 .and_then(|value| value.to_str().ok())
                 != Some("0")
             {
+                let _ = fs::remove_file(&file).await;
                 return StatusCode::FORBIDDEN.into_response();
             }
             if gcs.objects.lock().unwrap().contains_key(&object) {
+                let _ = fs::remove_file(&file).await;
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
+            let length = std_fs::metadata(&file)
+                .map(|value| value.len())
+                .unwrap_or(0);
             let generation = gcs.generations.fetch_add(1, Ordering::SeqCst);
             gcs.objects.lock().unwrap().insert(
                 object,
                 GcsObject {
-                    bytes: body.to_vec(),
+                    path: file,
+                    length,
                     md5: computed,
                     generation,
                 },
@@ -533,7 +617,14 @@ async fn signed_api(
             if required != Some(stored.generation) {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
-            ([("content-type", "application/octet-stream")], stored.bytes).into_response()
+            let Ok(file) = File::open(&stored.path).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            (
+                [("content-type", "application/octet-stream")],
+                file_body(file),
+            )
+                .into_response()
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
@@ -579,7 +670,7 @@ impl Drop for Fixture {
     }
 }
 
-fn settings(out_of_band: bool) -> ServeSettings {
+fn settings_with_max(out_of_band: bool, max_checkpoint_bytes: u64) -> ServeSettings {
     ServeSettings {
         workers: Some(WorkersSettings {
             https_url: Some("https://coordinator.example/worker".into()),
@@ -602,7 +693,7 @@ fn settings(out_of_band: bool) -> ServeSettings {
             prefix: Some("altitude".into()),
             reference_label: None,
             out_of_band,
-            max_checkpoint_bytes: 64 * 1024 * 1024,
+            max_checkpoint_bytes,
             transfer_lifetime_secs: 300,
         }),
         ..ServeSettings::default()
@@ -633,6 +724,10 @@ async fn fixture() -> Fixture {
 }
 
 async fn fixture_with(out_of_band: bool) -> Fixture {
+    fixture_with_max(out_of_band, 64 * 1024 * 1024).await
+}
+
+async fn fixture_with_max(out_of_band: bool, max_checkpoint_bytes: u64) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let config = Config::at(
         root.path().join("config"),
@@ -641,7 +736,7 @@ async fn fixture_with(out_of_band: bool) -> Fixture {
     )
     .serve();
     let (gcs, endpoint, server) = start_fake_gcs().await;
-    let settings = settings(out_of_band);
+    let settings = settings_with_max(out_of_band, max_checkpoint_bytes);
     let checkpoints = checkpoints(&endpoint, &config.capsules_dir(), out_of_band);
     let state = TaskState::open(&config, None).await.unwrap();
     let task = state
@@ -1198,7 +1293,7 @@ async fn a_replaced_object_is_refused_after_a_cold_boot() {
     // and recreate moves the generation on.
     fixture
         .gcs
-        .replace(&object, b"a different but valid object".to_vec());
+        .replace(&object, b"a different but valid object");
 
     let reopened = TaskState::open(&fixture.config, None).await.unwrap();
     let claim = Uuid::new_v4().to_string();
@@ -1419,4 +1514,475 @@ async fn an_inline_gcs_checkpoint_restores_across_a_cold_boot() {
         .await
         .unwrap();
     assert_eq!(fs::read(&restored).await.unwrap(), capsule);
+}
+
+#[tokio::test]
+async fn an_md5_handle_without_a_durable_blake3_is_refused() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (_, length, _, checksum) =
+        recorded_checkpoint(&fixture, directory.path(), 0x67, b"missing-blake3").await;
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    // A GCS (MD5) handle must carry the durable BLAKE3 identity. A missing or
+    // malformed one is refused before anything is written, so a restore can
+    // never be trusted on the provider checksum alone.
+    let cases = [
+        String::new(),
+        "not-a-blake3-hash".to_owned(),
+        "a".repeat(63),
+        "g".repeat(64),
+    ];
+    let client = reqwest::Client::builder().build().unwrap();
+    for (index, digest) in cases.into_iter().enumerate() {
+        let mut handle = offer.checkpoint.clone().expect("a checkpoint handle");
+        handle.digest = digest.clone();
+        let destination = directory.path().join(format!("missing-{index}.capsule"));
+        assert!(
+            super::https::restore_out_of_band(&client, &download, &handle, &destination)
+                .await
+                .is_err(),
+            "a durable BLAKE3 of {digest:?} must be refused"
+        );
+        assert!(!destination.exists(), "no partial is left behind");
+    }
+}
+
+/// A server that sends one chunk and then fails the body stream, so the download
+/// stops with an IO error rather than an integrity mismatch.
+async fn start_aborting_server() -> (String, JoinHandle<()>) {
+    let router = Router::new().route(
+        "/abort",
+        get(|| async {
+            let chunks = stream::iter(vec![
+                Ok::<_, io::Error>(Bytes::from_static(b"partial-bytes")),
+                Err(io::Error::other("the stream failed")),
+            ]);
+            Response::new(Body::from_stream(chunks))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server = spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{address}/abort"), server)
+}
+
+#[tokio::test]
+async fn a_stream_failure_removes_a_partial_download() {
+    let (url, server) = start_aborting_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("partial.capsule");
+    let transfer = CheckpointTransfer {
+        method: TransferMethod::Get,
+        url,
+        headers: Vec::new(),
+        length: 1 << 30,
+        checksum: STANDARD.encode([0x11; 16]),
+        algorithm: ChecksumAlgorithm::Md5,
+        expires_at_ms: 0,
+    };
+    let client = reqwest::Client::builder().build().unwrap();
+    assert!(
+        super::https::download_transfer(&client, &transfer, &destination, None)
+            .await
+            .is_err()
+    );
+    assert!(!destination.exists(), "an IO failure leaves no partial");
+    server.abort();
+}
+
+/// The multi-gigabyte proof is opt-in and never runs in default CI. It asks for
+/// the archive size in the environment, builds a real native capsule archive
+/// (the uncompressed tar the testbed writes and restores), preflights every disk
+/// it will write to and fails closed if it cannot, then moves the archive
+/// through the native turn protocol and a streaming, disk-backed store.
+const MIN_STRESS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const STRESS_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const STRESS_FIXTURE_BYTES: u64 = 256 * 1024 * 1024;
+const STRESS_SMALL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The representative files the archive carries beside the large inert payload.
+const TRACKED_FILE: &[u8] = b"tracked file content\n";
+const UNTRACKED_FILE: &[u8] = b"untracked file content\n";
+const ROOT_STATE: &[u8] = b"{\"paused\":true,\"turn\":1}\n";
+
+/// Write `size` deterministic inert bytes in fixed buffers, so generating the
+/// payload costs no more than one buffer of memory. The native capsule is an
+/// uncompressed tar, so these are archive bytes, not compressible filler.
+async fn write_inert(path: &Path, size: u64) -> io::Result<()> {
+    let mut file = File::create(path).await?;
+    let mut buffer = vec![0u8; 1 << 20];
+    for (index, byte) in buffer.iter_mut().enumerate() {
+        *byte = (index.wrapping_mul(2_654_435_761) >> 13) as u8;
+    }
+    let mut remaining = size;
+    let mut counter = 0u64;
+    while remaining > 0 {
+        let take = remaining.min(buffer.len() as u64) as usize;
+        buffer[..8].copy_from_slice(&counter.to_le_bytes());
+        file.write_all(&buffer[..take]).await?;
+        counter += 1;
+        remaining -= take as u64;
+    }
+    file.flush().await
+}
+
+/// Build a source tree in the native capsule's own sections: `root` for
+/// altitude's workspace state, `checkout` for the project tree with tracked and
+/// untracked files beside the large inert payload.
+async fn build_source_tree(tree: &Path, large: u64) -> io::Result<()> {
+    let root = tree.join("root");
+    let checkout = tree.join("checkout");
+    fs::create_dir_all(&root).await?;
+    fs::create_dir_all(&checkout).await?;
+    fs::write(root.join("state.json"), ROOT_STATE).await?;
+    fs::write(checkout.join("tracked.txt"), TRACKED_FILE).await?;
+    fs::write(checkout.join("untracked.txt"), UNTRACKED_FILE).await?;
+    write_inert(&checkout.join("large.bin"), large).await
+}
+
+/// Create the native archive with the same uncompressed tar layout the testbed
+/// archives and restores: a `root` section and a `checkout` section.
+fn build_archive(tree: &Path, archive: &Path) -> io::Result<()> {
+    let file = std_fs::File::create(archive)?;
+    let mut builder = Builder::new(file);
+    builder.follow_symlinks(false);
+    builder.append_dir_all("root", tree.join("root"))?;
+    builder.append_dir_all("checkout", tree.join("checkout"))?;
+    let file = builder.into_inner()?;
+    file.sync_all()
+}
+
+/// Unpack a native archive with the same tar primitive the testbed restores it.
+fn unpack_archive(archive: &Path, destination: &Path) -> io::Result<()> {
+    let file = std_fs::File::open(archive)?;
+    let mut archive = Archive::new(file);
+    archive.unpack(destination)
+}
+
+/// The BLAKE3 identity of a file, which is what the durable manifest records.
+async fn file_blake3(path: &Path) -> String {
+    super::https::capsule_digest(path, ChecksumAlgorithm::Md5)
+        .await
+        .unwrap()
+        .1
+}
+
+/// Peak resident set size of this process, when the platform exposes it. The
+/// streaming path must keep this far below the checkpoint's own size.
+fn peak_rss_mib() -> Option<u64> {
+    let status = std_fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kib| kib / 1024);
+        }
+    }
+    None
+}
+
+/// The filesystem and free bytes that hold `path`. Panics when it cannot be
+/// read, so a preflight that cannot account for a disk stops the proof instead
+/// of running it into exhaustion.
+fn filesystem_of(path: &Path) -> (PathBuf, u64) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let disks = sysinfo::Disks::new_with_refreshed_list()
+        .expect("the multi-gigabyte proof must read the disk list to fail closed");
+    let disk = disks
+        .iter()
+        .filter(|disk| canonical.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .unwrap_or_else(|| panic!("no filesystem holds {}", path.display()));
+    (disk.mount_point().to_owned(), disk.available_space())
+}
+
+/// Fail-closed preflight: each disk a copy will land on must hold every copy
+/// that lands on it plus a fixed headroom. It never proceeds when a disk cannot
+/// be read, so an exhausted machine stops the proof rather than filling up.
+fn preflight(entries: &[(PathBuf, u64)]) {
+    let mut disks: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    for (path, need) in entries {
+        let (mount, available) = filesystem_of(path);
+        let entry = disks.entry(mount).or_insert((available, 0));
+        entry.0 = entry.0.min(available);
+        entry.1 = entry.1.saturating_add(*need);
+    }
+    for (mount, (available, need)) in disks {
+        let required = need.saturating_add(STRESS_HEADROOM_BYTES);
+        assert!(
+            available >= required,
+            "the proof must place {need} bytes on {} and keep {STRESS_HEADROOM_BYTES} bytes of headroom, but only {available} are free",
+            mount.display()
+        );
+    }
+}
+
+/// How many checkpoints this task's journal has settled. The proof must settle
+/// exactly once, even when the finish is replayed.
+async fn settlements(fixture: &Fixture) -> usize {
+    fixture
+        .state
+        .events(&fixture.task)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, event)| matches!(event, TaskHistoryEvent::CapsuleSaved { .. }))
+        .count()
+}
+
+#[tokio::test]
+#[ignore = "opt-in multi-gigabyte proof: set ALTITUDE_STRESS_CHECKPOINT_BYTES and run with --ignored"]
+async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
+    let Ok(requested) = env::var("ALTITUDE_STRESS_CHECKPOINT_BYTES") else {
+        eprintln!(
+            "skipping the multi-gigabyte proof; set ALTITUDE_STRESS_CHECKPOINT_BYTES to at least {MIN_STRESS_BYTES}"
+        );
+        return;
+    };
+    let target: u64 = requested.parse().unwrap_or_else(|_| {
+        panic!("ALTITUDE_STRESS_CHECKPOINT_BYTES is not a byte count: {requested}")
+    });
+    assert!(
+        target >= MIN_STRESS_BYTES,
+        "a multi-gigabyte proof needs at least {MIN_STRESS_BYTES} archive bytes, not {target}"
+    );
+
+    let directory = tempfile::Builder::new()
+        .prefix("altitude-stress-")
+        .tempdir()
+        .unwrap();
+    // The fixture is cheap; its temporary directories are the store and the
+    // journal the preflight must account for.
+    let fixture = fixture_with_max(true, target.saturating_mul(2)).await;
+    // Every live copy: the source tree, its archive, the store's object, the
+    // restored archive and the tree unpacked from it. Nothing is written before
+    // this proves the room exists, and a disk it cannot read stops the proof.
+    preflight(&[
+        (
+            directory.path().to_owned(),
+            target.saturating_mul(4).saturating_add(STRESS_SMALL_BYTES),
+        ),
+        (
+            fixture.gcs.objects_dir.path().to_owned(),
+            target.saturating_add(STRESS_SMALL_BYTES),
+        ),
+        (fixture.config.data_dir().to_owned(), STRESS_FIXTURE_BYTES),
+    ]);
+
+    let started = Instant::now();
+    let peak_before = peak_rss_mib();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60 * 60))
+        .build()
+        .unwrap();
+
+    // The artifact is a real native capsule: the uncompressed tar the testbed
+    // writes, carrying altitude's `root` and the project's `checkout`.
+    let tree = directory.path().join("tree");
+    let pack_started = Instant::now();
+    build_source_tree(&tree, target).await.unwrap();
+    let archive = directory.path().join("checkpoint.capsule");
+    let tree_for_archive = tree.clone();
+    let archive_for_build = archive.clone();
+    spawn_blocking(move || build_archive(&tree_for_archive, &archive_for_build))
+        .await
+        .unwrap()
+        .unwrap();
+    let pack_secs = pack_started.elapsed().as_secs_f64();
+    let tree_bytes =
+        target + TRACKED_FILE.len() as u64 + UNTRACKED_FILE.len() as u64 + ROOT_STATE.len() as u64;
+    let archive_len = std_fs::metadata(&archive).unwrap().len();
+    assert!(
+        archive_len >= MIN_STRESS_BYTES,
+        "the native archive is {archive_len} bytes"
+    );
+
+    let digest_started = Instant::now();
+    let (length, blake3, checksum) = super::https::capsule_digest(&archive, ChecksumAlgorithm::Md5)
+        .await
+        .unwrap();
+    let digest_secs = digest_started.elapsed().as_secs_f64();
+    assert_eq!(length, archive_len);
+
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let upload = grant(
+        &fixture,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            checksum.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .expect("the coordinator grants an upload capability");
+    assert_eq!(upload.length, archive_len);
+    assert_eq!(upload.checksum, checksum);
+    assert_eq!(upload.algorithm, ChecksumAlgorithm::Md5);
+
+    let upload_started = Instant::now();
+    super::https::upload_transfer(&client, &upload, &archive)
+        .await
+        .unwrap();
+    let upload_secs = upload_started.elapsed().as_secs_f64();
+    assert_eq!(fixture.gcs.object_keys().len(), 1);
+
+    // The coordinator carries only the bounded completion: the archive never
+    // passes through it.
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3: blake3.clone(),
+            sha256: None,
+            md5: Some(checksum.clone()),
+            output_digest,
+        }),
+    };
+    let envelope = serde_json::to_vec(&completion).unwrap().len();
+    assert!(envelope < 4096, "the finish envelope was {envelope} bytes");
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    let recorded = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .expect("a durable reference");
+    assert!(recorded.starts_with("gcs:"), "{recorded}");
+    assert!(recorded.contains("md5="), "{recorded}");
+    assert!(recorded.contains("version="), "{recorded}");
+    assert_eq!(settlements(&fixture).await, 1, "one journal settlement");
+
+    // Cold restart: a fresh state and claim are offered only the bounded handle.
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert!(handle.out_of_band);
+    assert_eq!(handle.length, archive_len);
+    assert_eq!(handle.digest, blake3);
+    assert_eq!(handle.md5.as_deref(), Some(checksum.as_str()));
+    let offer_bytes = serde_json::to_vec(&offer).unwrap().len();
+    assert!(offer_bytes < 4096, "the offer was {offer_bytes} bytes");
+
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum.clone()),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("the coordinator grants a download capability");
+    let restored = directory.path().join("restored.capsule");
+    let restore_started = Instant::now();
+    super::https::restore_out_of_band(&client, &download, &handle, &restored)
+        .await
+        .unwrap();
+    let restore_secs = restore_started.elapsed().as_secs_f64();
+
+    // The restored archive hashes to the same identity, a fresh read of every
+    // byte the restore already streamed past.
+    let archive_verify_started = Instant::now();
+    assert_eq!(std_fs::metadata(&restored).unwrap().len(), archive_len);
+    assert_eq!(
+        file_blake3(&restored).await,
+        blake3,
+        "the restored archive is byte-identical"
+    );
+    let archive_verify_secs = archive_verify_started.elapsed().as_secs_f64();
+
+    // Restore it with the native tar primitive and check the representative files
+    // themselves, not only the archive's hash.
+    let restored_tree = directory.path().join("restored-tree");
+    std_fs::create_dir_all(&restored_tree).unwrap();
+    let restored_for_unpack = restored.clone();
+    let restored_tree_for_unpack = restored_tree.clone();
+    let extract_started = Instant::now();
+    spawn_blocking(move || unpack_archive(&restored_for_unpack, &restored_tree_for_unpack))
+        .await
+        .unwrap()
+        .unwrap();
+    let extract_secs = extract_started.elapsed().as_secs_f64();
+
+    let verify_started = Instant::now();
+    assert_eq!(
+        fs::read(restored_tree.join("root/state.json"))
+            .await
+            .unwrap(),
+        ROOT_STATE
+    );
+    assert_eq!(
+        fs::read(restored_tree.join("checkout/tracked.txt"))
+            .await
+            .unwrap(),
+        TRACKED_FILE
+    );
+    assert_eq!(
+        fs::read(restored_tree.join("checkout/untracked.txt"))
+            .await
+            .unwrap(),
+        UNTRACKED_FILE
+    );
+    let source_large = file_blake3(&tree.join("checkout/large.bin")).await;
+    let restored_large = file_blake3(&restored_tree.join("checkout/large.bin")).await;
+    assert_eq!(
+        restored_large, source_large,
+        "the restored large file is byte-identical"
+    );
+    assert_eq!(
+        std_fs::metadata(restored_tree.join("checkout/large.bin"))
+            .unwrap()
+            .len(),
+        target
+    );
+    let verify_secs = verify_started.elapsed().as_secs_f64();
+
+    // An exact replay is acknowledged and records no second settlement.
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    assert_eq!(settlements(&fixture).await, 1, "still one settlement");
+
+    let archived_overhead = archive_len.saturating_sub(tree_bytes);
+    // Every copy alive at the peak: the source tree, the archive, the store's
+    // object, the restored archive and the tree unpacked from it.
+    let disk_peak_bytes = tree_bytes
+        .saturating_mul(2)
+        .saturating_add(archive_len.saturating_mul(3));
+    println!(
+        "ALTITUDE_STRESS archive_bytes={archive_len} tree_bytes={tree_bytes} overhead_bytes={archived_overhead} disk_peak_bytes={disk_peak_bytes} pack_secs={pack_secs:.1} digest_secs={digest_secs:.1} upload_secs={upload_secs:.1} restore_secs={restore_secs:.1} archive_verify_secs={archive_verify_secs:.1} extract_secs={extract_secs:.1} verify_secs={verify_secs:.1} elapsed_secs={elapsed:.1} finish_envelope_bytes={envelope} offer_bytes={offer_bytes} peak_rss_mib={peak:?} peak_rss_before_mib={peak_before:?}",
+        elapsed = started.elapsed().as_secs_f64(),
+        peak = peak_rss_mib(),
+    );
 }
