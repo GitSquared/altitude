@@ -2150,7 +2150,7 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
             if !accepted || value["status"] != "worker_profile" {
-                return Err(format!("profile route refused: {value}"));
+                return Err("the profile route refused the bound worker".into());
             }
             let delivery: ProfileDelivery = serde_json::from_value(value["profile"].clone())
                 .map_err(|error| error.to_string())?;
@@ -2184,7 +2184,7 @@ mod tests {
                 "pg-unrelated-profile-secret",
             ] {
                 if receipts.contains(secret) || delivered.contains(secret) {
-                    return Err(format!("a receipt exposed {secret}"));
+                    return Err("a receipt exposed a credential".into());
                 }
             }
             let worker_secret = fs::read_to_string(coordinator2.data_dir().join("workers.secret"))
@@ -2318,9 +2318,7 @@ mod tests {
             .execute(&admin)
             .await
             .expect("the fixture schema is dropped");
-        if let Err(error) = result {
-            panic!("postgres worker profile journey: {error}");
-        }
+        assert!(result.is_ok(), "postgres worker profile journey failed");
     }
 
     #[cfg(target_os = "linux")]
