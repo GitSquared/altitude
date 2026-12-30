@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -64,6 +64,22 @@ test('async provisioning is opt-in and only then emits an enqueue hook', () => {
   assert.match(async, /provision = /);
 });
 
+test('the recipe emits the bounded credential hook without inline tokens', () => {
+  const base = {
+    workerUrl: 'https://coordinator.example/worker', maxWorkers: 1,
+    checkpoint: { endpoint: 'https://blob.example', bucket: 'b', region: 'r', prefix: 'p' },
+  };
+  assert.doesNotMatch(serveToml(base), /\[credentials\]/);
+  const wired = serveToml({ ...base, credentials: { renew: 'node /app/renew.mjs' } });
+  assert.match(wired, /\[credentials\]/);
+  assert.match(wired, /^renew = "node \/app\/renew\.mjs"$/m);
+  assert.match(wired, /^renew_timeout_secs = 60$/m);
+  assert.match(wired, /^pass_timeout_secs = 90$/m);
+  assert.throws(() => serveToml({ ...base, credentials: { renew: '' } }), /hook command/);
+  assert.throws(() => serveToml({ ...base, credentials: { renew: 'true', renewTimeoutSecs: 0 } }), /timeout/);
+  assert.throws(() => serveToml({ ...base, credentials: { renew: 'true', passTimeoutSecs: 0 } }), /pass timeout/);
+});
+
 test('the recipe refuses an inline Linear secret or a bad public URL', () => {
   const base = {
     workerUrl: 'https://coordinator.example/worker', maxWorkers: 1,
@@ -85,6 +101,65 @@ test('the recipe refuses an inline Linear secret or a bad public URL', () => {
     () => serveToml({ ...base, linear: { clientId: 'c', publicUrl: 'https://c.example', clientSecretEnv: 'not valid' } }),
     /environment variable/,
   );
+});
+
+test('credentialSeeds validates real operator ids and materializes the private seed in a cold invocation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'altitude-cold-seed-'));
+  const bridge = await createBlobBridge({}, { port: 0 });
+  const owner = keypair(), operator = keypair();
+  const token = 'e30.' + Buffer.from(JSON.stringify({owner_id:'team_fixture',project_id:'prj_fixture',exp:4102444800})).toString('base64url') + '.fixture';
+  const probe = join(root, 'probe.txt');
+  const binary = join(root, 'fake-altitude');
+  const script = `#!/bin/sh
+data=""
+previous=""
+for argument in "$@"; do
+  if [ "$previous" = "--data-dir" ]; then data="$argument"; fi
+  previous="$argument"
+done
+target="$data/serve/operators/${operator.id}/agents/claude/profile/.credentials.json"
+{
+  printf 'mode=%s\n' "$(stat -c '%a' "$target")"
+  cat "$target"
+} > "${probe}"
+printf '%s\n' '{"version":1,"status":"idle"}'
+`;
+  await writeFile(binary, script, { mode: 0o755 });
+  await chmod(binary, 0o755);
+  const base = {
+    binary, workerConfig: join(root, 'worker-config.mjs'), workerUrl: 'https://coordinator.example/worker',
+    projectId: 'prj_fixture', teamId: 'team_fixture',
+    databaseUrl: 'postgresql://fixture:fixture@127.0.0.1:1/fixture?sslmode=invalid-fixture',
+    identity: owner.seed, workerSecret: 'a'.repeat(64),
+    operators: { [operator.id]: '[defaults]\nagent = "pi"\n[[projects]]\nid = "demo"\nname = "demo"\n' },
+    bridge, storeId: 'store_fixture1234', prefix: 'altitude/test',
+    getOidcToken: async () => token, temporaryRoot: root,
+    coordinatorEnv: { PROBE_OUT: probe },
+  };
+  try {
+    assert.throws(
+      () => coldInvocation({ ...base, credentialSeeds: { [owner.id]: { 'agents/claude': { '.credentials.json': '{}' } } } }),
+      /unenrolled operator/,
+    );
+    assert.throws(
+      () => coldInvocation({ ...base, credentialSeeds: { [operator.id]: { '../claude': { '.credentials.json': '{}' } } } }),
+      /Invalid credential seed profile/,
+    );
+    const seed = '{"claudeAiOauth":{"refreshToken":"fixture-seed"}}';
+    const invocation = coldInvocation({
+      ...base,
+      credentialSeeds: { [operator.id]: { 'agents/claude': { '.credentials.json': seed } } },
+    });
+    const result = await invocation({ version: 1, request: { type: 'tick' } });
+    assert.equal(result.code, 0);
+    assert.equal(result.document.status, 'idle');
+    const recorded = await readFile(probe, 'utf8');
+    assert.match(recorded, /^mode=600$/m);
+    assert.match(recorded, /fixture-seed/);
+    // The temporary invocation root and its seeded profile are removed.
+    const leftovers = await readdir(root);
+    assert.ok(!leftovers.some(name => name.startsWith('altitude-coordinator-')));
+  } finally { await bridge.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test('native authentication and enrolled project survive independent cold coordinator invocations', {skip:!process.env.ALTITUDE_TEST_BINARY}, async () => {

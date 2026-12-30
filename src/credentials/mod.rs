@@ -3,6 +3,7 @@ pub mod freshness;
 pub mod host;
 pub mod keeper;
 mod model;
+pub mod renewal;
 mod shell;
 
 use std::time::Duration;
@@ -91,6 +92,7 @@ pub struct Credentials<E> {
     channels: AgentChannels,
     relays: PortRelays,
     renewals: RenewalGuards,
+    sandbox_renewal: bool,
     // Recipes a test put in place of the real ones, so a scripted provider does not
     // have to install anything on the machine to answer for a profile.
     #[cfg(any(test, debug_assertions, feature = "testkit"))]
@@ -115,6 +117,7 @@ where
             config,
             agents,
             renewals: RenewalGuards::default(),
+            sandbox_renewal: true,
             #[cfg(any(test, debug_assertions, feature = "testkit"))]
             overrides: HashMap::new(),
         }
@@ -142,6 +145,11 @@ where
     #[cfg(any(test, debug_assertions, feature = "testkit"))]
     pub(crate) fn override_recipe(&mut self, profile: &str, recipe: ProfileRecipe) {
         self.overrides.insert(profile.to_owned(), recipe);
+    }
+
+    pub(crate) fn without_sandbox_renewal(mut self) -> Self {
+        self.sandbox_renewal = false;
+        self
     }
 }
 
@@ -236,7 +244,7 @@ where
     }
 
     pub async fn renew_if_due(&self, profile: &str) -> Result<Renewal, CredentialsError> {
-        if !self.can_renew(profile) {
+        if !self.sandbox_renewal || !self.can_renew(profile) {
             return Ok(Renewal::NothingToRenew);
         }
         let guard = self.renewals.for_profile(profile);

@@ -199,7 +199,10 @@ Expose the native request routes through your HTTP adapter; forward the correct 
 versioned envelope to stdin without manufacturing operator or worker proofs. \
 Keep ticks on an authenticated internal wake-up route. Schedule a tick after \
 intake or a runnable reply; retry a busy store with backoff. An independently \
-verified stopped invocation can be reconciled, never one merely assumed gone.
+verified stopped invocation can be reconciled, never one merely assumed gone. \
+A tick refreshes due sign-ins on the coordinator itself, without a VM; configure \
+[credentials] renew with a bounded deployer-owned hook when the image lacks the \
+supported renewal command.
 
 Exit 0 means the invocation finished. Read the result line to distinguish idle, \
 paused, failed, and other outcomes. Exit 1 means the invocation could not finish.";

@@ -68,6 +68,32 @@ pub struct ServeSettings {
     // Absent, the environment's values or the built-in defaults apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caches: Option<CacheSettings>,
+    // A one-shot coordinator refreshes sign-ins itself instead of provisioning a
+    // sandbox. The deployer may name a bounded host hook that performs the refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<CredentialSettings>,
+}
+
+fn default_credential_renew_timeout_secs() -> u64 {
+    60
+}
+
+fn default_credential_pass_timeout_secs() -> u64 {
+    90
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CredentialSettings {
+    // Invoked as a shell command with ALTITUDE_CREDENTIAL_PROFILE pointing at a
+    // private temporary copy of the profile's sign-in files. It must refresh those
+    // files in place and exit 0, or use the documented transient/refused codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew: Option<String>,
+    #[serde(default = "default_credential_renew_timeout_secs")]
+    pub renew_timeout_secs: u64,
+    // Total renewal work one invocation may spend across all profiles.
+    #[serde(default = "default_credential_pass_timeout_secs")]
+    pub pass_timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -199,6 +225,7 @@ impl Default for ServeSettings {
             checkpoints: None,
             store: None,
             caches: None,
+            credentials: None,
         }
     }
 }
@@ -294,6 +321,19 @@ listen = "{listen}"
 # to a durable queue instead of running provision inline. The hook must record the
 # request idempotently on ALTITUDE_WORKER_NAME and return; a consumer runs provision.
 # enqueue = "/etc/altitude/enqueue-worker.sh"
+
+# One-shot credential renewal: a cold tick refreshes due sign-ins on the
+# coordinator instead of provisioning a sandbox. If the coordinator image lacks a
+# supported renewal command, name a bounded deployer-owned hook. It receives a
+# private temporary profile in ALTITUDE_CREDENTIAL_PROFILE and exits 0 on rotation,
+# 75 transient with no rotation, 77 revoked or 78 expired; a changed valid rotated
+# result is preserved even after a non-zero exit. Other failures are uncertain and
+# fail closed. Output is discarded; tokens stay in the coordinator's store, never
+# in serve.toml or a guest.
+# [credentials]
+# renew = "/etc/altitude/renew-claude.sh"
+# renew_timeout_secs = 60
+# pass_timeout_secs = 90
 
 # Portable checkpoints: use a bucket on an S3-compatible endpoint. Set
 # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment. Set

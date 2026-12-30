@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, isAbsolute } from 'node:path';
+import { dirname, join, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativeOnce } from '../coordinator.mjs';
 import { scopedAuth } from './worker.mjs';
@@ -37,7 +37,33 @@ webhook_secret_env = ${quote(webhookSecretEnv)}
 `;
 }
 
-export function serveToml({ workerUrl, maxWorkers, checkpoint, linear, enqueue }) {
+// The optional one-shot credential renewal hook. It runs in the coordinator's
+// boundary with ALTITUDE_CREDENTIAL_PROFILE pointing at a private temporary copy
+// of the profile's sign-in files; no token is written into serve.toml.
+function credentialsSection(credentials) {
+  if (credentials === undefined) return '';
+  if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) {
+    throw Error('Credential configuration must be an object');
+  }
+  const { renew, renewTimeoutSecs = 60, passTimeoutSecs = 90 } = credentials;
+  if (typeof renew !== 'string' || !renew.trim()) {
+    throw Error('Credential renew hook command required');
+  }
+  if (!Number.isSafeInteger(renewTimeoutSecs) || renewTimeoutSecs < 1) {
+    throw Error('Credential renew timeout must be a positive integer');
+  }
+  if (!Number.isSafeInteger(passTimeoutSecs) || passTimeoutSecs < 1) {
+    throw Error('Credential pass timeout must be a positive integer');
+  }
+  return `[credentials]
+renew = ${quote(renew)}
+renew_timeout_secs = ${renewTimeoutSecs}
+pass_timeout_secs = ${passTimeoutSecs}
+
+`;
+}
+
+export function serveToml({ workerUrl, maxWorkers, checkpoint, linear, enqueue, credentials }) {
   const hook = shellQuote(process.execPath) + ' ' + shellQuote(HOOK);
   // Async provisioning opts out of the inline provision wait: the coordinator runs
   // this deployer hook instead, and a deployment consumer runs `provision` later.
@@ -61,7 +87,7 @@ bucket = ${quote(checkpoint.bucket)}
 region = ${quote(checkpoint.region)}
 prefix = ${quote(checkpoint.prefix)}
 path_style = true
-${linearSection(linear)}`;
+${linearSection(linear)}${credentialsSection(credentials)}`;
 }
 
 // Restore stable native identity and enrolled operator config, not task state.
@@ -70,6 +96,7 @@ export function coldInvocation({
   binary, workerUrl, workerConfig, projectId, teamId, databaseUrl,
   identity, workerSecret, operators, bridge, storeId, prefix, getOidcToken,
   maxWorkers = 2, coordinatorEnv = {}, temporaryRoot = tmpdir(), linear, enqueue,
+  credentials, credentialSeeds,
 } = {}) {
   const seed = Buffer.from(identity ?? '', 'base64');
   if (seed.length !== 32 || seed.toString('base64') !== identity || !key.test(workerSecret ?? ''))
@@ -84,8 +111,35 @@ export function coldInvocation({
   const enrolled = Object.entries(operators ?? {});
   if (!enrolled.length || enrolled.some(([id, toml]) => !key.test(id) || typeof toml !== 'string' || !toml.trim()))
     throw Error('Enrolled native operator configurations required');
+  const enrolledIds = new Set(enrolled.map(([id]) => id));
   if (!bridge || typeof getOidcToken !== 'function') throw Error('Private Blob bridge and OIDC required');
   if (linear !== undefined) linearSection(linear);
+  if (credentials !== undefined) credentialsSection(credentials);
+  if (credentialSeeds !== undefined) {
+    if (!credentialSeeds || typeof credentialSeeds !== 'object' || Array.isArray(credentialSeeds)) {
+      throw Error('Credential seeds must be an object');
+    }
+    for (const [owner, profiles] of Object.entries(credentialSeeds)) {
+      if (!enrolledIds.has(owner)) throw Error('Credential seed names an unenrolled operator');
+      if (!profiles || typeof profiles !== 'object' || Array.isArray(profiles) || !Object.keys(profiles).length) {
+        throw Error('Credential seed profiles required');
+      }
+      for (const [profile, files] of Object.entries(profiles)) {
+        if (!/^[a-z0-9][a-z0-9/-]*$/.test(profile) || profile.includes('..')) {
+          throw Error('Invalid credential seed profile');
+        }
+        if (!files || typeof files !== 'object' || Array.isArray(files) || !Object.keys(files).length) {
+          throw Error('Credential seed files required');
+        }
+        for (const [name, contents] of Object.entries(files)) {
+          if (!/^[A-Za-z0-9._/-]+$/.test(name) || name.includes('..') || name.startsWith('/') ||
+              typeof contents !== 'string' || !contents) {
+            throw Error('Invalid credential seed file');
+          }
+        }
+      }
+    }
+  }
 
   return async input => {
     const token = await getOidcToken();
@@ -99,13 +153,24 @@ export function coldInvocation({
       await mkdir(serve, { recursive: true, mode: 0o700 });
       await mkdir(home, { mode: 0o700 });
       const privateFile = (file, value) => writeFile(file, value, { mode: 0o600, flag: 'wx' });
-      await privateFile(config, serveToml({ workerUrl, maxWorkers, checkpoint: lease.settings, linear, enqueue }));
+      await privateFile(config, serveToml({ workerUrl, maxWorkers, checkpoint: lease.settings, linear, enqueue, credentials }));
       await privateFile(join(serve, 'identity.key'), identity + '\n');
       await privateFile(join(serve, 'workers.secret'), workerSecret + '\n');
       for (const [id, toml] of enrolled) {
         const directory = join(serve, 'operators', id);
         await mkdir(directory, { recursive: true, mode: 0o700 });
         await privateFile(join(directory, 'config.toml'), toml);
+      }
+      for (const [owner, profiles] of Object.entries(credentialSeeds ?? {})) {
+        for (const [profile, files] of Object.entries(profiles)) {
+          const directory = join(serve, 'operators', owner, profile, 'profile');
+          await mkdir(directory, { recursive: true, mode: 0o700 });
+          for (const [name, contents] of Object.entries(files)) {
+            const target = join(directory, name);
+            await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+            await privateFile(target, contents);
+          }
+        }
       }
       const env = {
         PATH: '/usr/local/bin:/usr/bin:/bin', ...coordinatorEnv, ...lease.env,

@@ -563,4 +563,138 @@ mod tests {
         assert!(value["retry_after_ms"].as_u64().unwrap() > 0);
         assert!(marker.exists(), "the enqueue hook did not run");
     }
+
+    #[tokio::test]
+    async fn a_cold_tick_refreshes_a_claude_credential_through_the_bounded_hook() {
+        use crate::cli::{OnceArgs, ServeArgs, ServeCommand};
+        use crate::credentials::freshness;
+        use serde_json::json;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let profile = root.join("serve/agents/claude/profile");
+        fs::create_dir_all(&profile).unwrap();
+        let now = freshness::now_ms();
+        let sentinel = "sentinel-hook-secret";
+        let credential = |expires_at: i64, refresh_until: i64, refresh: &str| {
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "old-access",
+                    "refreshToken": refresh,
+                    "expiresAt": expires_at,
+                    "refreshTokenExpiresAt": refresh_until,
+                }
+            })
+            .to_string()
+        };
+        let write = |expires_at: i64, refresh: &str| {
+            fs::write(
+                profile.join(".credentials.json"),
+                credential(expires_at, now + 7_200_000, refresh),
+            )
+            .unwrap();
+        };
+        write(now + 60_000, sentinel);
+        let marker = root.join("hook-attempts");
+        let transient = root.join("transient");
+        let terminal = root.join("terminal");
+        let fresh = credential(now + 3_600_000, now + 7_200_000, "hook-refresh");
+        let hook = root.join("renew-hook.sh");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nprintf 'x\\n' >> '{marker}'\n                 if [ -f '{terminal}' ]; then printf '%s' '{sentinel}' >&2; exit 77; fi\n                 if [ -f '{transient}' ]; then printf '%s' '{sentinel}' >&2; exit 75; fi\n                 printf '%s' '{fresh}' > \"$ALTITUDE_CREDENTIAL_PROFILE/.credentials.json\"\n",
+                marker = marker.display(),
+                terminal = terminal.display(),
+                transient = transient.display(),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("serve.toml"),
+            format!(
+                "listen = \"127.0.0.1:0\"\n[workers]\n\
+                 https_url = \"https://coordinator.example/worker\"\n\
+                 provision = \"true\"\ndeprovision = \"true\"\n\
+                 [credentials]\nrenew = \"sh {}\"\n\
+                 renew_timeout_secs = 5\n",
+                hook.display()
+            ),
+        )
+        .unwrap();
+        let args = ServeArgs {
+            config: Some(root.join("serve.toml")),
+            listen: None,
+            data_dir: Some(root.to_owned()),
+            command: Some(ServeCommand::Once(OnceArgs {
+                json: true,
+                linear_request: None,
+                linear_signature: None,
+                linear_delivery: None,
+            })),
+        };
+        let attempts = || {
+            fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert_eq!(value["status"], "idle");
+        assert!(
+            value["retry_after_ms"].as_u64().unwrap() > 0,
+            "the renewed credential did not arrange its next wake"
+        );
+        assert_eq!(attempts(), 1, "the tick did not call the renewal hook once");
+        let updated = fs::read_to_string(profile.join(".credentials.json")).unwrap();
+        assert!(updated.contains("hook-refresh"));
+        assert!(!updated.contains(sentinel));
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert_eq!(value["status"], "idle");
+        assert_eq!(attempts(), 1, "a second tick refreshed a fresh credential");
+        assert!(
+            value["retry_after_ms"].as_u64().unwrap() > 0,
+            "a not-due credential did not arrange its next wake"
+        );
+
+        write(now + 60_000, "transient-secret");
+        fs::write(&transient, "1").unwrap();
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert!(value["retry_after_ms"].as_u64().unwrap() > 0);
+        assert!(!value.to_string().contains(sentinel));
+        assert!(
+            !fs::read_to_string(profile.join(".credentials.json"))
+                .unwrap()
+                .contains("hook-refresh")
+        );
+        let after_transient = attempts();
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert!(value["retry_after_ms"].as_u64().unwrap() > 0);
+        assert_eq!(
+            attempts(),
+            after_transient,
+            "durable backoff did not survive the cold tick"
+        );
+
+        fs::remove_file(&transient).unwrap();
+        fs::write(&terminal, "1").unwrap();
+        write(now + 60_000, "terminal-secret");
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert_eq!(value["status"], "idle");
+        assert!(
+            value.get("retry_after_ms").is_none(),
+            "terminal refusal scheduled a retry"
+        );
+        let after_terminal = attempts();
+        let (value, success) = execute(&args, Command::Tick).await.unwrap();
+        assert!(success);
+        assert!(value.get("retry_after_ms").is_none());
+        assert_eq!(attempts(), after_terminal, "terminal refusal was retried");
+    }
 }

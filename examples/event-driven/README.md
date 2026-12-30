@@ -238,6 +238,156 @@ takes longer than the invocation needs the same hand-off treatment.
 and the resident and Iroh one-shot paths keep the synchronous contract; setting
 `enqueue` without `https_url` is refused.
 
+## Claude credential renewal
+
+A resident remote keeps each operator's sign-ins alive from its own loop. A
+one-shot coordinator has no loop and must not grow a VM just to refresh Claude
+Code: the renewal happens on the coordinator, from its durable state, before the
+tick runs any task. The existing `ProfileRecipe` contract is reused: the profile's
+expiry and refresh-window parsers decide when it is due, `sign_in_due_now` makes
+the temporary copy refreshable, and interest is only confirmed when the renewed
+deadline moves later.
+
+### Configure the coordinator
+
+The supported path is the coordinator's own `claude` CLI when it is installed in
+the deployment image. If the image does not contain a supported harness, name a
+bounded deployer-owned host hook:
+
+```toml
+[credentials]
+renew = "/app/renew-claude"
+renew_timeout_secs = 60
+pass_timeout_secs = 90
+```
+
+`renew_timeout_secs` bounds one hook call and `pass_timeout_secs` bounds the total
+renewal work of one tick across every profile, so a slow renewal cannot starve
+the coordinator's task or provisioning work. The hook runs as a shell command
+inside the coordinator's privilege boundary, not inside a sandbox or worker. It is
+handed a private temporary directory (mode 0700; sign-in files mode 0600) in
+`ALTITUDE_CREDENTIAL_PROFILE` and the provider's main sign-in file name in
+`ALTITUDE_CREDENTIAL_SIGN_IN_FILE`. It must refresh or rotate the profile files in
+that directory in place and exit with one of:
+
+- `0`: the files now hold a renewed sign-in;
+- `75`: a transient failure with an explicit **no-rotation guarantee** (the
+  coordinator retries later with the stored credential);
+- `77`: the provider refused the refresh grant (terminal; sign in again);
+- `78`: the grant expired or can no longer be refreshed (terminal; sign in again).
+
+After any completed process, including a non-zero exit, the coordinator reads the
+private staged result before classifying it. A changed, valid sign-in candidate
+is preserved and persisted before deadline validation, so a CLI that rotates and
+writes the profile and then exits non-zero does not lose the new token. A
+completed non-zero exit with no usable changed candidate is an ambiguous lost
+result and fails closed as uncertain (unless it is the hook's explicit `75`
+no-rotation or `77`/`78` terminal indicator). A signal, timeout or successful
+exit with no usable result is also uncertain. The coordinator then keeps/reuses
+the candidate for recovery or requires a new sign-in; it never clears pending and
+retries a possibly spent token. Hook stdout and stderr are discarded and never
+logged, so a provider or process that prints a token cannot leak it through an
+error.
+
+With no hook configured, the coordinator runs the profile's supported renewal
+command directly with a sanitized environment (`HOME` and `TMPDIR` point at the
+private temporary profile, and the profile's own environment variables are mapped
+to that directory). The supported Claude CLI has no documented revocation or
+no-rotation exit code, so a non-zero command exit with no usable rotated result is
+uncertain rather than revoked or a safe transient; a stable rotated candidate
+written before the non-zero exit is preserved. If that command is unavailable
+(exit 127), the result names the missing coordinator dependency and suggests
+`[credentials] renew`; no VM is started.
+
+### Durable state, rotation and recovery
+
+With `[store] kind = "postgres"`, the coordinator stores each profile's sign-in
+files in the `credential_profile` table (run `altitude serve store init` after
+upgrading). The coordinator is the only holder of the refresh material:
+
+- A cold invocation restores the stored profile into its private data directory
+  before reading expiry or provisioning a task. The first invocation on a fresh
+  database imports an existing local profile file once. A local seed is adopted
+  only when it has a strictly later expiry than the durable row (or the row has
+  none); an old or same-expiry seed never overwrites a rotated credential and can
+  never clear a terminal refusal.
+- Renewal uses short transaction-scoped lock attempts (`pg_try_advisory_xact_lock`)
+  and revision-fenced row updates, never a session-scoped advisory lock, so it is
+  safe through transaction-mode Postgres poolers. Pool acquisition, lock attempts
+  and provider calls all respect the tick's pass deadline; a competing invocation
+  gets a bounded retryable outcome instead of waiting indefinitely. One committed
+  profile row is the lock owner, so concurrent invocations (including distinct
+  cold roots) make one provider call and one rotation.
+- Before calling the external, non-idempotent provider, the claiming invocation
+  commits durable ownership (`pending_at_ms`, `pending_until_ms`, `pending_owner`)
+  in the row. The check and claim use fresh wall-clock time derived from monotonic
+  elapsed at that profile (not a timestamp sampled once at the start of the pass),
+  and the lease includes bounded commit headroom beyond the provider timeout so a
+  sequential slow profile cannot leave its claim already expired while the call or
+  final commit is underway. Another invocation seeing an unexpired claim returns
+  retryable without calling the provider; a claim left past its lease is treated
+  as an interrupted refresh and fails closed. After rotation the invocation writes the
+  candidate to the private profile and retries the fenced durable row commit while
+  it still holds the candidate. The rotated sign-in is committed **before** its
+  deadline is validated. If the commit is unrecoverable, the coordinator attempts
+  to record a terminal uncertain state, keeps the pending marker if that write also
+  fails, and returns a precise re-sign-in reason instead of reusing a possibly
+  spent refresh token. A cold boot with a strictly newer local candidate can
+  restore and commit that candidate; an ephemeral cold boot without it fails
+  closed and never retries the old grant. Perfect atomicity with an outside
+  provider is impossible: a crash before the claim is committed happens before
+  any provider call, and a crash after it leaves either the recoverable candidate
+  or the fail-closed marker.
+- Transient failures record a bounded retry time that survives a restart and are
+  returned as a tick `retry_after_ms`, so the wake queue retries without spinning.
+  `NotDue` and `Renewed` outcomes also return the delay until the next renewal is
+  due, so an idle deployment arranges its next wake instead of waiting for an
+  unrelated event. A revoked or expired grant is recorded against the sign-in
+  fingerprint as a terminal state; later cold boots fail closed without calling
+  the provider again until a strictly newer sign-in replaces the profile. The tick
+  does not schedule a retry for a terminal credential.
+- On a single-machine `serve once` (SQLite) the same lifecycle keeps its
+  retry/terminal/in-flight metadata in a private state file under the data
+  directory and uses a per-profile file lock whose wait respects the pass deadline;
+  the profile files themselves remain the credential store.
+- A persistent local credential file is never deleted solely because a refresh
+  result was uncertain. Instead it is moved to a private
+  `credential-renewal/quarantine/` directory under the scoped data directory
+  (mode 0700/0600, unique names if repeated), preserving the bytes as recovery
+  evidence while refusing to export or use the stale credential. Temporary hook
+  profiles are removed normally.
+
+The tick logs only profile, scope, deadline, outcome category and redacted reason.
+Tokens never appear in arguments, environment values, logs, tick JSON, task
+state, checkpoints or callbacks.
+
+### Privilege boundaries and manual renewal
+
+The coordinator data directory and Postgres row hold the refresh credential. The
+temporary hook profile exists only for one bounded invocation and is removed when
+it returns. Workers receive the existing stripped profile rendering when the
+Iroh worker transport is used (`sign_in_without_renewal` removes the refresh
+token). **Known gap:** the HTTPS worker transport does not deliver coordinator
+profiles at all today: existing HTTPS workers rely on deployer-provisioned
+profiles/credentials in the worker image or its data directory, so coordinator
+renewal does not yet give an HTTPS worker the renewed access-only credential.
+Closing that gap needs a safe authenticated delivery of the stripped rendering to
+the exact bound worker and is deliberately not claimed here. Do not copy a
+coordinator `.credentials.json` into a worker image or worker environment, and do
+not treat this PR as HTTPS-worker credential parity.
+
+Some cases cannot be renewed automatically: once the provider's refresh window
+ends, the grant is revoked, or the sign-in is lost (or an interrupted rotation
+leaves an unrecoverable pending marker), the correct outcome is terminal with a
+re-sign-in reason. Sign in again with Claude Code on a trusted machine using the
+normal supported login flow, then seed an updated `.credentials.json` (and
+`.claude.json` if present) with a strictly later expiry into the operator profile
+directory before a tick, or update the deployment's credential seed secret. An
+older or same-expiry seed is rejected and cannot resurrect a revoked grant. The
+next tick imports the newer sign-in over the terminal row and renews normally.
+Never put the credential into `serve.toml`, task text, a Linear/worker callback,
+or a log.
+
 ## Verify locally
 
 ```sh
