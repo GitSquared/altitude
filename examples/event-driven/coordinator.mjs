@@ -16,6 +16,7 @@ const workerReceipts = new Set([
   'worker_challenge', 'worker_admitted', 'worker_turn_started', 'worker_turn_declined',
   'worker_recorded', 'worker_turn_current', 'worker_probe', 'worker_probe_idle',
   'worker_probe_recorded', 'worker_checkpoint', 'worker_transfer',
+  'worker_profile', 'worker_profile_absent',
 ]);
 const wakeReceipts = new Set([
   'task_submitted', 'task_replied', 'task_accepted', 'admitted', 'duplicate', 'recorded',

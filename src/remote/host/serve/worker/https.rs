@@ -1,7 +1,7 @@
 use std::{
     fs as std_fs, io,
-    os::unix::net::UnixListener,
-    path::{Path, PathBuf},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::{Component, Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -25,9 +25,11 @@ use uuid::Uuid;
 
 use crate::{
     config::Config,
+    credentials::{freshness, profile_recipe, renewal},
     instance,
     isolation::{
-        self, IsolationEngine, TestbedIsolation, capacity::available_bytes, private_directory,
+        self, IsolationEngine, ProfileRecipe, TestbedIsolation, capacity::available_bytes,
+        private_directory,
     },
     task::{
         Delivery, TaskDraft, TaskExecutionStatus, TaskHistoryEvent, TaskState,
@@ -44,15 +46,16 @@ use super::super::{
     once,
     run::wait_until_ready,
     settings::ServeSettings,
-    worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
+    worker_https::{Operation, ProbeReceipt, ProfileSubject, Request, signing_bytes, valid_name},
     worker_turn::{
         CheckpointCompression, CheckpointHandle, Completion, Decision, MAX_FINISH_ENVELOPE_BYTES,
-        Offer, OutOfBandCapsule, TransferClaim, decode_capsule, encode_capsule,
+        Offer, OutOfBandCapsule, ProfileDelivery, TransferClaim, decode_capsule, encode_capsule,
     },
     workers::HEARTBEAT_INTERVAL,
 };
 
 const MAX_RESPONSE: usize = 4096;
+const MAX_PROFILE_RESPONSE: usize = 64 * 1024;
 
 fn bad_response() -> io::Error {
     io::Error::other("coordinator returned an invalid worker response")
@@ -78,6 +81,7 @@ struct Message {
     digest: Option<String>,
     length: Option<u64>,
     transfer: Option<CheckpointTransfer>,
+    profile: Option<ProfileDelivery>,
 }
 
 fn valid_sandbox_id(id: &str) -> bool {
@@ -136,6 +140,7 @@ impl ClientAdmission<'_> {
                 operation: Operation::Checkpoint,
                 ..
             } => MAX_FINISH_ENVELOPE_BYTES,
+            Request::Profile { .. } => MAX_PROFILE_RESPONSE,
             _ => MAX_RESPONSE,
         };
         let mut data = Vec::new();
@@ -200,6 +205,43 @@ impl ClientAdmission<'_> {
             return Err(bad_response());
         }
         Ok(reply)
+    }
+
+    async fn profile(&self, offer: &Offer) -> io::Result<Option<ProfileDelivery>> {
+        let subject = ProfileSubject {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+        };
+        let challenge = self
+            .request(&Request::Challenge {
+                worker: self.worker.into(),
+                operation: Operation::Profile,
+            })
+            .await?;
+        let (Some(id), Some(coordinator)) = (challenge.id, challenge.coordinator) else {
+            return Err(bad_response());
+        };
+        if challenge.status != "worker_challenge" || id.is_nil() {
+            return Err(bad_response());
+        }
+        let key = self.key.public();
+        let signature = self
+            .key
+            .sign(&subject.signing_bytes(id, coordinator, self.worker, key));
+        let reply = self
+            .request(&Request::Profile {
+                worker: self.worker.into(),
+                id,
+                key,
+                signature,
+                subject,
+            })
+            .await?;
+        match reply.status.as_str() {
+            "worker_profile" => reply.profile.ok_or_else(bad_response).map(Some),
+            "worker_profile_absent" if reply.profile.is_none() => Ok(None),
+            _ => Err(bad_response()),
+        }
     }
 
     /// Ask the coordinator for a single-object capability for this turn's
@@ -838,7 +880,11 @@ async fn run_turn(
         ));
     }
     let _instance = instance::Instance::claim(&config.database_path()).map_err(io::Error::other)?;
-    let prepared = prepare_turn(base, &config, offer).await;
+    let prepared = async {
+        apply_assigned_profile(admission, base, offer).await?;
+        prepare_turn(base, &config, offer).await
+    }
+    .await;
     let (state, task_id) = match prepared {
         Ok(prepared) => prepared,
         Err(error) if offer.revision.is_some() => {
@@ -998,6 +1044,122 @@ async fn run_turn(
         capsule_zstd,
         capsule_out_of_band: None,
     })
+}
+
+async fn apply_assigned_profile(
+    admission: &ClientAdmission<'_>,
+    base: &Config,
+    offer: &Offer,
+) -> io::Result<()> {
+    let settings = base
+        .settings_if_written()
+        .ok_or_else(|| io::Error::other("missing worker project settings"))?;
+    let Some(project) = settings.project(&offer.project) else {
+        return Err(io::Error::other(
+            "the assigned project is not installed on this worker",
+        ));
+    };
+    if project.agent.or_else(|| settings.agent()) != Some(offer.agent) {
+        return Err(io::Error::other(
+            "the assigned agent is not configured for this project",
+        ));
+    }
+    let profile = project
+        .agent_credential
+        .clone()
+        .unwrap_or_else(|| offer.agent.profile().to_owned());
+    let recipe = profile_recipe(&profile, &crate::agent_engines())
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    // Profiles without an access-only rendering (and deployment-managed
+    // credentials such as environment keys) are not fetched or touched.
+    if recipe.sign_in_without_renewal.is_none() || recipe.sign_in_file.is_none() {
+        return Ok(());
+    }
+    let Some(delivery) = admission.profile(offer).await? else {
+        return Ok(());
+    };
+    write_profile_delivery(base, &recipe, &delivery).await?;
+    tracing::info!(
+        profile = %recipe.profile,
+        turn = %offer.turn,
+        "received the coordinator's access-only credential profile"
+    );
+    Ok(())
+}
+
+async fn write_profile_delivery(
+    base: &Config,
+    recipe: &ProfileRecipe,
+    delivery: &ProfileDelivery,
+) -> io::Result<()> {
+    if delivery.profile != recipe.profile || delivery.files.len() != 1 {
+        return Err(bad_response());
+    }
+    let file = &delivery.files[0];
+    let Some(expected) = recipe.sign_in_file else {
+        return Err(bad_response());
+    };
+    if file.path != expected
+        || Path::new(&file.path)
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(bad_response());
+    }
+    let decoded = STANDARD
+        .decode(&file.contents)
+        .map_err(|_| bad_response())?;
+    if decoded.is_empty() || decoded.len() > renewal::MAX_ACCESS_ONLY_BYTES {
+        return Err(bad_response());
+    }
+    let contents = String::from_utf8(decoded).map_err(|_| bad_response())?;
+    // Defense in depth: the received file must already be the access-only
+    // rendering and still carry a live deadline.
+    let Some(rewrite) = recipe.sign_in_without_renewal else {
+        return Err(bad_response());
+    };
+    if rewrite(&contents).is_none_or(|rewritten| rewritten != contents) {
+        return Err(io::Error::other(
+            "the delivered credential profile was not access-only",
+        ));
+    }
+    let Some(deadline) = recipe.read_sign_in_expiry.and_then(|read| read(&contents)) else {
+        return Err(io::Error::other(
+            "the delivered credential profile has no readable deadline",
+        ));
+    };
+    if deadline <= freshness::now_ms() {
+        return Err(io::Error::other(
+            "the delivered credential profile has expired",
+        ));
+    }
+    let root = base.profile_dir(&recipe.profile);
+    private_directory(&root).map_err(|error| io::Error::other(error.to_string()))?;
+    let target = root.join(expected);
+    if !target.starts_with(&root) {
+        return Err(bad_response());
+    }
+    if let Some(parent) = target.parent()
+        && parent != root
+    {
+        private_directory(parent).map_err(|error| io::Error::other(error.to_string()))?;
+    }
+    let arriving = target.with_file_name(format!(
+        ".{}.arriving-{}",
+        target.file_name().unwrap_or_default().to_string_lossy(),
+        Uuid::new_v4()
+    ));
+    let result = async {
+        fs::write(&arriving, contents.as_bytes()).await?;
+        fs::set_permissions(&arriving, std_fs::Permissions::from_mode(0o600)).await?;
+        fs::rename(&arriving, &target).await?;
+        Ok::<(), io::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&arriving).await;
+    }
+    result
 }
 
 fn turn_config(base: &Config, turn: &str) -> Config {
@@ -1359,5 +1521,109 @@ mod tests {
             "the profile the worker was provisioned with did not reach the turn's sandbox"
         );
         engine.remove("sandbox".to_owned()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delivered_profile_writes_only_the_access_only_sign_in() {
+        use super::{Config, ProfileDelivery, write_profile_delivery};
+        use crate::{
+            agent::AgentEngines,
+            credentials::{freshness, profile_recipe},
+            remote::host::serve::worker_turn::ProfileDeliveryFile,
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let base = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        );
+        let recipe = profile_recipe("agents/claude", &AgentEngines::new()).unwrap();
+        let directory = base.profile_dir("agents/claude");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(".claude.json"), "deployment-owned").unwrap();
+        fs::write(directory.join("unrelated.txt"), "unrelated-secret").unwrap();
+        fs::write(directory.join(".credentials.json"), "old-worker-profile").unwrap();
+        let now = freshness::now_ms();
+        let rendered = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "worker-access-token",
+                "expiresAt": now + 3_600_000,
+                "scopes": ["user:inference"],
+            }
+        })
+        .to_string();
+        let delivery = ProfileDelivery {
+            profile: "agents/claude".into(),
+            files: vec![ProfileDeliveryFile {
+                path: ".credentials.json".into(),
+                contents: STANDARD.encode(rendered.as_bytes()),
+            }],
+        };
+        write_profile_delivery(&base, &recipe, &delivery)
+            .await
+            .unwrap();
+        let written = fs::read_to_string(directory.join(".credentials.json")).unwrap();
+        assert!(written.contains("worker-access-token"));
+        assert!(!written.contains("refreshToken"));
+        assert_eq!(
+            fs::metadata(directory.join(".credentials.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join(".claude.json")).unwrap(),
+            "deployment-owned"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("unrelated.txt")).unwrap(),
+            "unrelated-secret"
+        );
+
+        // A profile that still carries renewal material or an extra unrelated file
+        // is refused and leaves the worker's current credential untouched.
+        let with_refresh = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "leaked-access",
+                "refreshToken": "must-not-reach-worker",
+                "expiresAt": now + 3_600_000,
+            }
+        })
+        .to_string();
+        let unsafe_delivery = ProfileDelivery {
+            profile: "agents/claude".into(),
+            files: vec![ProfileDeliveryFile {
+                path: ".credentials.json".into(),
+                contents: STANDARD.encode(with_refresh.as_bytes()),
+            }],
+        };
+        assert!(
+            write_profile_delivery(&base, &recipe, &unsafe_delivery)
+                .await
+                .is_err()
+        );
+        let extra_file = ProfileDelivery {
+            profile: "agents/claude".into(),
+            files: vec![
+                delivery.files[0].clone(),
+                ProfileDeliveryFile {
+                    path: ".claude.json".into(),
+                    contents: STANDARD.encode(b"unrelated"),
+                },
+            ],
+        };
+        assert!(
+            write_profile_delivery(&base, &recipe, &extra_file)
+                .await
+                .is_err()
+        );
+        let unchanged = fs::read_to_string(directory.join(".credentials.json")).unwrap();
+        assert!(!unchanged.contains("leaked-access"));
+        assert!(unchanged.contains("worker-access-token"));
     }
 }

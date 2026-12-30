@@ -28,6 +28,7 @@ pub(super) enum Operation {
     CheckpointUpload,
     CheckpointDownload,
     TurnStatus,
+    Profile,
     Finish,
     Accept,
     Decline,
@@ -44,6 +45,7 @@ impl Operation {
             Self::CheckpointUpload => "checkpoint_upload",
             Self::CheckpointDownload => "checkpoint_download",
             Self::TurnStatus => "turn_status",
+            Self::Profile => "profile",
             Self::Finish => "finish",
             Self::Accept => "accept",
             Self::Decline => "decline",
@@ -87,6 +89,13 @@ pub(super) enum Request {
         key: EndpointId,
         signature: Signature,
         subject: TurnSubject,
+    },
+    Profile {
+        worker: String,
+        id: Uuid,
+        key: EndpointId,
+        signature: Signature,
+        subject: ProfileSubject,
     },
     Transfer {
         worker: String,
@@ -146,6 +155,30 @@ impl TurnSubject {
             &self.claim_owner,
             &self.sandbox,
         ] {
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProfileSubject {
+    pub(super) task: String,
+    pub(super) turn: String,
+}
+
+impl ProfileSubject {
+    pub(super) fn signing_bytes(
+        &self,
+        id: Uuid,
+        audience: EndpointId,
+        worker: &str,
+        key: EndpointId,
+    ) -> Vec<u8> {
+        let mut bytes = signing_bytes(id, audience, worker, Operation::Profile, key);
+        for value in [&self.task, &self.turn] {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
             bytes.extend_from_slice(value.as_bytes());
         }
@@ -217,6 +250,7 @@ pub(super) async fn execute(
             worker, decision, ..
         } => (worker, decision.operation()),
         Request::TurnStatusProof { worker, .. } => (worker, Operation::TurnStatus),
+        Request::Profile { worker, .. } => (worker, Operation::Profile),
         Request::Transfer { worker, claim, .. } => (worker, claim.operation()),
     };
     let refused = || (json!({"status": "worker_refused"}), false);
@@ -376,6 +410,53 @@ pub(super) async fn execute(
                 (json!({"status": "worker_turn_current"}), true)
             } else {
                 refused()
+            }
+        }
+        Request::Profile {
+            id,
+            key,
+            signature,
+            subject,
+            ..
+        } => {
+            if id.is_nil()
+                || !valid_name(&subject.task)
+                || !valid_name(&subject.turn)
+                || settings
+                    .workers
+                    .as_ref()
+                    .and_then(|w| w.https_url.as_ref())
+                    .is_none()
+                || key
+                    .verify(
+                        &subject.signing_bytes(*id, coordinator, worker, *key),
+                        signature,
+                    )
+                    .is_err()
+            {
+                return Ok(refused());
+            }
+            let state = TaskState::open(config, settings.store.as_ref()).await?;
+            let endpoint = key.to_string();
+            if !state
+                .prove_worker_challenge(&scope, &id.to_string(), &endpoint)
+                .await?
+            {
+                return Ok(refused());
+            }
+            match super::worker_turn::profile(
+                config, settings, &state, worker, &audience, &endpoint, subject,
+            )
+            .await?
+            {
+                Some(super::worker_turn::ProfileReply::Delivered(delivery)) => (
+                    json!({"status": "worker_profile", "profile": delivery}),
+                    true,
+                ),
+                Some(super::worker_turn::ProfileReply::Absent) => {
+                    (json!({"status": "worker_profile_absent"}), true)
+                }
+                None => refused(),
             }
         }
         Request::Transfer {
