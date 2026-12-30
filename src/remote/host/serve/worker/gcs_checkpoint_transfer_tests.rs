@@ -1796,6 +1796,7 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     // The artifact is a real native capsule: the uncompressed tar the testbed
     // writes, carrying altitude's `root` and the project's `checkout`.
     let tree = directory.path().join("tree");
+    let pack_started = Instant::now();
     build_source_tree(&tree, target).await.unwrap();
     let archive = directory.path().join("checkpoint.capsule");
     let tree_for_archive = tree.clone();
@@ -1804,15 +1805,20 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
         .await
         .unwrap()
         .unwrap();
+    let pack_secs = pack_started.elapsed().as_secs_f64();
+    let tree_bytes =
+        target + TRACKED_FILE.len() as u64 + UNTRACKED_FILE.len() as u64 + ROOT_STATE.len() as u64;
     let archive_len = std_fs::metadata(&archive).unwrap().len();
     assert!(
         archive_len >= MIN_STRESS_BYTES,
         "the native archive is {archive_len} bytes"
     );
 
+    let digest_started = Instant::now();
     let (length, blake3, checksum) = super::https::capsule_digest(&archive, ChecksumAlgorithm::Md5)
         .await
         .unwrap();
+    let digest_secs = digest_started.elapsed().as_secs_f64();
     assert_eq!(length, archive_len);
 
     let output = resumable_output();
@@ -1903,12 +1909,17 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
         .await
         .unwrap();
     let restore_secs = restore_started.elapsed().as_secs_f64();
+
+    // The restored archive hashes to the same identity, a fresh read of every
+    // byte the restore already streamed past.
+    let archive_verify_started = Instant::now();
     assert_eq!(std_fs::metadata(&restored).unwrap().len(), archive_len);
     assert_eq!(
         file_blake3(&restored).await,
         blake3,
         "the restored archive is byte-identical"
     );
+    let archive_verify_secs = archive_verify_started.elapsed().as_secs_f64();
 
     // Restore it with the native tar primitive and check the representative files
     // themselves, not only the archive's hash.
@@ -1916,10 +1927,14 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     std_fs::create_dir_all(&restored_tree).unwrap();
     let restored_for_unpack = restored.clone();
     let restored_tree_for_unpack = restored_tree.clone();
+    let extract_started = Instant::now();
     spawn_blocking(move || unpack_archive(&restored_for_unpack, &restored_tree_for_unpack))
         .await
         .unwrap()
         .unwrap();
+    let extract_secs = extract_started.elapsed().as_secs_f64();
+
+    let verify_started = Instant::now();
     assert_eq!(
         fs::read(restored_tree.join("root/state.json"))
             .await
@@ -1950,6 +1965,7 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
             .len(),
         target
     );
+    let verify_secs = verify_started.elapsed().as_secs_f64();
 
     // An exact replay is acknowledged and records no second settlement.
     assert_eq!(
@@ -1958,8 +1974,14 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     );
     assert_eq!(settlements(&fixture).await, 1, "still one settlement");
 
+    let archived_overhead = archive_len.saturating_sub(tree_bytes);
+    // Every copy alive at the peak: the source tree, the archive, the store's
+    // object, the restored archive and the tree unpacked from it.
+    let disk_peak_bytes = tree_bytes
+        .saturating_mul(2)
+        .saturating_add(archive_len.saturating_mul(3));
     println!(
-        "ALTITUDE_STRESS archive_bytes={archive_len} upload_secs={upload_secs:.1} restore_secs={restore_secs:.1} elapsed_secs={elapsed:.1} finish_envelope_bytes={envelope} offer_bytes={offer_bytes} peak_rss_mib={peak:?} peak_rss_before_mib={peak_before:?}",
+        "ALTITUDE_STRESS archive_bytes={archive_len} tree_bytes={tree_bytes} overhead_bytes={archived_overhead} disk_peak_bytes={disk_peak_bytes} pack_secs={pack_secs:.1} digest_secs={digest_secs:.1} upload_secs={upload_secs:.1} restore_secs={restore_secs:.1} archive_verify_secs={archive_verify_secs:.1} extract_secs={extract_secs:.1} verify_secs={verify_secs:.1} elapsed_secs={elapsed:.1} finish_envelope_bytes={envelope} offer_bytes={offer_bytes} peak_rss_mib={peak:?} peak_rss_before_mib={peak_before:?}",
         elapsed = started.elapsed().as_secs_f64(),
         peak = peak_rss_mib(),
     );
