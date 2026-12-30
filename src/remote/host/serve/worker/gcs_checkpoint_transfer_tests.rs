@@ -5,9 +5,8 @@
 //! injected, so no Application Default Credentials and no live cloud exist in
 //! this sandbox; what is not verified here is Google's own server and its IAM
 //! signBlob API. The opt-in `a_multi_gigabyte_checkpoint_transfers_and_restores`
-//! moves at least 2 GiB of real bytes through the same fixture and is skipped by
-//! default CI.
-
+//! moves a real >=2 GiB native capsule archive through the same fixture, restores
+//! it cold and checks the restored files, and is skipped by default CI.
 use std::{
     collections::HashMap,
     env, fs as std_fs, io,
@@ -38,13 +37,14 @@ use ring::signature::{
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tar::{Archive, Builder};
 use tokio::{
     fs,
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     spawn,
-    task::JoinHandle,
+    task::{JoinHandle, spawn_blocking},
 };
 use uuid::Uuid;
 
@@ -1605,15 +1605,24 @@ async fn a_stream_failure_removes_a_partial_download() {
 }
 
 /// The multi-gigabyte proof is opt-in and never runs in default CI. It asks for
-/// the size in the environment, preflights the filesystem for every copy plus
-/// headroom, and moves real bytes through the native turn protocol and a
-/// streaming, disk-backed store.
+/// the archive size in the environment, builds a real native capsule archive
+/// (the uncompressed tar the testbed writes and restores), preflights every disk
+/// it will write to and fails closed if it cannot, then moves the archive
+/// through the native turn protocol and a streaming, disk-backed store.
 const MIN_STRESS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const STRESS_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const STRESS_FIXTURE_BYTES: u64 = 256 * 1024 * 1024;
+const STRESS_SMALL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Write `size` deterministic bytes in fixed buffers, so generating the source
-/// costs no more than one buffer of memory.
-async fn write_source(path: &Path, size: u64) -> io::Result<()> {
+/// The representative files the archive carries beside the large inert payload.
+const TRACKED_FILE: &[u8] = b"tracked file content\n";
+const UNTRACKED_FILE: &[u8] = b"untracked file content\n";
+const ROOT_STATE: &[u8] = b"{\"paused\":true,\"turn\":1}\n";
+
+/// Write `size` deterministic inert bytes in fixed buffers, so generating the
+/// payload costs no more than one buffer of memory. The native capsule is an
+/// uncompressed tar, so these are archive bytes, not compressible filler.
+async fn write_inert(path: &Path, size: u64) -> io::Result<()> {
     let mut file = File::create(path).await?;
     let mut buffer = vec![0u8; 1 << 20];
     for (index, byte) in buffer.iter_mut().enumerate() {
@@ -1628,8 +1637,48 @@ async fn write_source(path: &Path, size: u64) -> io::Result<()> {
         counter += 1;
         remaining -= take as u64;
     }
-    file.flush().await?;
-    Ok(())
+    file.flush().await
+}
+
+/// Build a source tree in the native capsule's own sections: `root` for
+/// altitude's workspace state, `checkout` for the project tree with tracked and
+/// untracked files beside the large inert payload.
+async fn build_source_tree(tree: &Path, large: u64) -> io::Result<()> {
+    let root = tree.join("root");
+    let checkout = tree.join("checkout");
+    fs::create_dir_all(&root).await?;
+    fs::create_dir_all(&checkout).await?;
+    fs::write(root.join("state.json"), ROOT_STATE).await?;
+    fs::write(checkout.join("tracked.txt"), TRACKED_FILE).await?;
+    fs::write(checkout.join("untracked.txt"), UNTRACKED_FILE).await?;
+    write_inert(&checkout.join("large.bin"), large).await
+}
+
+/// Create the native archive with the same uncompressed tar layout the testbed
+/// archives and restores: a `root` section and a `checkout` section.
+fn build_archive(tree: &Path, archive: &Path) -> io::Result<()> {
+    let file = std_fs::File::create(archive)?;
+    let mut builder = Builder::new(file);
+    builder.follow_symlinks(false);
+    builder.append_dir_all("root", tree.join("root"))?;
+    builder.append_dir_all("checkout", tree.join("checkout"))?;
+    let file = builder.into_inner()?;
+    file.sync_all()
+}
+
+/// Unpack a native archive with the same tar primitive the testbed restores it.
+fn unpack_archive(archive: &Path, destination: &Path) -> io::Result<()> {
+    let file = std_fs::File::open(archive)?;
+    let mut archive = Archive::new(file);
+    archive.unpack(destination)
+}
+
+/// The BLAKE3 identity of a file, which is what the durable manifest records.
+async fn file_blake3(path: &Path) -> String {
+    super::https::capsule_digest(path, ChecksumAlgorithm::Md5)
+        .await
+        .unwrap()
+        .1
 }
 
 /// Peak resident set size of this process, when the platform exposes it. The
@@ -1649,16 +1698,40 @@ fn peak_rss_mib() -> Option<u64> {
     None
 }
 
-/// Free bytes on the filesystem that holds `path`, or `None` when it cannot be
-/// read.
-fn available_bytes(path: &Path) -> Option<u64> {
+/// The filesystem and free bytes that hold `path`. Panics when it cannot be
+/// read, so a preflight that cannot account for a disk stops the proof instead
+/// of running it into exhaustion.
+fn filesystem_of(path: &Path) -> (PathBuf, u64) {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    sysinfo::Disks::new_with_refreshed_list()
-        .ok()?
+    let disks = sysinfo::Disks::new_with_refreshed_list()
+        .expect("the multi-gigabyte proof must read the disk list to fail closed");
+    let disk = disks
         .iter()
         .filter(|disk| canonical.starts_with(disk.mount_point()))
         .max_by_key(|disk| disk.mount_point().as_os_str().len())
-        .map(|disk| disk.available_space())
+        .unwrap_or_else(|| panic!("no filesystem holds {}", path.display()));
+    (disk.mount_point().to_owned(), disk.available_space())
+}
+
+/// Fail-closed preflight: each disk a copy will land on must hold every copy
+/// that lands on it plus a fixed headroom. It never proceeds when a disk cannot
+/// be read, so an exhausted machine stops the proof rather than filling up.
+fn preflight(entries: &[(PathBuf, u64)]) {
+    let mut disks: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    for (path, need) in entries {
+        let (mount, available) = filesystem_of(path);
+        let entry = disks.entry(mount).or_insert((available, 0));
+        entry.0 = entry.0.min(available);
+        entry.1 = entry.1.saturating_add(*need);
+    }
+    for (mount, (available, need)) in disks {
+        let required = need.saturating_add(STRESS_HEADROOM_BYTES);
+        assert!(
+            available >= required,
+            "the proof must place {need} bytes on {} and keep {STRESS_HEADROOM_BYTES} bytes of headroom, but only {available} are free",
+            mount.display()
+        );
+    }
 }
 
 /// How many checkpoints this task's journal has settled. The proof must settle
@@ -1683,44 +1756,64 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
         );
         return;
     };
-    let size: u64 = requested.parse().unwrap_or_else(|_| {
+    let target: u64 = requested.parse().unwrap_or_else(|_| {
         panic!("ALTITUDE_STRESS_CHECKPOINT_BYTES is not a byte count: {requested}")
     });
     assert!(
-        size >= MIN_STRESS_BYTES,
-        "a multi-gigabyte proof needs at least {MIN_STRESS_BYTES} bytes, not {size}"
+        target >= MIN_STRESS_BYTES,
+        "a multi-gigabyte proof needs at least {MIN_STRESS_BYTES} archive bytes, not {target}"
     );
 
-    // The source, the stored object and the restored capsule are all live at the
-    // same time, so the preflight asks for every copy and then some headroom.
     let directory = tempfile::Builder::new()
         .prefix("altitude-stress-")
         .tempdir()
         .unwrap();
-    let needed = size.saturating_mul(3).saturating_add(STRESS_HEADROOM_BYTES);
-    if let Some(available) = available_bytes(directory.path()) {
-        assert!(
-            available >= needed,
-            "the proof needs {needed} free bytes for every copy and headroom, but only {available} are available"
-        );
-    } else {
-        eprintln!("could not read free disk; continuing without the preflight");
-    }
+    // The fixture is cheap; its temporary directories are the store and the
+    // journal the preflight must account for.
+    let fixture = fixture_with_max(true, target.saturating_mul(2)).await;
+    // Every live copy: the source tree, its archive, the store's object, the
+    // restored archive and the tree unpacked from it. Nothing is written before
+    // this proves the room exists, and a disk it cannot read stops the proof.
+    preflight(&[
+        (
+            directory.path().to_owned(),
+            target.saturating_mul(4).saturating_add(STRESS_SMALL_BYTES),
+        ),
+        (
+            fixture.gcs.objects_dir.path().to_owned(),
+            target.saturating_add(STRESS_SMALL_BYTES),
+        ),
+        (fixture.config.data_dir().to_owned(), STRESS_FIXTURE_BYTES),
+    ]);
 
     let started = Instant::now();
     let peak_before = peak_rss_mib();
-    let fixture = fixture_with_max(true, size).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60 * 60))
         .build()
         .unwrap();
 
-    let source = directory.path().join("source.capsule");
-    write_source(&source, size).await.unwrap();
-    let (length, blake3, checksum) = super::https::capsule_digest(&source, ChecksumAlgorithm::Md5)
+    // The artifact is a real native capsule: the uncompressed tar the testbed
+    // writes, carrying altitude's `root` and the project's `checkout`.
+    let tree = directory.path().join("tree");
+    build_source_tree(&tree, target).await.unwrap();
+    let archive = directory.path().join("checkpoint.capsule");
+    let tree_for_archive = tree.clone();
+    let archive_for_build = archive.clone();
+    spawn_blocking(move || build_archive(&tree_for_archive, &archive_for_build))
+        .await
+        .unwrap()
+        .unwrap();
+    let archive_len = std_fs::metadata(&archive).unwrap().len();
+    assert!(
+        archive_len >= MIN_STRESS_BYTES,
+        "the native archive is {archive_len} bytes"
+    );
+
+    let (length, blake3, checksum) = super::https::capsule_digest(&archive, ChecksumAlgorithm::Md5)
         .await
         .unwrap();
-    assert_eq!(length, size, "the whole archive was written");
+    assert_eq!(length, archive_len);
 
     let output = resumable_output();
     let output_digest = output_digest(&output);
@@ -1736,12 +1829,15 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     )
     .await
     .expect("the coordinator grants an upload capability");
-    assert_eq!(upload.length, size);
+    assert_eq!(upload.length, archive_len);
     assert_eq!(upload.checksum, checksum);
     assert_eq!(upload.algorithm, ChecksumAlgorithm::Md5);
-    super::https::upload_transfer(&client, &upload, &source)
+
+    let upload_started = Instant::now();
+    super::https::upload_transfer(&client, &upload, &archive)
         .await
         .unwrap();
+    let upload_secs = upload_started.elapsed().as_secs_f64();
     assert_eq!(fixture.gcs.object_keys().len(), 1);
 
     // The coordinator carries only the bounded completion: the archive never
@@ -1783,7 +1879,7 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     let (reopened, worker, key, offer) = cold_offer(&fixture).await;
     let handle = offer.checkpoint.clone().expect("a checkpoint handle");
     assert!(handle.out_of_band);
-    assert_eq!(handle.length, size);
+    assert_eq!(handle.length, archive_len);
     assert_eq!(handle.digest, blake3);
     assert_eq!(handle.md5.as_deref(), Some(checksum.as_str()));
     let offer_bytes = serde_json::to_vec(&offer).unwrap().len();
@@ -1802,16 +1898,58 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     .unwrap()
     .expect("the coordinator grants a download capability");
     let restored = directory.path().join("restored.capsule");
+    let restore_started = Instant::now();
     super::https::restore_out_of_band(&client, &download, &handle, &restored)
         .await
         .unwrap();
-    let (restored_length, restored_blake3, restored_checksum) =
-        super::https::capsule_digest(&restored, ChecksumAlgorithm::Md5)
+    let restore_secs = restore_started.elapsed().as_secs_f64();
+    assert_eq!(std_fs::metadata(&restored).unwrap().len(), archive_len);
+    assert_eq!(
+        file_blake3(&restored).await,
+        blake3,
+        "the restored archive is byte-identical"
+    );
+
+    // Restore it with the native tar primitive and check the representative files
+    // themselves, not only the archive's hash.
+    let restored_tree = directory.path().join("restored-tree");
+    std_fs::create_dir_all(&restored_tree).unwrap();
+    let restored_for_unpack = restored.clone();
+    let restored_tree_for_unpack = restored_tree.clone();
+    spawn_blocking(move || unpack_archive(&restored_for_unpack, &restored_tree_for_unpack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(restored_tree.join("root/state.json"))
             .await
-            .unwrap();
-    assert_eq!(restored_length, size);
-    assert_eq!(restored_blake3, blake3, "the restored bytes are identical");
-    assert_eq!(restored_checksum, checksum);
+            .unwrap(),
+        ROOT_STATE
+    );
+    assert_eq!(
+        fs::read(restored_tree.join("checkout/tracked.txt"))
+            .await
+            .unwrap(),
+        TRACKED_FILE
+    );
+    assert_eq!(
+        fs::read(restored_tree.join("checkout/untracked.txt"))
+            .await
+            .unwrap(),
+        UNTRACKED_FILE
+    );
+    let source_large = file_blake3(&tree.join("checkout/large.bin")).await;
+    let restored_large = file_blake3(&restored_tree.join("checkout/large.bin")).await;
+    assert_eq!(
+        restored_large, source_large,
+        "the restored large file is byte-identical"
+    );
+    assert_eq!(
+        std_fs::metadata(restored_tree.join("checkout/large.bin"))
+            .unwrap()
+            .len(),
+        target
+    );
 
     // An exact replay is acknowledged and records no second settlement.
     assert_eq!(
@@ -1821,9 +1959,8 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     assert_eq!(settlements(&fixture).await, 1, "still one settlement");
 
     println!(
-        "ALTITUDE_STRESS bytes={size} elapsed_secs={:.1} finish_envelope_bytes={envelope} offer_bytes={offer_bytes} peak_rss_mib={:?} peak_rss_before_mib={:?}",
-        started.elapsed().as_secs_f64(),
-        peak_rss_mib(),
-        peak_before
+        "ALTITUDE_STRESS archive_bytes={archive_len} upload_secs={upload_secs:.1} restore_secs={restore_secs:.1} elapsed_secs={elapsed:.1} finish_envelope_bytes={envelope} offer_bytes={offer_bytes} peak_rss_mib={peak:?} peak_rss_before_mib={peak_before:?}",
+        elapsed = started.elapsed().as_secs_f64(),
+        peak = peak_rss_mib(),
     );
 }
