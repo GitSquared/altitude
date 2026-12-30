@@ -19,10 +19,13 @@ use tokio::{
 };
 use url::Host;
 
+use super::gcs_sign::{AdcSigner, BlobSigner, SignRequest, sign_v4};
 use super::{
-    CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError, verify_file,
-    write_body,
+    CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer,
+    ChecksumAlgorithm, CommittedCheckpoint, TransferArtifact, TransferDirection, TransferMethod,
+    verify_file, write_body,
 };
+use crate::vcs::now_ms;
 
 const READ_WRITE_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 
@@ -35,6 +38,9 @@ pub(crate) struct GcsConfig {
     pub bucket: String,
     pub prefix: Option<String>,
     pub reference_label: Option<String>,
+    // Out-of-band transfer needs a signer that can mint single-object V4 URLs
+    // through the coordinator's workload identity.
+    pub out_of_band: bool,
 }
 
 /// A short-lived OAuth access token. It is a bearer secret until it expires, so
@@ -157,6 +163,10 @@ pub(crate) struct GcsStore {
     config: GcsConfig,
     client: reqwest::Client,
     tokens: Arc<dyn AccessTokenProvider>,
+    // Present only when out-of-band transfer is enabled: the coordinator signs
+    // a capability with its keyless workload identity instead of handing the
+    // worker any credential.
+    signer: Option<Arc<dyn BlobSigner>>,
     // Where a capture is staged before it is uploaded and where a fetched blob
     // lands. It is the local store's directory, so the provider that captures is
     // unchanged.
@@ -166,18 +176,26 @@ pub(crate) struct GcsStore {
 
 impl GcsStore {
     pub(crate) fn new(config: GcsConfig, staging: PathBuf) -> Result<Self, CheckpointStoreError> {
-        Self::with_token_provider(
-            config,
-            staging,
-            Arc::new(ApplicationDefaultCredentials::new()?),
-        )
+        let tokens: Arc<dyn AccessTokenProvider> = Arc::new(ApplicationDefaultCredentials::new()?);
+        let signer: Option<Arc<dyn BlobSigner>> = if config.out_of_band {
+            Some(Arc::new(AdcSigner::new()?))
+        } else {
+            None
+        };
+        Self::with_transport(config, staging, tokens, signer)
     }
 
-    pub(crate) fn with_token_provider(
+    pub(crate) fn with_transport(
         config: GcsConfig,
         staging: PathBuf,
         tokens: Arc<dyn AccessTokenProvider>,
+        signer: Option<Arc<dyn BlobSigner>>,
     ) -> Result<Self, CheckpointStoreError> {
+        if config.out_of_band && signer.is_none() {
+            return Err(CheckpointStoreError::new(
+                "GCS out-of-band transfer needs a URL signer",
+            ));
+        }
         if config
             .reference_label
             .as_deref()
@@ -217,6 +235,7 @@ impl GcsStore {
             config,
             client,
             tokens,
+            signer,
             staging,
             fingerprint,
         })
@@ -401,11 +420,132 @@ impl CheckpointStore for GcsStore {
         "gcs"
     }
 
+    fn checksum_algorithm(&self) -> ChecksumAlgorithm {
+        ChecksumAlgorithm::Md5
+    }
+
     fn reference_for(&self, key: &str) -> Result<CheckpointRef, CheckpointStoreError> {
         Ok(CheckpointRef::Blob {
             store: "gcs".to_owned(),
             key: self.reference_key(&self.object_key(key)),
             checksum: None,
+        })
+    }
+
+    fn authorize_transfer(
+        &self,
+        direction: TransferDirection,
+        reference: &CheckpointRef,
+        artifact: &TransferArtifact,
+        lifetime_secs: u64,
+    ) -> BoxFuture<'static, Result<Option<CheckpointTransfer>, CheckpointStoreError>> {
+        let store = self.clone();
+        let reference = reference.clone();
+        let artifact = artifact.clone();
+        Box::pin(async move {
+            let Some(signer) = store.signer.clone() else {
+                return Ok(None);
+            };
+            // GCS enforces MD5 and nothing else; a claim naming another
+            // algorithm is not one this store can prove.
+            if artifact.algorithm != ChecksumAlgorithm::Md5
+                || !ChecksumAlgorithm::Md5.accepts(&artifact.checksum)
+            {
+                return Ok(None);
+            }
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let (method, http_method, headers, query) = match direction {
+                TransferDirection::Upload => (
+                    TransferMethod::Put,
+                    "PUT",
+                    vec![
+                        // The provider validates the body against this, so a
+                        // worker cannot store bytes its own claim does not name.
+                        ("content-md5".to_owned(), artifact.checksum.clone()),
+                        // Create-only: a retry or replay cannot replace an
+                        // object another attempt already committed.
+                        ("x-goog-if-generation-match".to_owned(), "0".to_owned()),
+                    ],
+                    Vec::new(),
+                ),
+                TransferDirection::Download => {
+                    // The URL pins the object's generation, so a
+                    // delete-and-recreate is refused rather than served.
+                    let (_, generation) = store.pinned(&reference)?;
+                    (
+                        TransferMethod::Get,
+                        "GET",
+                        Vec::new(),
+                        vec![("generation".to_owned(), generation)],
+                    )
+                }
+            };
+            let signed = sign_v4(
+                signer.as_ref(),
+                SignRequest {
+                    endpoint: store.endpoint(),
+                    bucket: &store.config.bucket,
+                    object: &object_key,
+                    method: http_method,
+                    headers: &headers,
+                    query: &query,
+                    lifetime_secs,
+                    now_ms: now_ms(),
+                },
+            )
+            .await?;
+            Ok(Some(CheckpointTransfer {
+                method,
+                url: signed.url,
+                headers: signed.headers,
+                length: artifact.length,
+                checksum: artifact.checksum.clone(),
+                algorithm: ChecksumAlgorithm::Md5,
+                expires_at_ms: signed.expires_at_ms,
+            }))
+        })
+    }
+
+    fn committed(
+        &self,
+        reference: &CheckpointRef,
+    ) -> BoxFuture<'static, Result<Option<CommittedCheckpoint>, CheckpointStoreError>> {
+        let store = self.clone();
+        let reference = reference.clone();
+        Box::pin(async move {
+            let object_key = store.object_key_of(&reference)?.to_owned();
+            let url = store.object_address(&object_key);
+            let response = store.send_bodyless(Method::GET, &url).await?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(CheckpointStoreError::new(format!(
+                    "the store answered a checkpoint metadata read with {status}"
+                )));
+            }
+            let metadata: ObjectMetadata = response.json().await.map_err(|_| {
+                CheckpointStoreError::new("the checkpoint metadata could not be read")
+            })?;
+            // Only the provider's own fields count: its size, its MD5 and its
+            // generation. Anything missing is refused rather than guessed.
+            let (Some(length), Some(checksum), Some(version)) = (
+                metadata
+                    .size
+                    .as_deref()
+                    .and_then(|size| size.parse::<u64>().ok()),
+                metadata.md5_hash.clone(),
+                metadata.generation.as_deref().and_then(positive_generation),
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(CommittedCheckpoint {
+                length,
+                checksum,
+                algorithm: ChecksumAlgorithm::Md5,
+                version: Some(version),
+            }))
         })
     }
 
@@ -489,6 +629,7 @@ impl CheckpointStore for GcsStore {
                 checksum: Some(CheckpointChecksum {
                     blake3: digests.blake3,
                     sha256: None,
+                    md5: None,
                     length: digests.length,
                     version: Some(generation),
                 }),

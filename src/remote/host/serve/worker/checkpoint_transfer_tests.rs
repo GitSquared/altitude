@@ -35,8 +35,8 @@ use crate::{
     task::{
         TaskDraft, TaskExecutionStatus, TaskState,
         checkpoint::{
-            CheckpointRef, CheckpointStore as _, CheckpointTransfer, S3Config, S3Store,
-            TransferArtifact, TransferDirection, TransferMethod,
+            CheckpointRef, CheckpointStore as _, CheckpointTransfer, ChecksumAlgorithm, S3Config,
+            S3Store, TransferArtifact, TransferDirection, TransferMethod,
         },
         store::{WorkerOutput, WorkerTurnBinding},
     },
@@ -473,7 +473,9 @@ async fn write_capsule(
     let mut body = vec![seed; 20 * 1024 * 1024];
     body.extend_from_slice(marker);
     fs::write(&path, &body).await.unwrap();
-    let (length, blake3, sha256) = super::https::capsule_digest(&path).await.unwrap();
+    let (length, blake3, sha256) = super::https::capsule_digest(&path, ChecksumAlgorithm::Sha256)
+        .await
+        .unwrap();
     (path, length, blake3, sha256)
 }
 
@@ -490,6 +492,7 @@ fn upload_claim(
         direction: TransferDirection::Upload,
         length,
         checksum: sha256,
+        algorithm: ChecksumAlgorithm::Sha256,
         digest: Some(blake3),
         output_digest: Some(output_digest),
     }
@@ -502,6 +505,7 @@ fn download_claim(fixture: &Fixture, turn: &str, length: u64, sha256: String) ->
         direction: TransferDirection::Download,
         length,
         checksum: sha256,
+        algorithm: ChecksumAlgorithm::Sha256,
         digest: None,
         output_digest: None,
     }
@@ -554,7 +558,8 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3: blake3.clone(),
-            sha256: sha256.clone(),
+            sha256: Some(sha256.clone()),
+            md5: None,
             output_digest,
         }),
     };
@@ -598,13 +603,14 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
     let key = SecretKey::generate();
     let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
     register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let stores = run::checkpoint_stores(&fixture.config, &fixture.settings).unwrap();
     let offer = worker_turn::offer(
-        &fixture.config,
         &fixture.settings,
         &reopened,
         &worker,
         &fixture.audience,
         &key.public().to_string(),
+        &stores,
     )
     .await
     .unwrap()
@@ -649,7 +655,8 @@ async fn a_worker_cannot_commit_an_object_the_store_never_took() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3: blake3.clone(),
-            sha256: sha256.clone(),
+            sha256: Some(sha256.clone()),
+            md5: None,
             output_digest: output_digest(&output),
         }),
     };
@@ -776,7 +783,8 @@ async fn an_object_without_a_provider_checksum_is_never_settled() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256,
+            sha256: Some(sha256),
+            md5: None,
             output_digest: output_digest(&output),
         }),
     };
@@ -806,6 +814,7 @@ async fn a_capability_url_never_reaches_an_error_or_a_trace() {
         headers: Vec::new(),
         length: 7,
         checksum: STANDARD.encode([0u8; 32]),
+        algorithm: ChecksumAlgorithm::Sha256,
         expires_at_ms: 0,
     };
     let client = reqwest::Client::builder().build().unwrap();
@@ -888,13 +897,14 @@ async fn direct_transfer_is_off_by_default_and_keeps_the_inline_path() {
     let key = SecretKey::generate();
     let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
     register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let stores = run::checkpoint_stores(&fixture.config, &fixture.settings).unwrap();
     let offer = worker_turn::offer(
-        &fixture.config,
         &fixture.settings,
         &reopened,
         &worker,
         &fixture.audience,
         &key.public().to_string(),
+        &stores,
     )
     .await
     .unwrap()
@@ -941,7 +951,8 @@ async fn a_duplicate_completion_is_idempotent() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256,
+            sha256: Some(sha256),
+            md5: None,
             output_digest,
         }),
     };
@@ -1008,7 +1019,8 @@ async fn a_missing_object_fails_a_granted_download() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256: sha256.clone(),
+            sha256: Some(sha256.clone()),
+            md5: None,
             output_digest,
         }),
     };
@@ -1046,13 +1058,14 @@ async fn a_missing_object_fails_a_granted_download() {
     let key = SecretKey::generate();
     let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
     register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let stores = run::checkpoint_stores(&fixture.config, &fixture.settings).unwrap();
     let offer = worker_turn::offer(
-        &fixture.config,
         &fixture.settings,
         &fixture.state,
         &worker,
         &fixture.audience,
         &key.public().to_string(),
+        &stores,
     )
     .await
     .unwrap()
@@ -1148,7 +1161,8 @@ async fn a_conflicting_replay_is_refused_and_keeps_the_recorded_checkpoint() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256,
+            sha256: Some(sha256),
+            md5: None,
             output_digest: output_digest.clone(),
         }),
     };
@@ -1206,7 +1220,8 @@ async fn a_conflicting_replay_is_refused_and_keeps_the_recorded_checkpoint() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length: other_length,
             blake3: other_blake3,
-            sha256: other_sha256,
+            sha256: Some(other_sha256),
+            md5: None,
             output_digest,
         }),
     };
@@ -1275,7 +1290,8 @@ async fn a_replaced_provider_object_is_refused_after_cold_boot() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256: sha256.clone(),
+            sha256: Some(sha256.clone()),
+            md5: None,
             output_digest,
         }),
     };
@@ -1329,13 +1345,14 @@ async fn a_replaced_provider_object_is_refused_after_cold_boot() {
     let key = SecretKey::generate();
     let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
     register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let stores = run::checkpoint_stores(&fixture.config, &fixture.settings).unwrap();
     let offer = worker_turn::offer(
-        &fixture.config,
         &fixture.settings,
         &reopened,
         &worker,
         &fixture.audience,
         &key.public().to_string(),
+        &stores,
     )
     .await
     .unwrap();
@@ -1377,7 +1394,8 @@ async fn a_duplicate_finish_with_a_conflicting_sha_is_refused() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3: blake3.clone(),
-            sha256,
+            sha256: Some(sha256),
+            md5: None,
             output_digest: output_digest.clone(),
         }),
     };
@@ -1406,7 +1424,8 @@ async fn a_duplicate_finish_with_a_conflicting_sha_is_refused() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256: STANDARD.encode([0xAB; 32]),
+            sha256: Some(STANDARD.encode([0xAB; 32])),
+            md5: None,
             output_digest,
         }),
     };
@@ -1475,6 +1494,7 @@ async fn a_sigv4_checking_endpoint_accepts_a_presigned_transfer() {
     let artifact = TransferArtifact {
         length: body.len() as u64,
         checksum: checksum.clone(),
+        algorithm: ChecksumAlgorithm::Sha256,
     };
     let client = reqwest::Client::builder().build().unwrap();
     let upload = store
@@ -1539,7 +1559,8 @@ async fn a_checksum_bearing_reference_is_verified_on_get() {
         capsule_out_of_band: Some(OutOfBandCapsule {
             length,
             blake3,
-            sha256: sha256.clone(),
+            sha256: Some(sha256.clone()),
+            md5: None,
             output_digest,
         }),
     };

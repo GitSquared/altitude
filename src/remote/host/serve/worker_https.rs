@@ -323,8 +323,9 @@ pub(super) async fn execute(
             {
                 return Ok(refused());
             }
+            let stores = super::run::checkpoint_stores(config, settings)?;
             match super::worker_turn::finish(
-                config, settings, &state, worker, &audience, &endpoint, completion,
+                settings, &state, worker, &audience, &endpoint, completion, &stores,
             )
             .await?
             {
@@ -424,8 +425,9 @@ pub(super) async fn execute(
             {
                 return Ok(refused());
             }
+            let stores = super::run::checkpoint_stores(config, settings)?;
             match super::worker_turn::transfer(
-                config, settings, &state, worker, &audience, &endpoint, claim,
+                settings, &state, worker, &audience, &endpoint, claim, &stores,
             )
             .await?
             {
@@ -545,12 +547,15 @@ pub(super) async fn execute(
                             .as_ref()
                             .and_then(|w| w.https_url.as_ref())
                             .is_some()
-                        && let Some(offer) = super::worker_turn::offer(
-                            config, settings, &state, worker, &audience, &endpoint,
+                    {
+                        let stores = super::run::checkpoint_stores(config, settings)?;
+                        if let Some(offer) = super::worker_turn::offer(
+                            settings, &state, worker, &audience, &endpoint, &stores,
                         )
                         .await?
-                    {
-                        reply["offer"] = serde_json::to_value(offer)?;
+                        {
+                            reply["offer"] = serde_json::to_value(offer)?;
+                        }
                     }
                     (reply, true)
                 }

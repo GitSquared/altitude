@@ -150,6 +150,7 @@ dependencies = [
  "ratatui-image",
  "reqwest",
  "resvg 0.49.0",
+ "ring",
  "rmcp",
  "serde",
  "serde_json",
