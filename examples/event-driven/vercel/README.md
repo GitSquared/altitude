@@ -242,9 +242,11 @@ The native coordinator stores rotated profile files in the Postgres
 short transaction-scoped lock attempts and a revision fence rather than a
 session-scoped advisory lock, so it is safe with transaction-pooling DSNs; database
 acquisition and lock attempts respect the pass deadline. Before the provider call
-it commits row ownership (`pending_at_ms`, `pending_until_ms`, `pending_owner`),
-and a concurrent invocation seeing an active claim returns retryable without a
-provider call. It retries the candidate commit while held and commits the rotation
+it commits row ownership (`pending_at_ms`, `pending_until_ms`, `pending_owner`)
+using fresh wall-clock time at that profile's claim/check and a lease with bounded
+commit headroom beyond the provider timeout, so sequential slow profiles cannot
+expire their own claim while calling or committing. A concurrent invocation
+seeing an active claim returns retryable without a provider call. It retries the candidate commit while held and commits the rotation
 before validating the new deadline. If the commit remains unrecoverable, it
 attempts to record a terminal uncertain state (keeping the pending marker if that
 also fails) and fails closed with a re-sign-in reason rather than reusing the

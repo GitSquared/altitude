@@ -320,9 +320,13 @@ upgrading). The coordinator is the only holder of the refresh material:
   cold roots) make one provider call and one rotation.
 - Before calling the external, non-idempotent provider, the claiming invocation
   commits durable ownership (`pending_at_ms`, `pending_until_ms`, `pending_owner`)
-  in the row. Another invocation seeing an unexpired claim returns retryable
-  without calling the provider; a claim left past its lease is treated as an
-  interrupted refresh and fails closed. After rotation the invocation writes the
+  in the row. The check and claim use fresh wall-clock time derived from monotonic
+  elapsed at that profile (not a timestamp sampled once at the start of the pass),
+  and the lease includes bounded commit headroom beyond the provider timeout so a
+  sequential slow profile cannot leave its claim already expired while the call or
+  final commit is underway. Another invocation seeing an unexpired claim returns
+  retryable without calling the provider; a claim left past its lease is treated
+  as an interrupted refresh and fails closed. After rotation the invocation writes the
   candidate to the private profile and retries the fenced durable row commit while
   it still holds the candidate. The rotated sign-in is committed **before** its
   deadline is validated. If the commit is unrecoverable, the coordinator attempts

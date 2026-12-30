@@ -33,6 +33,7 @@ const LONGEST_RETRY_MS: i64 = 30 * 60_000;
 const LAST_CHANCE_MS: i64 = 2 * 60_000;
 const DEFAULT_PASS_TIMEOUT_SECS: u64 = 90;
 const MAX_PASS_TIMEOUT_SECS: u64 = 120;
+const COMMIT_HEADROOM_MS: i64 = 5_000;
 const UNCERTAIN_REASON: &str = "the credential refresh may have rotated at the provider but could not be saved; sign in again instead of reusing the spent grant";
 const UNCERTAIN_PENDING_REASON: &str = "a previous credential refresh was interrupted after it may have rotated at the provider; sign in again instead of reusing the spent grant";
 pub const HOOK_TRANSIENT_EXIT: i32 = 75;
@@ -98,6 +99,10 @@ fn wake_delay_ms(outcome: &RenewalOutcome, now_ms: i64) -> Option<i64> {
         }
     };
     Some(at_ms.saturating_sub(now_ms).max(1))
+}
+
+fn wall_now(base_ms: i64, started: Instant) -> i64 {
+    base_ms.saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64)
 }
 
 pub struct RenewalPass {
@@ -241,7 +246,6 @@ impl RenewalService {
     async fn pass(&self, config: &Config, settings: &ServeSettings) -> Result<RenewalPass, String> {
         let agents = crate::agent_engines();
         let entries = self.entries(config, settings.external_store()).await?;
-        let now_ms = freshness::now_ms();
         let deadline = Instant::now() + self.budget;
         let mut outcomes = Vec::new();
         let mut retry_after_ms = None;
@@ -259,21 +263,22 @@ impl RenewalService {
             if recipe.sign_in_file.is_none() || recipe.sign_in_renewal.is_none() {
                 continue;
             }
+            let profile_now_ms = freshness::now_ms();
             let outcome = if deadline <= Instant::now() {
                 RenewalOutcome::Retryable {
                     reason: "the per-invocation credential renewal budget was reached; retry later"
                         .to_owned(),
-                    retry_at_ms: now_ms + FIRST_RETRY_MS,
+                    retry_at_ms: freshness::now_ms() + FIRST_RETRY_MS,
                 }
             } else {
                 match self
-                    .renew_profile_with_budget(&scoped, &profile, &recipe, now_ms, deadline)
+                    .renew_profile_with_budget(&scoped, &profile, &recipe, profile_now_ms, deadline)
                     .await
                 {
                     Ok(outcome) => outcome,
                     Err(error) => RenewalOutcome::Retryable {
                         reason: error,
-                        retry_at_ms: now_ms + FIRST_RETRY_MS,
+                        retry_at_ms: freshness::now_ms() + FIRST_RETRY_MS,
                     },
                 }
             };
@@ -304,7 +309,7 @@ impl RenewalService {
                     tracing::warn!(profile, scope, kind = kind.code(), %reason, "a credential needs a new sign-in");
                 }
             }
-            if let Some(delay) = wake_delay_ms(&outcome, now_ms) {
+            if let Some(delay) = wake_delay_ms(&outcome, freshness::now_ms()) {
                 retry_after_ms =
                     Some(retry_after_ms.map_or(delay, |current: i64| current.min(delay)));
             }
@@ -652,6 +657,8 @@ impl RenewalService {
         now_ms: i64,
         deadline: Instant,
     ) -> Result<RenewalOutcome, String> {
+        let started = Instant::now();
+        let current_ms = || wall_now(now_ms, started);
         let scope = config.operator_key().unwrap_or("");
         let lock_key = format!("altitude-credential:{scope}:{profile}");
         let target = DurableTarget {
@@ -665,7 +672,7 @@ impl RenewalService {
             let _ = transaction.rollback().await;
             return Ok(RenewalOutcome::Retryable {
                 reason: "another invocation is updating this credential; retry later".to_owned(),
-                retry_at_ms: now_ms + FIRST_RETRY_MS,
+                retry_at_ms: current_ms() + FIRST_RETRY_MS,
             });
         }
         let row = sqlx::query_as::<_, CredentialRow>(
@@ -679,6 +686,7 @@ impl RenewalService {
         .await
         .map_err(|_| "the credential renewal store could not be read".to_owned())?;
         let local_files = read_profile_files(&config.profile_dir(profile), recipe);
+        let row_now_ms = current_ms();
         let mut state = match row {
             Some(row) => stored_from_row(row)?,
             None => {
@@ -697,12 +705,12 @@ impl RenewalService {
                     pending_until_ms: 0,
                     pending_owner: String::new(),
                 };
-                insert_credential(&mut transaction, scope, profile, &state, now_ms).await?;
+                insert_credential(&mut transaction, scope, profile, &state, row_now_ms).await?;
                 state
             }
         };
-        if state.pending_at_ms != 0 && state.pending_until_ms > now_ms {
-            let retry_at_ms = state.pending_until_ms.max(now_ms.saturating_add(1));
+        if state.pending_at_ms != 0 && state.pending_until_ms > row_now_ms {
+            let retry_at_ms = state.pending_until_ms.max(row_now_ms.saturating_add(1));
             let _ = transaction.rollback().await;
             return Ok(RenewalOutcome::Retryable {
                 reason: "another invocation is refreshing this credential; retry later".to_owned(),
@@ -713,7 +721,7 @@ impl RenewalService {
         let local_fingerprint = fingerprint(&local_files);
         let mut materialize = !has_sign_in(recipe, &local_files);
         if has_sign_in(recipe, &local_files) && local_fingerprint != stored_fingerprint {
-            if local_is_newer(recipe, &state, &local_files, now_ms) {
+            if local_is_newer(recipe, &state, &local_files, row_now_ms) {
                 state.files = local_files;
                 state.revision += 1;
                 state.terminal = None;
@@ -723,17 +731,20 @@ impl RenewalService {
                 state.pending_at_ms = 0;
                 state.pending_until_ms = 0;
                 state.pending_owner.clear();
-                update_stored_credential(&mut transaction, scope, profile, &state, now_ms).await?;
+                update_stored_credential(&mut transaction, scope, profile, &state, row_now_ms)
+                    .await?;
                 materialize = false;
             } else {
                 materialize = true;
             }
         }
         if state.pending_at_ms != 0 {
-            mark_terminal(&mut state, TerminalKind::Uncertain, now_ms);
+            let pending_now_ms = current_ms();
+            mark_terminal(&mut state, TerminalKind::Uncertain, pending_now_ms);
             state.revision += 1;
             let update =
-                update_stored_metadata(&mut transaction, scope, profile, &state, now_ms).await;
+                update_stored_metadata(&mut transaction, scope, profile, &state, pending_now_ms)
+                    .await;
             if update.is_ok() {
                 let _ = transaction.commit().await;
             } else {
@@ -745,7 +756,8 @@ impl RenewalService {
                 reason: UNCERTAIN_PENDING_REASON.to_owned(),
             });
         }
-        match decide(recipe, &state, now_ms) {
+        let decided_at_ms = current_ms();
+        match decide(recipe, &state, decided_at_ms) {
             Decision::Return(outcome) => {
                 transaction
                     .commit()
@@ -768,9 +780,11 @@ impl RenewalService {
                 Ok(outcome)
             }
             Decision::MarkTerminal { kind, outcome } => {
-                mark_terminal(&mut state, kind, now_ms);
+                let terminal_now_ms = current_ms();
+                mark_terminal(&mut state, kind, terminal_now_ms);
                 state.revision += 1;
-                update_stored_metadata(&mut transaction, scope, profile, &state, now_ms).await?;
+                update_stored_metadata(&mut transaction, scope, profile, &state, terminal_now_ms)
+                    .await?;
                 transaction
                     .commit()
                     .await
@@ -795,33 +809,69 @@ impl RenewalService {
                         reason:
                             "the credential renewal budget was reached before the provider call"
                                 .to_owned(),
-                        retry_at_ms: now_ms + FIRST_RETRY_MS,
+                        retry_at_ms: current_ms() + FIRST_RETRY_MS,
                     });
                 }
-                let lease_ms = remaining.as_millis().min(i64::MAX as u128) as i64;
-                state.pending_at_ms = now_ms;
-                state.pending_until_ms = now_ms.saturating_add(lease_ms.max(1_000));
+                let remaining_ms = remaining.as_millis().min(i64::MAX as u128) as i64;
+                let headroom_ms = (remaining_ms / 4)
+                    .clamp(1, COMMIT_HEADROOM_MS)
+                    .min(remaining_ms);
+                let headroom = Duration::from_millis(headroom_ms as u64);
+                if remaining.saturating_sub(headroom).is_zero() {
+                    transaction.commit().await.map_err(|_| {
+                        "the credential renewal store could not be closed".to_owned()
+                    })?;
+                    return Ok(RenewalOutcome::Retryable {
+                        reason:
+                            "the credential renewal budget was reached before the provider call"
+                                .to_owned(),
+                        retry_at_ms: current_ms() + FIRST_RETRY_MS,
+                    });
+                }
+                let claim_now_ms = current_ms();
+                let lease_ms = remaining_ms.saturating_add(headroom_ms).max(1);
+                state.pending_at_ms = claim_now_ms;
+                state.pending_until_ms = claim_now_ms.saturating_add(lease_ms);
                 state.pending_owner = uuid::Uuid::new_v4().to_string();
                 state.revision += 1;
-                update_stored_metadata(&mut transaction, scope, profile, &state, now_ms).await?;
+                update_stored_metadata(&mut transaction, scope, profile, &state, claim_now_ms)
+                    .await?;
                 transaction
                     .commit()
                     .await
                     .map_err(|_| "the credential renewal store could not be closed".to_owned())?;
-                match self.invoke_provider(recipe, &input, remaining).await {
+                let provider_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(headroom);
+                if provider_budget.is_zero() {
+                    state.pending_at_ms = 0;
+                    state.pending_until_ms = 0;
+                    state.pending_owner.clear();
+                    state.revision += 1;
+                    let _ = postgres_write_metadata_with_retry(&target, &state, current_ms()).await;
+                    return Ok(RenewalOutcome::Retryable {
+                        reason:
+                            "the credential renewal budget was reached before the provider call"
+                                .to_owned(),
+                        retry_at_ms: current_ms() + FIRST_RETRY_MS,
+                    });
+                }
+                match self.invoke_provider(recipe, &input, provider_budget).await {
                     Ok(candidate) => {
                         if !has_sign_in(recipe, &candidate)
                             || fingerprint(&candidate) == fingerprint(&input)
                         {
                             if fingerprint(&candidate) == fingerprint(&input) {
-                                let retry_at_ms = mark_unchanged(&mut state, before_expiry, now_ms);
+                                let now = current_ms();
+                                let retry_at_ms = mark_unchanged(&mut state, before_expiry, now);
                                 state.revision += 1;
-                                postgres_write_metadata_with_retry(&target, &state, now_ms).await?;
+                                postgres_write_metadata_with_retry(&target, &state, now).await?;
                                 return Ok(RenewalOutcome::Unchanged {
                                     retry_at_ms: Some(retry_at_ms),
                                 });
                             }
                             quarantine_sign_in_files(config, profile, recipe);
+                            let now = current_ms();
                             return self
                                 .postgres_terminal(
                                     &target,
@@ -829,13 +879,14 @@ impl RenewalService {
                                     TerminalKind::Uncertain,
                                     "the credential provider returned no usable sign-in candidate"
                                         .to_owned(),
-                                    now_ms,
+                                    now,
                                 )
                                 .await;
                         }
                         let local_written =
                             write_profile_files_with_retry(config, profile, recipe, &candidate)
                                 .await;
+                        let now = current_ms();
                         let mut candidate_state = state.clone();
                         candidate_state.files = candidate;
                         candidate_state.revision = state.revision + 1;
@@ -847,17 +898,17 @@ impl RenewalService {
                         candidate_state.pending_until_ms = 0;
                         candidate_state.pending_owner.clear();
                         let committed =
-                            postgres_write_credential_with_retry(&target, &candidate_state, now_ms)
+                            postgres_write_credential_with_retry(&target, &candidate_state, now)
                                 .await;
                         if !committed {
                             if !local_written {
                                 quarantine_sign_in_files(config, profile, recipe);
                             }
+                            let now = current_ms();
                             let mut failed = state.clone();
-                            mark_terminal(&mut failed, TerminalKind::Uncertain, now_ms);
+                            mark_terminal(&mut failed, TerminalKind::Uncertain, now);
                             failed.revision += 1;
-                            let _ =
-                                postgres_write_metadata_with_retry(&target, &failed, now_ms).await;
+                            let _ = postgres_write_metadata_with_retry(&target, &failed, now).await;
                             return Ok(RenewalOutcome::Terminal {
                                 kind: TerminalKind::Uncertain,
                                 reason: UNCERTAIN_REASON.to_owned(),
@@ -868,11 +919,16 @@ impl RenewalService {
                             return Ok(RenewalOutcome::Retryable {
                                 reason: "the rotated credential was stored but its profile copy could not be written; retry"
                                     .to_owned(),
-                                retry_at_ms: now_ms + FIRST_RETRY_MS,
+                                retry_at_ms: current_ms() + FIRST_RETRY_MS,
                             });
                         }
-                        let validation =
-                            validate_candidate(recipe, &state.files, before_expiry, now_ms);
+                        let validation_now_ms = current_ms();
+                        let validation = validate_candidate(
+                            recipe,
+                            &state.files,
+                            before_expiry,
+                            validation_now_ms,
+                        );
                         if !matches!(validation.outcome, RenewalOutcome::Renewed { .. }) {
                             let mut validated = state.clone();
                             validated.terminal = validation.terminal;
@@ -885,51 +941,59 @@ impl RenewalService {
                                 validated.refused_fingerprint = Some(fingerprint(&validated.files));
                             }
                             validated.revision += 1;
-                            if postgres_write_metadata_with_retry(&target, &validated, now_ms)
-                                .await
-                                .is_err()
+                            if postgres_write_metadata_with_retry(
+                                &target,
+                                &validated,
+                                validation_now_ms,
+                            )
+                            .await
+                            .is_err()
                             {
                                 return Ok(RenewalOutcome::Retryable {
                                     reason: "the rotated credential was stored but its validation state could not be saved; retry"
                                         .to_owned(),
-                                    retry_at_ms: now_ms + FIRST_RETRY_MS,
+                                    retry_at_ms: current_ms() + FIRST_RETRY_MS,
                                 });
                             }
                         }
                         Ok(validation.outcome)
                     }
                     Err(RenewalFailure::Transient(reason)) => {
-                        self.postgres_transient(&target, &mut state, reason, now_ms)
+                        let now = current_ms();
+                        self.postgres_transient(&target, &mut state, reason, now)
                             .await
                     }
                     Err(RenewalFailure::Revoked(reason)) => {
+                        let now = current_ms();
                         self.postgres_terminal(
                             &target,
                             &mut state,
                             TerminalKind::Revoked,
                             reason,
-                            now_ms,
+                            now,
                         )
                         .await
                     }
                     Err(RenewalFailure::Expired(reason)) => {
+                        let now = current_ms();
                         self.postgres_terminal(
                             &target,
                             &mut state,
                             TerminalKind::Expired,
                             reason,
-                            now_ms,
+                            now,
                         )
                         .await
                     }
                     Err(RenewalFailure::Uncertain(reason)) => {
                         quarantine_sign_in_files(config, profile, recipe);
+                        let now = current_ms();
                         self.postgres_terminal(
                             &target,
                             &mut state,
                             TerminalKind::Uncertain,
                             reason,
-                            now_ms,
+                            now,
                         )
                         .await
                     }
@@ -2512,6 +2576,104 @@ mod tests {
             .map(|entry| fs::read_to_string(entry.path()).unwrap())
             .expect("the old credential evidence was not preserved");
         assert!(preserved.contains("signal-old"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lease_uses_fresh_clock_and_headroom_across_sequential_profiles() {
+        let Some((admin, pool, schema)) = isolated_postgres().await else {
+            return;
+        };
+        let (_root, config, _) = fixture();
+        let now = freshness::now_ms();
+        let agents = AgentEngines::new();
+        let first = "agents/claude/first";
+        let second = "agents/claude/second";
+        let first_recipe = profile_recipe(first, &agents).unwrap();
+        let second_recipe = profile_recipe(second, &agents).unwrap();
+        write_local_profile(
+            &config,
+            first,
+            &claude_credential(now + 60_000, now + 100_000, "first-old-access", "first-old"),
+        );
+        write_local_profile(
+            &config,
+            second,
+            &claude_credential(
+                now + 60_000,
+                now + 100_000,
+                "second-old-access",
+                "second-old",
+            ),
+        );
+        let provider = Arc::new(FakeProvider::new(FakeBehavior::Rotate {
+            delay_ms: 1_000,
+            expires_at_ms: now + 3_600_000,
+            access: "lease-fresh-access".to_owned(),
+            refresh: "lease-fresh-refresh".to_owned(),
+        }));
+        let mut service = RenewalService::with_postgres(pool.clone(), Arc::clone(&provider) as _);
+        service.budget = Duration::from_millis(2_700);
+
+        let (_other_root, other_config, _) = fixture();
+        write_local_profile(
+            &other_config,
+            second,
+            &claude_credential(
+                now + 60_000,
+                now + 100_000,
+                "second-old-access",
+                "second-old",
+            ),
+        );
+        let overlap_pool = pool.clone();
+        let overlap_provider = Arc::clone(&provider);
+        let overlap = tokio::spawn(async move {
+            while overlap_provider.calls() < 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            sleep(Duration::from_millis(900)).await;
+            let competing =
+                RenewalService::with_postgres(overlap_pool, Arc::clone(&overlap_provider) as _);
+            let outcome = competing
+                .renew_profile(&other_config, second, &second_recipe, freshness::now_ms())
+                .await
+                .unwrap();
+            (outcome, overlap_provider.calls())
+        });
+        let settings = ServeSettings::default();
+        let (pass, overlap) = tokio::join!(service.pass(&config, &settings), overlap);
+        let pass = pass.unwrap();
+        let (overlap_outcome, calls_at_overlap) = overlap.unwrap();
+        assert!(
+            matches!(
+                overlap_outcome,
+                RenewalOutcome::Retryable { ref reason, .. } if reason.contains("another invocation")
+            ),
+            "the overlapping cold root saw a `{overlap_outcome:?}` lease instead of active ownership"
+        );
+        assert_eq!(calls_at_overlap, 2);
+        assert!(
+            pass.outcomes
+                .iter()
+                .all(|(_, outcome)| matches!(outcome, RenewalOutcome::Renewed { .. })),
+            "a sequential slow profile was prematurely failed: {:?}",
+            pass.outcomes
+        );
+        assert_eq!(provider.calls(), 2, "the overlap called the provider again");
+        let (files, pending, terminal): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT files, pending_at_ms, terminal FROM credential_profile \
+             WHERE scope = '' AND profile = $1",
+        )
+        .bind(second)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(files.contains("lease-fresh-refresh"));
+        assert_eq!(pending, 0);
+        assert!(terminal.is_none());
+        let _ = first_recipe;
+
+        drop_schema(&admin, &schema).await;
     }
 
     async fn isolated_postgres() -> Option<(PgPool, PgPool, String)> {
