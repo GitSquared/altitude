@@ -860,16 +860,6 @@ pub(super) fn checkpoint_stores(
                 .with_out_of_band(checkpoints.out_of_band);
         }
         CheckpointKind::Gcs => {
-            // GCS out-of-band transfer is deliberately not in this slice; the
-            // bounded inline path is the existing large-checkpoint gap, and a
-            // silently inert capability setting would mislead.
-            if checkpoints.out_of_band {
-                return Err(
-                    "GCS out-of-band checkpoint transfer is not supported yet; leave \
-                     [checkpoints] out_of_band off and keep the inline path"
-                        .into(),
-                );
-            }
             let endpoint = checkpoints
                 .endpoint
                 .clone()
@@ -880,6 +870,7 @@ pub(super) fn checkpoint_stores(
                     bucket: checkpoints.bucket.clone(),
                     prefix: checkpoints.prefix.clone(),
                     reference_label: checkpoints.reference_label.clone(),
+                    out_of_band: checkpoints.out_of_band,
                 },
                 config.capsules_dir(),
             )
@@ -889,7 +880,9 @@ pub(super) fn checkpoint_stores(
                 bucket = %checkpoints.bucket,
                 "parking portable checkpoints in a Google Cloud Storage bucket"
             );
-            stores = stores.with_blob(Arc::new(store));
+            stores = stores
+                .with_blob(Arc::new(store))
+                .with_out_of_band(checkpoints.out_of_band);
         }
     }
     Ok(stores)

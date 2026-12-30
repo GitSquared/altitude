@@ -105,6 +105,9 @@ portable-pty = { version = "0.9.0", default-features = false }
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# The GCS capability fixture verifies the real V4 RSA signature it is sent, so
+# the signed-URL canonicalisation is exercised without a live cloud.
+ring = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The host side of the network cache: a worker mounts the master's project cache.

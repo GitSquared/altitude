@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::task::{
     NewThread, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
     TaskHistoryEvent, ThreadKind, TurnOutcome,
-    checkpoint::{CheckpointChecksum, CheckpointRef, Checkpoints},
+    checkpoint::{CheckpointChecksum, CheckpointRef, Checkpoints, ProviderChecksum},
 };
 
 use super::{
@@ -35,6 +35,16 @@ pub(crate) struct WorkerCheckpointReceipt {
     pub digest: blake3::Hash,
     pub length: u64,
     pub output_digest: blake3::Hash,
+}
+
+/// Whether a durable manifest records exactly the provider checksum a commit
+/// names, and nothing else. An inline record carries no provider checksum, so a
+/// claim that names one can never match it.
+fn provider_matches(checksum: &CheckpointChecksum, provider: Option<&ProviderChecksum>) -> bool {
+    match provider {
+        Some(provider) => checksum.provider_checksum().as_ref() == Some(provider),
+        None => checksum.sha256.is_none() && checksum.md5.is_none(),
+    }
 }
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -313,6 +323,7 @@ impl WorkerTurnBinding<'_> {
             reference.with_checksum(CheckpointChecksum {
                 blake3: receipt.digest.to_hex().to_string(),
                 sha256: None,
+                md5: None,
                 length: receipt.length,
                 version: None,
             })
@@ -333,13 +344,14 @@ impl WorkerTurnBinding<'_> {
         state: &TaskState,
         reference: &CheckpointRef,
         receipt: &WorkerCheckpointReceipt,
-        sha256: &str,
+        provider: &ProviderChecksum,
+        version: Option<String>,
         output: &WorkerOutput,
     ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
         if !self.is_current(state).await? {
             return Ok(
                 if self
-                    .checkpoint_committed(state, receipt, Some(sha256))
+                    .checkpoint_committed(state, receipt, Some(provider))
                     .await?
                 {
                     SettleOutcome::AlreadySettled
@@ -349,18 +361,21 @@ impl WorkerTurnBinding<'_> {
             );
         }
         let turn_id = self.turn_id();
-        let version = reference
-            .checksum()
-            .and_then(|checksum| checksum.version.clone());
-        let reference = reference.clone().with_checksum(CheckpointChecksum {
-            blake3: receipt.digest.to_hex().to_string(),
-            sha256: Some(sha256.to_owned()),
-            length: receipt.length,
-            version,
-        });
+        // The durable manifest keeps the blob's identity plus the provider
+        // checksum and generation the coordinator itself validated.
+        let reference = reference.clone().with_checksum(
+            CheckpointChecksum {
+                blake3: receipt.digest.to_hex().to_string(),
+                sha256: None,
+                md5: None,
+                length: receipt.length,
+                version: None,
+            }
+            .with_provider(provider, version),
+        );
         let batch = self.settle_events(&turn_id, &reference, output);
         let outcome = self.settle(state, &batch).await?;
-        self.normalize_settle(state, receipt, Some(sha256), outcome)
+        self.normalize_settle(state, receipt, Some(provider), outcome)
             .await
     }
 
@@ -432,13 +447,13 @@ impl WorkerTurnBinding<'_> {
         &self,
         state: &TaskState,
         receipt: &WorkerCheckpointReceipt,
-        sha256: Option<&str>,
+        provider: Option<&ProviderChecksum>,
         outcome: SettleOutcome,
     ) -> Result<SettleOutcome, Box<dyn Error + Send + Sync>> {
         if matches!(
             outcome,
             SettleOutcome::AlreadySettled | SettleOutcome::Refused
-        ) && self.checkpoint_committed(state, receipt, sha256).await?
+        ) && self.checkpoint_committed(state, receipt, provider).await?
         {
             return Ok(SettleOutcome::AlreadySettled);
         }
@@ -475,7 +490,7 @@ impl WorkerTurnBinding<'_> {
         &self,
         state: &TaskState,
         receipt: &WorkerCheckpointReceipt,
-        sha256: Option<&str>,
+        provider: Option<&ProviderChecksum>,
     ) -> Result<bool, TaskError> {
         if receipt.length == 0 {
             return Ok(false);
@@ -519,11 +534,11 @@ impl WorkerTurnBinding<'_> {
                 Some(checksum) => {
                     checksum.blake3 == blake3
                         && checksum.length == receipt.length
-                        && checksum.sha256.as_deref() == sha256
+                        && provider_matches(checksum, provider)
                 }
                 // A record written before the checksum existed: the key match is
-                // all there is, and only an inline claim has no provider sha256.
-                None => sha256.is_none(),
+                // all there is, and only an inline claim has no provider checksum.
+                None => provider.is_none(),
             }
         }))
     }

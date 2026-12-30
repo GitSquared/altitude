@@ -21,7 +21,6 @@ use uuid::Uuid;
 
 use super::{
     once::Report,
-    run::checkpoint_stores,
     settings::{ServeSettings, WorkersSettings},
     worker::https::endpoint,
     worker_https::{self, Operation, valid_name},
@@ -32,7 +31,10 @@ use crate::{
     config::Config,
     task::{
         Task, TaskExecutionMode, TaskHistoryEvent, TaskState,
-        checkpoint::{CheckpointRef, CheckpointTransfer, TransferArtifact, TransferDirection},
+        checkpoint::{
+            CheckpointRef, CheckpointTransfer, Checkpoints, ChecksumAlgorithm, ProviderChecksum,
+            TransferArtifact, TransferDirection,
+        },
         store::{SettleOutcome, WorkerCheckpointReceipt, WorkerOutput, WorkerTurnBinding},
         tasks_waiting_for_room,
     },
@@ -63,6 +65,13 @@ pub(super) struct Offer {
     pub opening: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<CheckpointHandle>,
+    // The provider checksum algorithm this deployment's out-of-band store
+    // enforces, so the worker computes the exact value the store will validate.
+    // Absent means SHA-256, which is the whole existing protocol, so an S3 or
+    // inline deployment serializes no new field and an older worker is
+    // unaffected; only a non-SHA-256 store (GCS) adds it.
+    #[serde(default, skip_serializing_if = "skip_default_algorithm")]
+    pub transfer_algorithm: Option<ChecksumAlgorithm>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,9 +82,12 @@ pub(super) struct CheckpointHandle {
     pub digest: String,
     pub length: u64,
     // The provider-enforced SHA-256 (base64) the worker verifies on an
-    // out-of-band fetch. Never user metadata.
+    // out-of-band fetch. Never user metadata. Exactly one of sha256/md5 is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    // The provider-enforced MD5 (base64) a GCS out-of-band fetch verifies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
     // True when the worker should fetch the bytes straight from the configured
     // store through a capability instead of the inline bounded path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -118,6 +130,7 @@ impl Offer {
             revision: None,
             opening: continuation.then(|| facts.opening.clone()).flatten(),
             checkpoint: None,
+            transfer_algorithm: None,
         };
         offer.valid_for(worker).then_some(offer)
     }
@@ -158,9 +171,22 @@ pub(super) struct OutOfBandCapsule {
     pub length: u64,
     // blake3, hex: the object's identity in the event log.
     pub blake3: String,
-    // base64 SHA-256 the provider committed and enforces over the bytes.
-    pub sha256: String,
+    // Base64 SHA-256 the provider committed and enforces over the bytes. Exactly
+    // one of sha256/md5 is present; the S3 spelling is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    // Base64 MD5 the GCS provider committed and enforces over the bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
     pub output_digest: String,
+}
+
+impl OutOfBandCapsule {
+    /// The one provider checksum this completion names, with its algorithm. It
+    /// must be well-formed: a malformed or ambiguous claim is never settled.
+    pub(super) fn provider_checksum(&self) -> Option<ProviderChecksum> {
+        ProviderChecksum::from_fields(self.sha256.as_deref(), self.md5.as_deref())
+    }
 }
 
 /// One direction of a checkpoint transfer, signed by the worker so the
@@ -172,13 +198,28 @@ pub(super) struct TransferClaim {
     pub turn: String,
     pub direction: TransferDirection,
     pub length: u64,
-    // base64 SHA-256 the transfer is bound to.
+    // The provider checksum the transfer is bound to (base64), together with the
+    // algorithm that produced it.
     pub checksum: String,
+    #[serde(default, skip_serializing_if = "is_sha256")]
+    pub algorithm: ChecksumAlgorithm,
     // blake3, hex: the upload's object identity; absent on a download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_digest: Option<String>,
+}
+
+/// A checksum algorithm keeps the S3-only spelling when it is the default, so a
+/// claim or capability for the existing path serializes no new field.
+fn is_sha256(algorithm: &ChecksumAlgorithm) -> bool {
+    matches!(algorithm, ChecksumAlgorithm::Sha256)
+}
+
+/// The offer's optional algorithm is only serialized when it is not SHA-256, so
+/// an S3 or inline offer is byte-identical to the pre-GCS protocol.
+fn skip_default_algorithm(algorithm: &Option<ChecksumAlgorithm>) -> bool {
+    algorithm.is_none_or(|algorithm| matches!(algorithm, ChecksumAlgorithm::Sha256))
 }
 
 impl TransferClaim {
@@ -403,12 +444,12 @@ pub(super) async fn dispatch(
 }
 
 pub(super) async fn offer(
-    config: &Config,
     settings: &ServeSettings,
     state: &TaskState,
     worker: &str,
     audience: &str,
     key: &str,
+    stores: &Checkpoints,
 ) -> Result<Option<Offer>, Box<dyn Error>> {
     let Some(claim) = claim_id(worker) else {
         return Ok(None);
@@ -444,13 +485,16 @@ pub(super) async fn offer(
     };
     offer.revision = revision;
     offer.turn = binding.turn_id();
+    // The worker computes the exact provider checksum the configured store will
+    // enforce, so a capability is never granted for a value the store cannot prove.
+    offer.transfer_algorithm = stores.transfer_algorithm();
     if current.facts.has_capsule {
         let Some(reference) = current.facts.capsule_path.as_deref() else {
             return Ok(None);
         };
         // The handle is the checkpoint's identity: the worker fetches the bytes under its
         // own grant and refuses anything that does not hash and measure to this.
-        let Some(handle) = checkpoint_handle(config, settings, reference).await? else {
+        let Some(handle) = checkpoint_handle(stores, settings, reference).await? else {
             return Ok(None);
         };
         offer.checkpoint = Some(handle);
@@ -459,11 +503,10 @@ pub(super) async fn offer(
 }
 
 async fn checkpoint_handle(
-    config: &Config,
+    stores: &Checkpoints,
     settings: &ServeSettings,
     reference: &str,
 ) -> Result<Option<CheckpointHandle>, Box<dyn Error>> {
-    let stores = checkpoint_stores(config, settings)?;
     let reference = CheckpointRef::parse(reference);
     let out_of_band = settings
         .checkpoints
@@ -477,10 +520,11 @@ async fn checkpoint_handle(
     // The durable record is the expected value. A fresh read can only confirm it;
     // it never becomes the thing a restore trusts.
     if let Some(checksum) = reference.checksum() {
-        if let Some(sha256) = checksum.sha256.clone() {
+        if let Some(provider) = checksum.provider_checksum() {
             // Out of band: the provider's committed metadata must still match the
-            // durable checksum, and a capability must be issuable. There is no
-            // inline fallback, because an inline restore would trust a fresh read.
+            // durable checksum and generation, and a capability must be issuable.
+            // There is no inline fallback, because an inline restore would trust a
+            // fresh read.
             if !out_of_band {
                 return Ok(None);
             }
@@ -492,12 +536,17 @@ async fn checkpoint_handle(
                     return Ok(None);
                 }
             };
-            if committed.length != checksum.length || committed.checksum != sha256 {
+            if committed.length != checksum.length
+                || committed.checksum != provider.value
+                || committed.algorithm != provider.algorithm
+                || committed.version != checksum.version
+            {
                 return Ok(None);
             }
             let artifact = TransferArtifact {
                 length: checksum.length,
-                checksum: sha256.clone(),
+                checksum: provider.value.clone(),
+                algorithm: provider.algorithm,
             };
             if stores
                 .authorize_transfer(
@@ -513,10 +562,22 @@ async fn checkpoint_handle(
             {
                 return Ok(None);
             }
+            let (sha256, md5) = match provider.algorithm {
+                ChecksumAlgorithm::Sha256 => (Some(provider.value), None),
+                ChecksumAlgorithm::Md5 => (None, Some(provider.value)),
+            };
+            // GCS carries the durable blake3 so a restore checks the bytes end
+            // to end; an S3 out-of-band handle keeps its existing wire shape (an
+            // empty digest).
+            let digest = match provider.algorithm {
+                ChecksumAlgorithm::Md5 => checksum.blake3.clone(),
+                ChecksumAlgorithm::Sha256 => String::new(),
+            };
             return Ok(Some(CheckpointHandle {
-                digest: String::new(),
+                digest,
                 length: checksum.length,
-                sha256: Some(sha256),
+                sha256,
+                md5,
                 out_of_band: true,
             }));
         }
@@ -526,6 +587,7 @@ async fn checkpoint_handle(
             digest: checksum.blake3.clone(),
             length: checksum.length,
             sha256: None,
+            md5: None,
             out_of_band: false,
         }));
     }
@@ -542,6 +604,7 @@ async fn checkpoint_handle(
         digest: blake3::hash(&data).to_hex().to_string(),
         length: data.len() as u64,
         sha256: None,
+        md5: None,
         out_of_band: false,
     }))
 }
@@ -608,13 +671,13 @@ impl Decision {
 }
 
 pub(super) async fn finish(
-    config: &Config,
     settings: &ServeSettings,
     state: &TaskState,
     worker: &str,
     audience: &str,
     key: &str,
     completion: &Completion,
+    stores: &Checkpoints,
 ) -> Result<Option<String>, Box<dyn Error>> {
     let Some(claim) = claim_id(worker) else {
         return Ok(None);
@@ -653,13 +716,9 @@ pub(super) async fn finish(
         let Some(digest) = blake3::Hash::from_hex(&out_of_band.blake3).ok() else {
             return Ok(None);
         };
-        // The provider checksum must be a well-formed SHA-256; a malformed or
-        // missing one is never settled.
-        if STANDARD
-            .decode(&out_of_band.sha256)
-            .map(|bytes| bytes.len() != 32)
-            .unwrap_or(true)
-        {
+        // The provider checksum must name exactly one well-formed algorithm; a
+        // malformed, missing or ambiguous one is never settled.
+        if out_of_band.provider_checksum().is_none() {
             return Ok(None);
         }
         if out_of_band.length == 0
@@ -690,15 +749,12 @@ pub(super) async fn finish(
             Some(data),
         )
     };
+    let recorded_provider = completion
+        .capsule_out_of_band
+        .as_ref()
+        .and_then(|out_of_band| out_of_band.provider_checksum());
     if binding
-        .checkpoint_committed(
-            state,
-            &receipt,
-            completion
-                .capsule_out_of_band
-                .as_ref()
-                .map(|out_of_band| out_of_band.sha256.as_str()),
-        )
+        .checkpoint_committed(state, &receipt, recorded_provider.as_ref())
         .await?
     {
         return Ok(Some(binding.turn_id()));
@@ -706,9 +762,11 @@ pub(super) async fn finish(
     if !binding.is_current(state).await? {
         return Ok(None);
     }
-    let stores = checkpoint_stores(config, settings)?;
     let outcome = match &completion.capsule_out_of_band {
         Some(out_of_band) => {
+            let Some(provider) = out_of_band.provider_checksum() else {
+                return Ok(None);
+            };
             let turn = binding.turn_id();
             let reference = stores.reference_for(&binding.checkpoint_key(&turn, &receipt))?;
             // The provider's own provider-enforced checksum is the proof the
@@ -716,15 +774,25 @@ pub(super) async fn finish(
             let Some(committed) = stores.committed(&reference).await? else {
                 return Ok(None);
             };
-            if committed.length != out_of_band.length || committed.checksum != out_of_band.sha256 {
+            if committed.length != out_of_band.length
+                || committed.checksum != provider.value
+                || committed.algorithm != provider.algorithm
+            {
                 return Ok(None);
             }
+            // Record exactly what the provider reported, with the generation the
+            // coordinator just read, so a later cold boot pins the same object.
+            let provider = ProviderChecksum {
+                algorithm: committed.algorithm,
+                value: committed.checksum,
+            };
             binding
                 .commit_out_of_band(
                     state,
                     &reference,
                     &receipt,
-                    &out_of_band.sha256,
+                    &provider,
+                    committed.version,
                     &completion.output,
                 )
                 .await
@@ -738,7 +806,7 @@ pub(super) async fn finish(
             let mut staged = NamedTempFile::new_in(stores.staging_dir())?;
             staged.write_all(&data)?;
             binding
-                .stage_and_commit(state, &stores, staged, &receipt, &completion.output)
+                .stage_and_commit(state, stores, staged, &receipt, &completion.output)
                 .await
                 .map_err(io::Error::other)?
         }
@@ -759,13 +827,13 @@ fn max_checkpoint_bytes(settings: &ServeSettings) -> u64 {
 }
 
 pub(super) async fn transfer(
-    config: &Config,
     settings: &ServeSettings,
     state: &TaskState,
     worker: &str,
     audience: &str,
     key: &str,
     claim: &TransferClaim,
+    stores: &Checkpoints,
 ) -> Result<Option<CheckpointTransfer>, Box<dyn Error>> {
     let Some(claim_id) = claim_id(worker) else {
         return Ok(None);
@@ -797,10 +865,16 @@ pub(super) async fn transfer(
     if !authorized {
         return Ok(None);
     }
-    let stores = checkpoint_stores(config, settings)?;
     // Without a configured blob store a worker falls back to the bounded inline
     // path rather than failing the turn.
     if !stores.has_blob() {
+        return Ok(None);
+    }
+    // The claim's checksum must be well-formed for the algorithm it names, and
+    // that algorithm must be the one the configured store enforces.
+    if !claim.algorithm.accepts(&claim.checksum)
+        || stores.transfer_algorithm() != Some(claim.algorithm)
+    {
         return Ok(None);
     }
     let lifetime_secs = settings
@@ -808,13 +882,6 @@ pub(super) async fn transfer(
         .as_ref()
         .map(|checkpoints| checkpoints.transfer_lifetime_secs)
         .unwrap_or(0);
-    if STANDARD
-        .decode(&claim.checksum)
-        .map(|bytes| bytes.len() != 32)
-        .unwrap_or(true)
-    {
-        return Ok(None);
-    }
     match claim.direction {
         TransferDirection::Upload => {
             let (Some(digest), Some(output_digest)) =
@@ -838,6 +905,7 @@ pub(super) async fn transfer(
             let artifact = TransferArtifact {
                 length: claim.length,
                 checksum: claim.checksum.clone(),
+                algorithm: claim.algorithm,
             };
             Ok(stores
                 .authorize_transfer(
@@ -861,20 +929,25 @@ pub(super) async fn transfer(
             };
             let reference = CheckpointRef::parse(reference);
             // The capability is signed for the durable manifest, never for the
-            // caller's numbers: a download claim whose size or SHA differs is
-            // refused rather than granted a capability for another object.
+            // caller's numbers: a download claim whose size or provider checksum
+            // differs is refused rather than granted a capability for another
+            // object.
             let Some(durable) = reference.checksum().cloned() else {
                 return Ok(None);
             };
-            let Some(sha256) = durable.sha256.clone() else {
+            let Some(provider) = durable.provider_checksum() else {
                 return Ok(None);
             };
-            if claim.length != durable.length || claim.checksum != sha256 {
+            if claim.length != durable.length
+                || claim.checksum != provider.value
+                || claim.algorithm != provider.algorithm
+            {
                 return Ok(None);
             }
             let artifact = TransferArtifact {
                 length: durable.length,
-                checksum: sha256,
+                checksum: provider.value,
+                algorithm: provider.algorithm,
             };
             Ok(stores
                 .authorize_transfer(
@@ -896,6 +969,39 @@ mod tests {
     };
 
     use super::*;
+
+    // An S3 or inline offer must stay byte-identical to the pre-GCS protocol, so
+    // an older worker's `deny_unknown_fields` still accepts it; only a GCS offer
+    // names its algorithm.
+    #[test]
+    fn an_offer_only_names_a_non_default_algorithm() {
+        let offer = Offer {
+            task: "task".into(),
+            project: "project".into(),
+            intent: "intent".into(),
+            agent: AgentKind::Pi,
+            conversation: "conversation".into(),
+            operator: "operator".into(),
+            worker: "worker".into(),
+            turn: "turn".into(),
+            revision: None,
+            opening: None,
+            checkpoint: None,
+            transfer_algorithm: Some(ChecksumAlgorithm::Sha256),
+        };
+        assert!(
+            serde_json::to_value(&offer)
+                .unwrap()
+                .get("transfer_algorithm")
+                .is_none()
+        );
+        let mut gcs = offer;
+        gcs.transfer_algorithm = Some(ChecksumAlgorithm::Md5);
+        assert_eq!(
+            serde_json::to_value(&gcs).unwrap()["transfer_algorithm"],
+            "md5"
+        );
+    }
     #[tokio::test]
     async fn checkpoint_transport_handles_realistic_mixed_content_above_old_wire_cap() {
         let mut state = 0x1234_5678u32;
@@ -960,24 +1066,26 @@ mod tests {
                 .await
                 .unwrap()
         );
+        let stores =
+            super::super::run::checkpoint_stores(&config, &ServeSettings::default()).unwrap();
         let first = offer(
-            &config,
             &ServeSettings::default(),
             &state,
             &worker,
             "audience",
             "key",
+            &stores,
         )
         .await
         .unwrap()
         .unwrap();
         let retry = offer(
-            &config,
             &ServeSettings::default(),
             &restarted,
             &worker,
             "audience",
             "key",
+            &stores,
         )
         .await
         .unwrap()
@@ -1007,12 +1115,12 @@ mod tests {
                 .unwrap()
         );
         let redelivery = offer(
-            &config,
             &ServeSettings::default(),
             &restarted,
             &worker,
             "audience",
             "key",
+            &stores,
         )
         .await
         .unwrap()
@@ -1065,13 +1173,13 @@ mod tests {
         let settings = ServeSettings::default();
         assert_eq!(
             finish(
-                &config,
                 &settings,
                 &state,
                 &worker,
                 "audience",
                 "key",
-                &completion
+                &completion,
+                &stores,
             )
             .await
             .unwrap(),
@@ -1088,13 +1196,13 @@ mod tests {
         let events = reopened.events(&task.id).await.unwrap().len();
         assert_eq!(
             finish(
-                &config,
                 &settings,
                 &reopened,
                 &worker,
                 "audience",
                 "key",
-                &completion
+                &completion,
+                &stores,
             )
             .await
             .unwrap(),

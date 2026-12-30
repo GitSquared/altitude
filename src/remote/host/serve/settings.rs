@@ -316,19 +316,41 @@ listen = "{listen}"
 # and no service-account private key: kind = "gcs" authenticates with Application
 # Default Credentials, so a GKE, GCE or Cloud Run workload identity (or gcloud
 # ADC) supplies a short-lived, rotating OAuth access token that altitude only
-# reads from the environment. The deployment's service account needs write, read
-# and delete on the checkpoint bucket alone — the narrowest predefined role that
-# includes delete is roles/storage.objectAdmin granted on that bucket, not the
-# project. endpoint defaults to https://storage.googleapis.com; set prefix to
-# namespace objects. GCS out-of-band transfer (a worker moving a large checkpoint
-# itself) is not in this slice, so leave out_of_band off: a GCS checkpoint keeps
-# the bounded inline path, whose 16 MiB ceiling is the existing large-checkpoint
-# transfer gap rather than a new one.
+# reads from the environment. endpoint defaults to https://storage.googleapis.com;
+# set prefix to namespace objects.
+#
+# GCS out-of-band transfer signs a short-lived, single-object V4 URL with the
+# coordinator's workload identity (IAM signBlob). The worker receives only that
+# URL — no bucket credential, no bearer token — and moves the checkpoint itself,
+# so the bytes never pass through the coordinator. It needs two things granted to
+# the identity running altitude:
+#   * roles/storage.objectAdmin on the checkpoint bucket alone, the narrowest
+#     predefined role that includes delete; and
+#   * roles/iam.serviceAccountTokenCreator on the signing service account, so the
+#     coordinator may call iamcredentials.signBlob. Grant it on that one service
+#     account, never project-wide. The scope requested for the IAM call is
+#     https://www.googleapis.com/auth/cloud-platform; the object API keeps
+#     https://www.googleapis.com/auth/devstorage.read_write.
+# A capability lives transfer_lifetime_secs (default 300; GCS's own ceiling is
+# 604800) and names one object, one direction and the headers the worker must
+# send; the upload is create-only (ifGenerationMatch=0) and a read or delete pins
+# the object's generation, so a replaced object is refused rather than served or
+# destroyed.
+#
+# Provider difference: GCS computes and enforces MD5 (it does not expose
+# SHA-256), so the durable manifest records the provider MD5 and the object
+# generation; S3 records the provider SHA-256. Both keep blake3 and the length,
+# and neither trusts user metadata or a worker's word. A GCS checkpoint keeps the
+# inline bounded path only when out_of_band is off.
+# max_checkpoint_bytes bounds what a single checkpoint may hold (GCS accepts a
+# larger single request, but the default keeps S3 and GCS deployments alike).
 # [checkpoints]
 # kind = "gcs"
 # bucket = "altitude-checkpoints"
 # prefix = "altitude"
+# out_of_band = true
 # max_checkpoint_bytes = 5368709120
+# transfer_lifetime_secs = 300
 
 # Task state: try Postgres with altitude serve once.
 # Set DATABASE_URL and run altitude serve store init to prepare the database.

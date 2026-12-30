@@ -7,6 +7,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
+use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -15,6 +16,7 @@ use tokio::{
 };
 
 mod gcs;
+mod gcs_sign;
 mod local;
 mod s3;
 
@@ -22,6 +24,11 @@ mod s3;
 mod gcs_tests;
 
 pub(crate) use gcs::{GcsConfig, GcsStore};
+// The token and signing seams are injected only by the GCS capability fixture.
+#[cfg(test)]
+pub(crate) use gcs::{AccessToken, AccessTokenProvider};
+#[cfg(test)]
+pub(crate) use gcs_sign::BlobSigner;
 pub(crate) use local::LocalStore;
 pub(crate) use s3::{S3Config, S3Store};
 
@@ -41,6 +48,66 @@ pub(crate) enum TransferMethod {
     Get,
 }
 
+/// The hash a provider itself computes and enforces over an object's bytes. The
+/// coordinator never trusts a checksum a worker merely claims: the value a
+/// capability is bound to is the one the chosen provider reports back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChecksumAlgorithm {
+    /// base64 SHA-256, the checksum an S3-compatible store enforces.
+    #[default]
+    Sha256,
+    /// base64 MD5, the checksum GCS computes and validates.
+    Md5,
+}
+
+impl ChecksumAlgorithm {
+    /// Whether `value` is a well-formed base64 checksum of this algorithm, so a
+    /// malformed claim is refused before it reaches a request or a manifest.
+    pub(crate) fn accepts(&self, value: &str) -> bool {
+        let width = match self {
+            Self::Sha256 => 32,
+            Self::Md5 => 16,
+        };
+        STANDARD
+            .decode(value)
+            .map(|bytes| bytes.len() == width)
+            .unwrap_or(false)
+    }
+}
+
+/// A provider-computed checksum together with the algorithm that produced it.
+/// It is what a durable manifest records and what a commit compares, so the
+/// same provider value can never be replayed under the wrong algorithm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderChecksum {
+    pub algorithm: ChecksumAlgorithm,
+    pub value: String,
+}
+
+impl ProviderChecksum {
+    /// The one provider checksum a wire message names, from the two algorithm
+    /// fields that stay source-compatible with the S3-only protocol. Exactly one
+    /// must be present and well-formed; anything else is refused.
+    pub(crate) fn from_fields(sha256: Option<&str>, md5: Option<&str>) -> Option<Self> {
+        let checksum = match (sha256, md5) {
+            (Some(value), None) => Self {
+                algorithm: ChecksumAlgorithm::Sha256,
+                value: value.to_owned(),
+            },
+            (None, Some(value)) => Self {
+                algorithm: ChecksumAlgorithm::Md5,
+                value: value.to_owned(),
+            },
+            _ => return None,
+        };
+        checksum
+            .algorithm
+            .accepts(&checksum.value)
+            .then_some(checksum)
+    }
+}
+
 /// A provider-neutral, short-lived capability for a remote worker to move
 /// exactly one checkpoint object directly to or from the configured store. The
 /// coordinator carries none of the bytes and never hands out a credential that
@@ -53,9 +120,11 @@ pub(crate) struct CheckpointTransfer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<(String, String)>,
     pub length: u64,
-    /// The provider-enforced checksum of the artifact (base64 SHA-256), which a
-    /// PUT must match and a GET must verify.
+    /// The provider-enforced checksum of the artifact (base64), which a PUT must
+    /// match and a GET must verify.
     pub checksum: String,
+    #[serde(default, skip_serializing_if = "is_sha256")]
+    pub algorithm: ChecksumAlgorithm,
     pub expires_at_ms: i64,
 }
 
@@ -70,6 +139,7 @@ impl fmt::Debug for CheckpointTransfer {
             .field("headers", &self.headers)
             .field("length", &self.length)
             .field("checksum", &self.checksum)
+            .field("algorithm", &self.algorithm)
             .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
@@ -80,8 +150,12 @@ impl fmt::Debug for CheckpointTransfer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommittedCheckpoint {
     pub length: u64,
-    /// The provider-computed, provider-enforced checksum (base64 SHA-256).
+    /// The provider-computed, provider-enforced checksum (base64).
     pub checksum: String,
+    pub algorithm: ChecksumAlgorithm,
+    /// The provider's immutable version token (a GCS object generation), when it
+    /// gives one, so the durable manifest can pin later reads and deletes.
+    pub version: Option<String>,
 }
 
 /// The artifact a transfer is scoped to.
@@ -89,6 +163,14 @@ pub(crate) struct CommittedCheckpoint {
 pub(crate) struct TransferArtifact {
     pub length: u64,
     pub checksum: String,
+    pub algorithm: ChecksumAlgorithm,
+}
+
+/// A `#` fragment this encoder writes is byte-stable for the S3-only protocol: a
+/// reference with no provider checksum is unchanged, and S3's `sha256` pair
+/// keeps its exact spelling. Only a new algorithm adds a pair.
+fn is_sha256(algorithm: &ChecksumAlgorithm) -> bool {
+    matches!(algorithm, ChecksumAlgorithm::Sha256)
 }
 
 /// The durable proof that a checkpoint reference names the artifact it was
@@ -99,8 +181,12 @@ pub(crate) struct TransferArtifact {
 pub(crate) struct CheckpointChecksum {
     /// blake3 hex, the identity used for the object key and an inline restore.
     pub blake3: String,
-    /// base64url SHA-256 the provider committed and enforces, for out-of-band.
+    /// base64 SHA-256 the provider committed and enforces, for an S3 out-of-band
+    /// reference. At most one of `sha256`/`md5` is ever set.
     pub sha256: Option<String>,
+    /// base64 MD5 the provider committed and enforces, for a GCS out-of-band
+    /// reference. It is the provider's own checksum, never user metadata.
+    pub md5: Option<String>,
     pub length: u64,
     /// The provider's immutable version token for the object (a GCS object
     /// generation), when it gives one. A read or delete names it so a replaced
@@ -141,6 +227,10 @@ impl CheckpointChecksum {
             fragment.push_str("&sha256=");
             fragment.push_str(sha256);
         }
+        if let Some(md5) = &self.md5 {
+            fragment.push_str("&md5=");
+            fragment.push_str(md5);
+        }
         if let Some(version) = &self.version {
             fragment.push_str("&version=");
             fragment.push_str(version);
@@ -148,8 +238,32 @@ impl CheckpointChecksum {
         fragment
     }
 
+    /// The one provider checksum this manifest records, if any. A manifest with
+    /// both fields set did not come from this encoder and is treated as absent.
+    pub(crate) fn provider_checksum(&self) -> Option<ProviderChecksum> {
+        ProviderChecksum::from_fields(self.sha256.as_deref(), self.md5.as_deref())
+    }
+
+    /// Record a provider checksum the coordinator itself validated, preserving
+    /// the immutable version (generation) the provider reported.
+    pub(crate) fn with_provider(
+        mut self,
+        provider: &ProviderChecksum,
+        version: Option<String>,
+    ) -> Self {
+        self.sha256 = None;
+        self.md5 = None;
+        match provider.algorithm {
+            ChecksumAlgorithm::Sha256 => self.sha256 = Some(provider.value.clone()),
+            ChecksumAlgorithm::Md5 => self.md5 = Some(provider.value.clone()),
+        }
+        self.version = version;
+        self
+    }
+
     fn decode(fragment: &str) -> Option<Self> {
-        let (mut blake3, mut length, mut sha256, mut version) = (None, None, None, None);
+        let (mut blake3, mut length, mut sha256, mut md5, mut version) =
+            (None, None, None, None, None);
         for pair in fragment.split('&') {
             let (name, value) = pair.split_once('=')?;
             match name {
@@ -183,6 +297,17 @@ impl CheckpointChecksum {
                     }
                     sha256 = Some(value.to_owned());
                 }
+                "md5" => {
+                    if md5.is_some()
+                        || STANDARD
+                            .decode(value)
+                            .map(|bytes| bytes.len() != 16)
+                            .unwrap_or(true)
+                    {
+                        return None;
+                    }
+                    md5 = Some(value.to_owned());
+                }
                 "version" => {
                     if version.is_some()
                         || value.is_empty()
@@ -197,10 +322,16 @@ impl CheckpointChecksum {
                 _ => return None,
             }
         }
+        // The two provider checksums are mutually exclusive: a manifest naming
+        // both, or neither value being well-formed, is not one this encoder wrote.
+        if sha256.is_some() && md5.is_some() {
+            return None;
+        }
         Some(Self {
             blake3: blake3?,
             length: length?,
             sha256,
+            md5,
             version,
         })
     }
@@ -306,6 +437,12 @@ pub(crate) trait CheckpointStore: Send + Sync + 'static {
 
     fn name(&self) -> &str;
 
+    /// The provider checksum algorithm out-of-band capabilities for this store
+    /// are bound to. A store that cannot answer keeps the default.
+    fn checksum_algorithm(&self) -> ChecksumAlgorithm {
+        ChecksumAlgorithm::Sha256
+    }
+
     /// A short-lived capability for a remote worker to move exactly the artifact
     /// named by `reference` and `artifact`. A store that has no out-of-band
     /// transport answers `None` and the caller carries the bytes itself.
@@ -399,6 +536,7 @@ async fn verify_file(
     }
     let mut blake3 = blake3::Hasher::new();
     let mut sha256 = Sha256::new();
+    let mut md5 = Md5::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
         let read = file
@@ -412,12 +550,20 @@ async fn verify_file(
         if checksum.sha256.is_some() {
             sha256.update(&buffer[..read]);
         }
+        if checksum.md5.is_some() {
+            md5.update(&buffer[..read]);
+        }
     }
     if blake3.finalize().to_hex().to_string() != checksum.blake3 {
         return Err(mismatch());
     }
     if let Some(expected) = &checksum.sha256
         && STANDARD.encode(sha256.finalize()) != *expected
+    {
+        return Err(mismatch());
+    }
+    if let Some(expected) = &checksum.md5
+        && STANDARD.encode(md5.finalize()) != *expected
     {
         return Err(mismatch());
     }
@@ -572,6 +718,16 @@ impl Checkpoints {
         }
     }
 
+    /// The provider checksum algorithm an out-of-band transfer for this
+    /// deployment uses, or `None` when no direct store is configured. It is
+    /// carried to the worker so it computes the checksum the store enforces.
+    pub(crate) fn transfer_algorithm(&self) -> Option<ChecksumAlgorithm> {
+        if !self.out_of_band {
+            return None;
+        }
+        self.blob.as_ref().map(|blob| blob.checksum_algorithm())
+    }
+
     pub(crate) fn has_blob(&self) -> bool {
         self.blob.is_some()
     }
@@ -602,12 +758,17 @@ impl Checkpoints {
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    use super::{CheckpointChecksum, CheckpointRef};
+    use super::{CheckpointChecksum, CheckpointRef, ChecksumAlgorithm, ProviderChecksum};
 
-    fn checksum(sha256: Option<String>, version: Option<String>) -> CheckpointChecksum {
+    fn checksum(
+        sha256: Option<String>,
+        md5: Option<String>,
+        version: Option<String>,
+    ) -> CheckpointChecksum {
         CheckpointChecksum {
             blake3: "a".repeat(64),
             sha256,
+            md5,
             length: 7,
             version,
         }
@@ -616,25 +777,71 @@ mod tests {
     #[test]
     fn a_valid_manifest_round_trips() {
         for sha256 in [None, Some(STANDARD.encode([0u8; 32]))] {
-            for version in [None, Some("1723837424093123".to_owned())] {
-                let reference = CheckpointRef::Blob {
-                    store: "s3".into(),
-                    key: "identity/task-1".into(),
-                    checksum: Some(checksum(sha256.clone(), version)),
-                };
-                let rendered = reference.to_string();
-                assert_eq!(CheckpointRef::parse(&rendered), reference);
-                assert_eq!(
-                    CheckpointRef::parse(&rendered).file_name().as_deref(),
-                    Some("task-1")
-                );
+            for md5 in [None, Some(STANDARD.encode([0u8; 16]))] {
+                // The two provider checksums are mutually exclusive.
+                if sha256.is_some() && md5.is_some() {
+                    continue;
+                }
+                for version in [None, Some("1723837424093123".to_owned())] {
+                    let reference = CheckpointRef::Blob {
+                        store: "s3".into(),
+                        key: "identity/task-1".into(),
+                        checksum: Some(checksum(sha256.clone(), md5.clone(), version)),
+                    };
+                    let rendered = reference.to_string();
+                    assert_eq!(CheckpointRef::parse(&rendered), reference);
+                    assert_eq!(
+                        CheckpointRef::parse(&rendered).file_name().as_deref(),
+                        Some("task-1")
+                    );
+                }
             }
         }
     }
 
     #[test]
+    fn a_provider_checksum_carries_its_algorithm() {
+        let sha256 = STANDARD.encode([0u8; 32]);
+        let md5 = STANDARD.encode([0u8; 16]);
+        assert_eq!(
+            checksum(Some(sha256.clone()), None, None).provider_checksum(),
+            Some(ProviderChecksum {
+                algorithm: ChecksumAlgorithm::Sha256,
+                value: sha256,
+            })
+        );
+        assert_eq!(
+            checksum(None, Some(md5.clone()), None).provider_checksum(),
+            Some(ProviderChecksum {
+                algorithm: ChecksumAlgorithm::Md5,
+                value: md5,
+            })
+        );
+        assert!(checksum(None, None, None).provider_checksum().is_none());
+    }
+
+    #[test]
+    fn an_s3_manifest_is_byte_stable() {
+        let sha256 = STANDARD.encode([7u8; 32]);
+        let reference = CheckpointRef::Blob {
+            store: "s3".into(),
+            key: "identity/task-1".into(),
+            checksum: Some(checksum(Some(sha256.clone()), None, None)),
+        };
+        assert_eq!(
+            reference.to_string(),
+            format!(
+                "s3:identity/task-1#blake3={}&length=7&sha256={sha256}",
+                "a".repeat(64)
+            )
+        );
+    }
+
+    #[test]
     fn a_recognized_but_malformed_manifest_fails_closed() {
         let hex = "a".repeat(64);
+        let md5 = STANDARD.encode([0u8; 16]);
+        let sha256 = STANDARD.encode([0u8; 32]);
         let cases = [
             format!("s3:identity/task-1#blake3={}&length=7", "zz".repeat(32)),
             format!("s3:identity/task-1#blake3={}", &hex[..63]),
@@ -643,6 +850,9 @@ mod tests {
             format!("s3:identity/task-1#blake3={hex}&length=7&blake3={hex}"),
             format!("s3:identity/task-1#blake3={hex}&length=7&unknown=1"),
             format!("s3:identity/task-1#blake3={hex}&length=7&sha256=not-base64"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&md5=not-base64"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&md5={sha256}"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&sha256={sha256}&md5={md5}"),
             format!("s3:identity/task-1#blake3={hex}&length=7&version="),
             format!("s3:identity/task-1#blake3={hex}&length=7&version=a&b"),
             format!("s3:identity/task-1#blake3={hex}&length=7&version=ok&version=again"),

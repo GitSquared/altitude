@@ -21,8 +21,9 @@ use tokio::{
 };
 
 use super::{
-    CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer, CommittedCheckpoint,
-    TransferArtifact, TransferDirection, TransferMethod, verify_file, write_body,
+    CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer, ChecksumAlgorithm,
+    CommittedCheckpoint, TransferArtifact, TransferDirection, TransferMethod, verify_file,
+    write_body,
 };
 use crate::vcs::now_ms;
 
@@ -308,6 +309,11 @@ impl CheckpointStore for S3Store {
             if lifetime_secs == 0 {
                 return Ok(None);
             }
+            // This store only ever enforces SHA-256; a claim or artifact naming
+            // another algorithm is not one it can prove.
+            if artifact.algorithm != ChecksumAlgorithm::Sha256 {
+                return Ok(None);
+            }
             let object_key = store.object_key_of(&reference)?.to_owned();
             let address = store.address(&object_key)?.url;
             let (method, http_method, headers): (TransferMethod, &str, Vec<(String, String)>) =
@@ -341,6 +347,7 @@ impl CheckpointStore for S3Store {
                 headers,
                 length: artifact.length,
                 checksum: artifact.checksum.clone(),
+                algorithm: ChecksumAlgorithm::Sha256,
                 expires_at_ms: now_ms() + lifetime_secs as i64 * 1000,
             }))
         })
@@ -393,7 +400,12 @@ impl CheckpointStore for S3Store {
             let Some(checksum) = header("x-amz-checksum-sha256") else {
                 return Ok(None);
             };
-            Ok(Some(CommittedCheckpoint { length, checksum }))
+            Ok(Some(CommittedCheckpoint {
+                length,
+                checksum,
+                algorithm: ChecksumAlgorithm::Sha256,
+                version: None,
+            }))
         })
     }
 

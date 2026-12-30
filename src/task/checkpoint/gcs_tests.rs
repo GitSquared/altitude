@@ -348,15 +348,17 @@ async fn start_fake_gcs() -> (FakeGcs, String, JoinHandle<()>) {
 }
 
 fn store(endpoint: &str, staging: &Path, tokens: Arc<dyn AccessTokenProvider>) -> GcsStore {
-    GcsStore::with_token_provider(
+    GcsStore::with_transport(
         GcsConfig {
             endpoint: endpoint.to_owned(),
             bucket: BUCKET.to_owned(),
             prefix: Some("altitude".into()),
             reference_label: None,
+            out_of_band: false,
         },
         staging.to_owned(),
         tokens,
+        None,
     )
     .unwrap()
 }
@@ -690,15 +692,17 @@ async fn a_reference_to_another_store_or_a_plaintext_remote_is_refused() {
     assert!(store.get(&foreign).await.is_err());
 
     // A non-loopback plaintext endpoint would send the bearer over HTTP.
-    let plaintext = GcsStore::with_token_provider(
+    let plaintext = GcsStore::with_transport(
         GcsConfig {
             endpoint: "http://storage.example.com".into(),
             bucket: BUCKET.to_owned(),
             prefix: None,
             reference_label: None,
+            out_of_band: false,
         },
         root.path().to_owned(),
         FakeTokens::new(&["fixture-token"]),
+        None,
     );
     assert!(plaintext.is_err());
     server.abort();

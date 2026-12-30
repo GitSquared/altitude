@@ -318,6 +318,8 @@ mod service;
 
 #[cfg(test)]
 mod checkpoint_transfer_tests;
+#[cfg(test)]
+mod gcs_checkpoint_transfer_tests;
 
 use service::Narrator;
 
