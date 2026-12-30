@@ -1,9 +1,9 @@
 //! The GCS checkpoint store against a local HTTP server that enforces the media
-//! upload's `Content-MD5`, returns a create-only precondition, and checks the
-//! bearer token. The token source is injected, so expiry, rotation and the
-//! absence of a live cloud are exercised for real. What is not verified here is
-//! Google's own server or the metadata server: no corporate credential and no
-//! live call exist in this sandbox.
+//! upload's `Content-MD5`, returns a create-only precondition, honours object
+//! generations, and checks the bearer token. The token source is injected, so
+//! expiry, rotation and the absence of a live cloud are exercised for real.
+//! What is not verified here is Google's own server or the metadata server: no
+//! corporate credential and no live call exist in this sandbox.
 
 use std::{
     collections::HashMap,
@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -33,8 +33,7 @@ use serde_json::{Value, json};
 use tokio::{fs, net::TcpListener, task::JoinHandle};
 
 use super::{
-    CheckpointChecksum, CheckpointRef, CheckpointStore as _, CheckpointStoreError, GcsConfig,
-    GcsStore,
+    CheckpointRef, CheckpointStore as _, CheckpointStoreError, GcsConfig, GcsStore,
     gcs::{AccessToken, AccessTokenProvider},
 };
 
@@ -45,14 +44,19 @@ const EXPIRED_TOKEN: &str = "expired-fixture-token";
 struct Object {
     bytes: Vec<u8>,
     md5: String,
+    generation: u64,
 }
 
 #[derive(Clone, Default)]
 struct FakeGcs {
     objects: Arc<Mutex<HashMap<String, Object>>>,
+    generations: Arc<AtomicU64>,
     // When set, an upload answers with metadata whose checksum cannot match the
     // body, as a provider that stored something else would.
     lie_on_upload: Arc<Mutex<bool>>,
+    // When set, every request answers 500 with the received bearer token as its
+    // body, as an endpoint that echoes a credential would.
+    echo_bearer: Arc<Mutex<bool>>,
 }
 
 impl FakeGcs {
@@ -68,9 +72,22 @@ impl FakeGcs {
             .map(|object| object.bytes.clone())
     }
 
-    /// Keep the metadata a reference was recorded with, and serve different
-    /// bytes underneath it, as a lying or corrupted provider would.
-    fn replace(&self, key: &str, bytes: Vec<u8>) {
+    /// Delete and recreate under the same name, as a provider that lost the
+    /// create-only race would: the bytes and the generation both change.
+    fn recreate(&self, key: &str, bytes: Vec<u8>) {
+        let generation = self.generations.fetch_add(1, Ordering::SeqCst);
+        self.objects.lock().unwrap().insert(
+            key.to_owned(),
+            Object {
+                md5: STANDARD.encode(Md5::digest(&bytes)),
+                bytes,
+                generation,
+            },
+        );
+    }
+
+    /// Change the bytes while keeping the generation, as a lying provider would.
+    fn overwrite(&self, key: &str, bytes: Vec<u8>) {
         if let Some(object) = self.objects.lock().unwrap().get_mut(key) {
             object.bytes = bytes;
         }
@@ -79,35 +96,77 @@ impl FakeGcs {
     fn set_lie(&self, lie: bool) {
         *self.lie_on_upload.lock().unwrap() = lie;
     }
+
+    fn set_echo(&self, echo: bool) {
+        *self.echo_bearer.lock().unwrap() = echo;
+    }
+
+    fn generation(&self, key: &str) -> Option<u64> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|object| object.generation)
+    }
 }
 
+/// A credential source that caches like an SDK does: a normal request answers
+/// the cache, and only a forced refresh drops it before the source is asked.
 struct FakeTokens {
-    secrets: Vec<String>,
-    calls: Arc<AtomicUsize>,
+    source: Vec<String>,
+    fetched: AtomicUsize,
+    cache: Mutex<Option<String>>,
+    calls: AtomicUsize,
+    forced: AtomicUsize,
 }
 
 impl FakeTokens {
     fn new(secrets: &[&str]) -> Arc<Self> {
         Arc::new(Self {
-            secrets: secrets.iter().map(|secret| secret.to_string()).collect(),
-            calls: Arc::new(AtomicUsize::new(0)),
+            source: secrets.iter().map(|secret| secret.to_string()).collect(),
+            fetched: AtomicUsize::new(0),
+            cache: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            forced: AtomicUsize::new(0),
         })
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    fn forced(&self) -> usize {
+        self.forced.load(Ordering::SeqCst)
+    }
+
+    /// Drop the cache as an SDK does when the token it holds has expired.
+    fn expire(&self) {
+        *self.cache.lock().unwrap() = None;
+    }
 }
 
 impl AccessTokenProvider for FakeTokens {
-    fn access_token(&self) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>> {
-        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+    fn access_token(
+        &self,
+        force_refresh: bool,
+    ) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if force_refresh {
+            self.forced.fetch_add(1, Ordering::SeqCst);
+            *self.cache.lock().unwrap() = None;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(secret) = cache.clone() {
+            return Box::pin(async move { Ok(AccessToken { secret }) });
+        }
+        let index = self.fetched.fetch_add(1, Ordering::SeqCst);
         let secret = self
-            .secrets
+            .source
             .get(index)
-            .or_else(|| self.secrets.last())
+            .or_else(|| self.source.last())
             .cloned()
             .unwrap_or_default();
+        *cache = Some(secret.clone());
         Box::pin(async move { Ok(AccessToken { secret }) })
     }
 }
@@ -123,6 +182,21 @@ fn authorize(headers: &HeaderMap) -> Option<Response> {
     }
 }
 
+fn bearer(headers: &HeaderMap) -> String {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn echo(state: &FakeGcs, headers: &HeaderMap) -> Option<Response> {
+    if *state.echo_bearer.lock().unwrap() {
+        return Some((StatusCode::INTERNAL_SERVER_ERROR, bearer(headers)).into_response());
+    }
+    None
+}
+
 fn json_response(value: Value) -> Response {
     let body = serde_json::to_vec(&value).expect("a JSON body");
     ([(CONTENT_TYPE, "application/json")], body).into_response()
@@ -135,6 +209,9 @@ async fn upload(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(response) = echo(&state, &headers) {
+        return response;
+    }
     if let Some(response) = authorize(&headers) {
         return response;
     }
@@ -161,17 +238,19 @@ async fn upload(
     } else {
         md5.clone()
     };
+    let generation = state.generations.fetch_add(1, Ordering::SeqCst);
     state.objects.lock().unwrap().insert(
         name.clone(),
         Object {
             bytes: body.to_vec(),
             md5,
+            generation,
         },
     );
     json_response(json!({
         "name": name,
         "bucket": BUCKET,
-        "generation": "1",
+        "generation": generation.to_string(),
         "size": body.len().to_string(),
         "md5Hash": committed,
     }))
@@ -184,17 +263,29 @@ async fn object(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(response) = echo(&state, &headers) {
+        return response;
+    }
     if let Some(response) = authorize(&headers) {
         return response;
     }
     if bucket != BUCKET {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let Some(generation) = state.generation(&object) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // A generation precondition names the exact version; a mismatch is refused.
+    if let Some(required) = query
+        .get("ifGenerationMatch")
+        .and_then(|v| v.parse::<u64>().ok())
+        && generation != required
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
     match method {
         Method::GET => {
-            let Some(stored) = state.objects.lock().unwrap().get(&object).cloned() else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
+            let stored = state.objects.lock().unwrap().get(&object).cloned().unwrap();
             if query.get("alt").map(String::as_str) == Some("media") {
                 return ([(CONTENT_TYPE, "application/octet-stream")], stored.bytes)
                     .into_response();
@@ -202,7 +293,7 @@ async fn object(
             json_response(json!({
                 "name": object,
                 "bucket": BUCKET,
-                "generation": "1",
+                "generation": stored.generation.to_string(),
                 "size": stored.bytes.len().to_string(),
                 "md5Hash": stored.md5,
             }))
@@ -217,6 +308,9 @@ async fn object(
 
 async fn start_fake_gcs() -> (FakeGcs, String, JoinHandle<()>) {
     let state = FakeGcs::default();
+    // Real generations are non-zero; keep the fixture's away from the upload
+    // precondition's "must not exist" value of 0.
+    state.generations.store(1, Ordering::SeqCst);
     let router = Router::new()
         .route("/upload/storage/v1/b/{bucket}/o", post(upload))
         .route("/storage/v1/b/{bucket}/o/{*object}", any(object))
@@ -243,14 +337,6 @@ fn store(endpoint: &str, staging: &Path, tokens: Arc<dyn AccessTokenProvider>) -
     .unwrap()
 }
 
-fn manifest(bytes: &[u8]) -> CheckpointChecksum {
-    CheckpointChecksum {
-        blake3: blake3::hash(bytes).to_hex().to_string(),
-        sha256: None,
-        length: bytes.len() as u64,
-    }
-}
-
 async fn stage(directory: &Path, body: &[u8]) -> PathBuf {
     let staged = directory.join("capture");
     fs::write(&staged, body).await.unwrap();
@@ -270,15 +356,26 @@ async fn a_gcs_checkpoint_round_trips_across_cold_boots() {
     let (state, endpoint, server) = start_fake_gcs().await;
     let root = tempfile::tempdir().unwrap();
     let body = b"a checkpoint that a later cold boot restores byte for byte".to_vec();
-    let reference = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
+    let origin = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]));
+    let reference = origin
         .put(stage(root.path(), &body).await, "task-fixture")
         .await
         .unwrap();
+    // The store itself produced the durable manifest; it must name the bytes,
+    // their length and the provider's generation, and survive serialization.
+    let checksum = reference.checksum().expect("a durable manifest");
+    assert_eq!(checksum.blake3, blake3::hash(&body).to_hex().to_string());
+    assert_eq!(checksum.length, body.len() as u64);
+    let generation = state
+        .generation(&object_key(&reference))
+        .unwrap()
+        .to_string();
+    assert_eq!(checksum.version.as_deref(), Some(generation.as_str()));
     assert_eq!(
-        reference.to_string(),
-        CheckpointRef::parse(&reference.to_string()).to_string()
+        CheckpointRef::parse(&reference.to_string()),
+        reference,
+        "the manifest must survive serialization"
     );
-    assert!(reference.to_string().starts_with("gcs:"));
     // The object is the durable copy; the staged file is gone.
     assert!(!root.path().join("capture").exists());
     assert_eq!(
@@ -288,7 +385,6 @@ async fn a_gcs_checkpoint_round_trips_across_cold_boots() {
 
     // A fresh store on the same machine is a cold boot: it holds no state beyond
     // the durable reference, and it verifies the provider's bytes against it.
-    let reference = reference.with_checksum(manifest(&body));
     let restored = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
         .get(&reference)
         .await
@@ -338,7 +434,56 @@ async fn a_retried_capture_is_idempotent_and_immutable() {
 }
 
 #[tokio::test]
-async fn an_expired_token_is_refreshed_once() {
+async fn a_replaced_object_is_refused_on_read_and_delete() {
+    let (state, endpoint, server) = start_fake_gcs().await;
+    let root = tempfile::tempdir().unwrap();
+    let body = b"the capture a reference pins".to_vec();
+    let reference = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
+        .put(stage(root.path(), &body).await, "task-replaced")
+        .await
+        .unwrap();
+
+    // Delete and recreate under the same name: the generation moves on.
+    state.recreate(&object_key(&reference), b"a replacement capture".to_vec());
+    let read = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
+        .get(&reference)
+        .await
+        .unwrap_err();
+    assert!(read.to_string().contains("replaced"), "{read}");
+
+    // The delete is refused too, so the replacement is not destroyed by a
+    // reference that no longer describes it.
+    let remove = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
+        .remove(&reference)
+        .await
+        .unwrap_err();
+    assert!(remove.to_string().contains("replaced"), "{remove}");
+    assert!(state.contains(&object_key(&reference)));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn bytes_that_do_not_match_the_manifest_are_refused() {
+    let (state, endpoint, server) = start_fake_gcs().await;
+    let root = tempfile::tempdir().unwrap();
+    let body = b"the capture the reference names".to_vec();
+    let reference = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
+        .put(stage(root.path(), &body).await, "task-lying-get")
+        .await
+        .unwrap();
+    // Same generation, different bytes: only the durable blake3 can catch it.
+    state.overwrite(&object_key(&reference), b"malicious replacement".to_vec());
+    let error = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
+        .get(&reference)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("checksum"), "{error}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_expired_token_is_refreshed_once_but_ordinary_rotation_is_not_forced() {
     let (_, endpoint, server) = start_fake_gcs().await;
     let root = tempfile::tempdir().unwrap();
     let tokens = FakeTokens::new(&[EXPIRED_TOKEN, "fresh-token"]);
@@ -347,40 +492,73 @@ async fn an_expired_token_is_refreshed_once() {
         .put(stage(root.path(), &body).await, "task-token")
         .await
         .unwrap();
-    // The first token was refused and a second was asked for, then accepted.
-    assert_eq!(tokens.calls(), 2);
+    // The first token was refused and the store asked for a forced refresh, not
+    // the same cached token again; the retry is bounded to one.
+    assert_eq!(tokens.forced(), 1);
     assert!(reference.to_string().starts_with("gcs:"));
+
+    // An ordinary rotation refreshes through the provider without a forced
+    // rebuild: the store holds no token cache of its own.
+    let tokens = FakeTokens::new(&["first-token", "second-token"]);
+    let store = store(&endpoint, root.path(), tokens.clone());
+    let body = b"another capture".to_vec();
+    let staged = stage(root.path(), &body).await;
+    store.put(staged, "task-rotated").await.unwrap();
+    tokens.expire();
+    let staged = stage(root.path(), &body).await;
+    let rotated = store.put(staged, "task-rotated-2").await.unwrap();
+    assert!(rotated.to_string().starts_with("gcs:"));
+    assert_eq!(tokens.forced(), 0);
+    assert!(tokens.calls() >= 2);
     server.abort();
 }
 
 #[tokio::test]
-async fn a_token_is_never_disclosed() {
-    let token = AccessToken {
-        secret: "canary-access-token".into(),
-    };
-    assert!(!format!("{token:?}").contains("canary-access-token"));
-
-    let (_, endpoint, server) = start_fake_gcs().await;
+async fn a_provider_that_echoes_a_bearer_never_leaks_it() {
+    let (state, endpoint, server) = start_fake_gcs().await;
     let root = tempfile::tempdir().unwrap();
-    let store = store(
-        &endpoint,
-        root.path(),
-        FakeTokens::new(&["canary-access-token"]),
-    );
-    // A reference for an object the provider does not hold: the refusal names the
-    // object and the store, never the bearer token that authorized the attempt.
-    let reference = store.reference_for("task-missing").unwrap();
-    let error = store.get(&reference).await.unwrap_err();
+    let secret = "canary-bearer-secret";
+    let tokens = FakeTokens::new(&[secret]);
+    let store = store(&endpoint, root.path(), tokens.clone());
+
+    state.set_echo(true);
+    let upload = store
+        .put(stage(root.path(), b"a capture").await, "task-canary")
+        .await
+        .unwrap_err();
+    assert!(!format!("{upload}").contains(secret), "{upload}");
+    assert!(!format!("{upload:?}").contains(secret));
+
+    // Store one object for real, then fail the read and the delete with an echo.
+    state.set_echo(false);
+    let reference = store
+        .put(stage(root.path(), b"a capture").await, "task-canary")
+        .await
+        .unwrap();
+    state.set_echo(true);
+    let read = store.get(&reference).await.unwrap_err();
+    assert!(!format!("{read}").contains(secret), "{read}");
+    assert!(!format!("{read:?}").contains(secret));
+    let remove = store.remove(&reference).await.unwrap_err();
+    assert!(!format!("{remove}").contains(secret), "{remove}");
+    assert!(!format!("{remove:?}").contains(secret));
+
+    // The token itself is redacted wherever it is rendered.
     assert!(
-        !error.to_string().contains("canary-access-token"),
-        "{error}"
+        !format!(
+            "{:?}",
+            AccessToken {
+                secret: secret.into()
+            }
+        )
+        .contains(secret),
+        "a token must never render"
     );
-    assert!(!format!("{error:?}").contains("canary-access-token"));
     server.abort();
 }
 
 #[tokio::test]
-async fn a_lying_provider_is_refused() {
+async fn a_lying_upload_metadata_is_refused() {
     let (state, endpoint, server) = start_fake_gcs().await;
     let root = tempfile::tempdir().unwrap();
     state.set_lie(true);
@@ -392,27 +570,11 @@ async fn a_lying_provider_is_refused() {
     assert!(error.to_string().contains("checksum"), "{error}");
     // A refused upload leaves the only copy where it is.
     assert!(staged.exists());
-
-    // A provider that serves bytes other than the durable reference names is
-    // refused on get, and no half-written checkpoint is left in place.
-    state.set_lie(false);
-    let body = b"the capture the reference names".to_vec();
-    let reference = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
-        .put(stage(root.path(), &body).await, "task-lying-get")
-        .await
-        .unwrap()
-        .with_checksum(manifest(&body));
-    state.replace(&object_key(&reference), b"malicious replacement".to_vec());
-    let error = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
-        .get(&reference)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("checksum"), "{error}");
     server.abort();
 }
 
 #[tokio::test]
-async fn a_reference_to_another_store_is_refused() {
+async fn a_reference_to_another_store_or_a_plaintext_remote_is_refused() {
     let (_, endpoint, server) = start_fake_gcs().await;
     let root = tempfile::tempdir().unwrap();
     let store = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]));
@@ -422,6 +584,19 @@ async fn a_reference_to_another_store_is_refused() {
         checksum: None,
     };
     assert!(store.get(&foreign).await.is_err());
+
+    // A non-loopback plaintext endpoint would send the bearer over HTTP.
+    let plaintext = GcsStore::with_token_provider(
+        GcsConfig {
+            endpoint: "http://storage.example.com".into(),
+            bucket: BUCKET.to_owned(),
+            prefix: None,
+            reference_label: None,
+        },
+        root.path().to_owned(),
+        FakeTokens::new(&["fixture-token"]),
+    );
+    assert!(plaintext.is_err());
     server.abort();
 }
 
@@ -433,8 +608,7 @@ async fn remove_forgets_the_object_and_the_local_copy() {
     let reference = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
         .put(stage(root.path(), &body).await, "task-remove")
         .await
-        .unwrap()
-        .with_checksum(manifest(&body));
+        .unwrap();
     let cached = store(&endpoint, root.path(), FakeTokens::new(&["fixture-token"]))
         .get(&reference)
         .await

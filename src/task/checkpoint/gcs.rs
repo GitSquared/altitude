@@ -10,16 +10,23 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
 use md5::{Digest as _, Md5};
-use reqwest::{Body, Method, StatusCode};
+use reqwest::{Body, Method, StatusCode, redirect::Policy};
 use serde::Deserialize;
 use tokio::{
-    fs::{File, create_dir_all, metadata, remove_file, rename},
+    fs::{File, create_dir_all, remove_file, rename},
     io::AsyncReadExt,
 };
+use url::Host;
 
-use super::{CheckpointRef, CheckpointStore, CheckpointStoreError, verify_file, write_body};
+use super::{
+    CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError, verify_file,
+    write_body,
+};
 
 const READ_WRITE_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
+
+const TOKEN_UNAVAILABLE: &str =
+    "the GCS access token could not be obtained from Application Default Credentials";
 
 #[derive(Clone)]
 pub(crate) struct GcsConfig {
@@ -47,39 +54,64 @@ impl fmt::Debug for AccessToken {
 /// Where a store gets the short-lived token it sends as `Authorization: Bearer`.
 /// Production wraps Application Default Credentials — including the metadata
 /// server a GKE or Cloud Run workload identity reads — while a test supplies
-/// its own so expiry and rotation can be exercised without a live cloud.
+/// its own so expiry and rotation can be exercised without a live cloud. A
+/// `force_refresh` asks for a token that is not the one already rejected, even
+/// when the underlying SDK would otherwise return its cache.
 pub(crate) trait AccessTokenProvider: Send + Sync + 'static {
-    fn access_token(&self) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>>;
+    fn access_token(
+        &self,
+        force_refresh: bool,
+    ) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>>;
 }
 
 struct ApplicationDefaultCredentials {
+    scopes: Vec<String>,
     credentials: AccessTokenCredentials,
 }
 
 impl ApplicationDefaultCredentials {
     fn new() -> Result<Self, CheckpointStoreError> {
+        let scopes = vec![READ_WRITE_SCOPE.to_owned()];
         let credentials = Builder::default()
-            .with_scopes([READ_WRITE_SCOPE])
+            .with_scopes(scopes.clone())
             .build_access_token_credentials()
-            .map_err(|error| {
-                CheckpointStoreError::new(format!(
-                    "the GCS application default credentials could not be configured: {error}"
-                ))
-            })?;
-        Ok(Self { credentials })
+            .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))?;
+        Ok(Self {
+            scopes,
+            credentials,
+        })
+    }
+
+    fn rebuild(&self) -> Result<AccessTokenCredentials, CheckpointStoreError> {
+        Builder::default()
+            .with_scopes(self.scopes.clone())
+            .build_access_token_credentials()
+            .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))
     }
 }
 
 impl AccessTokenProvider for ApplicationDefaultCredentials {
-    fn access_token(&self) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>> {
-        let credentials = self.credentials.clone();
+    fn access_token(
+        &self,
+        force_refresh: bool,
+    ) -> BoxFuture<'static, Result<AccessToken, CheckpointStoreError>> {
+        // The SDK caches a token until it expires, so a rejected one is not
+        // replaced by asking again. Rebuilding the credentials drops that cache,
+        // which is the only invalidation the library offers.
+        let (credentials, force) = if force_refresh {
+            (self.rebuild(), true)
+        } else {
+            (Ok(self.credentials.clone()), false)
+        };
         Box::pin(async move {
-            let token = credentials.access_token().await.map_err(|error| {
-                CheckpointStoreError::new(format!(
-                    "the GCS access token could not be obtained from application default \
-                     credentials: {error}"
-                ))
-            })?;
+            let credentials = credentials?;
+            let token = credentials
+                .access_token()
+                .await
+                .map_err(|_| CheckpointStoreError::new(TOKEN_UNAVAILABLE))?;
+            if force {
+                tracing::debug!("replaced a rejected GCS access token");
+            }
             Ok(AccessToken {
                 secret: token.token,
             })
@@ -122,11 +154,32 @@ impl GcsStore {
                 "a checkpoint store name cannot contain '/'",
             ));
         }
+        // A bearer token must not cross a plaintext link: allow HTTP only for a
+        // loopback fixture, which is the one place this crate is tested.
+        let endpoint = url::Url::parse(&config.endpoint)
+            .map_err(|_| CheckpointStoreError::new("the GCS checkpoint endpoint is not a URL"))?;
+        match endpoint.scheme() {
+            "https" => {}
+            "http" if is_loopback(&endpoint) => {}
+            "http" => {
+                return Err(CheckpointStoreError::new(
+                    "a GCS checkpoint endpoint must be HTTPS; plaintext is allowed only on loopback",
+                ));
+            }
+            _ => {
+                return Err(CheckpointStoreError::new(
+                    "a GCS checkpoint endpoint must be an HTTP or HTTPS URL",
+                ));
+            }
+        }
         let fingerprint = super::store_fingerprint(&config.endpoint, &config.bucket)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60 * 60))
+            // A capability is not replayed to another origin; nothing the store
+            // talks to may redirect the bearer token somewhere else.
+            .redirect(Policy::none())
             .build()
-            .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+            .map_err(|_| CheckpointStoreError::new("the GCS HTTP client could not be built"))?;
         Ok(Self {
             config,
             client,
@@ -213,6 +266,22 @@ impl GcsStore {
         Ok(object_key)
     }
 
+    /// The manifest plus the object generation a read or delete must still find.
+    /// A GCS reference this store did not write carries neither, and every
+    /// integrity path refuses it rather than reading an unverified object.
+    fn pinned(
+        &self,
+        reference: &CheckpointRef,
+    ) -> Result<(CheckpointChecksum, String), CheckpointStoreError> {
+        let checksum = reference.checksum().cloned().ok_or_else(|| {
+            CheckpointStoreError::new(format!("{reference} names no checksummed GCS checkpoint"))
+        })?;
+        let version = checksum.version.clone().ok_or_else(|| {
+            CheckpointStoreError::new(format!("{reference} names no GCS object generation"))
+        })?;
+        Ok((checksum, version))
+    }
+
     fn local_path(&self, reference: &CheckpointRef) -> Result<PathBuf, CheckpointStoreError> {
         let name = reference
             .file_name()
@@ -220,13 +289,13 @@ impl GcsStore {
         Ok(self.staging.join(name))
     }
 
-    async fn bearer(&self) -> Result<String, CheckpointStoreError> {
-        Ok(self.tokens.access_token().await?.secret)
+    async fn bearer(&self, force_refresh: bool) -> Result<String, CheckpointStoreError> {
+        Ok(self.tokens.access_token(force_refresh).await?.secret)
     }
 
-    /// A request without a body, retried once with a fresh token when the store
-    /// says the current one is expired, so a rotation during a cold boot does
-    /// not fail the checkpoint.
+    /// A request without a body, retried once with a forced-fresh token when the
+    /// store rejects the current one, so a rotation during a cold boot does not
+    /// fail the checkpoint. A redirect is never followed.
     async fn send_bodyless(
         &self,
         method: Method,
@@ -234,7 +303,7 @@ impl GcsStore {
     ) -> Result<reqwest::Response, CheckpointStoreError> {
         let mut attempt = 0;
         loop {
-            let token = self.bearer().await?;
+            let token = self.bearer(attempt > 0).await?;
             let response = self
                 .client
                 .request(method.clone(), url)
@@ -245,7 +314,7 @@ impl GcsStore {
                     CheckpointStoreError::new(format!("{url}: {}", error.without_url()))
                 })?;
             if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
-                attempt += 1;
+                attempt = 1;
                 continue;
             }
             return Ok(response);
@@ -264,11 +333,12 @@ impl GcsStore {
                 "the store answered a checkpoint metadata read with {status}"
             )));
         }
-        response.json().await.map_err(|error| {
-            CheckpointStoreError::new(format!(
-                "the checkpoint metadata could not be read: {error}"
-            ))
-        })
+        // The provider's body is a small object resource; a decoding failure
+        // names no bytes from it.
+        response
+            .json()
+            .await
+            .map_err(|_| CheckpointStoreError::new("the checkpoint metadata could not be read"))
     }
 }
 
@@ -278,6 +348,8 @@ struct ObjectMetadata {
     size: Option<String>,
     #[serde(default, rename = "md5Hash")]
     md5_hash: Option<String>,
+    #[serde(default)]
+    generation: Option<String>,
 }
 
 impl CheckpointStore for GcsStore {
@@ -307,22 +379,16 @@ impl CheckpointStore for GcsStore {
         Box::pin(async move {
             let object_key = store.object_key(&key);
             let url = store.upload_address();
-            let length = metadata(&staged)
-                .await
-                .map_err(|error| {
-                    CheckpointStoreError::new(format!("{}: {error}", staged.display()))
-                })?
-                .len();
-            // The provider validates a media upload against Content-MD5 and
-            // returns its own md5Hash, so the bytes are proven on both sides of
-            // the wire rather than trusted from a local read.
-            let md5 = file_md5(&staged).await?;
+            // The durable manifest is derived from the bytes this store sends,
+            // by streaming the staged file, so the caller does not have to
+            // attach one and a cold boot restores against what was uploaded.
+            let digests = file_digests(&staged).await?;
             let mut attempt = 0;
             let response = loop {
                 let file = File::open(&staged).await.map_err(|error| {
                     CheckpointStoreError::new(format!("{}: {error}", staged.display()))
                 })?;
-                let token = store.bearer().await?;
+                let token = store.bearer(attempt > 0).await?;
                 let response = store
                     .client
                     .post(&url)
@@ -334,9 +400,9 @@ impl CheckpointStore for GcsStore {
                         ("ifGenerationMatch", "0"),
                     ])
                     .bearer_auth(&token)
-                    .header("content-length", length.to_string())
+                    .header("content-length", digests.length.to_string())
                     .header("content-type", "application/octet-stream")
-                    .header("content-md5", &md5)
+                    .header("content-md5", digests.md5.as_str())
                     .body(Body::from(file))
                     .send()
                     .await
@@ -344,35 +410,33 @@ impl CheckpointStore for GcsStore {
                         CheckpointStoreError::new(format!("{url}: {}", error.without_url()))
                     })?;
                 if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
-                    attempt += 1;
+                    attempt = 1;
                     continue;
                 }
                 break response;
             };
             let status = response.status();
-            match status {
+            let committed = match status {
                 status if status.is_success() => {
-                    let committed: ObjectMetadata = response.json().await.map_err(|error| {
-                        CheckpointStoreError::new(format!(
-                            "the checkpoint metadata could not be read: {error}"
-                        ))
-                    })?;
-                    verify_committed(&committed, length, &md5, &object_key)?;
+                    // A provider body is never echoed into an error; only its
+                    // decoded fields are read.
+                    response.json().await.map_err(|_| {
+                        CheckpointStoreError::new("the checkpoint metadata could not be read")
+                    })?
                 }
                 StatusCode::PRECONDITION_FAILED => {
                     // An earlier attempt already created this immutable object.
                     // It may be treated as stored only when it is exactly this
                     // capture; anything else fails closed.
-                    let committed = store.object_metadata(&object_key).await?;
-                    verify_committed(&committed, length, &md5, &object_key)?;
+                    store.object_metadata(&object_key).await?
                 }
                 _ => {
-                    let body = response.text().await.unwrap_or_default();
                     return Err(CheckpointStoreError::new(format!(
-                        "the store refused {url} with {status}: {body}"
+                        "the store refused an upload with {status}"
                     )));
                 }
-            }
+            };
+            let generation = committed_generation(&committed, digests.length, &digests.md5)?;
             // The object is the durable copy now, and the staged file only takes
             // disk from the machine. Deleting it here is what makes an external
             // store free a machine's disk; a failed upload above leaves it.
@@ -382,7 +446,12 @@ impl CheckpointStore for GcsStore {
             Ok(CheckpointRef::Blob {
                 store: "gcs".to_owned(),
                 key: store.reference_key(&object_key),
-                checksum: None,
+                checksum: Some(CheckpointChecksum {
+                    blake3: digests.blake3,
+                    sha256: None,
+                    length: digests.length,
+                    version: Some(generation),
+                }),
             })
         })
     }
@@ -395,30 +464,35 @@ impl CheckpointStore for GcsStore {
         let reference = reference.clone();
         Box::pin(async move {
             let object_key = store.object_key_of(&reference)?.to_owned();
+            let (checksum, version) = store.pinned(&reference)?;
             let destination = store.local_path(&reference)?;
-            let checksum = reference.checksum().cloned();
             if destination.exists() {
-                match &checksum {
-                    Some(checksum) => {
-                        // A checksum-bearing cached copy is verified before it is
-                        // trusted; a stale or corrupted one is dropped and fetched
-                        // again rather than returned as if it were the checkpoint.
-                        if verify_file(&destination, checksum).await.is_ok() {
-                            return Ok(destination);
-                        }
-                        tracing::warn!(path = %destination.display(), "a cached checkpoint did not match its recorded checksum; fetching it again");
-                        let _ = remove_file(&destination).await;
-                    }
-                    None => return Ok(destination),
+                // A checksum-bearing cached copy is verified before it is
+                // trusted; a stale or corrupted one is dropped and fetched
+                // again rather than returned as if it were the checkpoint.
+                if verify_file(&destination, &checksum).await.is_ok() {
+                    return Ok(destination);
                 }
+                tracing::warn!(path = %destination.display(), "a cached checkpoint did not match its recorded checksum; fetching it again");
+                let _ = remove_file(&destination).await;
             }
-            let url = format!("{}?alt=media", store.object_address(&object_key));
+            // The generation is a precondition: a delete-and-recreate under the
+            // same name is refused rather than served.
+            let url = format!(
+                "{}?alt=media&ifGenerationMatch={}",
+                store.object_address(&object_key),
+                gcs_encode(&version)
+            );
             let response = store.send_bodyless(Method::GET, &url).await?;
             let status = response.status();
+            if status == StatusCode::PRECONDITION_FAILED {
+                return Err(CheckpointStoreError::new(
+                    "the checkpoint object was replaced since it was recorded",
+                ));
+            }
             if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
                 return Err(CheckpointStoreError::new(format!(
-                    "the store answered {url} with {status}: {body}"
+                    "the store answered a checkpoint read with {status}"
                 )));
             }
             // Download under a temporary name the sweep knows, and take the real
@@ -432,9 +506,7 @@ impl CheckpointStore for GcsStore {
                 CheckpointStoreError::new(format!("{}: {error}", store.staging.display()))
             })?;
             write_body(response, &partial).await?;
-            if let Some(checksum) = &checksum
-                && let Err(error) = verify_file(&partial, checksum).await
-            {
+            if let Err(error) = verify_file(&partial, &checksum).await {
                 let _ = remove_file(&partial).await;
                 return Err(error);
             }
@@ -453,14 +525,25 @@ impl CheckpointStore for GcsStore {
         let reference = reference.clone();
         Box::pin(async move {
             let object_key = store.object_key_of(&reference)?.to_owned();
-            let url = store.object_address(&object_key);
+            let (_, version) = store.pinned(&reference)?;
+            // The delete names the generation, so a replaced object is not
+            // destroyed by a reference that no longer describes it.
+            let url = format!(
+                "{}?ifGenerationMatch={}",
+                store.object_address(&object_key),
+                gcs_encode(&version)
+            );
             let response = store.send_bodyless(Method::DELETE, &url).await?;
+            let status = response.status();
+            if status == StatusCode::PRECONDITION_FAILED {
+                return Err(CheckpointStoreError::new(
+                    "the checkpoint object was replaced since it was recorded",
+                ));
+            }
             // A missing object is the state the caller wanted, so it is not a failure.
-            if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
+            if !status.is_success() && status != StatusCode::NOT_FOUND {
                 return Err(CheckpointStoreError::new(format!(
-                    "the store refused to forget {url} with {status}: {body}"
+                    "the store refused to forget a checkpoint with {status}"
                 )));
             }
             let local = store.local_path(&reference)?;
@@ -474,34 +557,19 @@ impl CheckpointStore for GcsStore {
     }
 }
 
-fn verify_committed(
-    committed: &ObjectMetadata,
+struct Digests {
+    blake3: String,
+    md5: String,
     length: u64,
-    md5: &str,
-    object_key: &str,
-) -> Result<(), CheckpointStoreError> {
-    let size = committed
-        .size
-        .as_deref()
-        .and_then(|size| size.parse::<u64>().ok());
-    if size != Some(length) {
-        return Err(CheckpointStoreError::new(format!(
-            "the store committed a different size for {object_key}"
-        )));
-    }
-    if committed.md5_hash.as_deref() != Some(md5) {
-        return Err(CheckpointStoreError::new(format!(
-            "the store committed a different checksum for {object_key}"
-        )));
-    }
-    Ok(())
 }
 
-async fn file_md5(path: &Path) -> Result<String, CheckpointStoreError> {
+async fn file_digests(path: &Path) -> Result<Digests, CheckpointStoreError> {
     let mut file = File::open(path)
         .await
         .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
-    let mut hasher = Md5::new();
+    let mut blake3 = blake3::Hasher::new();
+    let mut md5 = Md5::new();
+    let mut length = 0u64;
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let read = file
@@ -511,9 +579,56 @@ async fn file_md5(path: &Path) -> Result<String, CheckpointStoreError> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        blake3.update(&buffer[..read]);
+        md5.update(&buffer[..read]);
+        length += read as u64;
     }
-    Ok(STANDARD.encode(hasher.finalize()))
+    Ok(Digests {
+        blake3: blake3.finalize().to_hex().to_string(),
+        md5: STANDARD.encode(md5.finalize()),
+        length,
+    })
+}
+
+/// The generation a committed object must carry: the provider's own immutable
+/// version token, without which a later read cannot be pinned. A response whose
+/// size or checksum differs from what was sent is refused.
+fn committed_generation(
+    committed: &ObjectMetadata,
+    length: u64,
+    md5: &str,
+) -> Result<String, CheckpointStoreError> {
+    let size = committed
+        .size
+        .as_deref()
+        .and_then(|size| size.parse::<u64>().ok());
+    if size != Some(length) {
+        return Err(CheckpointStoreError::new(
+            "the store committed a different size for the checkpoint",
+        ));
+    }
+    if committed.md5_hash.as_deref() != Some(md5) {
+        return Err(CheckpointStoreError::new(
+            "the store committed a different checksum for the checkpoint",
+        ));
+    }
+    committed
+        .generation
+        .as_deref()
+        .filter(|generation| !generation.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            CheckpointStoreError::new("the store committed no object generation for the checkpoint")
+        })
+}
+
+fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 /// Percent-encode one object name for the JSON API path. Unlike a URI path, a

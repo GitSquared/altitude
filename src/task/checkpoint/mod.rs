@@ -102,6 +102,11 @@ pub(crate) struct CheckpointChecksum {
     /// base64url SHA-256 the provider committed and enforces, for out-of-band.
     pub sha256: Option<String>,
     pub length: u64,
+    /// The provider's immutable version token for the object (a GCS object
+    /// generation), when it gives one. A read or delete names it so a replaced
+    /// object is refused rather than served or destroyed. Absent for stores
+    /// that have only one version of a name, such as the S3 path as written.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,11 +141,15 @@ impl CheckpointChecksum {
             fragment.push_str("&sha256=");
             fragment.push_str(sha256);
         }
+        if let Some(version) = &self.version {
+            fragment.push_str("&version=");
+            fragment.push_str(version);
+        }
         fragment
     }
 
     fn decode(fragment: &str) -> Option<Self> {
-        let (mut blake3, mut length, mut sha256) = (None, None, None);
+        let (mut blake3, mut length, mut sha256, mut version) = (None, None, None, None);
         for pair in fragment.split('&') {
             let (name, value) = pair.split_once('=')?;
             match name {
@@ -174,6 +183,17 @@ impl CheckpointChecksum {
                     }
                     sha256 = Some(value.to_owned());
                 }
+                "version" => {
+                    if version.is_some()
+                        || value.is_empty()
+                        || !value.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                        })
+                    {
+                        return None;
+                    }
+                    version = Some(value.to_owned());
+                }
                 _ => return None,
             }
         }
@@ -181,6 +201,7 @@ impl CheckpointChecksum {
             blake3: blake3?,
             length: length?,
             sha256,
+            version,
         })
     }
 }
@@ -583,28 +604,31 @@ mod tests {
 
     use super::{CheckpointChecksum, CheckpointRef};
 
-    fn checksum(sha256: Option<String>) -> CheckpointChecksum {
+    fn checksum(sha256: Option<String>, version: Option<String>) -> CheckpointChecksum {
         CheckpointChecksum {
             blake3: "a".repeat(64),
             sha256,
             length: 7,
+            version,
         }
     }
 
     #[test]
     fn a_valid_manifest_round_trips() {
         for sha256 in [None, Some(STANDARD.encode([0u8; 32]))] {
-            let reference = CheckpointRef::Blob {
-                store: "s3".into(),
-                key: "identity/task-1".into(),
-                checksum: Some(checksum(sha256)),
-            };
-            let rendered = reference.to_string();
-            assert_eq!(CheckpointRef::parse(&rendered), reference);
-            assert_eq!(
-                CheckpointRef::parse(&rendered).file_name().as_deref(),
-                Some("task-1")
-            );
+            for version in [None, Some("1723837424093123".to_owned())] {
+                let reference = CheckpointRef::Blob {
+                    store: "s3".into(),
+                    key: "identity/task-1".into(),
+                    checksum: Some(checksum(sha256.clone(), version)),
+                };
+                let rendered = reference.to_string();
+                assert_eq!(CheckpointRef::parse(&rendered), reference);
+                assert_eq!(
+                    CheckpointRef::parse(&rendered).file_name().as_deref(),
+                    Some("task-1")
+                );
+            }
         }
     }
 
@@ -619,6 +643,9 @@ mod tests {
             format!("s3:identity/task-1#blake3={hex}&length=7&blake3={hex}"),
             format!("s3:identity/task-1#blake3={hex}&length=7&unknown=1"),
             format!("s3:identity/task-1#blake3={hex}&length=7&sha256=not-base64"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&version="),
+            format!("s3:identity/task-1#blake3={hex}&length=7&version=a&b"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&version=ok&version=again"),
         ];
         for case in cases {
             let reference = CheckpointRef::parse(&case);

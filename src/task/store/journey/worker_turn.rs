@@ -303,13 +303,20 @@ impl WorkerTurnBinding<'_> {
             return Ok(SettleOutcome::Refused);
         };
         let reference = checkpoints.put(artifact, &key, true).await?;
-        // Carry the verified artifact with the reference, so a later cold boot
-        // restores against what was checked here and not against a fresh read.
-        let reference = reference.with_checksum(CheckpointChecksum {
-            blake3: receipt.digest.to_hex().to_string(),
-            sha256: None,
-            length: receipt.length,
-        });
+        // A store that produces the durable manifest from the bytes it stored
+        // (GCS) is recorded exactly as returned; one that does not (S3) gets the
+        // verified inline manifest. Either way a later cold boot restores against
+        // what was checked here and not against a fresh read.
+        let reference = if reference.checksum().is_some() {
+            reference
+        } else {
+            reference.with_checksum(CheckpointChecksum {
+                blake3: receipt.digest.to_hex().to_string(),
+                sha256: None,
+                length: receipt.length,
+                version: None,
+            })
+        };
         // Never remove the artifact here after a refused/ambiguous append: an
         // overlapping exact replay may have committed the same reference.
         let batch = self.settle_events(&turn_id, &reference, output);
@@ -342,10 +349,14 @@ impl WorkerTurnBinding<'_> {
             );
         }
         let turn_id = self.turn_id();
+        let version = reference
+            .checksum()
+            .and_then(|checksum| checksum.version.clone());
         let reference = reference.clone().with_checksum(CheckpointChecksum {
             blake3: receipt.digest.to_hex().to_string(),
             sha256: Some(sha256.to_owned()),
             length: receipt.length,
+            version,
         });
         let batch = self.settle_events(&turn_id, &reference, output);
         let outcome = self.settle(state, &batch).await?;
