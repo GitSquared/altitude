@@ -61,6 +61,24 @@ pub(crate) enum ChecksumAlgorithm {
     Md5,
 }
 
+/// How a stored checkpoint object's bytes are encoded. Raw is the legacy
+/// format and is never written into a reference, so old references stay
+/// byte-identical; a compressed object names its codec and expanded length
+/// explicitly so restore never guesses from a name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CapsuleCodec {
+    #[default]
+    Raw,
+    Zstd,
+}
+
+impl CapsuleCodec {
+    pub(crate) fn is_raw(&self) -> bool {
+        matches!(self, Self::Raw)
+    }
+}
+
 impl ChecksumAlgorithm {
     /// Whether `value` is a well-formed base64 checksum of this algorithm, so a
     /// malformed claim is refused before it reaches a request or a manifest.
@@ -188,6 +206,12 @@ pub(crate) struct CheckpointChecksum {
     /// reference. It is the provider's own checksum, never user metadata.
     pub md5: Option<String>,
     pub length: u64,
+    /// How the stored object's bytes are encoded. Raw omits both this and
+    /// `expanded_length` from the fragment, keeping legacy references stable.
+    pub codec: CapsuleCodec,
+    /// The uncompressed size of a compressed object, bounded separately at
+    /// restore so a decompression bomb cannot expand past the configured limit.
+    pub expanded_length: Option<u64>,
     /// The provider's immutable version token for the object (a GCS object
     /// generation), when it gives one. A read or delete names it so a replaced
     /// object is refused rather than served or destroyed. Absent for stores
@@ -231,6 +255,13 @@ impl CheckpointChecksum {
             fragment.push_str("&md5=");
             fragment.push_str(md5);
         }
+        if self.codec == CapsuleCodec::Zstd {
+            let expanded = self
+                .expanded_length
+                .expect("a zstd manifest carries its expanded length");
+            fragment.push_str("&codec=zstd&expanded=");
+            fragment.push_str(&expanded.to_string());
+        }
         if let Some(version) = &self.version {
             fragment.push_str("&version=");
             fragment.push_str(version);
@@ -264,6 +295,7 @@ impl CheckpointChecksum {
     fn decode(fragment: &str) -> Option<Self> {
         let (mut blake3, mut length, mut sha256, mut md5, mut version) =
             (None, None, None, None, None);
+        let (mut codec, mut expanded) = (None, None);
         for pair in fragment.split('&') {
             let (name, value) = pair.split_once('=')?;
             match name {
@@ -308,6 +340,26 @@ impl CheckpointChecksum {
                     }
                     md5 = Some(value.to_owned());
                 }
+                "codec" => {
+                    if codec.is_some() {
+                        return None;
+                    }
+                    codec = Some(match value {
+                        "raw" => CapsuleCodec::Raw,
+                        "zstd" => CapsuleCodec::Zstd,
+                        _ => return None,
+                    });
+                }
+                "expanded" => {
+                    if expanded.is_some() {
+                        return None;
+                    }
+                    let parsed = value.parse::<u64>().ok()?;
+                    if parsed == 0 {
+                        return None;
+                    }
+                    expanded = Some(parsed);
+                }
                 "version" => {
                     if version.is_some()
                         || value.is_empty()
@@ -327,11 +379,27 @@ impl CheckpointChecksum {
         if sha256.is_some() && md5.is_some() {
             return None;
         }
+        let length = length?;
+        let codec = codec.unwrap_or(CapsuleCodec::Raw);
+        match codec {
+            CapsuleCodec::Raw => {
+                if expanded.is_some() {
+                    return None;
+                }
+            }
+            CapsuleCodec::Zstd => {
+                if expanded.is_none_or(|expanded| expanded < length) {
+                    return None;
+                }
+            }
+        }
         Some(Self {
             blake3: blake3?,
-            length: length?,
+            length,
             sha256,
             md5,
+            codec,
+            expanded_length: expanded,
             version,
         })
     }
@@ -788,7 +856,9 @@ impl Checkpoints {
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    use super::{CheckpointChecksum, CheckpointRef, ChecksumAlgorithm, ProviderChecksum};
+    use super::{
+        CapsuleCodec, CheckpointChecksum, CheckpointRef, ChecksumAlgorithm, ProviderChecksum,
+    };
 
     fn checksum(
         sha256: Option<String>,
@@ -800,6 +870,8 @@ mod tests {
             sha256,
             md5,
             length: 7,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             version,
         }
     }
@@ -868,6 +940,21 @@ mod tests {
     }
 
     #[test]
+    fn a_zstd_manifest_records_codec_and_expanded_length() {
+        let mut zstd = checksum(None, Some(STANDARD.encode([0u8; 16])), None);
+        zstd.codec = CapsuleCodec::Zstd;
+        zstd.expanded_length = Some(21);
+        let reference = CheckpointRef::Blob {
+            store: "gcs".into(),
+            key: "identity/task-1".into(),
+            checksum: Some(zstd),
+        };
+        let rendered = reference.to_string();
+        assert!(rendered.contains("&codec=zstd&expanded=21"));
+        assert_eq!(CheckpointRef::parse(&rendered), reference);
+    }
+
+    #[test]
     fn a_recognized_but_malformed_manifest_fails_closed() {
         let hex = "a".repeat(64);
         let md5 = STANDARD.encode([0u8; 16]);
@@ -886,6 +973,14 @@ mod tests {
             format!("s3:identity/task-1#blake3={hex}&length=7&version="),
             format!("s3:identity/task-1#blake3={hex}&length=7&version=a&b"),
             format!("s3:identity/task-1#blake3={hex}&length=7&version=ok&version=again"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=lz4"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&expanded=21"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=raw&expanded=21"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=0"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=6"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=21&codec=zstd"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=21&expanded=22"),
         ];
         for case in cases {
             let reference = CheckpointRef::parse(&case);

@@ -45,6 +45,7 @@ use tokio::{
     net::TcpListener,
     spawn,
     task::{JoinHandle, spawn_blocking},
+    time::sleep,
 };
 use uuid::Uuid;
 
@@ -55,9 +56,9 @@ use crate::{
     task::{
         TaskDraft, TaskHistoryEvent, TaskState,
         checkpoint::{
-            AccessToken, AccessTokenProvider, BlobSigner, CheckpointRef, CheckpointStoreError,
-            CheckpointTransfer, Checkpoints, ChecksumAlgorithm, GcsConfig, GcsStore,
-            TransferDirection, TransferMethod,
+            AccessToken, AccessTokenProvider, BlobSigner, CapsuleCodec, CheckpointRef,
+            CheckpointStoreError, CheckpointTransfer, Checkpoints, ChecksumAlgorithm, GcsConfig,
+            GcsStore, TransferDirection, TransferMethod,
         },
         store::{WorkerOutput, WorkerTurnBinding},
     },
@@ -113,6 +114,8 @@ struct FakeGcs {
     generations: Arc<AtomicU64>,
     key: Arc<RsaKeyPair>,
     objects_dir: Arc<tempfile::TempDir>,
+    throttle_bps: Arc<AtomicU64>,
+    latency_ms: Arc<AtomicU64>,
 }
 
 impl FakeGcs {
@@ -124,7 +127,14 @@ impl FakeGcs {
             generations: Arc::new(AtomicU64::new(1)),
             key: Arc::new(key),
             objects_dir: Arc::new(tempfile::tempdir().unwrap()),
+            throttle_bps: Arc::new(AtomicU64::new(0)),
+            latency_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn set_throttle(&self, bytes_per_second: u64, latency_ms: u64) {
+        self.throttle_bps.store(bytes_per_second, Ordering::Relaxed);
+        self.latency_ms.store(latency_ms, Ordering::Relaxed);
     }
 
     fn object_keys(&self) -> Vec<String> {
@@ -363,9 +373,24 @@ fn verify_signature(
         .map_err(|_| StatusCode::FORBIDDEN)
 }
 
+async fn pace(started: Instant, bytes: u64, bytes_per_second: u64) {
+    if bytes_per_second == 0 {
+        return;
+    }
+    let expected = Duration::from_secs_f64(bytes as f64 / bytes_per_second as f64);
+    if let Some(remaining) = expected.checked_sub(started.elapsed()) {
+        sleep(remaining).await;
+    }
+}
+
 /// Write a request body to `path` while hashing it, so a multi-gigabyte upload
 /// costs one fixed buffer rather than the whole object in memory.
-async fn stream_body_to_file(body: Body, path: &Path) -> Result<(u64, String), StatusCode> {
+async fn stream_body_to_file(
+    body: Body,
+    path: &Path,
+    bytes_per_second: u64,
+) -> Result<(u64, String), StatusCode> {
+    let started = Instant::now();
     let mut file = File::create(path)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -379,6 +404,7 @@ async fn stream_body_to_file(body: Body, path: &Path) -> Result<(u64, String), S
         file.write_all(&chunk)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        pace(started, length, bytes_per_second).await;
     }
     file.flush()
         .await
@@ -387,15 +413,18 @@ async fn stream_body_to_file(body: Body, path: &Path) -> Result<(u64, String), S
 }
 
 /// Stream a stored object back in fixed buffers, never holding it in memory.
-fn file_body(file: File) -> Body {
-    let stream = stream::try_unfold(file, |mut file| async move {
+fn file_body(file: File, bytes_per_second: u64) -> Body {
+    let started = Instant::now();
+    let stream = stream::try_unfold((file, 0u64), move |(mut file, sent)| async move {
         let mut buffer = vec![0u8; 64 * 1024];
         let read = file.read(&mut buffer).await?;
         if read == 0 {
             return Ok::<_, io::Error>(None);
         }
+        let sent = sent + read as u64;
+        pace(started, sent, bytes_per_second).await;
         buffer.truncate(read);
-        Ok(Some((Bytes::from(buffer), file)))
+        Ok(Some((Bytes::from(buffer), (file, sent))))
     });
     Body::from_stream(stream)
 }
@@ -407,6 +436,10 @@ async fn dispatch(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let latency = gcs.latency_ms.load(Ordering::Relaxed);
+    if latency > 0 {
+        sleep(Duration::from_millis(latency)).await;
+    }
     let path = uri.path().to_owned();
     if let Some(rest) = path.strip_prefix("/storage/v1/b/") {
         return json_api(&gcs, &method, rest, &uri, &headers).await;
@@ -444,7 +477,8 @@ async fn upload_api(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let path = gcs.object_path();
-    let (length, computed) = match stream_body_to_file(body, &path).await {
+    let throttle = gcs.throttle_bps.load(Ordering::Relaxed);
+    let (length, computed) = match stream_body_to_file(body, &path, throttle).await {
         Ok(written) => written,
         Err(status) => return status.into_response(),
     };
@@ -522,9 +556,10 @@ async fn json_api(
                 let Ok(file) = File::open(&stored.path).await else {
                     return StatusCode::NOT_FOUND.into_response();
                 };
+                let throttle = gcs.throttle_bps.load(Ordering::Relaxed);
                 return (
                     [("content-type", "application/octet-stream")],
-                    file_body(file),
+                    file_body(file, throttle),
                 )
                     .into_response();
             }
@@ -567,7 +602,8 @@ async fn signed_api(
             // The provider validates the body against the Content-MD5 the
             // signature bound, streaming it so the checkpoint is never held.
             let file = gcs.object_path();
-            let (_, computed) = match stream_body_to_file(body, &file).await {
+            let throttle = gcs.throttle_bps.load(Ordering::Relaxed);
+            let (_, computed) = match stream_body_to_file(body, &file, throttle).await {
                 Ok(written) => written,
                 Err(status) => return status.into_response(),
             };
@@ -620,9 +656,10 @@ async fn signed_api(
             let Ok(file) = File::open(&stored.path).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            let throttle = gcs.throttle_bps.load(Ordering::Relaxed);
             (
                 [("content-type", "application/octet-stream")],
-                file_body(file),
+                file_body(file, throttle),
             )
                 .into_response()
         }
@@ -670,7 +707,7 @@ impl Drop for Fixture {
     }
 }
 
-fn settings_with_max(out_of_band: bool, max_checkpoint_bytes: u64) -> ServeSettings {
+fn settings_with(out_of_band: bool, max_checkpoint_bytes: u64, compression: bool) -> ServeSettings {
     ServeSettings {
         workers: Some(WorkersSettings {
             https_url: Some("https://coordinator.example/worker".into()),
@@ -693,6 +730,7 @@ fn settings_with_max(out_of_band: bool, max_checkpoint_bytes: u64) -> ServeSetti
             prefix: Some("altitude".into()),
             reference_label: None,
             out_of_band,
+            compression,
             max_checkpoint_bytes,
             transfer_lifetime_secs: 300,
         }),
@@ -728,6 +766,14 @@ async fn fixture_with(out_of_band: bool) -> Fixture {
 }
 
 async fn fixture_with_max(out_of_band: bool, max_checkpoint_bytes: u64) -> Fixture {
+    fixture_with_options(out_of_band, max_checkpoint_bytes, false).await
+}
+
+async fn fixture_with_options(
+    out_of_band: bool,
+    max_checkpoint_bytes: u64,
+    compression: bool,
+) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let config = Config::at(
         root.path().join("config"),
@@ -736,7 +782,7 @@ async fn fixture_with_max(out_of_band: bool, max_checkpoint_bytes: u64) -> Fixtu
     )
     .serve();
     let (gcs, endpoint, server) = start_fake_gcs().await;
-    let settings = settings_with_max(out_of_band, max_checkpoint_bytes);
+    let settings = settings_with(out_of_band, max_checkpoint_bytes, compression);
     let checkpoints = checkpoints(&endpoint, &config.capsules_dir(), out_of_band);
     let state = TaskState::open(&config, None).await.unwrap();
     let task = state
@@ -925,6 +971,8 @@ async fn recorded_checkpoint(
             blake3: blake3.clone(),
             sha256: None,
             md5: Some(checksum.clone()),
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1017,6 +1065,8 @@ async fn a_large_checkpoint_moves_through_an_authenticated_gcs_capability() {
             blake3: blake3.clone(),
             sha256: None,
             md5: Some(checksum.clone()),
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest: output_digest.clone(),
         }),
     };
@@ -1091,7 +1141,7 @@ async fn a_large_checkpoint_moves_through_an_authenticated_gcs_capability() {
     let restored = directory.path().join("restored.capsule");
     // The native restore helper, not a raw download: it validates the capability
     // against the offer and streams the durable BLAKE3 check while it writes.
-    super::https::restore_out_of_band(&client, &download, &handle, &restored)
+    super::https::restore_out_of_band(&client, &download, &handle, &restored, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1193,6 +1243,8 @@ async fn a_download_claim_that_does_not_match_the_durable_manifest_is_refused() 
             blake3,
             sha256: None,
             md5: Some(checksum.clone()),
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest: output_digest(&resumable_output()),
         }),
     };
@@ -1274,6 +1326,8 @@ async fn a_replaced_object_is_refused_after_a_cold_boot() {
             blake3,
             sha256: None,
             md5: Some(checksum),
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1383,7 +1437,7 @@ async fn a_provider_valid_object_with_a_wrong_blake3_is_refused() {
     let destination = directory.path().join("wrong-blake3.capsule");
     let client = reqwest::Client::builder().build().unwrap();
     assert!(
-        super::https::restore_out_of_band(&client, &download, &handle, &destination)
+        super::https::restore_out_of_band(&client, &download, &handle, &destination, None)
             .await
             .is_err()
     );
@@ -1550,7 +1604,7 @@ async fn an_md5_handle_without_a_durable_blake3_is_refused() {
         handle.digest = digest.clone();
         let destination = directory.path().join(format!("missing-{index}.capsule"));
         assert!(
-            super::https::restore_out_of_band(&client, &download, &handle, &destination)
+            super::https::restore_out_of_band(&client, &download, &handle, &destination, None)
                 .await
                 .is_err(),
             "a durable BLAKE3 of {digest:?} must be refused"
@@ -1858,6 +1912,8 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
             blake3: blake3.clone(),
             sha256: None,
             md5: Some(checksum.clone()),
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1905,7 +1961,7 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     .expect("the coordinator grants a download capability");
     let restored = directory.path().join("restored.capsule");
     let restore_started = Instant::now();
-    super::https::restore_out_of_band(&client, &download, &handle, &restored)
+    super::https::restore_out_of_band(&client, &download, &handle, &restored, None)
         .await
         .unwrap();
     let restore_secs = restore_started.elapsed().as_secs_f64();
@@ -1987,6 +2043,596 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
     );
 }
 
+fn leftover_temps(directory: &Path, prefix: &str) -> Vec<PathBuf> {
+    std_fs::read_dir(directory)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+async fn write_native_archive(directory: &Path, large: u64) -> PathBuf {
+    let tree = directory.join("tree");
+    build_source_tree(&tree, large).await.unwrap();
+    let archive = directory.join("checkpoint.capsule");
+    let archive_for_build = archive.clone();
+    spawn_blocking(move || build_archive(&tree, &archive_for_build))
+        .await
+        .unwrap()
+        .unwrap();
+    archive
+}
+
+fn compression(max_bytes: u64) -> Option<worker_turn::CheckpointCompression> {
+    Some(worker_turn::CheckpointCompression { max_bytes })
+}
+
+async fn upload_prepared(
+    fixture: &Fixture,
+    prepared: &super::https::PreparedUpload,
+) -> CheckpointTransfer {
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let upload = grant(
+        fixture,
+        upload_claim(
+            fixture,
+            prepared.length,
+            prepared.blake3.clone(),
+            prepared.checksum.clone(),
+            output_digest,
+        ),
+    )
+    .await
+    .expect("an upload capability");
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &upload, &prepared.path)
+        .await
+        .unwrap();
+    upload
+}
+
+fn out_of_band_completion(
+    task: &str,
+    output_digest: String,
+    length: u64,
+    blake3: String,
+    checksum: String,
+    codec: CapsuleCodec,
+    expanded_length: Option<u64>,
+) -> Completion {
+    Completion {
+        task: task.to_owned(),
+        output: resumable_output(),
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256: None,
+            md5: Some(checksum),
+            codec,
+            expanded_length,
+            output_digest,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_checkpoint_round_trips_and_replays() {
+    let max = 16 * 1024 * 1024;
+    let fixture = fixture_with_options(true, max, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let source = write_native_archive(workdir.path(), 4 * 1024 * 1024).await;
+    let raw_len = std_fs::metadata(&source).unwrap().len();
+    let prepared =
+        super::https::prepare_out_of_band_upload(&source, ChecksumAlgorithm::Md5, compression(max))
+            .await
+            .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Zstd);
+    assert_eq!(prepared.expanded_length, Some(raw_len));
+    assert!(prepared.length < raw_len);
+    let length = prepared.length;
+    let blake3 = prepared.blake3.clone();
+    let checksum = prepared.checksum.clone();
+    let output_digest = output_digest(&resumable_output());
+    upload_prepared(&fixture, &prepared).await;
+    drop(prepared);
+    assert!(
+        leftover_temps(workdir.path(), "checkpoint-zstd-").is_empty(),
+        "compression temp is cleaned after upload"
+    );
+    let completion = out_of_band_completion(
+        &fixture.task,
+        output_digest,
+        length,
+        blake3,
+        checksum.clone(),
+        CapsuleCodec::Zstd,
+        Some(raw_len),
+    );
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    let recorded = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .expect("a durable reference");
+    assert!(recorded.contains("codec=zstd&expanded="), "{recorded}");
+    assert!(
+        recorded.contains(&format!("expanded={raw_len}")),
+        "{recorded}"
+    );
+
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert_eq!(handle.codec, CapsuleCodec::Zstd);
+    assert_eq!(handle.expanded_length, Some(raw_len));
+    assert!(offer.compression.is_some());
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = restored_dir.path().join("restored.capsule");
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::restore_out_of_band(
+        &client,
+        &download,
+        &handle,
+        &restored,
+        offer.compression.map(|compression| compression.max_bytes),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std_fs::read(&restored).unwrap(),
+        std_fs::read(&source).unwrap()
+    );
+    assert!(
+        leftover_temps(restored_dir.path(), "checkpoint-download-").is_empty(),
+        "restore staged temp is cleaned"
+    );
+    let restored_tree = tempfile::tempdir().unwrap();
+    unpack_archive(&restored, restored_tree.path()).unwrap();
+    assert_eq!(
+        std_fs::read(restored_tree.path().join("root/state.json")).unwrap(),
+        ROOT_STATE
+    );
+    assert_eq!(
+        std_fs::read(restored_tree.path().join("checkout/tracked.txt")).unwrap(),
+        TRACKED_FILE
+    );
+    assert_eq!(
+        std_fs::read(restored_tree.path().join("checkout/untracked.txt")).unwrap(),
+        UNTRACKED_FILE
+    );
+    assert_eq!(
+        file_blake3(&restored_tree.path().join("checkout/large.bin")).await,
+        file_blake3(&workdir.path().join("tree/checkout/large.bin")).await
+    );
+
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    assert_eq!(settlements(&fixture).await, 1, "one settlement");
+    let mut conflicting = completion.clone();
+    conflicting
+        .capsule_out_of_band
+        .as_mut()
+        .unwrap()
+        .expanded_length = Some(raw_len + 1);
+    assert!(finish(&fixture, &conflicting).await.is_none());
+    assert_eq!(settlements(&fixture).await, 1, "still one settlement");
+}
+
+#[tokio::test]
+async fn an_incompressible_checkpoint_stays_raw_and_restores_with_compression_on() {
+    let max = 16 * 1024 * 1024;
+    let fixture = fixture_with_options(true, max, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let source = workdir.path().join("entropy.capsule");
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut body = vec![0u8; 2 * 1024 * 1024];
+    for chunk in body.chunks_mut(8) {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    fs::write(&source, &body).await.unwrap();
+    let prepared =
+        super::https::prepare_out_of_band_upload(&source, ChecksumAlgorithm::Md5, compression(max))
+            .await
+            .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Raw);
+    assert_eq!(prepared.expanded_length, None);
+    assert_eq!(prepared.length, body.len() as u64);
+    let output_digest = output_digest(&resumable_output());
+    let length = prepared.length;
+    let blake3 = prepared.blake3.clone();
+    let checksum = prepared.checksum.clone();
+    upload_prepared(&fixture, &prepared).await;
+    drop(prepared);
+    let completion = out_of_band_completion(
+        &fixture.task,
+        output_digest,
+        length,
+        blake3,
+        checksum.clone(),
+        CapsuleCodec::Raw,
+        None,
+    );
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    let recorded = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .expect("a durable reference");
+    assert!(!recorded.contains("codec="), "{recorded}");
+    assert!(!recorded.contains("expanded="), "{recorded}");
+
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert_eq!(handle.codec, CapsuleCodec::Raw);
+    assert_eq!(handle.expanded_length, None);
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = restored_dir.path().join("restored.capsule");
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::restore_out_of_band(
+        &client,
+        &download,
+        &handle,
+        &restored,
+        offer.compression.map(|compression| compression.max_bytes),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std_fs::read(&restored).unwrap(), body);
+}
+
+#[tokio::test]
+async fn finish_refuses_inconsistent_compression_metadata() {
+    let max = 16 * 1024 * 1024;
+    let mut fixture = fixture_with_options(true, max, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let source = write_native_archive(workdir.path(), 4 * 1024 * 1024).await;
+    let raw_len = std_fs::metadata(&source).unwrap().len();
+    let prepared =
+        super::https::prepare_out_of_band_upload(&source, ChecksumAlgorithm::Md5, compression(max))
+            .await
+            .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Zstd);
+    let length = prepared.length;
+    let blake3 = prepared.blake3.clone();
+    let checksum = prepared.checksum.clone();
+    upload_prepared(&fixture, &prepared).await;
+    drop(prepared);
+    let make = |codec, expanded_length| {
+        out_of_band_completion(
+            &fixture.task,
+            output_digest(&resumable_output()),
+            length,
+            blake3.clone(),
+            checksum.clone(),
+            codec,
+            expanded_length,
+        )
+    };
+    for (codec, expanded_length) in [
+        (CapsuleCodec::Raw, Some(raw_len)),
+        (CapsuleCodec::Zstd, None),
+        (CapsuleCodec::Zstd, Some(length)),
+        (CapsuleCodec::Zstd, Some(max + 1)),
+    ] {
+        assert!(
+            finish(&fixture, &make(codec, expanded_length))
+                .await
+                .is_none(),
+            "{codec:?} {expanded_length:?} must be refused"
+        );
+        assert_eq!(settlements(&fixture).await, 0);
+    }
+    let mut unknown = serde_json::to_value(make(CapsuleCodec::Zstd, Some(raw_len))).unwrap();
+    unknown["capsule_out_of_band"]["codec"] = serde_json::json!("lz4");
+    assert!(serde_json::from_value::<Completion>(unknown).is_err());
+    fixture.settings.checkpoints.as_mut().unwrap().compression = false;
+    assert!(
+        finish(&fixture, &make(CapsuleCodec::Zstd, Some(raw_len)))
+            .await
+            .is_none(),
+        "a zstd completion is refused unless compression is enabled"
+    );
+    assert_eq!(settlements(&fixture).await, 0);
+    fixture.settings.checkpoints.as_mut().unwrap().compression = true;
+    assert_eq!(
+        finish(&fixture, &make(CapsuleCodec::Zstd, Some(raw_len)))
+            .await
+            .as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    assert_eq!(settlements(&fixture).await, 1);
+}
+
+async fn compressed_checkpoint_for(fixture: &Fixture, workdir: &Path) -> (u64, String) {
+    let source = write_native_archive(workdir, 4 * 1024 * 1024).await;
+    let raw_len = std_fs::metadata(&source).unwrap().len();
+    let prepared = super::https::prepare_out_of_band_upload(
+        &source,
+        ChecksumAlgorithm::Md5,
+        compression(16 * 1024 * 1024),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Zstd);
+    let length = prepared.length;
+    let blake3 = prepared.blake3.clone();
+    let checksum = prepared.checksum.clone();
+    upload_prepared(fixture, &prepared).await;
+    drop(prepared);
+    let completion = out_of_band_completion(
+        &fixture.task,
+        output_digest(&resumable_output()),
+        length,
+        blake3,
+        checksum.clone(),
+        CapsuleCodec::Zstd,
+        Some(raw_len),
+    );
+    assert_eq!(
+        finish(fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    (length, checksum)
+}
+
+#[tokio::test]
+async fn compressed_restore_refuses_oversized_or_inconsistent_handles() {
+    let fixture = fixture_with_options(true, 16 * 1024 * 1024, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let (length, checksum) = compressed_checkpoint_for(&fixture, workdir.path()).await;
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    let client = reqwest::Client::builder().build().unwrap();
+    for (label, bad_handle, max_expanded) in [
+        (
+            "oversized",
+            {
+                let mut bad = handle.clone();
+                bad.expanded_length = Some(16 * 1024 * 1024 + 1);
+                bad
+            },
+            Some(16 * 1024 * 1024),
+        ),
+        ("not offered", handle.clone(), None),
+        (
+            "raw with expanded length",
+            {
+                let mut bad = handle.clone();
+                bad.codec = CapsuleCodec::Raw;
+                bad
+            },
+            Some(16 * 1024 * 1024),
+        ),
+    ] {
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored = restored_dir.path().join("restored.capsule");
+        assert!(
+            super::https::restore_out_of_band(
+                &client,
+                &download,
+                &bad_handle,
+                &restored,
+                max_expanded,
+            )
+            .await
+            .is_err(),
+            "{label} must be refused"
+        );
+        assert!(!restored.exists(), "{label} wrote a destination");
+        assert!(leftover_temps(restored_dir.path(), "checkpoint-download-").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn compressed_restore_enforces_the_declared_expanded_length() {
+    let max = 16 * 1024 * 1024;
+    let fixture = fixture_with_options(true, max, true).await;
+    let workdir = tempfile::tempdir().unwrap();
+    let source = write_native_archive(workdir.path(), 4 * 1024 * 1024).await;
+    let raw_len = std_fs::metadata(&source).unwrap().len();
+    let prepared =
+        super::https::prepare_out_of_band_upload(&source, ChecksumAlgorithm::Md5, compression(max))
+            .await
+            .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Zstd);
+    let length = prepared.length;
+    let claimed = length + 1;
+    assert!(claimed < raw_len);
+    let blake3 = prepared.blake3.clone();
+    let checksum = prepared.checksum.clone();
+    upload_prepared(&fixture, &prepared).await;
+    drop(prepared);
+    let completion = out_of_band_completion(
+        &fixture.task,
+        output_digest(&resumable_output()),
+        length,
+        blake3,
+        checksum.clone(),
+        CapsuleCodec::Zstd,
+        Some(claimed),
+    );
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert_eq!(handle.expanded_length, Some(claimed));
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = restored_dir.path().join("restored.capsule");
+    let client = reqwest::Client::builder().build().unwrap();
+    assert!(
+        super::https::restore_out_of_band(&client, &download, &handle, &restored, Some(max),)
+            .await
+            .is_err()
+    );
+    assert!(!restored.exists(), "no partial destination is left");
+    assert!(leftover_temps(restored_dir.path(), "checkpoint-download-").is_empty());
+}
+
+#[tokio::test]
+async fn a_truncated_or_corrupt_compressed_object_fails_closed_and_cleans_up() {
+    let max = 16 * 1024 * 1024;
+    for corrupt in [false, true] {
+        let fixture = fixture_with_options(true, max, true).await;
+        let workdir = tempfile::tempdir().unwrap();
+        let source = write_native_archive(workdir.path(), 4 * 1024 * 1024).await;
+        let raw_len = std_fs::metadata(&source).unwrap().len();
+        let prepared = super::https::prepare_out_of_band_upload(
+            &source,
+            ChecksumAlgorithm::Md5,
+            compression(max),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.codec, CapsuleCodec::Zstd);
+        let mut bytes = std_fs::read(&prepared.path).unwrap();
+        drop(prepared);
+        if corrupt {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0xff;
+        } else {
+            bytes.truncate(bytes.len() / 2);
+        }
+        let stored = workdir.path().join("stored.bin");
+        std_fs::write(&stored, &bytes).unwrap();
+        let (length, blake3, checksum) =
+            super::https::capsule_digest(&stored, ChecksumAlgorithm::Md5)
+                .await
+                .unwrap();
+        let output_digest = output_digest(&resumable_output());
+        let upload = grant(
+            &fixture,
+            upload_claim(
+                &fixture,
+                length,
+                blake3.clone(),
+                checksum.clone(),
+                output_digest.clone(),
+            ),
+        )
+        .await
+        .expect("an upload capability");
+        let client = reqwest::Client::builder().build().unwrap();
+        super::https::upload_transfer(&client, &upload, &stored)
+            .await
+            .unwrap();
+        let completion = out_of_band_completion(
+            &fixture.task,
+            output_digest,
+            length,
+            blake3,
+            checksum.clone(),
+            CapsuleCodec::Zstd,
+            Some(raw_len),
+        );
+        assert_eq!(
+            finish(&fixture, &completion).await.as_deref(),
+            Some(fixture.turn.as_str())
+        );
+        let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+        let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+        let download = worker_turn::transfer(
+            &fixture.settings,
+            &reopened,
+            &worker,
+            &fixture.audience,
+            &key.public().to_string(),
+            &download_claim(&fixture, &offer.turn, length, checksum),
+            &fixture.checkpoints,
+        )
+        .await
+        .unwrap()
+        .expect("a download capability");
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored = restored_dir.path().join("restored.capsule");
+        assert!(
+            super::https::restore_out_of_band(&client, &download, &handle, &restored, Some(max),)
+                .await
+                .is_err(),
+            "corrupt={corrupt} must be refused"
+        );
+        assert!(!restored.exists(), "no partial destination is left");
+        assert!(leftover_temps(restored_dir.path(), "checkpoint-download-").is_empty());
+    }
+}
+
 /// A reproducible latency benchmark for the native checkpoint pipeline, opt-in
 /// and never run by default CI. It builds one of three workspace fixtures
 /// (compressible source-like text, incompressible seeded entropy, or the
@@ -2000,22 +2646,31 @@ async fn a_multi_gigabyte_checkpoint_transfers_and_restores() {
 /// digest was mainly that.
 /// `cargo test --release --locked --bin altitude checkpoint_latency_benchmark -- --ignored --nocapture --test-threads=1`
 /// with `ALTITUDE_BENCH_BYTES`, `ALTITUDE_BENCH_FIXTURE` (`mixed`, `entropy`,
-/// `repeating`) and optional `ALTITUDE_BENCH_FILES`.
+/// `repeating`) and optional `ALTITUDE_BENCH_FILES`, `ALTITUDE_BENCH_COMPRESSION`
+/// (`1`/`true` opts into the zstd path), `ALTITUDE_BENCH_BANDWIDTH` (bytes per
+/// second) / `ALTITUDE_BENCH_LATENCY_MS` (per-request delay) to throttle the
+/// local store fixture, and `ALTITUDE_BENCH_LABEL`.
+/// `fixture_secs` is only tree preparation and `pack_secs` is only the tar build.
 ///
-/// 512 MiB baseline, release, 1 vCPU loopback, 2026-12-30:
-/// - mixed: archive 536909312 B; pack 2.65s, digest 1.33s, upload 2.55s,
-///   restore 2.49s, extract 1.05s, wall 17.69s, peak RSS 39 MiB; zstd level 1
-///   ratio 0.402 in 3.11s, level 3 ratio 0.389 in 4.27s.
-/// - entropy: archive 536880640 B; pack 1.58s, digest 1.29s, upload 2.53s,
-///   restore 2.21s, extract 1.02s, wall 13.72s, peak RSS 37 MiB; zstd level 1
-///   and level 3 ratio 1.000 in 2.11s and 2.79s.
+/// Release 512 MiB, 1 vCPU, 2026-12-30 (fixture_secs excluded from production
+/// phases; seeded content is deterministic, tar mtimes are not):
+/// - local loopback: mixed raw save+restore 5.90s / 536,909,312 B / RSS 40 MiB;
+///   mixed zstd save+restore 7.16s / 215,912,219 B stored / RSS 50 MiB; entropy
+///   raw 6.05s / 536,909,312 B / RSS 40 MiB; entropy zstd falls back raw 5.90s /
+///   536,909,312 B / RSS 40 MiB.
+/// - throttled store fixture at 16 MiB/s (16,777,216 B/s): mixed raw save+restore
+///   65.33s (upload 32.01s, restore 32.00s) / 536,909,312 B / RSS 39 MiB; mixed
+///   zstd save+restore 31.20s (compress+digest 4.09s, upload 12.88s, restore
+///   14.22s) / 215,980,984 B / RSS 55 MiB (34.13s less and 59.8% fewer bytes);
+///   entropy raw 65.34s / 536,909,312 B / RSS 40 MiB; entropy zstd falls back
+///   raw 65.34s / same / RSS 39 MiB.
 mod benchmark {
     use async_compression::{Level, tokio::write::ZstdEncoder};
     use std::{env, io, iter::repeat_n, path::Path, time::Instant};
 
     use tokio::{
         fs::File,
-        io::{AsyncWriteExt, copy},
+        io::{AsyncReadExt, AsyncWriteExt, copy},
         task::spawn_blocking,
     };
 
@@ -2209,6 +2864,32 @@ mod benchmark {
         Ok(std_fs::metadata(output)?.len())
     }
 
+    const MAX_BENCH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    const MAX_BENCH_FILES: u64 = 100_000;
+
+    async fn file_blake3(path: &Path) -> io::Result<String> {
+        let mut file = File::open(path).await?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = file.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    fn env_u64(name: &str, default: u64) -> u64 {
+        match env::var(name) {
+            Ok(value) => value
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} is not a number: {value}")),
+            Err(_) => default,
+        }
+    }
+
     #[tokio::test]
     #[ignore = "opt-in latency benchmark: set ALTITUDE_BENCH_BYTES and run with --ignored"]
     async fn checkpoint_latency_benchmark() {
@@ -2219,22 +2900,38 @@ mod benchmark {
         let target: u64 = requested
             .parse()
             .unwrap_or_else(|_| panic!("ALTITUDE_BENCH_BYTES is not a byte count: {requested}"));
+        assert!(
+            (1..=MAX_BENCH_BYTES).contains(&target),
+            "ALTITUDE_BENCH_BYTES must be between 1 and {MAX_BENCH_BYTES}, not {target}"
+        );
         let kind = env::var("ALTITUDE_BENCH_FIXTURE").unwrap_or_else(|_| "mixed".to_owned());
-        let files: u64 = env::var("ALTITUDE_BENCH_FILES")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(64);
+        assert!(
+            matches!(kind.as_str(), "mixed" | "entropy" | "repeating"),
+            "ALTITUDE_BENCH_FIXTURE must be mixed, entropy or repeating, not {kind}"
+        );
+        let files = env_u64("ALTITUDE_BENCH_FILES", 64);
+        assert!(
+            (1..=target.min(MAX_BENCH_FILES)).contains(&files),
+            "ALTITUDE_BENCH_FILES must be between 1 and min(bytes, {MAX_BENCH_FILES}), not {files}"
+        );
+        let compress = match env::var("ALTITUDE_BENCH_COMPRESSION") {
+            Ok(value) => matches!(value.as_str(), "1" | "true"),
+            Err(_) => false,
+        };
+        let bandwidth = env_u64("ALTITUDE_BENCH_BANDWIDTH", 0);
+        let latency_ms = env_u64("ALTITUDE_BENCH_LATENCY_MS", 0);
         let label = env::var("ALTITUDE_BENCH_LABEL").unwrap_or_else(|_| kind.clone());
 
         let directory = tempfile::Builder::new()
             .prefix("altitude-bench-")
             .tempdir()
             .unwrap();
-        let fixture = fixture_with_max(true, target.saturating_mul(4)).await;
+        let fixture = fixture_with_options(true, target.saturating_mul(4), compress).await;
+        fixture.gcs.set_throttle(bandwidth, latency_ms);
         preflight(&[
             (
                 directory.path().to_owned(),
-                target.saturating_mul(4).saturating_add(STRESS_SMALL_BYTES),
+                target.saturating_mul(5).saturating_add(STRESS_SMALL_BYTES),
             ),
             (
                 fixture.gcs.objects_dir.path().to_owned(),
@@ -2251,11 +2948,13 @@ mod benchmark {
             .unwrap();
 
         let tree = directory.path().join("tree");
-        let pack_started = Instant::now();
+        let fixture_started = Instant::now();
         build_benchmark_tree(&tree, &kind, target, files)
             .await
             .unwrap();
+        let fixture_secs = fixture_started.elapsed().as_secs_f64();
         let archive = directory.path().join("checkpoint.capsule");
+        let pack_started = Instant::now();
         let tree_for_archive = tree.clone();
         let archive_for_build = archive.clone();
         spawn_blocking(move || build_archive(&tree_for_archive, &archive_for_build))
@@ -2264,6 +2963,7 @@ mod benchmark {
             .unwrap();
         let pack_secs = pack_started.elapsed().as_secs_f64();
         let archive_len = std_fs::metadata(&archive).unwrap().len();
+        let source_blake3 = file_blake3(&archive).await.unwrap();
 
         let compressed = directory.path().join("level.zst");
         let level1_started = Instant::now();
@@ -2278,12 +2978,33 @@ mod benchmark {
         let level3_secs = level3_started.elapsed().as_secs_f64();
         let _ = std_fs::remove_file(&compressed);
 
+        let compression_permission = if compress {
+            fixture.settings.checkpoints.as_ref().map(|checkpoints| {
+                worker_turn::CheckpointCompression {
+                    max_bytes: checkpoints.max_checkpoint_bytes,
+                }
+            })
+        } else {
+            None
+        };
         let digest_started = Instant::now();
-        let (length, blake3, checksum) = https::capsule_digest(&archive, ChecksumAlgorithm::Md5)
-            .await
-            .unwrap();
+        let prepared = https::prepare_out_of_band_upload(
+            &archive,
+            ChecksumAlgorithm::Md5,
+            compression_permission,
+        )
+        .await
+        .unwrap();
         let digest_secs = digest_started.elapsed().as_secs_f64();
-        assert_eq!(length, archive_len);
+        let length = prepared.length;
+        let blake3 = prepared.blake3.clone();
+        let checksum = prepared.checksum.clone();
+        let codec = prepared.codec;
+        let expanded_length = prepared.expanded_length;
+        assert!(length > 0 && length <= archive_len);
+        if compress && archive_len > 0 {
+            assert_eq!(codec == CapsuleCodec::Zstd, expanded_length.is_some());
+        }
 
         let output = resumable_output();
         let output_digest = output_digest(&output);
@@ -2300,10 +3021,11 @@ mod benchmark {
         .await
         .expect("the coordinator grants an upload capability");
         let upload_started = Instant::now();
-        https::upload_transfer(&client, &upload, &archive)
+        https::upload_transfer(&client, &upload, &prepared.path)
             .await
             .unwrap();
         let upload_secs = upload_started.elapsed().as_secs_f64();
+        drop(prepared);
 
         let completion = Completion {
             task: fixture.task.clone(),
@@ -2315,17 +3037,38 @@ mod benchmark {
                 blake3: blake3.clone(),
                 sha256: None,
                 md5: Some(checksum.clone()),
+                codec,
+                expanded_length,
                 output_digest,
             }),
         };
         let envelope = serde_json::to_vec(&completion).unwrap().len();
+        let finish_started = Instant::now();
         assert_eq!(
             finish(&fixture, &completion).await.as_deref(),
             Some(fixture.turn.as_str())
         );
+        let finish_secs = finish_started.elapsed().as_secs_f64();
+        let recorded = fixture
+            .state
+            .get(&fixture.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .facts
+            .capsule_path
+            .expect("a durable reference");
+        assert_eq!(recorded.contains("codec=zstd"), codec == CapsuleCodec::Zstd);
+        assert_eq!(recorded.contains("expanded="), codec == CapsuleCodec::Zstd);
 
         let (reopened, worker, key, offer) = cold_offer(&fixture).await;
         let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+        assert_eq!(handle.codec, codec);
+        assert_eq!(handle.expanded_length, expanded_length);
+        assert_eq!(
+            offer.compression.is_some(),
+            compress || codec == CapsuleCodec::Zstd
+        );
         let download = worker_turn::transfer(
             &fixture.settings,
             &reopened,
@@ -2340,11 +3083,18 @@ mod benchmark {
         .expect("the coordinator grants a download capability");
         let restored = directory.path().join("restored.capsule");
         let restore_started = Instant::now();
-        https::restore_out_of_band(&client, &download, &handle, &restored)
-            .await
-            .unwrap();
+        https::restore_out_of_band(
+            &client,
+            &download,
+            &handle,
+            &restored,
+            offer.compression.map(|compression| compression.max_bytes),
+        )
+        .await
+        .unwrap();
         let restore_secs = restore_started.elapsed().as_secs_f64();
         assert_eq!(std_fs::metadata(&restored).unwrap().len(), archive_len);
+        assert_eq!(file_blake3(&restored).await.unwrap(), source_blake3);
 
         let restored_tree = directory.path().join("restored-tree");
         std_fs::create_dir_all(&restored_tree).unwrap();
@@ -2356,11 +3106,20 @@ mod benchmark {
             .unwrap()
             .unwrap();
         let extract_secs = extract_started.elapsed().as_secs_f64();
+        let per_file = target / files;
         assert_eq!(
             std_fs::metadata(restored_tree.join("checkout/project/blob-0000.dat"))
                 .unwrap()
                 .len(),
-            (target / files).max(1)
+            per_file
+        );
+        assert_eq!(
+            file_blake3(&restored_tree.join("checkout/project/blob-0000.dat"))
+                .await
+                .unwrap(),
+            file_blake3(&tree.join("checkout/project/blob-0000.dat"))
+                .await
+                .unwrap()
         );
 
         assert_eq!(
@@ -2369,14 +3128,12 @@ mod benchmark {
         );
         assert_eq!(settlements(&fixture).await, 1, "one settlement");
 
+        let save_secs = digest_secs + upload_secs + finish_secs;
+        let elapsed = started.elapsed().as_secs_f64();
         println!(
-            "ALTITUDE_BENCH label={label} fixture={kind} files={files} archive_bytes={archive_len} \
-             pack_secs={pack_secs:.2} digest_secs={digest_secs:.2} upload_secs={upload_secs:.2} \
-             restore_secs={restore_secs:.2} extract_secs={extract_secs:.2} elapsed_secs={elapsed:.2} \
-             level1_ratio={level1_ratio:.3} level1_secs={level1_secs:.2} level3_ratio={level3_ratio:.3} \
-             level3_secs={level3_secs:.2} envelope_bytes={envelope} peak_rss_mib={peak:?} \
-             peak_rss_before_mib={peak_before:?}",
-            elapsed = started.elapsed().as_secs_f64(),
+            "ALTITUDE_BENCH label={label} fixture={kind} files={files} compression={compress}              codec={codec:?} archive_bytes={archive_len} stored_bytes={length}              expanded_bytes={} fixture_secs={fixture_secs:.2} pack_secs={pack_secs:.2}              digest_secs={digest_secs:.2} upload_secs={upload_secs:.2} finish_secs={finish_secs:.2}              restore_secs={restore_secs:.2} extract_secs={extract_secs:.2}              save_restore_secs={:.2} elapsed_secs={elapsed:.2} bandwidth_bps={bandwidth}              latency_ms={latency_ms} level1_ratio={level1_ratio:.3} level1_secs={level1_secs:.2}              level3_ratio={level3_ratio:.3} level3_secs={level3_secs:.2}              envelope_bytes={envelope} peak_rss_mib={peak:?} peak_rss_before_mib={peak_before:?}",
+            expanded_length.unwrap_or(archive_len),
+            save_secs + restore_secs,
             level1_ratio = level1_bytes as f64 / archive_len as f64,
             level3_ratio = level3_bytes as f64 / archive_len as f64,
             peak = peak_rss_mib(),

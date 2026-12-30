@@ -146,6 +146,10 @@ pub struct CheckpointSettings {
     // reach directly, not one that is only reachable through the coordinator.
     #[serde(default)]
     pub out_of_band: bool,
+    // Opt-in zstd level-1 compression of out-of-band checkpoint objects when
+    // the archive actually shrinks enough; absent keeps the raw legacy path.
+    #[serde(default)]
+    pub compression: bool,
     // How large a single checkpoint may be and how long one capability stays valid.
     #[serde(default = "default_max_checkpoint_bytes")]
     pub max_checkpoint_bytes: u64,
@@ -313,12 +317,22 @@ listen = "{listen}"
 # restores from the start under a fresh capability. Size the worker's disk for
 # the archive plus its restored copy; the coordinator itself carries only a
 # bounded payload and never the archive.
+#
+# compression = true opts in to streaming zstd level-1 compression of the
+# out-of-band object when the archive shrinks by at least an eighth. The stored
+# object's blake3, length and provider checksum cover the stored (compressed)
+# bytes; the durable reference and offer additionally name the codec and the
+# expanded length, bounded by max_checkpoint_bytes before and during
+# decompression. Uncompressed references keep restoring, and turning this off
+# later still restores compressed ones. It changes the stored object and needs
+# coordinator and workers on the same release; leave it off for the raw path.
 # [checkpoints]
 # kind = "s3"
 # endpoint = "https://s3.us-east-1.amazonaws.com"
 # bucket = "altitude-checkpoints"
 # region = "us-east-1"
 # out_of_band = true
+# compression = false
 # max_checkpoint_bytes = 5368709120
 # transfer_lifetime_secs = 300
 
@@ -354,12 +368,14 @@ listen = "{listen}"
 # inline bounded path only when out_of_band is off.
 # max_checkpoint_bytes bounds what a single checkpoint may hold (GCS accepts a
 # larger single request, but the default keeps S3 and GCS deployments alike).
-# The single-request, expiry and resume behavior is the same as for S3 above.
+# The single-request, expiry, resume and optional compression behavior is the
+# same as for S3 above.
 # [checkpoints]
 # kind = "gcs"
 # bucket = "altitude-checkpoints"
 # prefix = "altitude"
 # out_of_band = true
+# compression = false
 # max_checkpoint_bytes = 5368709120
 # transfer_lifetime_secs = 300
 
@@ -437,6 +453,24 @@ out_of_band = true
         );
         assert_eq!(checkpoints.region.as_deref(), Some("us-east-1"));
         assert!(checkpoints.out_of_band);
+        assert!(!checkpoints.compression);
+    }
+
+    #[test]
+    fn compression_is_explicitly_opt_in() {
+        let settings: ServeSettings = toml::from_str(
+            r#"
+listen = "0.0.0.0:1"
+
+[checkpoints]
+kind = "gcs"
+bucket = "altitude-checkpoints"
+out_of_band = true
+compression = true
+"#,
+        )
+        .unwrap();
+        assert!(settings.checkpoints.unwrap().compression);
     }
 
     #[test]

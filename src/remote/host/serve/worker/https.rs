@@ -2,18 +2,26 @@ use std::{
     fs as std_fs, io,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
+    pin::Pin,
+    task::{Context, Poll},
     time::Duration,
 };
 
+use async_compression::{
+    Level,
+    tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
+    zstd::{CParameter, DParameter},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroh::{EndpointId, SecretKey};
 use md5::Md5;
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tempfile::{Builder as TempBuilder, NamedTempFile};
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy},
     signal::unix::{SignalKind, signal},
     time::{self, MissedTickBehavior},
 };
@@ -22,12 +30,14 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     instance,
-    isolation::{self, IsolationEngine, TestbedIsolation, private_directory},
+    isolation::{
+        self, IsolationEngine, TestbedIsolation, capacity::available_bytes, private_directory,
+    },
     task::{
         Delivery, TaskDraft, TaskExecutionStatus, TaskHistoryEvent, TaskState,
         checkpoint::{
-            CheckpointTransfer, ChecksumAlgorithm, ProviderChecksum, TransferDirection,
-            TransferMethod,
+            CapsuleCodec, CheckpointTransfer, ChecksumAlgorithm, ProviderChecksum,
+            TransferDirection, TransferMethod,
         },
         store::{WorkerOutput, WorkerQuestion},
     },
@@ -39,8 +49,8 @@ use super::super::{
     settings::ServeSettings,
     worker_https::{Operation, ProbeReceipt, Request, signing_bytes, valid_name},
     worker_turn::{
-        CheckpointHandle, Completion, Decision, MAX_FINISH_ENVELOPE_BYTES, Offer, OutOfBandCapsule,
-        TransferClaim, decode_capsule, encode_capsule,
+        CheckpointCompression, CheckpointHandle, Completion, Decision, MAX_FINISH_ENVELOPE_BYTES,
+        Offer, OutOfBandCapsule, TransferClaim, decode_capsule, encode_capsule,
     },
     workers::HEARTBEAT_INTERVAL,
 };
@@ -652,6 +662,243 @@ pub(super) async fn download_transfer(
     Ok(())
 }
 
+const CHECKPOINT_ZSTD_WINDOW_LOG: u32 = 23;
+const CHECKPOINT_COMPRESSION_SAMPLE_BYTES: u64 = 1 << 20;
+
+fn shrinks_enough(compressed: u64, expanded: u64) -> bool {
+    compressed.saturating_mul(8) <= expanded.saturating_mul(7)
+}
+
+fn ensure_disk_space(path: &Path, needed: u64) -> io::Result<()> {
+    let directory = path.parent().unwrap_or(path);
+    let available = available_bytes(directory).ok_or_else(|| {
+        io::Error::other("could not determine free disk space for the checkpoint")
+    })?;
+    if available < needed {
+        return Err(io::Error::other(
+            "not enough free disk space to restore the checkpoint",
+        ));
+    }
+    Ok(())
+}
+
+struct BoundedFileWriter {
+    file: File,
+    written: u64,
+    limit: u64,
+}
+
+impl AsyncWrite for BoundedFileWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.written.saturating_add(buf.len() as u64) > this.limit {
+            return Poll::Ready(Err(io::Error::other(
+                "the checkpoint did not compress enough",
+            )));
+        }
+        let result = Pin::new(&mut this.file).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &result {
+            this.written += *written as u64;
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
+    }
+}
+
+async fn compressible_sample(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path).await?;
+    let mut sample = vec![0u8; CHECKPOINT_COMPRESSION_SAMPLE_BYTES as usize];
+    let mut filled = 0usize;
+    while filled < sample.len() {
+        let read = file.read(&mut sample[filled..]).await?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    if filled == 0 {
+        return Ok(false);
+    }
+    sample.truncate(filled);
+    let mut encoder = ZstdEncoder::with_quality_and_params(
+        Vec::new(),
+        Level::Fastest,
+        &[
+            CParameter::window_log(CHECKPOINT_ZSTD_WINDOW_LOG),
+            CParameter::checksum_flag(true),
+        ],
+    );
+    encoder.write_all(&sample).await?;
+    encoder.shutdown().await?;
+    let compressed = encoder.into_inner();
+    Ok(shrinks_enough(compressed.len() as u64, filled as u64))
+}
+
+async fn compress_checkpoint_if_beneficial(
+    source: &Path,
+    max_bytes: u64,
+) -> io::Result<Option<NamedTempFile>> {
+    let raw_len = fs::metadata(source).await?.len();
+    if raw_len == 0 || raw_len > max_bytes {
+        return Ok(None);
+    }
+    let Some(parent) = source.parent() else {
+        return Ok(None);
+    };
+    if !available_bytes(parent).is_some_and(|available| available >= raw_len) {
+        return Ok(None);
+    }
+    if !compressible_sample(source).await.unwrap_or(false) {
+        return Ok(None);
+    }
+    let limit = raw_len - raw_len / 8;
+    let Ok(temp) = TempBuilder::new()
+        .prefix("checkpoint-zstd-")
+        .tempfile_in(parent)
+    else {
+        return Ok(None);
+    };
+    let Ok(file) = File::create(temp.path()).await else {
+        return Ok(None);
+    };
+    let mut encoder = ZstdEncoder::with_quality_and_params(
+        BoundedFileWriter {
+            file,
+            written: 0,
+            limit,
+        },
+        Level::Fastest,
+        &[
+            CParameter::window_log(CHECKPOINT_ZSTD_WINDOW_LOG),
+            CParameter::checksum_flag(true),
+        ],
+    );
+    let Ok(mut input) = File::open(source).await else {
+        return Ok(None);
+    };
+    if copy(&mut input, &mut encoder).await.is_err() || encoder.shutdown().await.is_err() {
+        return Ok(None);
+    }
+    let compressed_len = encoder.into_inner().written;
+    if compressed_len == 0 || !shrinks_enough(compressed_len, raw_len) {
+        return Ok(None);
+    }
+    Ok(Some(temp))
+}
+
+pub(super) struct PreparedUpload {
+    pub path: PathBuf,
+    pub length: u64,
+    pub blake3: String,
+    pub checksum: String,
+    pub codec: CapsuleCodec,
+    pub expanded_length: Option<u64>,
+    _staged: Option<NamedTempFile>,
+}
+
+/// Produce the bytes to upload and their identity: a bounded streaming zstd
+/// level-1 copy when compression is offered and actually saves enough, or the
+/// raw archive otherwise. The digest and provider checksum always cover the
+/// bytes that are stored.
+pub(super) async fn prepare_out_of_band_upload(
+    source: &Path,
+    algorithm: ChecksumAlgorithm,
+    compression: Option<CheckpointCompression>,
+) -> io::Result<PreparedUpload> {
+    let mut staged = None;
+    let mut codec = CapsuleCodec::Raw;
+    let mut expanded_length = None;
+    if let Some(compression) = compression
+        && let Some(temp) = compress_checkpoint_if_beneficial(source, compression.max_bytes).await?
+    {
+        expanded_length = Some(fs::metadata(source).await?.len());
+        codec = CapsuleCodec::Zstd;
+        staged = Some(temp);
+    }
+    let upload_path = staged
+        .as_ref()
+        .map(|temp| temp.path().to_owned())
+        .unwrap_or_else(|| source.to_owned());
+    let (length, blake3, checksum) = capsule_digest(&upload_path, algorithm).await?;
+    Ok(PreparedUpload {
+        path: upload_path,
+        length,
+        blake3,
+        checksum,
+        codec,
+        expanded_length,
+        _staged: staged,
+    })
+}
+
+async fn decompress_checkpoint(
+    source: &Path,
+    destination: &Path,
+    expanded_length: u64,
+) -> io::Result<()> {
+    if expanded_length == 0 {
+        return Err(io::Error::other(
+            "the checkpoint's recorded expanded length is zero",
+        ));
+    }
+    ensure_disk_space(destination, expanded_length)?;
+    let mut partial = PartialDownload::new(destination);
+    let input = BufReader::new(File::open(source).await?);
+    let decoder = ZstdDecoder::with_params(
+        input,
+        &[DParameter::window_log_max(CHECKPOINT_ZSTD_WINDOW_LOG)],
+    );
+    let mut bounded = decoder.take(expanded_length.saturating_add(1));
+    let mut output = File::create(destination).await?;
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = bounded.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > expanded_length {
+            return Err(io::Error::other(
+                "the restored checkpoint expanded beyond its recorded length",
+            ));
+        }
+        output.write_all(&buffer[..read]).await?;
+    }
+    output.flush().await?;
+    drop(output);
+    if written != expanded_length {
+        return Err(io::Error::other(
+            "the restored checkpoint did not expand to its recorded length",
+        ));
+    }
+    let mut input = bounded.into_inner().into_inner();
+    if !input.buffer().is_empty() {
+        return Err(io::Error::other(
+            "the restored checkpoint has trailing data after its zstd frame",
+        ));
+    }
+    let mut probe = [0u8; 1];
+    if input.read(&mut probe).await? > 0 {
+        return Err(io::Error::other(
+            "the restored checkpoint has trailing data after its zstd frame",
+        ));
+    }
+    partial.keep();
+    Ok(())
+}
+
 async fn run_turn(
     admission: &ClientAdmission<'_>,
     base: &Config,
@@ -770,7 +1017,12 @@ async fn run_turn(
     let algorithm = offer
         .transfer_algorithm
         .unwrap_or(ChecksumAlgorithm::Sha256);
-    let (length, digest, checksum) = capsule_digest(path, algorithm).await?;
+    let prepared = prepare_out_of_band_upload(path, algorithm, offer.compression).await?;
+    let (length, digest, checksum) = (
+        prepared.length,
+        prepared.blake3.clone(),
+        prepared.checksum.clone(),
+    );
     if let Some(transfer) = admission
         .transfer(TransferClaim {
             task: offer.task.clone(),
@@ -790,7 +1042,7 @@ async fn run_turn(
         {
             return Err(bad_response());
         }
-        upload_transfer(&admission.transfer_client, &transfer, path).await?;
+        upload_transfer(&admission.transfer_client, &transfer, &prepared.path).await?;
         let (sha256, md5) = match algorithm {
             ChecksumAlgorithm::Sha256 => (Some(checksum), None),
             ChecksumAlgorithm::Md5 => (None, Some(checksum)),
@@ -805,6 +1057,8 @@ async fn run_turn(
                 blake3: digest,
                 sha256,
                 md5,
+                codec: prepared.codec,
+                expanded_length: prepared.expanded_length,
                 output_digest,
             }),
         });
@@ -911,7 +1165,14 @@ async fn restore_checkpoint(
                 "the coordinator no longer offers this checkpoint out of band",
             ));
         };
-        restore_out_of_band(&admission.transfer_client, &transfer, handle, &path).await?;
+        restore_out_of_band(
+            &admission.transfer_client,
+            &transfer,
+            handle,
+            &path,
+            offer.compression.map(|compression| compression.max_bytes),
+        )
+        .await?;
     } else {
         let reply = admission.checkpoint().await?;
         let (Some(encoded), Some(digest), Some(length)) =
@@ -957,6 +1218,7 @@ pub(super) async fn restore_out_of_band(
     transfer: &CheckpointTransfer,
     handle: &CheckpointHandle,
     path: &Path,
+    max_expanded: Option<u64>,
 ) -> io::Result<()> {
     let Some(provider) =
         ProviderChecksum::from_fields(handle.sha256.as_deref(), handle.md5.as_deref())
@@ -983,7 +1245,44 @@ pub(super) async fn restore_out_of_band(
     } else {
         Some(handle.digest.as_str())
     };
-    download_transfer(transport, transfer, path, expected).await
+    match handle.codec {
+        CapsuleCodec::Raw => {
+            if handle.expanded_length.is_some() {
+                return Err(io::Error::other(
+                    "an uncompressed checkpoint must not name an expanded length",
+                ));
+            }
+            download_transfer(transport, transfer, path, expected).await
+        }
+        CapsuleCodec::Zstd => {
+            let Some(expanded) = handle.expanded_length else {
+                return Err(io::Error::other(
+                    "the compressed checkpoint carries no expanded length",
+                ));
+            };
+            let Some(max_expanded) = max_expanded else {
+                return Err(io::Error::other(
+                    "this worker was not offered compressed checkpoints",
+                ));
+            };
+            if expanded == 0 || expanded > max_expanded || expanded <= handle.length {
+                return Err(io::Error::other(
+                    "the checkpoint's expanded length is outside its bound",
+                ));
+            }
+            let Some(parent) = path.parent() else {
+                return Err(io::Error::other(
+                    "the restored checkpoint path has no directory",
+                ));
+            };
+            let stored = TempBuilder::new()
+                .prefix("checkpoint-download-")
+                .tempfile_in(parent)?;
+            download_transfer(transport, transfer, stored.path(), expected).await?;
+            decompress_checkpoint(stored.path(), path, expanded).await?;
+            Ok(())
+        }
+    }
 }
 
 async fn local_launch_claimed(state: &TaskState, task_id: &str) -> io::Result<bool> {
@@ -1045,6 +1344,7 @@ mod tests {
             opening: None,
             checkpoint: None,
             transfer_algorithm: None,
+            compression: None,
         };
         let config = base.clone().with_data_dir(root.path().join("journal"));
         let (_, task_id) = prepare_turn(&base, &config, &offer).await.unwrap();

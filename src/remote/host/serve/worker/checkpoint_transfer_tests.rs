@@ -35,8 +35,9 @@ use crate::{
     task::{
         TaskDraft, TaskExecutionStatus, TaskState,
         checkpoint::{
-            CheckpointRef, CheckpointStore as _, CheckpointTransfer, ChecksumAlgorithm, S3Config,
-            S3Store, TransferArtifact, TransferDirection, TransferMethod,
+            CapsuleCodec, CheckpointRef, CheckpointStore as _, CheckpointTransfer,
+            ChecksumAlgorithm, S3Config, S3Store, TransferArtifact, TransferDirection,
+            TransferMethod,
         },
         store::{WorkerOutput, WorkerTurnBinding},
     },
@@ -204,6 +205,7 @@ fn settings(endpoint: String, out_of_band: bool) -> ServeSettings {
             prefix: Some("altitude".into()),
             reference_label: None,
             out_of_band,
+            compression: false,
             max_checkpoint_bytes: 64 * 1024 * 1024,
             transfer_lifetime_secs: 300,
         }),
@@ -560,6 +562,8 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
             blake3: blake3.clone(),
             sha256: Some(sha256.clone()),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -642,6 +646,142 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
 }
 
 #[tokio::test]
+async fn a_compressed_checkpoint_round_trips_through_the_https_endpoint() {
+    let mut fixture = fixture().await;
+    let max = 64 * 1024 * 1024;
+    fixture.settings.checkpoints.as_mut().unwrap().compression = true;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, raw_len, _, _) = write_capsule(directory.path(), 0x42, b"compressed-marker").await;
+    assert!(raw_len > 16 * 1024 * 1024);
+    let prepared = super::https::prepare_out_of_band_upload(
+        &source,
+        ChecksumAlgorithm::Sha256,
+        Some(worker_turn::CheckpointCompression { max_bytes: max }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.codec, CapsuleCodec::Zstd);
+    assert_eq!(prepared.expanded_length, Some(raw_len));
+    assert!(prepared.length < raw_len);
+    let length = prepared.length;
+    let blake3 = prepared.blake3.clone();
+    let sha256 = prepared.checksum.clone();
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let transfer = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        upload_claim(
+            &fixture,
+            length,
+            blake3.clone(),
+            sha256.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .expect("the coordinator grants an upload capability through the HTTPS endpoint");
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &transfer, &prepared.path)
+        .await
+        .unwrap();
+    drop(prepared);
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3,
+            sha256: Some(sha256.clone()),
+            md5: None,
+            codec: CapsuleCodec::Zstd,
+            expanded_length: Some(raw_len),
+            output_digest,
+        }),
+    };
+    let (response, ok) = finish(
+        &fixture.config,
+        &fixture.settings,
+        &fixture.worker,
+        &fixture.grant,
+        &fixture.key,
+        &completion,
+    )
+    .await;
+    assert!(ok, "finish refused: {response}");
+    let task = fixture.state.get(&fixture.task).await.unwrap().unwrap();
+    let reference = task
+        .facts
+        .capsule_path
+        .clone()
+        .expect("a durable reference");
+    assert!(reference.contains("codec=zstd&expanded="), "{reference}");
+
+    let reopened = TaskState::open(&fixture.config, None).await.unwrap();
+    let claim = Uuid::new_v4().to_string();
+    let worker = format!("https-{claim}");
+    reopened
+        .claim_start(&fixture.task, &claim, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        WorkerTurnBinding::launch(&reopened, &fixture.task, &claim, &worker)
+            .await
+            .unwrap()
+    );
+    let key = SecretKey::generate();
+    let grant = worker_https::mint_grant(fixture.config.data_dir(), &worker).unwrap();
+    register(&fixture.config, &fixture.settings, &grant, &worker, &key).await;
+    let stores = run::checkpoint_stores(&fixture.config, &fixture.settings).unwrap();
+    let offer = worker_turn::offer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &stores,
+    )
+    .await
+    .unwrap()
+    .expect("a continuation offer");
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert_eq!(handle.codec, CapsuleCodec::Zstd);
+    assert_eq!(handle.expanded_length, Some(raw_len));
+    assert!(!handle.digest.is_empty());
+    assert!(offer.compression.is_some());
+    let download = transfer_grant(
+        &fixture.config,
+        &fixture.settings,
+        &worker,
+        &grant,
+        &key,
+        download_claim(&fixture, &offer.turn, length, sha256),
+    )
+    .await
+    .expect("the coordinator grants a download capability through the HTTPS endpoint");
+    let restored = directory.path().join("restored.capsule");
+    super::https::restore_out_of_band(
+        &client,
+        &download,
+        &handle,
+        &restored,
+        offer.compression.map(|compression| compression.max_bytes),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(&restored).await.unwrap(),
+        fs::read(&source).await.unwrap()
+    );
+}
+
+#[tokio::test]
 async fn a_worker_cannot_commit_an_object_the_store_never_took() {
     let fixture = fixture().await;
     let directory = tempfile::tempdir().unwrap();
@@ -657,6 +797,8 @@ async fn a_worker_cannot_commit_an_object_the_store_never_took() {
             blake3: blake3.clone(),
             sha256: Some(sha256.clone()),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest: output_digest(&output),
         }),
     };
@@ -785,6 +927,8 @@ async fn an_object_without_a_provider_checksum_is_never_settled() {
             blake3,
             sha256: Some(sha256),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest: output_digest(&output),
         }),
     };
@@ -953,6 +1097,8 @@ async fn a_duplicate_completion_is_idempotent() {
             blake3,
             sha256: Some(sha256),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1021,6 +1167,8 @@ async fn a_missing_object_fails_a_granted_download() {
             blake3,
             sha256: Some(sha256.clone()),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1163,6 +1311,8 @@ async fn a_conflicting_replay_is_refused_and_keeps_the_recorded_checkpoint() {
             blake3,
             sha256: Some(sha256),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest: output_digest.clone(),
         }),
     };
@@ -1222,6 +1372,8 @@ async fn a_conflicting_replay_is_refused_and_keeps_the_recorded_checkpoint() {
             blake3: other_blake3,
             sha256: Some(other_sha256),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1292,6 +1444,8 @@ async fn a_replaced_provider_object_is_refused_after_cold_boot() {
             blake3,
             sha256: Some(sha256.clone()),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1396,6 +1550,8 @@ async fn a_duplicate_finish_with_a_conflicting_sha_is_refused() {
             blake3: blake3.clone(),
             sha256: Some(sha256),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest: output_digest.clone(),
         }),
     };
@@ -1426,6 +1582,8 @@ async fn a_duplicate_finish_with_a_conflicting_sha_is_refused() {
             blake3,
             sha256: Some(STANDARD.encode([0xAB; 32])),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };
@@ -1561,6 +1719,8 @@ async fn a_checksum_bearing_reference_is_verified_on_get() {
             blake3,
             sha256: Some(sha256.clone()),
             md5: None,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             output_digest,
         }),
     };

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::task::{
     NewThread, TaskError, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
     TaskHistoryEvent, ThreadKind, TurnOutcome,
-    checkpoint::{CheckpointChecksum, CheckpointRef, Checkpoints, ProviderChecksum},
+    checkpoint::{CapsuleCodec, CheckpointChecksum, CheckpointRef, Checkpoints, ProviderChecksum},
 };
 
 use super::{
@@ -35,6 +35,8 @@ pub(crate) struct WorkerCheckpointReceipt {
     pub digest: blake3::Hash,
     pub length: u64,
     pub output_digest: blake3::Hash,
+    pub codec: CapsuleCodec,
+    pub expanded_length: Option<u64>,
 }
 
 /// Whether a durable manifest records exactly the provider checksum a commit
@@ -325,6 +327,8 @@ impl WorkerTurnBinding<'_> {
                 sha256: None,
                 md5: None,
                 length: receipt.length,
+                codec: CapsuleCodec::Raw,
+                expanded_length: None,
                 version: None,
             })
         };
@@ -369,6 +373,8 @@ impl WorkerTurnBinding<'_> {
                 sha256: None,
                 md5: None,
                 length: receipt.length,
+                codec: receipt.codec,
+                expanded_length: receipt.expanded_length,
                 version: None,
             }
             .with_provider(provider, version),
@@ -534,11 +540,17 @@ impl WorkerTurnBinding<'_> {
                 Some(checksum) => {
                     checksum.blake3 == blake3
                         && checksum.length == receipt.length
+                        && checksum.codec == receipt.codec
+                        && checksum.expanded_length == receipt.expanded_length
                         && provider_matches(checksum, provider)
                 }
                 // A record written before the checksum existed: the key match is
                 // all there is, and only an inline claim has no provider checksum.
-                None => provider.is_none(),
+                None => {
+                    provider.is_none()
+                        && receipt.codec == CapsuleCodec::Raw
+                        && receipt.expanded_length.is_none()
+                }
             }
         }))
     }
@@ -659,6 +671,8 @@ mod tests {
                 digest: blake3::hash(contents),
                 output_digest: blake3::hash(b"result"),
                 length: contents.len() as u64,
+                codec: CapsuleCodec::Raw,
+                expanded_length: None,
             };
             assert!(matches!(
                 binding
@@ -932,6 +946,8 @@ mod tests {
             digest: blake3::hash(contents),
             output_digest: blake3::hash(b"result"),
             length: contents.len() as u64,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
         };
         let wrong_digest = WorkerCheckpointReceipt {
             digest: blake3::hash(b"preceding checkpoint"),
@@ -971,6 +987,8 @@ mod tests {
             digest: blake3::hash(competing_contents),
             output_digest: blake3::hash(b"result"),
             length: competing_contents.len() as u64,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
         };
         let mut competing_stage = NamedTempFile::new_in(checkpoint_dir.path()).unwrap();
         competing_stage.write_all(competing_contents).unwrap();
