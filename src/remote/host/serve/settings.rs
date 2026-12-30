@@ -99,14 +99,38 @@ fn default_transfer_lifetime_secs() -> u64 {
     5 * 60
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    #[default]
+    S3,
+    Gcs,
+}
+
+impl CheckpointKind {
+    fn is_s3(&self) -> bool {
+        matches!(self, Self::S3)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CheckpointSettings {
-    pub endpoint: String,
+    // Selects which provider the endpoint, credentials and reference scheme
+    // follow. Absent, the S3-compatible store existing configurations name.
+    #[serde(default, skip_serializing_if = "CheckpointKind::is_s3")]
+    pub kind: CheckpointKind,
+    // S3: the endpoint to sign against. GCS: the JSON API base, defaulted to
+    // Google's when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     pub bucket: String,
-    pub region: String,
+    // S3 only; a GCS request needs no region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     // The credentials stay in this machine's environment; the file names the
     // variables that hold them, so no secret is written down and nothing new has to
-    // read one. The standard AWS names are the defaults.
+    // read one. The standard AWS names are the defaults. GCS ignores both and uses
+    // Application Default Credentials instead.
     #[serde(default = "default_access_key_env")]
     pub access_key_id_env: String,
     #[serde(default = "default_secret_access_key_env")]
@@ -267,10 +291,10 @@ listen = "{listen}"
 # request idempotently on ALTITUDE_WORKER_NAME and return; a consumer runs provision.
 # enqueue = "/etc/altitude/enqueue-worker.sh"
 
-# Portable checkpoints: use a bucket on an S3-compatible endpoint.
-# Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment.
-# Set AWS_SESSION_TOKEN for temporary AWS credentials.
-# Use path_style = true for an endpoint that needs path-style addressing.
+# Portable checkpoints: use a bucket on an S3-compatible endpoint. Set
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment. Set
+# AWS_SESSION_TOKEN for temporary AWS credentials. Use path_style = true for an
+# endpoint that needs path-style addressing.
 # out_of_band = true lets a worker move a large checkpoint straight to and from
 # this store through a short-lived, single-object capability, so the worker is
 # given no static bucket credential and the bytes never pass through the
@@ -280,12 +304,31 @@ listen = "{listen}"
 # max_checkpoint_bytes bounds what a single checkpoint may hold;
 # transfer_lifetime_secs bounds how long one capability stays valid.
 # [checkpoints]
+# kind = "s3"
 # endpoint = "https://s3.us-east-1.amazonaws.com"
 # bucket = "altitude-checkpoints"
 # region = "us-east-1"
 # out_of_band = true
 # max_checkpoint_bytes = 5368709120
 # transfer_lifetime_secs = 300
+
+# Or park portable checkpoints in a Google Cloud Storage bucket with no HMAC key
+# and no service-account private key: kind = "gcs" authenticates with Application
+# Default Credentials, so a GKE, GCE or Cloud Run workload identity (or gcloud
+# ADC) supplies a short-lived, rotating OAuth access token that altitude only
+# reads from the environment. The deployment's service account needs write, read
+# and delete on the checkpoint bucket alone — the narrowest predefined role that
+# includes delete is roles/storage.objectAdmin granted on that bucket, not the
+# project. endpoint defaults to https://storage.googleapis.com; set prefix to
+# namespace objects. GCS out-of-band transfer (a worker moving a large checkpoint
+# itself) is not in this slice, so leave out_of_band off: a GCS checkpoint keeps
+# the bounded inline path, whose 16 MiB ceiling is the existing large-checkpoint
+# transfer gap rather than a new one.
+# [checkpoints]
+# kind = "gcs"
+# bucket = "altitude-checkpoints"
+# prefix = "altitude"
+# max_checkpoint_bytes = 5368709120
 
 # Task state: try Postgres with altitude serve once.
 # Set DATABASE_URL and run altitude serve store init to prepare the database.
@@ -333,4 +376,52 @@ fn write_new(path: &Path, contents: &str) -> Result<(), SettingsError> {
         .map_err(SettingsError::Io)?;
     file.sync_all().map_err(SettingsError::Io)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckpointKind, ServeSettings};
+
+    #[test]
+    fn an_existing_s3_checkpoint_configuration_still_parses() {
+        let settings: ServeSettings = toml::from_str(
+            r#"
+listen = "0.0.0.0:1"
+
+[checkpoints]
+endpoint = "https://s3.us-east-1.amazonaws.com"
+bucket = "altitude-checkpoints"
+region = "us-east-1"
+out_of_band = true
+"#,
+        )
+        .unwrap();
+        let checkpoints = settings.checkpoints.unwrap();
+        assert_eq!(checkpoints.kind, CheckpointKind::S3);
+        assert_eq!(
+            checkpoints.endpoint.as_deref(),
+            Some("https://s3.us-east-1.amazonaws.com")
+        );
+        assert_eq!(checkpoints.region.as_deref(), Some("us-east-1"));
+        assert!(checkpoints.out_of_band);
+    }
+
+    #[test]
+    fn a_gcs_checkpoint_configuration_needs_no_region_or_endpoint() {
+        let settings: ServeSettings = toml::from_str(
+            r#"
+listen = "0.0.0.0:1"
+
+[checkpoints]
+kind = "gcs"
+bucket = "altitude-checkpoints"
+"#,
+        )
+        .unwrap();
+        let checkpoints = settings.checkpoints.unwrap();
+        assert_eq!(checkpoints.kind, CheckpointKind::Gcs);
+        assert_eq!(checkpoints.endpoint, None);
+        assert_eq!(checkpoints.region, None);
+        assert!(!checkpoints.out_of_band);
+    }
 }

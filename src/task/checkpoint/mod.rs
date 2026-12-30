@@ -8,10 +8,20 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 
+mod gcs;
 mod local;
 mod s3;
 
+#[cfg(test)]
+mod gcs_tests;
+
+pub(crate) use gcs::{GcsConfig, GcsStore};
 pub(crate) use local::LocalStore;
 pub(crate) use s3::{S3Config, S3Store};
 
@@ -340,6 +350,100 @@ impl fmt::Display for CheckpointStoreError {
 }
 
 impl Error for CheckpointStoreError {}
+
+/// Check a file against a durable manifest by streaming it: the length, the
+/// blake3 identity and, when recorded, the provider SHA-256. It allocates only a
+/// fixed buffer, so a several-GB artifact costs no more than a small one.
+async fn verify_file(
+    path: &Path,
+    checksum: &CheckpointChecksum,
+) -> Result<(), CheckpointStoreError> {
+    let mismatch = || {
+        CheckpointStoreError::new(format!(
+            "{} did not match its recorded checksum",
+            path.display()
+        ))
+    };
+    let mut file = File::open(path)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
+    if file
+        .metadata()
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?
+        .len()
+        != checksum.length
+    {
+        return Err(mismatch());
+    }
+    let mut blake3 = blake3::Hasher::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        blake3.update(&buffer[..read]);
+        if checksum.sha256.is_some() {
+            sha256.update(&buffer[..read]);
+        }
+    }
+    if blake3.finalize().to_hex().to_string() != checksum.blake3 {
+        return Err(mismatch());
+    }
+    if let Some(expected) = &checksum.sha256
+        && STANDARD.encode(sha256.finalize()) != *expected
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+async fn write_body(
+    mut response: reqwest::Response,
+    partial: &Path,
+) -> Result<(), CheckpointStoreError> {
+    let mut file = File::create(partial)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?
+    {
+        AsyncWriteExt::write_all(&mut file, &chunk)
+            .await
+            .map_err(|error| {
+                CheckpointStoreError::new(format!("{}: {error}", partial.display()))
+            })?;
+    }
+    AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", partial.display())))?;
+    Ok(())
+}
+
+/// The origin and path of an endpoint, without a trailing slash, so two
+/// spellings of the same endpoint fingerprint alike.
+fn canonical_endpoint(endpoint: &str) -> Result<String, CheckpointStoreError> {
+    let url = url::Url::parse(endpoint)
+        .map_err(|error| CheckpointStoreError::new(format!("{endpoint}: {error}")))?;
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    Ok(format!("{origin}{path}"))
+}
+
+/// A short, stable name for the store a reference belongs to, so repointing at
+/// another endpoint or bucket is refused rather than read against the wrong one.
+fn store_fingerprint(endpoint: &str, bucket: &str) -> Result<String, CheckpointStoreError> {
+    let canonical = canonical_endpoint(endpoint)?;
+    let digest = blake3::hash(format!("{canonical}\n{bucket}").as_bytes()).to_hex();
+    Ok(digest[..12].to_owned())
+}
 
 pub(crate) struct Checkpoints {
     local: LocalStore,

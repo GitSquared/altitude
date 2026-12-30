@@ -41,7 +41,7 @@ use crate::{
         protocol::builder,
         server::{AgentChannelAccess, ServerParts, WorkerHost},
     },
-    task::checkpoint::{Checkpoints, S3Config, S3Store},
+    task::checkpoint::{Checkpoints, GcsConfig, GcsStore, S3Config, S3Store},
     task::{TaskExecutionUpdate, TaskRecorder, TaskRunner, TaskState},
     tracker::providers::linear::host as linear_host,
     tracker::{DelegatedWork, TrackerIntegration, TrackerKind},
@@ -51,7 +51,7 @@ use uuid::Uuid;
 use super::once;
 use super::ownership::{ResidentOwnership, recovery_is_complete};
 use super::pushed_trackers::PushedTrackers;
-use super::settings::{ServeSettings, external_store_error};
+use super::settings::{CheckpointKind, ServeSettings, external_store_error};
 use super::state;
 use super::{OwnTasks, Subscribers, Transfers, publish_change, publish_queue, summary_of};
 use super::{serve_isolation::ServeIsolation, workers_isolation::WorkersIsolation};
@@ -797,55 +797,100 @@ pub(super) fn checkpoint_stores(
     settings: &ServeSettings,
 ) -> Result<Checkpoints, String> {
     let mut stores = Checkpoints::local(config.capsules_dir());
-    if let Some(checkpoints) = &settings.checkpoints {
-        let access_key_id = env::var(&checkpoints.access_key_id_env).map_err(|_| {
-            format!(
-                "the checkpoint access key {} is not set in this machine's environment",
-                checkpoints.access_key_id_env
-            )
-        })?;
-        let secret_access_key = env::var(&checkpoints.secret_access_key_env).map_err(|_| {
-            format!(
-                "the checkpoint secret key {} is not set in this machine's environment",
-                checkpoints.secret_access_key_env
-            )
-        })?;
-        let session_token = if checkpoints.access_key_id_env == "AWS_ACCESS_KEY_ID"
-            && checkpoints.secret_access_key_env == "AWS_SECRET_ACCESS_KEY"
-        {
-            match env::var("AWS_SESSION_TOKEN") {
-                Ok(token) => Some(token),
-                Err(env::VarError::NotPresent) => None,
-                Err(env::VarError::NotUnicode(_)) => {
-                    return Err("AWS_SESSION_TOKEN must be valid UTF-8".into());
+    let Some(checkpoints) = &settings.checkpoints else {
+        return Ok(stores);
+    };
+    match checkpoints.kind {
+        CheckpointKind::S3 => {
+            let endpoint = checkpoints
+                .endpoint
+                .clone()
+                .ok_or_else(|| "the S3-compatible checkpoint store names no endpoint".to_owned())?;
+            let region = checkpoints
+                .region
+                .clone()
+                .ok_or_else(|| "the S3-compatible checkpoint store names no region".to_owned())?;
+            let access_key_id = env::var(&checkpoints.access_key_id_env).map_err(|_| {
+                format!(
+                    "the checkpoint access key {} is not set in this machine's environment",
+                    checkpoints.access_key_id_env
+                )
+            })?;
+            let secret_access_key = env::var(&checkpoints.secret_access_key_env).map_err(|_| {
+                format!(
+                    "the checkpoint secret key {} is not set in this machine's environment",
+                    checkpoints.secret_access_key_env
+                )
+            })?;
+            let session_token = if checkpoints.access_key_id_env == "AWS_ACCESS_KEY_ID"
+                && checkpoints.secret_access_key_env == "AWS_SECRET_ACCESS_KEY"
+            {
+                match env::var("AWS_SESSION_TOKEN") {
+                    Ok(token) => Some(token),
+                    Err(env::VarError::NotPresent) => None,
+                    Err(env::VarError::NotUnicode(_)) => {
+                        return Err("AWS_SESSION_TOKEN must be valid UTF-8".into());
+                    }
                 }
+            } else {
+                None
+            };
+            let store = S3Store::new(
+                S3Config {
+                    endpoint,
+                    bucket: checkpoints.bucket.clone(),
+                    region,
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                    path_style: checkpoints.path_style,
+                    prefix: checkpoints.prefix.clone(),
+                    reference_label: checkpoints.reference_label.clone(),
+                },
+                config.capsules_dir(),
+            )
+            .map_err(|error| error.to_string())?;
+            tracing::info!(
+                store = %store.identity(),
+                bucket = %checkpoints.bucket,
+                "parking portable checkpoints in an S3-compatible object store"
+            );
+            stores = stores
+                .with_blob(Arc::new(store))
+                .with_out_of_band(checkpoints.out_of_band);
+        }
+        CheckpointKind::Gcs => {
+            // GCS out-of-band transfer is deliberately not in this slice; the
+            // bounded inline path is the existing large-checkpoint gap, and a
+            // silently inert capability setting would mislead.
+            if checkpoints.out_of_band {
+                return Err(
+                    "GCS out-of-band checkpoint transfer is not supported yet; leave \
+                     [checkpoints] out_of_band off and keep the inline path"
+                        .into(),
+                );
             }
-        } else {
-            None
-        };
-        let store = S3Store::new(
-            S3Config {
-                endpoint: checkpoints.endpoint.clone(),
-                bucket: checkpoints.bucket.clone(),
-                region: checkpoints.region.clone(),
-                access_key_id,
-                secret_access_key,
-                session_token,
-                path_style: checkpoints.path_style,
-                prefix: checkpoints.prefix.clone(),
-                reference_label: checkpoints.reference_label.clone(),
-            },
-            config.capsules_dir(),
-        )
-        .map_err(|error| error.to_string())?;
-        tracing::info!(
-            store = %store.identity(),
-            bucket = %checkpoints.bucket,
-            "parking portable checkpoints in an object store"
-        );
-        stores = stores
-            .with_blob(Arc::new(store))
-            .with_out_of_band(checkpoints.out_of_band);
+            let endpoint = checkpoints
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| "https://storage.googleapis.com".to_owned());
+            let store = GcsStore::new(
+                GcsConfig {
+                    endpoint,
+                    bucket: checkpoints.bucket.clone(),
+                    prefix: checkpoints.prefix.clone(),
+                    reference_label: checkpoints.reference_label.clone(),
+                },
+                config.capsules_dir(),
+            )
+            .map_err(|error| error.to_string())?;
+            tracing::info!(
+                store = %store.identity(),
+                bucket = %checkpoints.bucket,
+                "parking portable checkpoints in a Google Cloud Storage bucket"
+            );
+            stores = stores.with_blob(Arc::new(store));
+        }
     }
     Ok(stores)
 }
