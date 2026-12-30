@@ -519,8 +519,17 @@ pub(super) async fn upload_transfer(
     for (name, value) in &transfer.headers {
         request = request.header(name, value);
     }
+    // The signed capability may already bind the exact content length; sending a
+    // second Content-Length would be a duplicate header, so it is added only
+    // when the capability does not carry one.
+    if !transfer
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        request = request.header("content-length", length);
+    }
     let response = request
-        .header("content-length", length)
         .body(reqwest::Body::from(file))
         .send()
         .await
@@ -544,6 +553,7 @@ pub(super) async fn download_transfer(
     client: &Client,
     transfer: &CheckpointTransfer,
     destination: &Path,
+    expected_digest: Option<&str>,
 ) -> io::Result<()> {
     if transfer.method != TransferMethod::Get {
         return Err(bad_response());
@@ -562,26 +572,37 @@ pub(super) async fn download_transfer(
     let mut file = File::create(destination).await?;
     let mut sha256 = Sha256::new();
     let mut md5 = Md5::new();
+    let mut blake3 = blake3::Hasher::new();
     let mut length = 0u64;
+    let mut overlong = false;
     while let Some(chunk) = response.chunk().await.map_err(transfer_error)? {
         length += chunk.len() as u64;
         if length > transfer.length {
-            return Err(io::Error::other(
-                "the checkpoint store returned more bytes than were granted",
-            ));
+            overlong = true;
+            break;
         }
         match transfer.algorithm {
             ChecksumAlgorithm::Sha256 => sha256.update(&chunk),
             ChecksumAlgorithm::Md5 => md5.update(&chunk),
         }
+        blake3.update(&chunk);
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
+    drop(file);
     let checksum = match transfer.algorithm {
         ChecksumAlgorithm::Sha256 => STANDARD.encode(sha256.finalize()),
         ChecksumAlgorithm::Md5 => STANDARD.encode(md5.finalize()),
     };
-    if length != transfer.length || checksum != transfer.checksum {
+    let digest = blake3.finalize().to_hex().to_string();
+    let matches = !overlong
+        && length == transfer.length
+        && checksum == transfer.checksum
+        && expected_digest.is_none_or(|expected| expected == digest);
+    if !matches {
+        // A partial or mismatched object must not be left where a later resume
+        // could stage or journal it.
+        let _ = fs::remove_file(destination).await;
         return Err(io::Error::other(
             "the restored checkpoint did not match its grant",
         ));
@@ -848,13 +869,7 @@ async fn restore_checkpoint(
                 "the coordinator no longer offers this checkpoint out of band",
             ));
         };
-        if transfer.length != handle.length
-            || transfer.checksum != provider.value
-            || transfer.algorithm != provider.algorithm
-        {
-            return Err(bad_response());
-        }
-        download_transfer(&admission.transfer_client, &transfer, &path).await?;
+        restore_out_of_band(&admission.transfer_client, &transfer, handle, &path).await?;
     } else {
         let reply = admission.checkpoint().await?;
         let (Some(encoded), Some(digest), Some(length)) =
@@ -890,6 +905,33 @@ async fn restore_checkpoint(
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(())
+}
+
+/// Verify a granted out-of-band capability against the offer's handle and stream
+/// the object into place. A capability for another object, length or algorithm,
+/// and any checksum or durable blake3 mismatch, fail with no partial left behind.
+pub(super) async fn restore_out_of_band(
+    transport: &Client,
+    transfer: &CheckpointTransfer,
+    handle: &CheckpointHandle,
+    path: &Path,
+) -> io::Result<()> {
+    let Some(provider) =
+        ProviderChecksum::from_fields(handle.sha256.as_deref(), handle.md5.as_deref())
+    else {
+        return Err(bad_response());
+    };
+    if transfer.length != handle.length
+        || transfer.checksum != provider.value
+        || transfer.algorithm != provider.algorithm
+    {
+        return Err(bad_response());
+    }
+    // A GCS out-of-band handle carries the durable blake3, so the bytes are
+    // checked end to end before they are staged or journaled. An S3 handle keeps
+    // its existing wire shape (empty digest).
+    let expected = (!handle.digest.is_empty()).then_some(handle.digest.as_str());
+    download_transfer(transport, transfer, path, expected).await
 }
 
 async fn local_launch_claimed(state: &TaskState, task_id: &str) -> io::Result<bool> {

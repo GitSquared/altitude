@@ -462,6 +462,10 @@ impl CheckpointStore for GcsStore {
                         // The provider validates the body against this, so a
                         // worker cannot store bytes its own claim does not name.
                         ("content-md5".to_owned(), artifact.checksum.clone()),
+                        // The signed length is what the provider enforces, so a
+                        // body larger or smaller than the checkpoint is refused
+                        // at the store rather than only at finish.
+                        ("content-length".to_owned(), artifact.length.to_string()),
                         // Create-only: a retry or replay cannot replace an
                         // object another attempt already committed.
                         ("x-goog-if-generation-match".to_owned(), "0".to_owned()),

@@ -632,7 +632,7 @@ async fn an_out_of_band_checkpoint_round_trips_a_large_workspace() {
     .await
     .expect("the coordinator grants a download capability");
     let restored = directory.path().join("restored.capsule");
-    super::https::download_transfer(&client, &download, &restored)
+    super::https::download_transfer(&client, &download, &restored, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1087,7 +1087,7 @@ async fn a_missing_object_fails_a_granted_download() {
     fixture.store.remove(&object_key);
     let destination = directory.path().join("failed.capsule");
     assert!(
-        super::https::download_transfer(&client, &download, &destination)
+        super::https::download_transfer(&client, &download, &destination, None)
             .await
             .is_err()
     );
@@ -1518,7 +1518,7 @@ async fn a_sigv4_checking_endpoint_accepts_a_presigned_transfer() {
         .unwrap()
         .expect("a download capability");
     let restored = directory.path().join("restored");
-    super::https::download_transfer(&client, &download, &restored)
+    super::https::download_transfer(&client, &download, &restored, None)
         .await
         .unwrap();
     assert_eq!(fs::read(&restored).await.unwrap(), body);

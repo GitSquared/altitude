@@ -143,17 +143,8 @@ pub(crate) async fn sign_v4(
         .collect::<Vec<_>>()
         .join(";");
 
-    let mut canonical_query: Vec<(String, String)> = query.to_vec();
-    canonical_query.sort_by(|left, right| left.0.cmp(&right.0));
-    let canonical_query = canonical_query
-        .iter()
-        .map(|(name, value)| format!("{}={}", query_encode(name), query_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let canonical_request = format!(
-        "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{UNSIGNED_PAYLOAD}"
-    );
+    let mut canonical_query: Vec<(String, String)> = Vec::with_capacity(query.len() + 5);
+    canonical_query.extend(query.iter().cloned());
     let timestamp = timestamp(now_ms);
     let date = &timestamp[..8];
     // The string to sign names the credential *scope* (date/location/service),
@@ -161,26 +152,34 @@ pub(crate) async fn sign_v4(
     // not, exactly as the V4 process specifies.
     let scope = format!("{date}/{LOCATION}/{SCOPE_TAIL}");
     let credential = format!("{}/{scope}", signer.client_email().await?);
-    let hashed = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-    let string_to_sign = format!("{ALGORITHM}\n{timestamp}\n{scope}\n{hashed}");
-    let signature = hex::encode(signer.sign(string_to_sign.into_bytes()).await?);
-
-    let mut params: Vec<(String, String)> = query.to_vec();
-    params.extend([
+    // Google's canonical request includes every query parameter that will be in
+    // the URL, the X-Goog-* auth parameters among them, excluding only
+    // X-Goog-Signature. Build the complete unsigned query first, then hash it.
+    canonical_query.extend([
         ("X-Goog-Algorithm".to_owned(), ALGORITHM.to_owned()),
         ("X-Goog-Credential".to_owned(), credential),
-        ("X-Goog-Date".to_owned(), timestamp),
+        ("X-Goog-Date".to_owned(), timestamp.clone()),
         ("X-Goog-Expires".to_owned(), lifetime_secs.to_string()),
-        ("X-Goog-SignedHeaders".to_owned(), signed_headers),
-        ("X-Goog-Signature".to_owned(), signature),
+        ("X-Goog-SignedHeaders".to_owned(), signed_headers.clone()),
     ]);
-    let query_string = params
+    canonical_query.sort_by(|left, right| left.0.cmp(&right.0));
+    let canonical_query_string = canonical_query
         .iter()
         .map(|(name, value)| format!("{}={}", query_encode(name), query_encode(value)))
         .collect::<Vec<_>>()
         .join("&");
+    let canonical_request = format!(
+        "{method}\n{path}\n{canonical_query_string}\n{canonical_headers}\n{signed_headers}\n{UNSIGNED_PAYLOAD}"
+    );
+    let hashed = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!("{ALGORITHM}\n{timestamp}\n{scope}\n{hashed}");
+    let signature = hex::encode(signer.sign(string_to_sign.into_bytes()).await?);
+
     Ok(SignedRequest {
-        url: format!("{origin}{path}?{query_string}"),
+        url: format!(
+            "{origin}{path}?{canonical_query_string}&X-Goog-Signature={}",
+            query_encode(&signature)
+        ),
         headers: signed
             .into_iter()
             .filter(|(name, _)| name != "host")
@@ -252,10 +251,11 @@ mod tests {
         }
     }
 
-    // The string to sign names the credential scope, not the credential: an email
-    // there would make GCS reject every capability.
+    // A reference vector written from Google's canonical-request spec: the
+    // canonical query is every unsigned parameter, the X-Goog-* auth parameters
+    // included, sorted and encoded; only X-Goog-Signature is appended afterwards.
     #[tokio::test]
-    async fn the_string_to_sign_names_the_scope_not_the_email() {
+    async fn the_string_to_sign_matches_a_documented_canonical_request() {
         let signed = Arc::new(Mutex::new(Vec::new()));
         let signer = RecordingSigner {
             signed: signed.clone(),
@@ -272,6 +272,7 @@ mod tests {
                         "content-md5".to_owned(),
                         "AAAAAAAAAAAAAAAAAAAAAA==".to_owned(),
                     ),
+                    ("content-length".to_owned(), "7".to_owned()),
                     ("x-goog-if-generation-match".to_owned(), "0".to_owned()),
                 ],
                 query: &[],
@@ -281,20 +282,63 @@ mod tests {
         )
         .await
         .unwrap();
-        let string = String::from_utf8(signed.lock().unwrap().clone()).unwrap();
-        let mut lines = string.lines();
-        assert_eq!(lines.next(), Some("GOOG4-RSA-SHA256"));
-        assert_eq!(lines.next(), Some("20231114T221320Z"));
-        let scope = lines.next().unwrap();
-        assert_eq!(scope, "20231114/auto/storage/goog4_request");
-        assert!(!scope.contains("sa@example"));
-        assert!(request.url.contains(
-            "X-Goog-Credential=sa%40example.iam.gserviceaccount.com%2F20231114%2Fauto%2Fstorage%2Fgoog4_request"
-        ));
-        assert!(
-            request
-                .url
-                .contains("X-Goog-SignedHeaders=content-md5%3Bhost%3Bx-goog-if-generation-match")
+        let credential =
+            "sa%40example.iam.gserviceaccount.com%2F20231114%2Fauto%2Fstorage%2Fgoog4_request";
+        let signed_headers = "content-length;content-md5;host;x-goog-if-generation-match";
+        let canonical_query = format!(
+            "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential={credential}\
+             &X-Goog-Date=20231114T221320Z&X-Goog-Expires=300\
+             &X-Goog-SignedHeaders=content-length%3Bcontent-md5%3Bhost%3Bx-goog-if-generation-match"
         );
+        let canonical_request = format!(
+            "PUT\n/bucket/prefix/task-1\n{canonical_query}\n\
+             content-length:7\ncontent-md5:AAAAAAAAAAAAAAAAAAAAAA==\n\
+             host:storage.googleapis.com\nx-goog-if-generation-match:0\n\n\
+             {signed_headers}\nUNSIGNED-PAYLOAD"
+        );
+        let expected = format!(
+            "GOOG4-RSA-SHA256\n20231114T221320Z\n20231114/auto/storage/goog4_request\n{}",
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+        assert_eq!(
+            String::from_utf8(signed.lock().unwrap().clone()).unwrap(),
+            expected
+        );
+        assert!(request.url.starts_with(
+            "https://storage.googleapis.com/bucket/prefix/task-1?X-Goog-Algorithm=GOOG4-RSA-SHA256"
+        ));
+        assert!(!request.url.contains("sa@example"));
+        assert_eq!(request.headers.len(), 3);
+    }
+
+    // A resource parameter is part of the canonical query too, and the scope
+    // never carries the email.
+    #[tokio::test]
+    async fn a_resource_parameter_is_part_of_the_canonical_query() {
+        let signed = Arc::new(Mutex::new(Vec::new()));
+        let signer = RecordingSigner {
+            signed: signed.clone(),
+        };
+        let request = sign_v4(
+            &signer,
+            SignRequest {
+                endpoint: "https://storage.googleapis.com",
+                bucket: "bucket",
+                object: "object",
+                method: "GET",
+                headers: &[],
+                query: &[("generation".to_owned(), "1712345678901234".to_owned())],
+                lifetime_secs: 60,
+                now_ms: 1_700_000_000_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(request.url.contains("generation=1712345678901234"));
+        assert!(request.url.contains("X-Goog-Algorithm=GOOG4-RSA-SHA256"));
+        let string = String::from_utf8(signed.lock().unwrap().clone()).unwrap();
+        let scope = string.lines().nth(2).unwrap();
+        assert_eq!(scope, "20231114/auto/storage/goog4_request");
+        assert!(!scope.contains('@'));
     }
 }

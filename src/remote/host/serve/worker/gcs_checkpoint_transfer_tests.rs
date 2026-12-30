@@ -45,8 +45,9 @@ use crate::{
     task::{
         TaskDraft, TaskState,
         checkpoint::{
-            AccessToken, AccessTokenProvider, BlobSigner, CheckpointStoreError, CheckpointTransfer,
-            Checkpoints, ChecksumAlgorithm, GcsConfig, GcsStore, TransferDirection,
+            AccessToken, AccessTokenProvider, BlobSigner, CheckpointRef, CheckpointStoreError,
+            CheckpointTransfer, Checkpoints, ChecksumAlgorithm, GcsConfig, GcsStore,
+            TransferDirection,
         },
         store::{WorkerOutput, WorkerTurnBinding},
     },
@@ -54,7 +55,7 @@ use crate::{
 
 use super::super::{
     settings::{CheckpointKind, CheckpointSettings, ServeSettings, WorkersSettings},
-    worker_turn::{self, Completion, OutOfBandCapsule, TransferClaim},
+    worker_turn::{self, Completion, OutOfBandCapsule, TransferClaim, encode_capsule},
 };
 
 const BUCKET: &str = "altitude-fixture";
@@ -295,13 +296,16 @@ fn verify_signature(
     if now > issued.and_utc().timestamp() + expires as i64 {
         return Err(StatusCode::FORBIDDEN);
     }
-    let mut resource: Vec<(&str, &str)> = query
+    // Google's canonical query is every unsigned query parameter, the X-Goog-*
+    // auth parameters included, excluding only X-Goog-Signature. Filtering out
+    // the auth params here would verify a signature GCS would reject.
+    let mut canonical_params: Vec<(&str, &str)> = query
         .iter()
-        .filter(|(name, _)| !name.starts_with("X-Goog-"))
+        .filter(|(name, _)| name != "X-Goog-Signature")
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    resource.sort();
-    let canonical_query = resource
+    canonical_params.sort();
+    let canonical_query = canonical_params
         .iter()
         .map(|(name, value)| format!("{}={}", rfc3986(name), rfc3986(value)))
         .collect::<Vec<_>>()
@@ -345,12 +349,80 @@ async fn dispatch(
 ) -> Response {
     let path = uri.path().to_owned();
     if let Some(rest) = path.strip_prefix("/storage/v1/b/") {
-        return json_api(&gcs, &method, rest, &headers).await;
+        return json_api(&gcs, &method, rest, &uri, &headers).await;
+    }
+    if let Some(rest) = path.strip_prefix("/upload/storage/v1/b/") {
+        return upload_api(&gcs, rest, &uri, &headers, &body).await;
     }
     signed_api(&gcs, &method, &uri, &headers, &body).await
 }
 
-async fn json_api(gcs: &FakeGcs, method: &Method, rest: &str, headers: &HeaderMap) -> Response {
+/// The JSON API media upload the inline (coordinator-side) path uses: a bearer
+/// token, a provider-validated Content-MD5 and a create-only precondition.
+async fn upload_api(
+    gcs: &FakeGcs,
+    rest: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response {
+    if !authorized(headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some((bucket, _)) = rest.split_once("/o") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if bucket != BUCKET {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let query = query_pairs(uri);
+    let Some(name) = query
+        .iter()
+        .find(|(key, _)| key == "name")
+        .map(|(_, value)| value.clone())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let computed = STANDARD.encode(Md5::digest(body));
+    if let Some(supplied) = headers
+        .get("content-md5")
+        .and_then(|value| value.to_str().ok())
+        && supplied != computed
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if query
+        .iter()
+        .any(|(key, value)| key == "ifGenerationMatch" && value == "0")
+        && gcs.objects.lock().unwrap().contains_key(&name)
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    let generation = gcs.generations.fetch_add(1, Ordering::SeqCst);
+    gcs.objects.lock().unwrap().insert(
+        name.clone(),
+        GcsObject {
+            bytes: body.to_vec(),
+            md5: computed.clone(),
+            generation,
+        },
+    );
+    json_response(json!({
+        "name": name,
+        "bucket": BUCKET,
+        "generation": generation.to_string(),
+        "size": body.len().to_string(),
+        "md5Hash": computed,
+    }))
+}
+
+async fn json_api(
+    gcs: &FakeGcs,
+    method: &Method,
+    rest: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Response {
     if !authorized(headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -361,12 +433,28 @@ async fn json_api(gcs: &FakeGcs, method: &Method, rest: &str, headers: &HeaderMa
         return StatusCode::NOT_FOUND.into_response();
     }
     let object = percent_decode(object);
+    let query = query_pairs(uri);
     match method.as_str() {
         "GET" => {
             let stored = gcs.objects.lock().unwrap().get(&object).cloned();
             let Some(stored) = stored else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            if let Some(required) = query
+                .iter()
+                .find(|(name, _)| name == "ifGenerationMatch")
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+                && stored.generation != required
+            {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            if query
+                .iter()
+                .any(|(name, value)| name == "alt" && value == "media")
+            {
+                return ([("content-type", "application/octet-stream")], stored.bytes)
+                    .into_response();
+            }
             json_response(json!({
                 "name": object,
                 "bucket": BUCKET,
@@ -491,7 +579,7 @@ impl Drop for Fixture {
     }
 }
 
-fn settings() -> ServeSettings {
+fn settings(out_of_band: bool) -> ServeSettings {
     ServeSettings {
         workers: Some(WorkersSettings {
             https_url: Some("https://coordinator.example/worker".into()),
@@ -513,7 +601,7 @@ fn settings() -> ServeSettings {
             path_style: false,
             prefix: Some("altitude".into()),
             reference_label: None,
-            out_of_band: true,
+            out_of_band,
             max_checkpoint_bytes: 64 * 1024 * 1024,
             transfer_lifetime_secs: 300,
         }),
@@ -521,26 +609,30 @@ fn settings() -> ServeSettings {
     }
 }
 
-fn checkpoints(endpoint: &str, staging: &Path) -> Checkpoints {
+fn checkpoints(endpoint: &str, staging: &Path, out_of_band: bool) -> Checkpoints {
     let store = GcsStore::with_transport(
         GcsConfig {
             endpoint: endpoint.to_owned(),
             bucket: BUCKET.to_owned(),
             prefix: Some("altitude".into()),
             reference_label: None,
-            out_of_band: true,
+            out_of_band,
         },
         staging.to_owned(),
         Arc::new(StaticTokens),
-        Some(Arc::new(TestSigner::new())),
+        out_of_band.then(|| Arc::new(TestSigner::new()) as Arc<dyn BlobSigner>),
     )
     .unwrap();
     Checkpoints::local(staging.to_owned())
         .with_blob(Arc::new(store))
-        .with_out_of_band(true)
+        .with_out_of_band(out_of_band)
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(true).await
+}
+
+async fn fixture_with(out_of_band: bool) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let config = Config::at(
         root.path().join("config"),
@@ -549,8 +641,8 @@ async fn fixture() -> Fixture {
     )
     .serve();
     let (gcs, endpoint, server) = start_fake_gcs().await;
-    let settings = settings();
-    let checkpoints = checkpoints(&endpoint, &config.capsules_dir());
+    let settings = settings(out_of_band);
+    let checkpoints = checkpoints(&endpoint, &config.capsules_dir(), out_of_band);
     let state = TaskState::open(&config, None).await.unwrap();
     let task = state
         .create(
@@ -701,6 +793,81 @@ async fn finish(fixture: &Fixture, completion: &Completion) -> Option<String> {
     .unwrap()
 }
 
+/// Upload a capsule through a capability and settle it, leaving a durable
+/// out-of-band checkpoint behind.
+async fn recorded_checkpoint(
+    fixture: &Fixture,
+    directory: &Path,
+    seed: u8,
+    marker: &[u8],
+) -> (PathBuf, u64, String, String) {
+    let (source, length, blake3, checksum) = write_capsule(directory, seed, marker).await;
+    let output = resumable_output();
+    let output_digest = output_digest(&output);
+    let upload = grant(
+        fixture,
+        upload_claim(
+            fixture,
+            length,
+            blake3.clone(),
+            checksum.clone(),
+            output_digest.clone(),
+        ),
+    )
+    .await
+    .expect("an upload capability");
+    let client = reqwest::Client::builder().build().unwrap();
+    super::https::upload_transfer(&client, &upload, &source)
+        .await
+        .unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output,
+        capsule_base64: String::new(),
+        capsule_zstd: false,
+        capsule_out_of_band: Some(OutOfBandCapsule {
+            length,
+            blake3: blake3.clone(),
+            sha256: None,
+            md5: Some(checksum.clone()),
+            output_digest,
+        }),
+    };
+    assert_eq!(
+        finish(fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    (source, length, blake3, checksum)
+}
+
+/// A fresh worker claim on the settled task, and the continuation it is offered.
+async fn cold_offer(fixture: &Fixture) -> (TaskState, String, SecretKey, worker_turn::Offer) {
+    let reopened = TaskState::open(&fixture.config, None).await.unwrap();
+    let claim = Uuid::new_v4().to_string();
+    let worker = format!("https-{claim}");
+    reopened
+        .claim_start(&fixture.task, &claim, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    WorkerTurnBinding::launch(&reopened, &fixture.task, &claim, &worker)
+        .await
+        .unwrap();
+    let key = SecretKey::generate();
+    let offer = worker_turn::offer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a continuation offer");
+    (reopened, worker, key, offer)
+}
+
 #[tokio::test]
 async fn a_large_checkpoint_moves_through_an_authenticated_gcs_capability() {
     let fixture = fixture().await;
@@ -725,6 +892,13 @@ async fn a_large_checkpoint_moves_through_an_authenticated_gcs_capability() {
     .expect("the coordinator grants an upload capability");
     assert_eq!(upload.algorithm, ChecksumAlgorithm::Md5);
     assert_eq!(upload.checksum, checksum);
+    assert!(
+        upload
+            .headers
+            .contains(&("content-length".to_owned(), length.to_string())),
+        "the capability binds the provider-enforced length: {:?}",
+        upload.headers
+    );
     let client = reqwest::Client::builder().build().unwrap();
     super::https::upload_transfer(&client, &upload, &source)
         .await
@@ -800,7 +974,9 @@ async fn a_large_checkpoint_moves_through_an_authenticated_gcs_capability() {
     assert_eq!(offer.transfer_algorithm, Some(ChecksumAlgorithm::Md5));
     let handle = offer.checkpoint.clone().expect("a checkpoint handle");
     assert!(handle.out_of_band);
-    assert!(handle.digest.is_empty());
+    // The durable BLAKE3 travels in a GCS offer so the restore checks the bytes
+    // end to end, not only against the provider's MD5.
+    assert_eq!(handle.digest, blake3);
     assert_eq!(handle.sha256, None);
     assert_eq!(handle.md5.as_deref(), Some(checksum.as_str()));
     assert_eq!(handle.length, length);
@@ -818,7 +994,9 @@ async fn a_large_checkpoint_moves_through_an_authenticated_gcs_capability() {
     .unwrap()
     .expect("the coordinator grants a download capability");
     let restored = directory.path().join("restored.capsule");
-    super::https::download_transfer(&client, &download, &restored)
+    // The native restore helper, not a raw download: it validates the capability
+    // against the offer and streams the durable BLAKE3 check while it writes.
+    super::https::restore_out_of_band(&client, &download, &handle, &restored)
         .await
         .unwrap();
     assert_eq!(
@@ -1070,4 +1248,175 @@ async fn a_tampered_capability_is_refused() {
             .is_err()
     );
     assert!(fixture.gcs.object_keys().is_empty());
+}
+
+fn with_generation(url: &str, value: &str) -> String {
+    let marker = "generation=";
+    let start = url.find(marker).expect("a signed generation") + marker.len();
+    let end = url[start..]
+        .find('&')
+        .map(|index| start + index)
+        .unwrap_or(url.len());
+    format!("{}{value}{}", &url[..start], &url[end..])
+}
+
+#[tokio::test]
+async fn a_provider_valid_object_with_a_wrong_blake3_is_refused() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (_, length, _, checksum) =
+        recorded_checkpoint(&fixture, directory.path(), 0x66, b"blake3").await;
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let mut handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert_eq!(handle.md5.as_deref(), Some(checksum.as_str()));
+    // The provider MD5 and length are exactly right; only the durable BLAKE3 is
+    // not the object's, as a corrupted manifest would be. The native restore
+    // must refuse it and leave no partial behind.
+    handle.digest = "0".repeat(64);
+    let download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    let destination = directory.path().join("wrong-blake3.capsule");
+    let client = reqwest::Client::builder().build().unwrap();
+    assert!(
+        super::https::restore_out_of_band(&client, &download, &handle, &destination)
+            .await
+            .is_err()
+    );
+    assert!(!destination.exists(), "a blake3 mismatch leaves no partial");
+}
+
+#[tokio::test]
+async fn a_tampered_expiry_or_credential_is_refused() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (source, length, blake3, checksum) =
+        write_capsule(directory.path(), 0x88, b"tamper-params").await;
+    let output = resumable_output();
+    let upload = grant(
+        &fixture,
+        upload_claim(&fixture, length, blake3, checksum, output_digest(&output)),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().build().unwrap();
+    let body = fs::read(&source).await.unwrap();
+    let tampered = [
+        upload
+            .url
+            .replace("X-Goog-Expires=300", "X-Goog-Expires=600"),
+        upload.url.replace(
+            "altitude-fixture%40fixture.iam.gserviceaccount.com",
+            "attacker%40example.com",
+        ),
+    ];
+    for url in tampered {
+        assert_ne!(url, upload.url);
+        let mut request = client.put(&url);
+        for (name, value) in &upload.headers {
+            request = request.header(name, value);
+        }
+        assert_eq!(
+            request.body(body.clone()).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "a changed signed parameter is not the one the signature covers"
+        );
+    }
+    assert!(fixture.gcs.object_keys().is_empty());
+}
+
+#[tokio::test]
+async fn a_tampered_download_generation_is_refused() {
+    let fixture = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (_, length, _, checksum) =
+        recorded_checkpoint(&fixture, directory.path(), 0x99, b"generation").await;
+    let (reopened, worker, key, offer) = cold_offer(&fixture).await;
+    let mut download = worker_turn::transfer(
+        &fixture.settings,
+        &reopened,
+        &worker,
+        &fixture.audience,
+        &key.public().to_string(),
+        &download_claim(&fixture, &offer.turn, length, checksum),
+        &fixture.checkpoints,
+    )
+    .await
+    .unwrap()
+    .expect("a download capability");
+    // The generation is part of the signed canonical query, so changing it is
+    // not the capability the coordinator issued.
+    download.url = with_generation(&download.url, "999999999");
+    let destination = directory.path().join("tampered.capsule");
+    let client = reqwest::Client::builder().build().unwrap();
+    assert!(
+        super::https::download_transfer(&client, &download, &destination, None)
+            .await
+            .is_err()
+    );
+    assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn an_inline_gcs_checkpoint_restores_across_a_cold_boot() {
+    // A deployment that leaves out_of_band off keeps the bounded inline path.
+    let fixture = fixture_with(false).await;
+    let capsule = vec![b'i'; 64 * 1024];
+    let (capsule_base64, capsule_zstd) = encode_capsule(&capsule[..]).await.unwrap();
+    let completion = Completion {
+        task: fixture.task.clone(),
+        output: resumable_output(),
+        capsule_base64,
+        capsule_zstd,
+        capsule_out_of_band: None,
+    };
+    assert_eq!(
+        finish(&fixture, &completion).await.as_deref(),
+        Some(fixture.turn.as_str())
+    );
+    let recorded = fixture
+        .state
+        .get(&fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .facts
+        .capsule_path
+        .unwrap();
+    assert!(recorded.starts_with("gcs:"), "{recorded}");
+    assert!(
+        recorded.contains("version="),
+        "the inline capture pins its generation: {recorded}"
+    );
+    assert!(
+        !recorded.contains("md5="),
+        "an inline manifest carries no provider checksum: {recorded}"
+    );
+
+    // Cold boot: the continuation is offered inline, with the durable blake3 and
+    // no provider checksum, and reads the object back under its pinned
+    // generation.
+    let (_, _, _, offer) = cold_offer(&fixture).await;
+    let handle = offer.checkpoint.clone().expect("a checkpoint handle");
+    assert!(!handle.out_of_band);
+    assert_eq!(handle.digest, blake3::hash(&capsule).to_hex().to_string());
+    assert_eq!(handle.sha256, None);
+    assert_eq!(handle.md5, None);
+    assert_eq!(handle.length, capsule.len() as u64);
+    assert_eq!(offer.transfer_algorithm, None);
+    let restored = fixture
+        .checkpoints
+        .get(&CheckpointRef::parse(&recorded))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&restored).await.unwrap(), capsule);
 }

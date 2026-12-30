@@ -566,8 +566,15 @@ async fn checkpoint_handle(
                 ChecksumAlgorithm::Sha256 => (Some(provider.value), None),
                 ChecksumAlgorithm::Md5 => (None, Some(provider.value)),
             };
+            // GCS carries the durable blake3 so a restore checks the bytes end
+            // to end; an S3 out-of-band handle keeps its existing wire shape (an
+            // empty digest).
+            let digest = match provider.algorithm {
+                ChecksumAlgorithm::Md5 => checksum.blake3.clone(),
+                ChecksumAlgorithm::Sha256 => String::new(),
+            };
             return Ok(Some(CheckpointHandle {
-                digest: String::new(),
+                digest,
                 length: checksum.length,
                 sha256,
                 md5,
