@@ -154,16 +154,19 @@ CREATE TABLE IF NOT EXISTS worker_probe (
 -- directory restores them from this row. `revision` fences stale writers,
 -- `terminal` records a refused or expired grant against its fingerprint so a
 -- cold boot does not retry a refresh the provider will always fail, and
--- `failures`/`next_attempt_at_ms` make transient backoff survive a restart.
+-- `failures`/`next_attempt_at_ms` make transient backoff survive a restart,
+-- and `pending_at_ms` marks a refresh already sent to the external provider so a
+-- failed commit never silently reuses a possibly spent grant on a cold boot.
 CREATE TABLE IF NOT EXISTS credential_profile (
     scope TEXT NOT NULL,
     profile TEXT NOT NULL,
     files TEXT NOT NULL,
     revision BIGINT NOT NULL DEFAULT 1,
-    terminal TEXT CHECK (terminal IS NULL OR terminal IN ('expired', 'revoked')),
+    terminal TEXT CHECK (terminal IS NULL OR terminal IN ('expired', 'revoked', 'uncertain')),
     refused_fingerprint TEXT,
     failures INTEGER NOT NULL DEFAULT 0,
     next_attempt_at_ms BIGINT NOT NULL DEFAULT 0,
+    pending_at_ms BIGINT NOT NULL DEFAULT 0,
     updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (scope, profile)
 );

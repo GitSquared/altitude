@@ -222,24 +222,40 @@ harness, it can run the existing renewal command directly; otherwise point
 [credentials]
 renew = "node /app/renew-claude.mjs"
 renew_timeout_secs = 60
+pass_timeout_secs = 90
 ```
 
 `coldInvocation` accepts the same section as
-`credentials: { renew: 'node /app/renew-claude.mjs', renewTimeoutSecs: 60 }`.
+`credentials: { renew: 'node /app/renew-claude.mjs', renewTimeoutSecs: 60, passTimeoutSecs: 90 }`.
 The hook receives a private temporary profile directory in
 `ALTITUDE_CREDENTIAL_PROFILE` and must update its sign-in files in place. Exit 0
-means rotated, 75 transient, 77 revoked, 78 expired; output is discarded. No
-token is written to `serve.toml`.
+means rotated, 75 transient, 77 revoked, 78 expired; other hook exits are
+transient; output is discarded. No token is written to `serve.toml`. The pass
+budget caps total renewal work across profiles in one invocation.
 
 The native coordinator stores rotated profile files in the Postgres
-`credential_profile` table (initialized by `altitude serve store init`), under an
-advisory lock and revision fence, before validating the new deadline. A cold boot
-restores them from Postgres; transient failures persist a retry time and return a
-tick `retry_after_ms`; revoked/expired grants persist a terminal fingerprint and
-are not retried until the sign-in changes. The coordinator's temporary profile
-directory and hook copy are private (0700/0600) and removed after the invocation.
-The refresh token never enters the worker, the checkpoint, task state, tick JSON
-or logs.
+`credential_profile` table (initialized by `altitude serve store init`), under a
+session advisory lock and revision fence. It commits a `pending_at_ms` in-flight
+marker before calling the provider, retries the candidate commit while the
+candidate is held, and commits the rotation before validating the new deadline.
+If the commit is still unrecoverable, it leaves the pending marker and fails
+closed with a re-sign-in reason rather than reusing the possibly spent grant; a
+cold boot can restore the candidate only when a strictly newer local profile file
+is present, otherwise the marker fails closed. A cold boot with no local file
+restores the stored profile; transient failures persist a retry time and return a
+tick `retry_after_ms`; renewed/not-due credentials return the delay to their next
+due time so an idle deployment schedules a future wake. Revoked/expired grants
+persist a terminal fingerprint and are not retried until a strictly newer sign-in
+replaces the profile. The coordinator's temporary profile directory and hook copy
+are private (0700/0600) and removed after the invocation. The refresh token never
+enters the worker, checkpoint, task state, tick JSON or logs.
+
+Existing HTTPS workers still rely on deployer-provisioned profiles in their image
+or data directory; the HTTPS worker transport currently has no coordinator-profile
+delivery, so the coordinator's renewed access-only credential does not yet reach
+an HTTPS worker. This is an explicit parity gap, not a safe delivery mechanism;
+do not copy the coordinator profile or refresh token into a worker image to work
+around it.
 
 To import or replace a sign-in (initial setup or after an unavoidable manual
 re-login), pass an optional deployment secret seed to `coldInvocation`:
@@ -255,13 +271,16 @@ credentialSeeds: {
 ```
 
 This writes the seed only into the private temporary operator profile before the
-tick; a tick imports it into Postgres when it is newer than the stored credential
-or clears a terminal refusal for the same old credential. Once the durable row is
-populated, remove the seed secret if desired. A stale seed never overwrites a
-newer rotated credential. The operator's Claude login itself remains external:
+tick. A tick imports it into Postgres only when its expiry is strictly later than
+the stored credential (or the stored row has none); that clears a terminal
+refusal. An old seed, including a deployment seed left over from before a
+rotation or revocation, is rejected and overwritten by the durable row, so it can
+never resurrect a spent refresh grant. Once the durable row is populated, remove
+the seed secret if desired. The operator's Claude login itself remains external:
 when the refresh window ends or the grant is revoked, sign in again with the
 normal Claude Code flow on a trusted machine and update the seed or coordinator
-profile. Never commit a credential seed or pass it to a worker.
+profile with the new later-expiry sign-in. Never commit a credential seed or pass
+it to a worker.
 
 ## Connect the cold-boot coordinator and durable wakes
 

@@ -78,6 +78,10 @@ fn default_credential_renew_timeout_secs() -> u64 {
     60
 }
 
+fn default_credential_pass_timeout_secs() -> u64 {
+    90
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CredentialSettings {
     // Invoked as a shell command with ALTITUDE_CREDENTIAL_PROFILE pointing at a
@@ -87,6 +91,9 @@ pub struct CredentialSettings {
     pub renew: Option<String>,
     #[serde(default = "default_credential_renew_timeout_secs")]
     pub renew_timeout_secs: u64,
+    // Total renewal work one invocation may spend across all profiles.
+    #[serde(default = "default_credential_pass_timeout_secs")]
+    pub pass_timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -324,6 +331,7 @@ listen = "{listen}"
 # [credentials]
 # renew = "/etc/altitude/renew-claude.sh"
 # renew_timeout_secs = 60
+# pass_timeout_secs = 90
 
 # Portable checkpoints: use a bucket on an S3-compatible endpoint. Set
 # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the host environment. Set

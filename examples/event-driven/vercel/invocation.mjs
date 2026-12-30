@@ -45,16 +45,20 @@ function credentialsSection(credentials) {
   if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) {
     throw Error('Credential configuration must be an object');
   }
-  const { renew, renewTimeoutSecs = 60 } = credentials;
+  const { renew, renewTimeoutSecs = 60, passTimeoutSecs = 90 } = credentials;
   if (typeof renew !== 'string' || !renew.trim()) {
     throw Error('Credential renew hook command required');
   }
   if (!Number.isSafeInteger(renewTimeoutSecs) || renewTimeoutSecs < 1) {
     throw Error('Credential renew timeout must be a positive integer');
   }
+  if (!Number.isSafeInteger(passTimeoutSecs) || passTimeoutSecs < 1) {
+    throw Error('Credential pass timeout must be a positive integer');
+  }
   return `[credentials]
 renew = ${quote(renew)}
 renew_timeout_secs = ${renewTimeoutSecs}
+pass_timeout_secs = ${passTimeoutSecs}
 
 `;
 }
@@ -107,6 +111,7 @@ export function coldInvocation({
   const enrolled = Object.entries(operators ?? {});
   if (!enrolled.length || enrolled.some(([id, toml]) => !key.test(id) || typeof toml !== 'string' || !toml.trim()))
     throw Error('Enrolled native operator configurations required');
+  const enrolledIds = new Set(enrolled.map(([id]) => id));
   if (!bridge || typeof getOidcToken !== 'function') throw Error('Private Blob bridge and OIDC required');
   if (linear !== undefined) linearSection(linear);
   if (credentials !== undefined) credentialsSection(credentials);
@@ -115,7 +120,7 @@ export function coldInvocation({
       throw Error('Credential seeds must be an object');
     }
     for (const [owner, profiles] of Object.entries(credentialSeeds)) {
-      if (!(owner in enrolled)) throw Error('Credential seed names an unenrolled operator');
+      if (!enrolledIds.has(owner)) throw Error('Credential seed names an unenrolled operator');
       if (!profiles || typeof profiles !== 'object' || Array.isArray(profiles) || !Object.keys(profiles).length) {
         throw Error('Credential seed profiles required');
       }

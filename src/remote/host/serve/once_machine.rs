@@ -643,6 +643,10 @@ mod tests {
         let (value, success) = execute(&args, Command::Tick).await.unwrap();
         assert!(success);
         assert_eq!(value["status"], "idle");
+        assert!(
+            value["retry_after_ms"].as_u64().unwrap() > 0,
+            "the renewed credential did not arrange its next wake"
+        );
         assert_eq!(attempts(), 1, "the tick did not call the renewal hook once");
         let updated = fs::read_to_string(profile.join(".credentials.json")).unwrap();
         assert!(updated.contains("hook-refresh"));
@@ -651,6 +655,10 @@ mod tests {
         assert!(success);
         assert_eq!(value["status"], "idle");
         assert_eq!(attempts(), 1, "a second tick refreshed a fresh credential");
+        assert!(
+            value["retry_after_ms"].as_u64().unwrap() > 0,
+            "a not-due credential did not arrange its next wake"
+        );
 
         write(now + 60_000, "transient-secret");
         fs::write(&transient, "1").unwrap();
