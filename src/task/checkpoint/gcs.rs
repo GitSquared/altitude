@@ -21,9 +21,9 @@ use url::Host;
 
 use super::gcs_sign::{AdcSigner, BlobSigner, SignRequest, sign_v4};
 use super::{
-    CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError, CheckpointTransfer,
-    ChecksumAlgorithm, CommittedCheckpoint, TransferArtifact, TransferDirection, TransferMethod,
-    verify_file, write_body,
+    CapsuleCodec, CheckpointChecksum, CheckpointRef, CheckpointStore, CheckpointStoreError,
+    CheckpointTransfer, ChecksumAlgorithm, CommittedCheckpoint, TransferArtifact,
+    TransferDirection, TransferMethod, verify_file, write_body,
 };
 use crate::vcs::now_ms;
 
@@ -635,6 +635,8 @@ impl CheckpointStore for GcsStore {
                     sha256: None,
                     md5: None,
                     length: digests.length,
+                    codec: CapsuleCodec::Raw,
+                    expanded_length: None,
                     version: Some(generation),
                 }),
             })

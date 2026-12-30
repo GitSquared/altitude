@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use async_compression::{tokio::bufread::ZstdDecoder, zstd::DParameter};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::BoxFuture;
 use md5::Md5;
@@ -12,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
 };
+
+use crate::isolation::capacity::available_bytes;
 
 mod gcs;
 mod gcs_sign;
@@ -59,6 +62,24 @@ pub(crate) enum ChecksumAlgorithm {
     Sha256,
     /// base64 MD5, the checksum GCS computes and validates.
     Md5,
+}
+
+/// How a stored checkpoint object's bytes are encoded. Raw is the legacy
+/// format and is never written into a reference, so old references stay
+/// byte-identical; a compressed object names its codec and expanded length
+/// explicitly so restore never guesses from a name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CapsuleCodec {
+    #[default]
+    Raw,
+    Zstd,
+}
+
+impl CapsuleCodec {
+    pub(crate) fn is_raw(&self) -> bool {
+        matches!(self, Self::Raw)
+    }
 }
 
 impl ChecksumAlgorithm {
@@ -188,6 +209,12 @@ pub(crate) struct CheckpointChecksum {
     /// reference. It is the provider's own checksum, never user metadata.
     pub md5: Option<String>,
     pub length: u64,
+    /// How the stored object's bytes are encoded. Raw omits both this and
+    /// `expanded_length` from the fragment, keeping legacy references stable.
+    pub codec: CapsuleCodec,
+    /// The uncompressed size of a compressed object, bounded separately at
+    /// restore so a decompression bomb cannot expand past the configured limit.
+    pub expanded_length: Option<u64>,
     /// The provider's immutable version token for the object (a GCS object
     /// generation), when it gives one. A read or delete names it so a replaced
     /// object is refused rather than served or destroyed. Absent for stores
@@ -231,6 +258,13 @@ impl CheckpointChecksum {
             fragment.push_str("&md5=");
             fragment.push_str(md5);
         }
+        if self.codec == CapsuleCodec::Zstd {
+            let expanded = self
+                .expanded_length
+                .expect("a zstd manifest carries its expanded length");
+            fragment.push_str("&codec=zstd&expanded=");
+            fragment.push_str(&expanded.to_string());
+        }
         if let Some(version) = &self.version {
             fragment.push_str("&version=");
             fragment.push_str(version);
@@ -264,6 +298,7 @@ impl CheckpointChecksum {
     fn decode(fragment: &str) -> Option<Self> {
         let (mut blake3, mut length, mut sha256, mut md5, mut version) =
             (None, None, None, None, None);
+        let (mut codec, mut expanded) = (None, None);
         for pair in fragment.split('&') {
             let (name, value) = pair.split_once('=')?;
             match name {
@@ -308,6 +343,26 @@ impl CheckpointChecksum {
                     }
                     md5 = Some(value.to_owned());
                 }
+                "codec" => {
+                    if codec.is_some() {
+                        return None;
+                    }
+                    codec = Some(match value {
+                        "raw" => CapsuleCodec::Raw,
+                        "zstd" => CapsuleCodec::Zstd,
+                        _ => return None,
+                    });
+                }
+                "expanded" => {
+                    if expanded.is_some() {
+                        return None;
+                    }
+                    let parsed = value.parse::<u64>().ok()?;
+                    if parsed == 0 {
+                        return None;
+                    }
+                    expanded = Some(parsed);
+                }
                 "version" => {
                     if version.is_some()
                         || value.is_empty()
@@ -327,11 +382,27 @@ impl CheckpointChecksum {
         if sha256.is_some() && md5.is_some() {
             return None;
         }
+        let length = length?;
+        let codec = codec.unwrap_or(CapsuleCodec::Raw);
+        match codec {
+            CapsuleCodec::Raw => {
+                if expanded.is_some() {
+                    return None;
+                }
+            }
+            CapsuleCodec::Zstd => {
+                if expanded.is_none_or(|expanded| expanded < length) {
+                    return None;
+                }
+            }
+        }
         Some(Self {
             blake3: blake3?,
-            length: length?,
+            length,
             sha256,
             md5,
+            codec,
+            expanded_length: expanded,
             version,
         })
     }
@@ -509,6 +580,108 @@ impl fmt::Display for CheckpointStoreError {
 
 impl Error for CheckpointStoreError {}
 
+pub(crate) const CHECKPOINT_ZSTD_WINDOW_LOG: u32 = 23;
+
+pub(crate) fn ensure_disk_space(path: &Path, needed: u64) -> Result<(), CheckpointStoreError> {
+    let mut directory = path.parent().unwrap_or(path);
+    while !directory.exists() {
+        let Some(parent) = directory.parent() else {
+            return Err(CheckpointStoreError::new(
+                "could not determine free disk space for the checkpoint",
+            ));
+        };
+        directory = parent;
+    }
+    let available = available_bytes(directory).ok_or_else(|| {
+        CheckpointStoreError::new("could not determine free disk space for the checkpoint")
+    })?;
+    if available < needed {
+        return Err(CheckpointStoreError::new(
+            "not enough free disk space to restore the checkpoint",
+        ));
+    }
+    Ok(())
+}
+
+/// Stream-decompress a verified stored checkpoint into `destination`, enforcing
+/// the declared expanded length exactly and failing closed on corruption,
+/// truncation, trailing data, an out-of-bound length, or insufficient disk.
+/// The caller has already verified the stored bytes against their checksum.
+pub(crate) async fn decompress_checkpoint(
+    source: &Path,
+    destination: &Path,
+    expanded_length: u64,
+    max_expanded: u64,
+) -> Result<(), CheckpointStoreError> {
+    if expanded_length == 0 || expanded_length > max_expanded {
+        return Err(CheckpointStoreError::new(
+            "the checkpoint's expanded length is outside its bound",
+        ));
+    }
+    ensure_disk_space(destination, expanded_length)?;
+    let mut partial = PartialFile::new(destination);
+    let input =
+        BufReader::new(File::open(source).await.map_err(|error| {
+            CheckpointStoreError::new(format!("{}: {error}", source.display()))
+        })?);
+    let decoder = ZstdDecoder::with_params(
+        input,
+        &[DParameter::window_log_max(CHECKPOINT_ZSTD_WINDOW_LOG)],
+    );
+    let mut bounded = decoder.take(expanded_length.saturating_add(1));
+    let mut output = File::create(destination).await.map_err(|error| {
+        CheckpointStoreError::new(format!("{}: {error}", destination.display()))
+    })?;
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = bounded
+            .read(&mut buffer)
+            .await
+            .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", source.display())))?;
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > expanded_length {
+            return Err(CheckpointStoreError::new(
+                "the restored checkpoint expanded beyond its recorded length",
+            ));
+        }
+        output.write_all(&buffer[..read]).await.map_err(|error| {
+            CheckpointStoreError::new(format!("{}: {error}", destination.display()))
+        })?;
+    }
+    output.flush().await.map_err(|error| {
+        CheckpointStoreError::new(format!("{}: {error}", destination.display()))
+    })?;
+    drop(output);
+    if written != expanded_length {
+        return Err(CheckpointStoreError::new(
+            "the restored checkpoint did not expand to its recorded length",
+        ));
+    }
+    let mut input = bounded.into_inner().into_inner();
+    if !input.buffer().is_empty() {
+        return Err(CheckpointStoreError::new(
+            "the restored checkpoint has trailing data after its zstd frame",
+        ));
+    }
+    let mut probe = [0u8; 1];
+    if input
+        .read(&mut probe)
+        .await
+        .map_err(|error| CheckpointStoreError::new(format!("{}: {error}", source.display())))?
+        > 0
+    {
+        return Err(CheckpointStoreError::new(
+            "the restored checkpoint has trailing data after its zstd frame",
+        ));
+    }
+    partial.keep();
+    Ok(())
+}
+
 /// Check a file against a durable manifest by streaming it: the length, the
 /// blake3 identity and, when recorded, the provider SHA-256. It allocates only a
 /// fixed buffer, so a several-GB artifact costs no more than a small one.
@@ -642,6 +815,11 @@ fn store_fingerprint(endpoint: &str, bucket: &str) -> Result<String, CheckpointS
     Ok(digest[..12].to_owned())
 }
 
+fn raw_checkpoint_path(stored: &Path) -> Option<PathBuf> {
+    let name = stored.file_name()?.to_str()?;
+    Some(stored.with_file_name(format!(".tmp-{name}.raw")))
+}
+
 pub(crate) struct Checkpoints {
     local: LocalStore,
     blob: Option<Arc<dyn CheckpointStore>>,
@@ -649,6 +827,8 @@ pub(crate) struct Checkpoints {
     // through the coordinator (a loopback bridge, a local mount) keeps the
     // bounded inline path.
     out_of_band: bool,
+    // The configured bound on a decompressed checkpoint read through `get`.
+    max_expanded_bytes: Option<u64>,
 }
 
 impl Checkpoints {
@@ -657,6 +837,7 @@ impl Checkpoints {
             local: LocalStore::new(directory),
             blob: None,
             out_of_band: false,
+            max_expanded_bytes: None,
         }
     }
 
@@ -667,6 +848,11 @@ impl Checkpoints {
 
     pub(crate) fn with_out_of_band(mut self, out_of_band: bool) -> Self {
         self.out_of_band = out_of_band;
+        self
+    }
+
+    pub(crate) fn with_max_expanded_bytes(mut self, max_expanded_bytes: u64) -> Self {
+        self.max_expanded_bytes = Some(max_expanded_bytes);
         self
     }
 
@@ -686,24 +872,89 @@ impl Checkpoints {
         }
     }
 
+    /// Read a checkpoint as the raw archive every local consumer expects. A
+    /// verified compressed stored object is streamed back to the expanded archive
+    /// under a bounded temporary name and returned; raw and local references are
+    /// returned as they are.
     pub(crate) async fn get(
         &self,
         reference: &CheckpointRef,
     ) -> Result<PathBuf, CheckpointStoreError> {
-        match self.store_for(reference)? {
-            Some(blob) => blob.get(reference).await,
-            None => self.local.get(reference).await,
-        }
+        let compressed = match reference.checksum() {
+            Some(checksum) if checksum.codec == CapsuleCodec::Zstd => {
+                let Some(expanded) = checksum.expanded_length else {
+                    return Err(CheckpointStoreError::new(format!(
+                        "{reference} is compressed but names no expanded length"
+                    )));
+                };
+                let Some(max_expanded) = self.max_expanded_bytes else {
+                    return Err(CheckpointStoreError::new(
+                        "no configured expanded checkpoint bound is available to read a compressed checkpoint",
+                    ));
+                };
+                if expanded <= checksum.length || expanded > max_expanded {
+                    return Err(CheckpointStoreError::new(format!(
+                        "{reference} has an invalid expanded length"
+                    )));
+                }
+                ensure_disk_space(self.staging_dir(), checksum.length.saturating_add(expanded))?;
+                Some((expanded, max_expanded))
+            }
+            Some(checksum) => {
+                if checksum.expanded_length.is_some() {
+                    return Err(CheckpointStoreError::new(format!(
+                        "{reference} is uncompressed but names an expanded length"
+                    )));
+                }
+                None
+            }
+            None => None,
+        };
+        let stored = match self.store_for(reference)? {
+            Some(blob) => blob.get(reference).await?,
+            None => self.local.get(reference).await?,
+        };
+        let Some((expanded, max_expanded)) = compressed else {
+            return Ok(stored);
+        };
+        let Some(raw) = raw_checkpoint_path(&stored) else {
+            return Err(CheckpointStoreError::new(format!(
+                "{} names no raw checkpoint path",
+                stored.display()
+            )));
+        };
+        let Some(directory) = raw.parent() else {
+            return Err(CheckpointStoreError::new(format!(
+                "{} has no directory",
+                raw.display()
+            )));
+        };
+        let staged = tempfile::Builder::new()
+            .prefix(".tmp-raw-")
+            .tempfile_in(directory)
+            .map_err(|error| {
+                CheckpointStoreError::new(format!("{}: {error}", directory.display()))
+            })?;
+        decompress_checkpoint(&stored, staged.path(), expanded, max_expanded).await?;
+        staged.persist(&raw).map_err(|error| {
+            CheckpointStoreError::new(format!("{}: {}", raw.display(), error.error))
+        })?;
+        Ok(raw)
     }
 
     pub(crate) async fn remove(
         &self,
         reference: &CheckpointRef,
     ) -> Result<(), CheckpointStoreError> {
-        match self.store_for(reference)? {
+        let removed = match self.store_for(reference)? {
             Some(blob) => blob.remove(reference).await,
             None => self.local.remove(reference).await,
+        };
+        if let Some(name) = reference.file_name() {
+            let raw = self.staging_dir().join(format!(".tmp-{name}.raw"));
+            let _ = std_fs::remove_file(raw);
         }
+        removed
     }
 
     /// Only the configured blob store can move a checkpoint out of band; a
@@ -788,7 +1039,9 @@ impl Checkpoints {
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    use super::{CheckpointChecksum, CheckpointRef, ChecksumAlgorithm, ProviderChecksum};
+    use super::{
+        CapsuleCodec, CheckpointChecksum, CheckpointRef, ChecksumAlgorithm, ProviderChecksum,
+    };
 
     fn checksum(
         sha256: Option<String>,
@@ -800,6 +1053,8 @@ mod tests {
             sha256,
             md5,
             length: 7,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
             version,
         }
     }
@@ -868,6 +1123,21 @@ mod tests {
     }
 
     #[test]
+    fn a_zstd_manifest_records_codec_and_expanded_length() {
+        let mut zstd = checksum(None, Some(STANDARD.encode([0u8; 16])), None);
+        zstd.codec = CapsuleCodec::Zstd;
+        zstd.expanded_length = Some(21);
+        let reference = CheckpointRef::Blob {
+            store: "gcs".into(),
+            key: "identity/task-1".into(),
+            checksum: Some(zstd),
+        };
+        let rendered = reference.to_string();
+        assert!(rendered.contains("&codec=zstd&expanded=21"));
+        assert_eq!(CheckpointRef::parse(&rendered), reference);
+    }
+
+    #[test]
     fn a_recognized_but_malformed_manifest_fails_closed() {
         let hex = "a".repeat(64);
         let md5 = STANDARD.encode([0u8; 16]);
@@ -886,6 +1156,14 @@ mod tests {
             format!("s3:identity/task-1#blake3={hex}&length=7&version="),
             format!("s3:identity/task-1#blake3={hex}&length=7&version=a&b"),
             format!("s3:identity/task-1#blake3={hex}&length=7&version=ok&version=again"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=lz4"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&expanded=21"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=raw&expanded=21"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=0"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=6"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=21&codec=zstd"),
+            format!("s3:identity/task-1#blake3={hex}&length=7&codec=zstd&expanded=21&expanded=22"),
         ];
         for case in cases {
             let reference = CheckpointRef::parse(&case);

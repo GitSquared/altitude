@@ -32,8 +32,8 @@ use crate::{
     task::{
         Task, TaskExecutionMode, TaskHistoryEvent, TaskState,
         checkpoint::{
-            CheckpointRef, CheckpointTransfer, Checkpoints, ChecksumAlgorithm, ProviderChecksum,
-            TransferArtifact, TransferDirection,
+            CapsuleCodec, CheckpointRef, CheckpointTransfer, Checkpoints, ChecksumAlgorithm,
+            ProviderChecksum, TransferArtifact, TransferDirection,
         },
         store::{SettleOutcome, WorkerCheckpointReceipt, WorkerOutput, WorkerTurnBinding},
         tasks_waiting_for_room,
@@ -72,12 +72,26 @@ pub(super) struct Offer {
     // unaffected; only a non-SHA-256 store (GCS) adds it.
     #[serde(default, skip_serializing_if = "skip_default_algorithm")]
     pub transfer_algorithm: Option<ChecksumAlgorithm>,
+    // Opt-in compression permission and the configured byte ceiling for both
+    // stored and expanded checkpoint bytes. Absent keeps the raw legacy path,
+    // so an uncompressed offer stays byte-identical for older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<CheckpointCompression>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointCompression {
+    // Whether the worker may encode a new checkpoint; decode of an existing
+    // compressed checkpoint is permitted whenever this is present.
+    pub encode: bool,
+    pub max_bytes: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckpointHandle {
-    // blake3, hex; empty when the checkpoint is fetched out of band.
+    // blake3, hex; empty for legacy S3 out-of-band handles.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
     pub length: u64,
@@ -92,6 +106,11 @@ pub(super) struct CheckpointHandle {
     // store through a capability instead of the inline bounded path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub out_of_band: bool,
+    // How the stored object is encoded and, for zstd, its uncompressed size.
+    #[serde(default, skip_serializing_if = "CapsuleCodec::is_raw")]
+    pub codec: CapsuleCodec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_length: Option<u64>,
 }
 impl Offer {
     fn new(task: &Task, worker: &str, fresh: bool) -> Option<Self> {
@@ -131,6 +150,7 @@ impl Offer {
             opening: continuation.then(|| facts.opening.clone()).flatten(),
             checkpoint: None,
             transfer_algorithm: None,
+            compression: None,
         };
         offer.valid_for(worker).then_some(offer)
     }
@@ -178,6 +198,11 @@ pub(super) struct OutOfBandCapsule {
     // Base64 MD5 the GCS provider committed and enforces over the bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5: Option<String>,
+    // How the stored object is encoded and, for zstd, its uncompressed size.
+    #[serde(default, skip_serializing_if = "CapsuleCodec::is_raw")]
+    pub codec: CapsuleCodec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_length: Option<u64>,
     pub output_digest: String,
 }
 
@@ -488,6 +513,22 @@ pub(super) async fn offer(
     // The worker computes the exact provider checksum the configured store will
     // enforce, so a capability is never granted for a value the store cannot prove.
     offer.transfer_algorithm = stores.transfer_algorithm();
+    let compressed_checkpoint = current
+        .facts
+        .capsule_path
+        .as_deref()
+        .map(CheckpointRef::parse)
+        .and_then(|reference| reference.checksum().map(|checksum| checksum.codec))
+        .is_some_and(|codec| codec == CapsuleCodec::Zstd);
+    offer.compression = settings
+        .checkpoints
+        .as_ref()
+        .filter(|checkpoints| checkpoints.out_of_band)
+        .filter(|checkpoints| checkpoints.compression || compressed_checkpoint)
+        .map(|checkpoints| CheckpointCompression {
+            encode: checkpoints.compression,
+            max_bytes: checkpoints.max_checkpoint_bytes,
+        });
     if current.facts.has_capsule {
         let Some(reference) = current.facts.capsule_path.as_deref() else {
             return Ok(None);
@@ -526,6 +567,26 @@ async fn checkpoint_handle(
             // There is no inline fallback, because an inline restore would trust a
             // fresh read.
             if !out_of_band {
+                return Ok(None);
+            }
+            let (codec, expanded_length) = match checksum.codec {
+                CapsuleCodec::Raw => {
+                    if checksum.expanded_length.is_some() {
+                        return Ok(None);
+                    }
+                    (CapsuleCodec::Raw, None)
+                }
+                CapsuleCodec::Zstd => {
+                    let Some(expanded) = checksum.expanded_length else {
+                        return Ok(None);
+                    };
+                    if expanded <= checksum.length || expanded > max_checkpoint_bytes(settings) {
+                        return Ok(None);
+                    }
+                    (CapsuleCodec::Zstd, Some(expanded))
+                }
+            };
+            if checksum.length == 0 || checksum.length > max_checkpoint_bytes(settings) {
                 return Ok(None);
             }
             let committed = match stores.committed(&reference).await {
@@ -567,10 +628,11 @@ async fn checkpoint_handle(
                 ChecksumAlgorithm::Md5 => (None, Some(provider.value)),
             };
             // GCS carries the durable blake3 so a restore checks the bytes end
-            // to end; an S3 out-of-band handle keeps its existing wire shape (an
-            // empty digest).
+            // to end; an S3 out-of-band handle keeps its legacy empty digest for
+            // uncompressed references, and carries it for compressed ones.
             let digest = match provider.algorithm {
                 ChecksumAlgorithm::Md5 => checksum.blake3.clone(),
+                ChecksumAlgorithm::Sha256 if codec == CapsuleCodec::Zstd => checksum.blake3.clone(),
                 ChecksumAlgorithm::Sha256 => String::new(),
             };
             return Ok(Some(CheckpointHandle {
@@ -579,16 +641,24 @@ async fn checkpoint_handle(
                 sha256,
                 md5,
                 out_of_band: true,
+                codec,
+                expanded_length,
             }));
         }
         // Inline: the durable blake3 is what the worker verifies its restored
-        // bytes against, not a hash this offer computed.
+        // bytes against, not a hash this offer computed. An inline checkpoint is
+        // always raw; a compressed manifest here is refused rather than guessed.
+        if checksum.codec != CapsuleCodec::Raw || checksum.expanded_length.is_some() {
+            return Ok(None);
+        }
         return Ok(Some(CheckpointHandle {
             digest: checksum.blake3.clone(),
             length: checksum.length,
             sha256: None,
             md5: None,
             out_of_band: false,
+            codec: CapsuleCodec::Raw,
+            expanded_length: None,
         }));
     }
     // A record written before the checksum existed: read it and take its hash.
@@ -606,6 +676,8 @@ async fn checkpoint_handle(
         sha256: None,
         md5: None,
         out_of_band: false,
+        codec: CapsuleCodec::Raw,
+        expanded_length: None,
     }))
 }
 
@@ -727,11 +799,28 @@ pub(super) async fn finish(
         {
             return Ok(None);
         }
+        match out_of_band.codec {
+            CapsuleCodec::Raw => {
+                if out_of_band.expanded_length.is_some() {
+                    return Ok(None);
+                }
+            }
+            CapsuleCodec::Zstd => {
+                let Some(expanded) = out_of_band.expanded_length else {
+                    return Ok(None);
+                };
+                if expanded <= out_of_band.length || expanded > max_checkpoint_bytes(settings) {
+                    return Ok(None);
+                }
+            }
+        }
         (
             WorkerCheckpointReceipt {
                 digest,
                 length: out_of_band.length,
                 output_digest,
+                codec: out_of_band.codec,
+                expanded_length: out_of_band.expanded_length,
             },
             None,
         )
@@ -745,6 +834,8 @@ pub(super) async fn finish(
                 digest: blake3::hash(&data),
                 length: data.len() as u64,
                 output_digest,
+                codec: CapsuleCodec::Raw,
+                expanded_length: None,
             },
             Some(data),
         )
@@ -758,6 +849,12 @@ pub(super) async fn finish(
         .await?
     {
         return Ok(Some(binding.turn_id()));
+    }
+    // An exact replay of a committed compressed checkpoint is acknowledged
+    // above even when compression was switched off; only a new compressed commit
+    // needs the opt-in.
+    if receipt.codec == CapsuleCodec::Zstd && !compression_enabled(settings) {
+        return Ok(None);
     }
     if !binding.is_current(state).await? {
         return Ok(None);
@@ -824,6 +921,13 @@ fn max_checkpoint_bytes(settings: &ServeSettings) -> u64 {
         .as_ref()
         .map(|checkpoints| checkpoints.max_checkpoint_bytes)
         .unwrap_or(u64::MAX)
+}
+
+fn compression_enabled(settings: &ServeSettings) -> bool {
+    settings
+        .checkpoints
+        .as_ref()
+        .is_some_and(|checkpoints| checkpoints.out_of_band && checkpoints.compression)
 }
 
 pub(super) async fn transfer(
@@ -899,6 +1003,8 @@ pub(super) async fn transfer(
                 digest,
                 length: claim.length,
                 output_digest,
+                codec: CapsuleCodec::Raw,
+                expanded_length: None,
             };
             let turn = binding.turn_id();
             let reference = stores.reference_for(&binding.checkpoint_key(&turn, &receipt))?;
@@ -988,6 +1094,7 @@ mod tests {
             opening: None,
             checkpoint: None,
             transfer_algorithm: Some(ChecksumAlgorithm::Sha256),
+            compression: None,
         };
         assert!(
             serde_json::to_value(&offer)
