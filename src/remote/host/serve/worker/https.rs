@@ -1,10 +1,7 @@
 use std::{
     fs as std_fs,
     io::{self, Write},
-    os::unix::{
-        fs::{OpenOptionsExt, symlink},
-        net::UnixListener,
-    },
+    os::unix::{fs::OpenOptionsExt, net::UnixListener},
     path::{Component, Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
@@ -1194,6 +1191,12 @@ async fn stage_profile_delivery(
     }
     private_directory(&root).map_err(|error| io::Error::other(error.to_string()))?;
     let overlay = TurnProfileOverlay { path: root.clone() };
+    if let Ok(relative) = base
+        .profile_dir(&recipe.profile)
+        .strip_prefix(base.data_dir())
+    {
+        ensure_no_symlink_below(base.data_dir(), relative)?;
+    }
     let config = turn_config.clone().with_profiles_dir(root.clone());
     for profile in keeper::profiles(base) {
         if profile == "turn-profiles" || profile.starts_with("turn-profiles/") {
@@ -1206,16 +1209,18 @@ async fn stage_profile_delivery(
             copy_profile_tree(&source, &root.join(&profile))?;
         }
     }
+    let relative_target = Path::new(&recipe.profile).join("profile").join(expected);
+    let relative_parent = relative_target.parent().ok_or_else(bad_response)?;
+    ensure_real_overlay_directories(&root, relative_parent)?;
     let profile_root = config.profile_dir(&recipe.profile);
-    private_directory(&profile_root).map_err(|error| io::Error::other(error.to_string()))?;
     let target = profile_root.join(expected);
     if !target.starts_with(&profile_root) {
         return Err(bad_response());
     }
-    if let Some(parent) = target.parent()
-        && parent != profile_root
+    if let Ok(metadata) = std_fs::symlink_metadata(&target)
+        && metadata.file_type().is_symlink()
     {
-        private_directory(parent).map_err(|error| io::Error::other(error.to_string()))?;
+        return Err(io::Error::other("the profile credential path is a symlink"));
     }
     let arriving = target.with_file_name(format!(
         ".{}.arriving-{}",
@@ -1241,15 +1246,57 @@ async fn stage_profile_delivery(
     Ok((config, overlay))
 }
 
+fn ensure_no_symlink_below(root: &Path, relative: &Path) -> io::Result<()> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(bad_response());
+        };
+        current.push(part);
+        match std_fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other(
+                    "a deployment profile path contains a symlink",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_real_overlay_directories(root: &Path, relative: &Path) -> io::Result<()> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(bad_response());
+        };
+        current.push(part);
+        match std_fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other("a profile overlay directory is a symlink"));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "a profile overlay path is not a directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                private_directory(&current).map_err(|error| io::Error::other(error.to_string()))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn copy_profile_tree(source: &Path, target: &Path) -> io::Result<()> {
     let metadata = std_fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
-        if let Some(parent) = target.parent() {
-            private_directory(parent).map_err(|error| io::Error::other(error.to_string()))?;
-        }
-        let link = std_fs::read_link(source)?;
-        symlink(link, target)?;
-        return Ok(());
+        return Err(io::Error::other("a deployment profile contains a symlink"));
     }
     if metadata.is_dir() {
         private_directory(target).map_err(|error| io::Error::other(error.to_string()))?;
@@ -2464,6 +2511,106 @@ mod tests {
             fs::read_to_string(profile_dir.join(".credentials.json")).unwrap(),
             "deployment-old-credential"
         );
+    }
+
+    #[tokio::test]
+    async fn symlinked_base_profiles_fail_closed_without_touching_outside_or_leaving_overlays() {
+        use super::{Config, ProfileDelivery, stage_profile_delivery, turn_config};
+        use crate::{
+            agent::AgentEngines,
+            credentials::{freshness, profile_recipe},
+            remote::host::serve::worker_turn::ProfileDeliveryFile,
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::{fs, os::unix::fs::symlink};
+
+        let recipe = profile_recipe("agents/claude", &AgentEngines::new()).unwrap();
+        let now = freshness::now_ms();
+        let rendered = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "delivered-escape-token",
+                "expiresAt": now + 3_600_000,
+            }
+        })
+        .to_string();
+        let delivery = |profile: &str| ProfileDelivery {
+            profile: profile.into(),
+            files: vec![ProfileDeliveryFile {
+                path: ".credentials.json".into(),
+                contents: STANDARD.encode(rendered.as_bytes()),
+            }],
+        };
+        for (case, configured_profile, turn) in [
+            ("profile", "agents/claude", "worker-profile-link"),
+            ("parent", "agents/claude", "worker-parent-link"),
+            ("ancestor", "agents/claude", "worker-ancestor-link"),
+            ("named-profile", "agents/claude/other", "worker-named-link"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let base = Config::at(
+                root.path().join("config"),
+                root.path().join("data"),
+                root.path().join("cache"),
+            );
+            let outside = tempfile::tempdir().unwrap();
+            let outside_profile = outside.path().join("profile");
+            fs::create_dir_all(&outside_profile).unwrap();
+            fs::write(
+                outside_profile.join(".credentials.json"),
+                "outside-deployment-credential",
+            )
+            .unwrap();
+            fs::write(outside_profile.join(".claude.json"), "outside-config").unwrap();
+            let target = base.profile_dir(configured_profile);
+            match case {
+                "profile" => {
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    symlink(&outside_profile, &target).unwrap();
+                }
+                "parent" => {
+                    fs::create_dir_all(target.parent().unwrap().parent().unwrap()).unwrap();
+                    symlink(&outside_profile, target.parent().unwrap()).unwrap();
+                }
+                "ancestor" => {
+                    fs::create_dir_all(base.data_dir()).unwrap();
+                    symlink(&outside_profile, base.data_dir().join("agents")).unwrap();
+                }
+                "named-profile" => {
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    let outside_other = outside.path().join("other");
+                    fs::create_dir_all(&outside_other).unwrap();
+                    symlink(&outside_other, &target).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let config = turn_config(&base, turn);
+            let result = stage_profile_delivery(
+                &config,
+                &base,
+                &recipe,
+                &delivery(configured_profile),
+                turn,
+            )
+            .await;
+            assert!(result.is_err(), "{case}: a symlinked profile staged");
+            assert_eq!(
+                fs::read_to_string(outside_profile.join(".credentials.json")).unwrap(),
+                "outside-deployment-credential",
+                "{case}: the outside credential was modified"
+            );
+            assert_eq!(
+                fs::read_to_string(outside_profile.join(".claude.json")).unwrap(),
+                "outside-config",
+                "{case}: an outside file was modified"
+            );
+            if case == "named-profile" {
+                assert!(!outside.path().join("other/.credentials.json").exists());
+            }
+            assert!(
+                !base.data_dir().join("turn-profiles").join(turn).exists(),
+                "{case}: the overlay was left behind"
+            );
+        }
     }
 
     #[tokio::test]
