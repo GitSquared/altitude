@@ -264,12 +264,20 @@ temporary profile directory and hook copy are private (0700/0600) and removed
 after the invocation. The refresh token never enters the worker, checkpoint, task
 state, tick JSON or logs.
 
-Existing HTTPS workers still rely on deployer-provisioned profiles in their image
-or data directory; the HTTPS worker transport currently has no coordinator-profile
-delivery, so the coordinator's renewed access-only credential does not yet reach
-an HTTPS worker. This is an explicit parity gap, not a safe delivery mechanism;
-do not copy the coordinator profile or refresh token into a worker image to work
-around it.
+An HTTPS worker fetches the renewed sign-in through the existing authenticated
+`/worker` route, bound by its grant, enrolled key and signed task/turn proof. The
+coordinator reads the durable `credential_profile` row on a cold invocation and
+returns only the provider's main sign-in file rendered access-only with
+`sign_in_without_renewal`: refresh material, `.claude.json`, unrelated profile
+files and coordinator secrets never travel to the worker. The worker stages that
+one file at mode 0600 in a private turn-scoped overlay, removes it on success,
+failure, decline and restart, and leaves the base profile, deployment-owned
+environment credentials and other profile files alone. Missing, expired, pending
+or terminal coordinator auth is refused rather than delivered; a worker declines
+a fresh turn it cannot authenticate. Profiles that have no access-only rendering
+(or deployments with no coordinator renewal configured) are not fetched, so
+their worker image/data-directory credentials keep working. Do not copy the
+coordinator profile or refresh token into a worker image.
 
 To import or replace a sign-in (initial setup or after an unavoidable manual
 re-login), pass an optional deployment secret seed to `coldInvocation`:

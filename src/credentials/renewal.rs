@@ -207,6 +207,134 @@ pub struct RenewalService {
     budget: Duration,
 }
 
+pub const MAX_ACCESS_ONLY_BYTES: usize = 32 * 1024;
+
+pub enum AccessOnlyOutcome {
+    // This profile has no access-only sign-in rendering, so the deployment's own
+    // environment or worker image credentials stay authoritative.
+    Unsupported,
+    Missing,
+    Expired,
+    Revoked,
+    Uncertain,
+    Delivered {
+        profile: String,
+        file: String,
+        contents: String,
+    },
+}
+
+pub async fn access_only_profile(
+    config: &Config,
+    settings: &ServeSettings,
+    profile: &str,
+) -> Result<AccessOnlyOutcome, String> {
+    let agents = crate::agent_engines();
+    let Ok(recipe) = profile_recipe(profile, &agents) else {
+        return Ok(AccessOnlyOutcome::Unsupported);
+    };
+    let (Some(name), Some(rewrite)) = (recipe.sign_in_file, recipe.sign_in_without_renewal) else {
+        return Ok(AccessOnlyOutcome::Unsupported);
+    };
+    let (files, blocked) = match settings.external_store() {
+        Some(store_settings) => {
+            let pool = postgres_pool(store_settings)
+                .await
+                .map_err(|_| "the credential renewal store could not be opened".to_owned())?;
+            let scope = config.operator_key().unwrap_or("");
+            let row = timeout(
+                Duration::from_secs(5),
+                sqlx::query_as::<_, CredentialRow>(
+                    "SELECT files, revision, terminal, refused_fingerprint, failures, \
+                     next_attempt_at_ms, pending_at_ms, pending_until_ms, pending_owner \
+                     FROM credential_profile WHERE scope = $1 AND profile = $2",
+                )
+                .bind(scope)
+                .bind(profile)
+                .fetch_optional(&pool),
+            )
+            .await
+            .map_err(|_| "the credential renewal store timed out".to_owned())?
+            .map_err(|_| "the credential renewal store could not be read".to_owned())?;
+            match row {
+                Some(row) => {
+                    let stored = stored_from_row(row)?;
+                    let iter_fingerprint = fingerprint(&stored.files);
+                    let blocked = if stored.pending_at_ms != 0 {
+                        Some(TerminalKind::Uncertain)
+                    } else if let Some(kind) = stored.terminal
+                        && stored.refused_fingerprint.as_deref() == Some(iter_fingerprint.as_str())
+                    {
+                        Some(kind)
+                    } else {
+                        None
+                    };
+                    (stored.files, blocked)
+                }
+                None => local_access_state(config, profile, &recipe)?,
+            }
+        }
+        None => local_access_state(config, profile, &recipe)?,
+    };
+    if let Some(kind) = blocked {
+        return Ok(match kind {
+            TerminalKind::Expired => AccessOnlyOutcome::Expired,
+            TerminalKind::Revoked => AccessOnlyOutcome::Revoked,
+            TerminalKind::Uncertain => AccessOnlyOutcome::Uncertain,
+        });
+    }
+    let Some(contents) = files.get(name).filter(|contents| !contents.is_empty()) else {
+        return Ok(AccessOnlyOutcome::Missing);
+    };
+    let Some(expiry) = recipe.read_sign_in_expiry.and_then(|read| read(contents)) else {
+        return Ok(AccessOnlyOutcome::Missing);
+    };
+    let now_ms = freshness::now_ms();
+    if expiry <= now_ms
+        || recipe
+            .read_sign_in_renewable_until
+            .and_then(|read| read(contents))
+            .is_some_and(|until| until <= now_ms)
+    {
+        return Ok(AccessOnlyOutcome::Expired);
+    }
+    let Some(rendered) = rewrite(contents) else {
+        return Ok(AccessOnlyOutcome::Uncertain);
+    };
+    if rendered.is_empty()
+        || rendered.len() > MAX_ACCESS_ONLY_BYTES
+        || recipe
+            .read_sign_in_expiry
+            .and_then(|read| read(&rendered))
+            .is_none_or(|at| at <= now_ms)
+    {
+        return Ok(AccessOnlyOutcome::Uncertain);
+    }
+    Ok(AccessOnlyOutcome::Delivered {
+        profile: profile.to_owned(),
+        file: name.to_owned(),
+        contents: rendered,
+    })
+}
+
+fn local_access_state(
+    config: &Config,
+    profile: &str,
+    recipe: &ProfileRecipe,
+) -> Result<(BTreeMap<String, String>, Option<TerminalKind>), String> {
+    let files = read_profile_files(&config.profile_dir(profile), recipe);
+    let meta = read_local_meta(&local_path(config, profile, "json"))?;
+    let blocked = if meta.pending_at_ms != 0 {
+        Some(TerminalKind::Uncertain)
+    } else if let Some(kind) = meta.terminal {
+        let current = fingerprint(&files);
+        (meta.refused_fingerprint.as_deref() == Some(current.as_str())).then_some(kind)
+    } else {
+        None
+    };
+    Ok((files, blocked))
+}
+
 pub async fn run_once(config: &Config, settings: &ServeSettings) -> Result<RenewalPass, String> {
     let credentials = settings.credentials.as_ref();
     let hook = credentials.and_then(|settings| settings.renew.clone());
@@ -2576,6 +2704,103 @@ mod tests {
             .map(|entry| fs::read_to_string(entry.path()).unwrap())
             .expect("the old credential evidence was not preserved");
         assert!(preserved.contains("signal-old"));
+    }
+
+    #[tokio::test]
+    async fn access_only_delivery_fails_closed_and_strips_refresh_material() {
+        let (_root, config, recipe) = fixture();
+        let settings = ServeSettings::default();
+        let profile = "agents/claude";
+        assert!(matches!(
+            access_only_profile(&config, &settings, profile)
+                .await
+                .unwrap(),
+            AccessOnlyOutcome::Missing
+        ));
+        let now = freshness::now_ms();
+        write_local(
+            &config,
+            &claude_credential(
+                now - 1_000,
+                now - 1_000,
+                "expired-access",
+                "expired-refresh",
+            ),
+        );
+        assert!(matches!(
+            access_only_profile(&config, &settings, profile)
+                .await
+                .unwrap(),
+            AccessOnlyOutcome::Expired
+        ));
+        // A live access token whose refresh window has ended is still terminal.
+        write_local(
+            &config,
+            &claude_credential(now + 60_000, now - 1_000, "live-access", "late-refresh"),
+        );
+        assert!(matches!(
+            access_only_profile(&config, &settings, profile)
+                .await
+                .unwrap(),
+            AccessOnlyOutcome::Expired
+        ));
+        write_local(
+            &config,
+            &claude_credential(
+                now + 3_600_000,
+                now + 7_200_000,
+                "delivered-access",
+                "delivered-refresh-secret",
+            ),
+        );
+        let AccessOnlyOutcome::Delivered {
+            profile: delivered_profile,
+            file,
+            contents,
+        } = access_only_profile(&config, &settings, profile)
+            .await
+            .unwrap()
+        else {
+            panic!("a valid sign-in was not deliverable");
+        };
+        assert_eq!(delivered_profile, profile);
+        assert_eq!(file, ".credentials.json");
+        assert!(contents.contains("delivered-access"));
+        assert!(!contents.contains("delivered-refresh-secret"));
+        assert!(!contents.contains("refreshToken"));
+
+        let files = read_profile_files(&config.profile_dir(profile), &recipe);
+        let fingerprint = fingerprint(&files);
+        let state_path = local_path(&config, profile, "json");
+        let blocked = LocalMeta {
+            fingerprint: fingerprint.clone(),
+            revision: 2,
+            terminal: Some(TerminalKind::Revoked),
+            refused_fingerprint: Some(fingerprint),
+            failures: 0,
+            next_attempt_at_ms: 0,
+            pending_at_ms: 0,
+        };
+        save_local_meta(&state_path, &blocked).unwrap();
+        assert!(matches!(
+            access_only_profile(&config, &settings, profile)
+                .await
+                .unwrap(),
+            AccessOnlyOutcome::Revoked
+        ));
+        let pending = LocalMeta {
+            terminal: None,
+            refused_fingerprint: None,
+            pending_at_ms: 1,
+            ..blocked
+        };
+        save_local_meta(&state_path, &pending).unwrap();
+        assert!(matches!(
+            access_only_profile(&config, &settings, profile)
+                .await
+                .unwrap(),
+            AccessOnlyOutcome::Uncertain
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -329,7 +329,9 @@ listen = "{listen}"
 # 75 transient with no rotation, 77 revoked or 78 expired; a changed valid rotated
 # result is preserved even after a non-zero exit. Other failures are uncertain and
 # fail closed. Output is discarded; tokens stay in the coordinator's store, never
-# in serve.toml or a guest.
+# in serve.toml or a guest. An HTTPS worker fetches the bound task's access-only
+# sign-in through the authenticated worker route; missing, expired or terminal
+# coordinator auth is refused rather than delivered.
 # [credentials]
 # renew = "/etc/altitude/renew-claude.sh"
 # renew_timeout_secs = 60

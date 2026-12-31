@@ -29,6 +29,7 @@ use super::{
 use crate::{
     agent::AgentKind,
     config::Config,
+    credentials::renewal::{self, AccessOnlyOutcome},
     task::{
         Task, TaskExecutionMode, TaskHistoryEvent, TaskState,
         checkpoint::{
@@ -77,6 +78,27 @@ pub(super) struct Offer {
     // so an uncompressed offer stays byte-identical for older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression: Option<CheckpointCompression>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProfileDelivery {
+    pub profile: String,
+    pub files: Vec<ProfileDeliveryFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProfileDeliveryFile {
+    pub path: String,
+    // Base64, like the Iroh worker profile frame. Only the provider's main
+    // sign-in file, rendered without renewal material, may be present.
+    pub contents: String,
+}
+
+pub(super) enum ProfileReply {
+    Delivered(ProfileDelivery),
+    Absent,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -541,6 +563,99 @@ pub(super) async fn offer(
         offer.checkpoint = Some(handle);
     }
     Ok(Some(offer))
+}
+
+pub(super) async fn profile(
+    config: &Config,
+    settings: &ServeSettings,
+    state: &TaskState,
+    worker: &str,
+    audience: &str,
+    key: &str,
+    subject: &worker_https::ProfileSubject,
+) -> Result<Option<ProfileReply>, Box<dyn Error>> {
+    let Some(claim) = claim_id(worker) else {
+        return Ok(None);
+    };
+    if !valid_name(&subject.task) || !valid_name(&subject.turn) {
+        return Ok(None);
+    }
+    let binding = WorkerTurnBinding {
+        task: &subject.task,
+        claim,
+        claim_owner: worker,
+        coordinator: audience,
+        worker,
+        worker_key: key,
+        sandbox: worker,
+    };
+    if binding.turn_id() != subject.turn {
+        return Ok(None);
+    }
+    if !binding.is_current(state).await? && binding.prelaunch_revision(state).await?.is_none() {
+        return Ok(None);
+    }
+    let Some(task) = state.get(&subject.task).await? else {
+        return Ok(None);
+    };
+    let bound = task.facts.sandbox_id.as_deref() == Some(worker)
+        || task.facts.launching_sandbox_id.as_deref() == Some(worker);
+    if !bound {
+        return Ok(None);
+    }
+    let (Some(agent), Some(project), Some(owner)) = (
+        task.agent_kind,
+        task.project(),
+        task.facts.operator_id.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let profile = project
+        .agent_credential
+        .clone()
+        .unwrap_or_else(|| agent.profile().to_owned());
+    let scoped = match config.for_operator(owner) {
+        Ok(scoped) => scoped,
+        Err(_) => return Ok(None),
+    };
+    match renewal::access_only_profile(&scoped, settings, &profile).await? {
+        AccessOnlyOutcome::Unsupported => Ok(Some(ProfileReply::Absent)),
+        AccessOnlyOutcome::Missing => {
+            tracing::warn!(%profile, scope = owner, "refused to deliver a missing credential profile");
+            Ok(settings
+                .credentials
+                .is_none()
+                .then_some(ProfileReply::Absent))
+        }
+        AccessOnlyOutcome::Expired => {
+            tracing::warn!(%profile, scope = owner, "refused to deliver an expired credential profile");
+            Ok(None)
+        }
+        AccessOnlyOutcome::Revoked => {
+            tracing::warn!(%profile, scope = owner, "refused to deliver a revoked credential profile");
+            Ok(None)
+        }
+        AccessOnlyOutcome::Uncertain => {
+            tracing::warn!(%profile, scope = owner, "refused to deliver an uncertain credential profile");
+            Ok(None)
+        }
+        AccessOnlyOutcome::Delivered {
+            profile,
+            file,
+            contents,
+        } => {
+            if contents.len() > renewal::MAX_ACCESS_ONLY_BYTES {
+                return Ok(None);
+            }
+            Ok(Some(ProfileReply::Delivered(ProfileDelivery {
+                profile,
+                files: vec![ProfileDeliveryFile {
+                    path: file,
+                    contents: STANDARD.encode(contents.as_bytes()),
+                }],
+            })))
+        }
+    }
 }
 
 async fn checkpoint_handle(
@@ -1683,6 +1798,585 @@ mod tests {
             delivered.get("offer").is_none(),
             "a stopped task was offered a worker"
         );
+    }
+
+    #[tokio::test]
+    async fn renewed_access_only_claude_profile_is_delivered_only_to_the_bound_turn() {
+        use crate::credentials::{
+            freshness,
+            renewal::{self, RenewalOutcome},
+        };
+        use crate::remote::host::serve::settings::CredentialSettings;
+        use iroh::SecretKey;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        )
+        .serve();
+        let operator = SecretKey::generate().public().to_string();
+        let profile_dir = config
+            .for_operator(&operator)
+            .unwrap()
+            .profile_dir("agents/claude");
+        fs::create_dir_all(&profile_dir).unwrap();
+        let now = freshness::now_ms();
+        let credential = |expires_at: i64, refresh_until: i64, access: &str, refresh: &str| {
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access,
+                    "refreshToken": refresh,
+                    "expiresAt": expires_at,
+                    "refreshTokenExpiresAt": refresh_until,
+                    "scopes": ["user:inference"],
+                }
+            })
+            .to_string()
+        };
+        fs::write(
+            profile_dir.join(".credentials.json"),
+            credential(
+                now + 60_000,
+                now + 7_200_000,
+                "old-access-token",
+                "old-refresh-secret",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join(".claude.json"),
+            r#"{"unrelated":"unrelated-profile-secret"}"#,
+        )
+        .unwrap();
+        fs::write(profile_dir.join("unrelated.txt"), "unrelated-file-secret").unwrap();
+        let rotated_file = root.path().join("rotated.json");
+        fs::write(
+            &rotated_file,
+            credential(
+                now + 3_600_000,
+                now + 7_200_000,
+                "renewed-access-token",
+                "renewed-refresh-secret",
+            ),
+        )
+        .unwrap();
+        let hook = root.path().join("rotate.sh");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\ncat '{}' > \"$ALTITUDE_CREDENTIAL_PROFILE/.credentials.json\"\nprintf '%s' 'renewed-refresh-secret' >&2\n",
+                rotated_file.display()
+            ),
+        )
+        .unwrap();
+        let settings = ServeSettings {
+            workers: Some(WorkersSettings {
+                https_url: Some("https://coordinator.example/worker".into()),
+                provision: "true".into(),
+                deprovision: "true".into(),
+                max: 2,
+                provision_timeout_secs: 5,
+                deprovision_timeout_secs: 5,
+                enqueue: None,
+                enqueue_timeout_secs: 30,
+            }),
+            credentials: Some(CredentialSettings {
+                renew: Some(format!("sh {}", hook.display())),
+                renew_timeout_secs: 5,
+                pass_timeout_secs: 10,
+            }),
+            ..ServeSettings::default()
+        };
+        let pass = renewal::run_once(&config, &settings).await.unwrap();
+        assert!(pass.outcomes.iter().any(|(profile, outcome)| {
+            profile == "agents/claude" && matches!(outcome, RenewalOutcome::Renewed { .. })
+        }));
+
+        // A distinct cold coordinator instance reads the rotated durable profile
+        // (the coordinator keeps the refresh token; workers never receive it).
+        let cold = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        )
+        .serve();
+        assert!(
+            fs::read_to_string(profile_dir.join(".credentials.json"))
+                .unwrap()
+                .contains("renewed-refresh-secret")
+        );
+        let state = TaskState::open(&cold, None).await.unwrap();
+        let mut project = Project::new("fixture");
+        project.agent = Some(AgentKind::Claude);
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "run one claude turn".into(),
+                    project,
+                    operator_id: operator.clone(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: Some(AgentKind::Claude),
+                    agent_conversation_id: Some("conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let claim = Uuid::new_v4().to_string();
+        let worker = format!("https-{claim}");
+        state
+            .claim_start(&task.id, &claim, &worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
+                .await
+                .unwrap()
+        );
+        let grant = worker_https::mint_grant(cold.data_dir(), &worker).unwrap();
+        let worker_key = SecretKey::generate();
+        let (id, audience) =
+            challenge(&cold, &settings, &grant, &worker, Operation::Register).await;
+        let signature = worker_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &worker,
+            Operation::Register,
+            worker_key.public(),
+        ));
+        let (admitted, accepted) = https(
+            &cold,
+            &settings,
+            &grant,
+            worker_https::Request::Prove {
+                worker: worker.clone(),
+                operation: Operation::Register,
+                id,
+                key: worker_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(accepted);
+        let offer: Offer = serde_json::from_value(admitted["offer"].clone()).unwrap();
+        assert_eq!(offer.agent, AgentKind::Claude);
+        assert!(!admitted.to_string().contains("renewed-access-token"));
+        assert!(!admitted.to_string().contains("renewed-refresh-secret"));
+
+        let subject = worker_https::ProfileSubject {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+        };
+        let (value, accepted) = profile_request(
+            &cold,
+            &settings,
+            &grant,
+            &worker,
+            &worker_key,
+            subject.clone(),
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(value["status"], "worker_profile");
+        let delivery: ProfileDelivery = serde_json::from_value(value["profile"].clone()).unwrap();
+        assert_eq!(delivery.profile, "agents/claude");
+        assert_eq!(delivery.files.len(), 1);
+        assert_eq!(delivery.files[0].path, ".credentials.json");
+        let decoded = STANDARD.decode(&delivery.files[0].contents).unwrap();
+        let delivered = String::from_utf8(decoded).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(
+            parsed["claudeAiOauth"]["accessToken"],
+            "renewed-access-token"
+        );
+        assert!(parsed["claudeAiOauth"].get("refreshToken").is_none());
+        assert!(
+            parsed["claudeAiOauth"]
+                .get("refreshTokenExpiresAt")
+                .is_none()
+        );
+        for secret in [
+            "old-access-token",
+            "old-refresh-secret",
+            "renewed-refresh-secret",
+            "unrelated-profile-secret",
+            "unrelated-file-secret",
+        ] {
+            assert!(!value.to_string().contains(secret));
+            assert!(!delivered.contains(secret));
+        }
+        let worker_secret = fs::read_to_string(cold.data_dir().join("workers.secret")).unwrap();
+        assert!(!value.to_string().contains(worker_secret.trim()));
+        let history = serde_json::to_string(&state.events(&offer.task).await.unwrap()).unwrap();
+        assert!(!history.contains("renewed-access-token"));
+        assert!(!history.contains("renewed-refresh-token"));
+        assert!(!history.contains("renewed-refresh-secret"));
+
+        // A wrong turn, a foreign worker and a wrong key are refused.
+        let (wrong_turn, accepted) = profile_request(
+            &cold,
+            &settings,
+            &grant,
+            &worker,
+            &worker_key,
+            worker_https::ProfileSubject {
+                task: offer.task.clone(),
+                turn: "worker-wrong".into(),
+            },
+        )
+        .await;
+        assert!(!accepted);
+        assert_eq!(wrong_turn["status"], "worker_refused");
+
+        let other_worker = format!("https-{}", Uuid::new_v4());
+        let other_grant = worker_https::mint_grant(cold.data_dir(), &other_worker).unwrap();
+        let other_key = SecretKey::generate();
+        let (id, audience) = challenge(
+            &cold,
+            &settings,
+            &other_grant,
+            &other_worker,
+            Operation::Register,
+        )
+        .await;
+        let signature = other_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &other_worker,
+            Operation::Register,
+            other_key.public(),
+        ));
+        let (_, accepted) = https(
+            &cold,
+            &settings,
+            &other_grant,
+            worker_https::Request::Prove {
+                worker: other_worker.clone(),
+                operation: Operation::Register,
+                id,
+                key: other_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(accepted);
+        let (other_preflight, accepted) = profile_request(
+            &cold,
+            &settings,
+            &other_grant,
+            &other_worker,
+            &other_key,
+            subject.clone(),
+        )
+        .await;
+        assert!(!accepted);
+        assert_eq!(other_preflight["status"], "worker_refused");
+
+        let (id, audience) = challenge(&cold, &settings, &grant, &worker, Operation::Profile).await;
+        let wrong_key = SecretKey::generate();
+        let signature =
+            wrong_key.sign(&subject.signing_bytes(id, audience, &worker, wrong_key.public()));
+        let (_, accepted) = https(
+            &cold,
+            &settings,
+            &grant,
+            worker_https::Request::Profile {
+                worker: worker.clone(),
+                id,
+                key: wrong_key.public(),
+                signature,
+                subject: subject.clone(),
+            },
+        )
+        .await;
+        assert!(!accepted);
+
+        // A fresh challenge works as an idempotent retry while the bound turn is
+        // live, but replaying the exact signed challenge is refused.
+        let (id, audience) = challenge(&cold, &settings, &grant, &worker, Operation::Profile).await;
+        let signature =
+            worker_key.sign(&subject.signing_bytes(id, audience, &worker, worker_key.public()));
+        let request = worker_https::Request::Profile {
+            worker: worker.clone(),
+            id,
+            key: worker_key.public(),
+            signature,
+            subject: subject.clone(),
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        let (_, accepted) = https(&cold, &settings, &grant, request).await;
+        assert!(accepted);
+        let replay: worker_https::Request = serde_json::from_value(encoded).unwrap();
+        let (replayed, accepted) = https(&cold, &settings, &grant, replay).await;
+        assert!(!accepted);
+        assert_eq!(replayed["status"], "worker_refused");
+
+        // The turn's bindings are accepted and then settled; replaying or asking
+        // again after settlement cannot fetch a credential for an old turn.
+        let (id, audience) = challenge(&cold, &settings, &grant, &worker, Operation::Accept).await;
+        let decision = Decision {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+            revision: offer.revision,
+            accept: true,
+        };
+        let signature = worker_key.sign(
+            &decision
+                .signing_bytes(id, audience, &worker, worker_key.public())
+                .unwrap(),
+        );
+        let (started, accepted) = https(
+            &cold,
+            &settings,
+            &grant,
+            worker_https::Request::Decide {
+                worker: worker.clone(),
+                id,
+                key: worker_key.public(),
+                signature,
+                decision,
+            },
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(started["status"], "worker_turn_started");
+        let (_, accepted) = profile_request(
+            &cold,
+            &settings,
+            &grant,
+            &worker,
+            &worker_key,
+            subject.clone(),
+        )
+        .await;
+        assert!(accepted, "the current bound turn lost its profile on retry");
+
+        let (id, audience) = challenge(&cold, &settings, &grant, &worker, Operation::Finish).await;
+        let completion = Completion {
+            task: offer.task.clone(),
+            output: WorkerOutput::default(),
+            capsule_base64: STANDARD.encode(b"the worker's checkpoint"),
+            capsule_zstd: false,
+            capsule_out_of_band: None,
+        };
+        let signature = worker_key.sign(
+            &completion
+                .signing_bytes(id, audience, &worker, worker_key.public())
+                .unwrap(),
+        );
+        let (finished, accepted) = https(
+            &cold,
+            &settings,
+            &grant,
+            worker_https::Request::Finish {
+                worker: worker.clone(),
+                id,
+                key: worker_key.public(),
+                signature,
+                completion: Box::new(completion),
+            },
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(finished["status"], "worker_recorded");
+        let (_, accepted) =
+            profile_request(&cold, &settings, &grant, &worker, &worker_key, subject).await;
+        assert!(
+            !accepted,
+            "a settled turn could still fetch its coordinator profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_delivery_refuses_missing_coordinator_auth_and_preserves_deployment_profiles() {
+        use crate::credentials::freshness;
+        use crate::remote::host::serve::settings::CredentialSettings;
+        use iroh::SecretKey;
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::at(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("cache"),
+        )
+        .serve();
+        let worker_key = SecretKey::generate();
+        let operator = worker_key.public().to_string();
+        let now = freshness::now_ms();
+        let profile_dir = config
+            .for_operator(&operator)
+            .unwrap()
+            .profile_dir("agents/claude");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(
+            profile_dir.join(".credentials.json"),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "expired-access",
+                    "refreshToken": "expired-refresh",
+                    "expiresAt": now - 60_000,
+                    "refreshTokenExpiresAt": now + 60_000,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = ServeSettings {
+            workers: Some(WorkersSettings {
+                https_url: Some("https://coordinator.example/worker".into()),
+                provision: "true".into(),
+                deprovision: "true".into(),
+                max: 2,
+                provision_timeout_secs: 5,
+                deprovision_timeout_secs: 5,
+                enqueue: None,
+                enqueue_timeout_secs: 30,
+            }),
+            credentials: Some(CredentialSettings {
+                renew: Some("true".into()),
+                renew_timeout_secs: 5,
+                pass_timeout_secs: 10,
+            }),
+            ..ServeSettings::default()
+        };
+        let state = TaskState::open(&config, None).await.unwrap();
+        let mut project = Project::new("fixture");
+        project.agent = Some(AgentKind::Claude);
+        let task = state
+            .create(
+                TaskDraft {
+                    intent: "run one claude turn".into(),
+                    project,
+                    operator_id: operator.clone(),
+                    operator_label: "Operator".into(),
+                    host: "fixture".into(),
+                    agent_kind: Some(AgentKind::Claude),
+                    agent_conversation_id: Some("conversation".into()),
+                },
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let claim = Uuid::new_v4().to_string();
+        let worker = format!("https-{claim}");
+        state
+            .claim_start(&task.id, &claim, &worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            WorkerTurnBinding::launch(&state, &task.id, &claim, &worker)
+                .await
+                .unwrap()
+        );
+        let grant = worker_https::mint_grant(config.data_dir(), &worker).unwrap();
+        let (id, audience) =
+            challenge(&config, &settings, &grant, &worker, Operation::Register).await;
+        let signature = worker_key.sign(&worker_https::signing_bytes(
+            id,
+            audience,
+            &worker,
+            Operation::Register,
+            worker_key.public(),
+        ));
+        let (admitted, accepted) = https(
+            &config,
+            &settings,
+            &grant,
+            worker_https::Request::Prove {
+                worker: worker.clone(),
+                operation: Operation::Register,
+                id,
+                key: worker_key.public(),
+                signature,
+                receipt: None,
+            },
+        )
+        .await;
+        assert!(accepted);
+        let offer: Offer = serde_json::from_value(admitted["offer"].clone()).unwrap();
+        let subject = worker_https::ProfileSubject {
+            task: offer.task.clone(),
+            turn: offer.turn.clone(),
+        };
+        let (expired, accepted) = profile_request(
+            &config,
+            &settings,
+            &grant,
+            &worker,
+            &worker_key,
+            subject.clone(),
+        )
+        .await;
+        assert!(!accepted, "an expired sign-in was delivered");
+        assert_eq!(expired["status"], "worker_refused");
+
+        fs::remove_file(profile_dir.join(".credentials.json")).unwrap();
+        let (missing, accepted) = profile_request(
+            &config,
+            &settings,
+            &grant,
+            &worker,
+            &worker_key,
+            subject.clone(),
+        )
+        .await;
+        assert!(
+            !accepted,
+            "coordinator renewal configured but its sign-in is missing"
+        );
+        assert_eq!(missing["status"], "worker_refused");
+
+        // Without coordinator renewal configured, a missing coordinator profile
+        // leaves the deployment-owned/worker-provided profile authoritative.
+        let mut deployment_owned = settings.clone();
+        deployment_owned.credentials = None;
+        let (absent, accepted) = profile_request(
+            &config,
+            &deployment_owned,
+            &grant,
+            &worker,
+            &worker_key,
+            subject,
+        )
+        .await;
+        assert!(accepted);
+        assert_eq!(absent["status"], "worker_profile_absent");
+    }
+
+    async fn profile_request(
+        config: &Config,
+        settings: &ServeSettings,
+        grant: &str,
+        worker: &str,
+        key: &iroh::SecretKey,
+        subject: worker_https::ProfileSubject,
+    ) -> (serde_json::Value, bool) {
+        let (id, audience) = challenge(config, settings, grant, worker, Operation::Profile).await;
+        let signature = key.sign(&subject.signing_bytes(id, audience, worker, key.public()));
+        https(
+            config,
+            settings,
+            grant,
+            worker_https::Request::Profile {
+                worker: worker.to_owned(),
+                id,
+                key: key.public(),
+                signature,
+                subject,
+            },
+        )
+        .await
     }
 
     async fn https(

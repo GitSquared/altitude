@@ -365,16 +365,29 @@ state, checkpoints or callbacks.
 
 The coordinator data directory and Postgres row hold the refresh credential. The
 temporary hook profile exists only for one bounded invocation and is removed when
-it returns. Workers receive the existing stripped profile rendering when the
-Iroh worker transport is used (`sign_in_without_renewal` removes the refresh
-token). **Known gap:** the HTTPS worker transport does not deliver coordinator
-profiles at all today: existing HTTPS workers rely on deployer-provisioned
-profiles/credentials in the worker image or its data directory, so coordinator
-renewal does not yet give an HTTPS worker the renewed access-only credential.
-Closing that gap needs a safe authenticated delivery of the stripped rendering to
-the exact bound worker and is deliberately not claimed here. Do not copy a
-coordinator `.credentials.json` into a worker image or worker environment, and do
-not treat this PR as HTTPS-worker credential parity.
+it returns. The Iroh worker transport carries the existing stripped profile
+rendering (`sign_in_without_renewal` removes the refresh token). An HTTPS worker
+fetches the same rendering over the existing authenticated worker route: the
+worker's grant, enrolled key and a per-request signed proof bind the fetch to the
+exact task and turn (`ProfileSubject`), and the coordinator chooses the profile
+from the task's project rather than from the request. A cold coordinator
+invocation reads the durable Postgres credential row, so a rotated sign-in
+reaches a worker even when the coordinator has no local profile copy.
+
+The HTTPS response carries only the provider's main sign-in file, rendered
+strictly access-only: refresh material, `.claude.json`, unrelated profile files,
+coordinator environment values and worker/deployment secrets are not included.
+The worker stages just that file at mode 0600 into a private turn-scoped overlay
+of its profile copy, keeping deployment-owned files and environment credentials
+intact; the overlay is removed on success, failure, decline and restart, and the
+delivered bytes are never written into the base profile, a task event, a
+checkpoint or a log. Missing, expired, pending or
+terminal (revoked/expired/uncertain) coordinator auth fails closed for a profile
+whose recipe supports access-only rendering, and the worker declines a fresh turn
+it cannot prepare. Profiles without such a rendering, and deployments that rely
+on worker image or environment credentials, are left untouched when no
+coordinator profile is configured. Do not copy a coordinator `.credentials.json`
+into a worker image or worker environment.
 
 Some cases cannot be renewed automatically: once the provider's refresh window
 ends, the grant is revoked, or the sign-in is lost (or an interrupted rotation

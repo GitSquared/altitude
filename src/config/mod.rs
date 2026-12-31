@@ -161,6 +161,11 @@ impl Config {
         self
     }
 
+    pub(crate) fn with_profiles_dir(mut self, profiles_dir: PathBuf) -> Self {
+        self.profiles_dir = profiles_dir;
+        self
+    }
+
     pub fn identity(&self) -> io::Result<InstallationIdentity> {
         let path = self.data_dir.join("identity");
         match fs::read_to_string(&path) {
