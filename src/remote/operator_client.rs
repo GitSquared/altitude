@@ -919,15 +919,6 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
             coordinator,
             transfer_id,
         } => {
-            let transfer_id = match transfer_id {
-                Some(id) => {
-                    if !uuid::Uuid::parse_str(&id).is_ok_and(|parsed| parsed.to_string() == id) {
-                        return Err("--transfer-id must be a canonical UUID".into());
-                    }
-                    id
-                }
-                None => uuid::Uuid::new_v4().to_string(),
-            };
             let operator = OperatorClient::new(&origin, coordinator, key.clone())?;
             let outcome = match IsolationBackend::from_env_var() {
                 IsolationBackend::Microsandbox => {
@@ -935,7 +926,7 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                         &config,
                         &operator,
                         &task_id,
-                        &transfer_id,
+                        transfer_id.as_deref(),
                         MicrosandboxIsolation::new(&config),
                     )
                     .await?
@@ -945,7 +936,7 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                         &config,
                         &operator,
                         &task_id,
-                        &transfer_id,
+                        transfer_id.as_deref(),
                         TestbedIsolation::new(&config),
                     )
                     .await?
@@ -970,7 +961,7 @@ async fn take_over_here<E>(
     config: &Config,
     operator: &OperatorClient,
     task_id: &str,
-    transfer_id: &str,
+    transfer_id: Option<&str>,
     isolation: E,
 ) -> Result<HttpsTakeover, Box<dyn Error>>
 where

@@ -139,9 +139,23 @@ Prerequisites and limits:
   `max_checkpoint_bytes`.
 - Staging fences the remote task as a transfer, so replies cannot queue another
   remote turn and a tick cannot dispatch it. Retrying the same `transfer_id`
-  after a lost response is idempotent on both sides; the CLI accepts
-  `--transfer-id <uuid>` for a retry across invocations. Confirmation is
-  idempotent and only removes the remote task after the local task has landed.
+  after a lost response is idempotent on both sides; the CLI also accepts
+  `--transfer-id <uuid>`. Confirmation is idempotent and only removes the remote
+  task after the local task has landed.
+- Before any network call, the operator machine persists a private pending
+  transfer identity keyed by coordinator, owner and remote task (its data
+  directory's `takeover-pending/`). A lost stage response, an exhausted retry or
+  a crashed CLI/TUI keeps that identity, so running takeover again for the same
+  task recovers the same `transfer_id` without the operator retaining it.
+- A transfer id is bound to the exact coordinator, owner, remote task and local
+  landing. Reusing an explicit UUID for another remote task is refused before
+  staging or removal on both sides, so the second task is not lost and the first
+  local task is untouched.
+- The local task lands paused as a transfer and is not runnable until the
+  coordinator confirms the handoff; only then does it become paused for the
+  operator. If confirmation is lost, retrying recovers the same local task,
+  completes the transfer once and clears the pending identity. Confirmation is
+  never abandoned automatically while a local landing may exist.
 - No resident worker, remote shell, Iroh peer or second runtime is exposed. Local
   execution uses the operator machine's own configured isolation provider after
   takeover; the original Iroh/local handoff behavior is unchanged.

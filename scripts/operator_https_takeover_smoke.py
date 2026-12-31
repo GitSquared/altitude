@@ -45,9 +45,14 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     cli_client = work / "cli-client"
     tui_client = work / "tui-client"
     wrong_client = work / "wrong-client"
+    machine2_client = work / "machine2-client"
+    tui_recovery_client = work / "tui2"
     worker_home = work / "worker-home"
     home = work / "home"
-    for path in (coordinator, cli_client, tui_client, wrong_client, worker_home, home):
+    for path in (
+        coordinator, cli_client, tui_client, wrong_client, machine2_client,
+        tui_recovery_client, worker_home, home,
+    ):
         path.mkdir()
     cfg = coordinator / "serve.toml"
     host = ["serve", "--data-dir", str(coordinator), "--config", str(cfg)]
@@ -97,6 +102,8 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     operator_seed, operator_id = keypair("operator")
     write_identity(cli_client / "data" / "identity.key", operator_seed)
     write_identity(tui_client / "data" / "identity.key", operator_seed)
+    write_identity(machine2_client / "data" / "identity.key", operator_seed)
+    write_identity(tui_recovery_client / "data" / "identity.key", operator_seed)
     wrong_seed, wrong_id = keypair("wrong-operator")
     write_identity(wrong_client / "data" / "identity.key", wrong_seed)
 
@@ -198,6 +205,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     failures = []
     operations = []
     dropped = {}
+    outage = {}
     takeover_responses = []
 
     def once(request):
@@ -248,18 +256,25 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
                 doc = once(request)
                 payload = body.get("payload") if isinstance(body, dict) else None
                 durable = payload.get("transfer_id") if isinstance(payload, dict) else None
+                requested_task = payload.get("task_id") if isinstance(payload, dict) else None
                 if durable is None and isinstance(payload, dict):
                     durable = payload.get("delivery_id")
-                operations.append((self.path, durable, doc.get("status"), doc.get("created")))
+                operations.append((self.path, durable, doc.get("status"), doc.get("created"),
+                                   requested_task))
                 if self.path == "/operator/takeover" and doc.get("status") == "task_takeover":
                     text = json.dumps(doc).encode()
                     takeover_responses.append((payload.get("task_id"), text))
-                if (
+                drop_this = (
                     self.path in ("/operator/takeover", "/operator/takeover_confirm")
-                    and not dropped.get(self.path)
                     and doc.get("status") in {"task_takeover", "takeover_committed"}
-                ):
-                    dropped[self.path] = True
+                    and (
+                        outage.get(self.path)
+                        or (not outage.get(self.path) and not dropped.get(self.path))
+                    )
+                )
+                if drop_this:
+                    if not outage.get(self.path):
+                        dropped[self.path] = True
                     text = json.dumps({"version": 1, "status": "unavailable"}).encode()
                     self.send_response(503)
                     self.send_header("Content-Type", "application/json")
@@ -356,10 +371,14 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     write_client_config(cli_client)
     write_client_config(tui_client)
     write_client_config(wrong_client)
+    write_client_config(machine2_client)
+    write_client_config(tui_recovery_client)
 
     cli_env = client_env(cli_client, header=True)
     tui_env = client_env(tui_client, header=True)
     wrong_env = client_env(wrong_client)
+    machine2_env = client_env(machine2_client, header=True)
+    tui_recovery_env = client_env(tui_recovery_client, header=True)
 
     def remote_json(environment, *args):
         result = invoke(["remote", *args], extra_env=environment, wait=45)
@@ -456,7 +475,9 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     def local_db(root):
         return root / "data" / "altitude.db"
 
-    def local_task_for(root, transfer_id):
+    def local_task_for(root, transfer_id, remote_task_id=None):
+        if not local_db(root).exists():
+            return []
         with sqlite3.connect(local_db(root)) as db:
             rows = db.execute(
                 "select task_id, payload from task_event_logs "
@@ -464,9 +485,61 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         found = []
         for task_id, payload in rows:
             data = json.loads(payload)["data"]
-            if data["transfer_id"] == transfer_id:
-                found.append(task_id)
+            if data["transfer_id"] != transfer_id:
+                continue
+            if remote_task_id is not None and data.get("remote_task_id") != remote_task_id:
+                continue
+            found.append(task_id)
         return found
+
+    def local_task_binding(root, local_id):
+        with sqlite3.connect(local_db(root)) as db:
+            row = db.execute(
+                "select payload from task_event_logs where task_id=? "
+                "and event_type='transfer_arriving' order by sequence asc limit 1",
+                (local_id,)).fetchone()
+            names = [r[0] for r in db.execute(
+                "select event_type from task_event_logs where task_id=? order by sequence",
+                (local_id,))]
+            pause_reason = db.execute(
+                "select json_extract(payload, '$.data.execution_pause_reason') "
+                "from task_event_logs where task_id=? "
+                "and json_extract(payload, '$.data.execution_pause_reason') is not null "
+                "order by sequence desc limit 1", (local_id,)).fetchone()[0]
+        assert row is not None
+        return json.loads(row[0])["data"], names, pause_reason
+
+    def pending_records(root):
+        directory = root / "data" / "takeover-pending"
+        if not directory.exists():
+            return []
+        assert stat.S_IMODE(directory.stat().st_mode) & 0o077 == 0
+        records = []
+        for path in sorted(directory.glob("*.json")):
+            assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
+            records.append((path, json.loads(path.read_text())))
+        return records
+
+    def pending_for(root, remote_task_id):
+        return [
+            (path, record) for path, record in pending_records(root)
+            if record["remote_task_id"] == remote_task_id
+        ]
+
+    def remote_staged_transfer(task_id):
+        with sqlite3.connect(database) as db:
+            row = db.execute(
+                "select payload from task_event_logs where task_id=? "
+                "and event_type='transfer_staged' order by sequence asc limit 1",
+                (task_id,)).fetchone()
+        assert row is not None, "the coordinator staged no transfer"
+        return json.loads(row[0])["data"]["transfer_id"]
+
+    def remote_task_removed(task_id):
+        with sqlite3.connect(database) as db:
+            row = db.execute("select removed_at_ms from tasks where id=?",
+                             (task_id,)).fetchone()
+        return row[0] is not None if row else False
 
     def capsule_path_from_local(root, task_id):
         with sqlite3.connect(local_db(root)) as db:
@@ -477,15 +550,17 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert row is not None, "local takeover recorded no capsule"
         return Path(json.loads(row[0])["data"]["capsule_path"])
 
-    def check_local_landing(root, local_id, transfer_id):
+    def check_local_landing(root, local_id, transfer_id, remote_task_id):
+        binding, names, pause_reason = local_task_binding(root, local_id)
+        assert binding["transfer_id"] == transfer_id, binding
+        assert binding["source"] == coordinator_id, binding
+        assert binding["remote_task_id"] == remote_task_id, binding
+        assert binding["owner"] == operator_id, binding
         with sqlite3.connect(local_db(root)) as db:
             owner = db.execute(
                 "select json_extract(payload, '$.data.operator_id') from task_event_logs "
                 "where task_id=? and event_type='intent_expressed' order by sequence asc limit 1",
                 (local_id,)).fetchone()[0]
-            names = [row[0] for row in db.execute(
-                "select event_type from task_event_logs where task_id=? order by sequence",
-                (local_id,))]
             status = db.execute(
                 "select json_extract(payload, '$.data.execution_status') from task_event_logs "
                 "where task_id=? and json_extract(payload, '$.data.execution_status') is not null "
@@ -499,6 +574,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert names.count("capsule_saved") == 1, names
         assert names.count("transfer_landed") == 1, names
         assert status in ("paused", "running"), status
+        assert pause_reason in ("awaiting_operator",), pause_reason
         assert has_capsule in (1, True), has_capsule
         path = capsule_path_from_local(root, local_id)
         assert path.is_file(), path
@@ -601,10 +677,12 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert receipt_a["transfer_id"] == transfer_a, receipt_a
         local_a = receipt_a["task_id"]
         stage_ops = [row for row in operations
-                     if row[0] == "/operator/takeover" and row[1] == transfer_a]
+                     if row[0] == "/operator/takeover" and row[1] == transfer_a
+                     and row[4] == task_a]
         assert len(stage_ops) == 2 and stage_ops[0][1] == stage_ops[1][1], stage_ops
         confirm_ops = [row for row in operations
-                       if row[0] == "/operator/takeover_confirm" and row[1] == transfer_a]
+                       if row[0] == "/operator/takeover_confirm" and row[1] == transfer_a
+                       and row[4] == task_a]
         assert len(confirm_ops) == 2 and confirm_ops[0][1] == confirm_ops[1][1], confirm_ops
         names = history(database, task_a)
         assert names.count("transfer_staged") == 1, names
@@ -619,8 +697,8 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert after_takeover["status"] == "not_found", after_takeover
         assert once({"type": "tick"}).get("status") == "idle"
         assert history(database, task_a).count("turn_started") == 1
-        assert local_task_for(cli_client, transfer_a) == [local_a]
-        check_local_landing(cli_client, local_a, transfer_a)
+        assert local_task_for(cli_client, transfer_a, task_a) == [local_a]
+        check_local_landing(cli_client, local_a, transfer_a, task_a)
         retried = invoke(
             ["remote", "takeover", task_a, "--endpoint", origin,
              "--coordinator", coordinator_id, "--transfer-id", transfer_a],
@@ -628,7 +706,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert retried.returncode == 0, retried.stderr[-800:]
         retry_receipt = json.loads(retried.stdout)
         assert retry_receipt["task_id"] == local_a, retry_receipt
-        assert local_task_for(cli_client, transfer_a) == [local_a]
+        assert local_task_for(cli_client, transfer_a, task_a) == [local_a]
         assert history(database, task_a).count("transfer_committed") == 1
         print("CLI takeover retried both lost acks, fetched the checkpoint directly and confirmed once",
               flush=True)
@@ -651,6 +729,131 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
             assert MARKER in tui.text(), tui.text()
         print("local TUI resumed the CLI-landed task in a restored operator sandbox", flush=True)
 
+        # Reusing an explicit transfer id for another remote task is rejected before
+        # staging or removal, both locally and on the coordinator.
+        task_c, _ = prepare_worker_task("Produce a checkpoint for collision checks.",
+                                        "takeover-c")
+        capsule_a_before = capsule_path_from_local(cli_client, local_a).read_bytes()
+        local_a_names_before = local_task_binding(cli_client, local_a)[1]
+        local_count_before = len(local_task_for(cli_client, transfer_a, task_a))
+        assert pending_records(cli_client) == []
+        refused = invoke(
+            ["remote", "takeover", task_c, "--endpoint", origin,
+             "--coordinator", coordinator_id, "--transfer-id", transfer_a],
+            extra_env=cli_env, wait=45)
+        assert refused.returncode != 0 and "already bound locally" in refused.stderr, refused.stderr
+        assert history(database, task_c).count("transfer_staged") == 0
+        assert not remote_task_removed(task_c)
+        assert pending_records(cli_client) == []
+        assert local_task_for(cli_client, transfer_a, task_a) == [local_a]
+        assert len(local_task_for(cli_client, transfer_a, task_a)) == local_count_before
+        assert capsule_path_from_local(cli_client, local_a).read_bytes() == capsule_a_before
+        assert local_task_binding(cli_client, local_a)[1] == local_a_names_before
+        # Another local machine with the same operator key has no local binding,
+        # so the coordinator's cross-task collision check is what refuses it.
+        refused = invoke(
+            ["remote", "takeover", task_c, "--endpoint", origin,
+             "--coordinator", coordinator_id, "--transfer-id", transfer_a],
+            extra_env=machine2_env, wait=45)
+        assert refused.returncode != 0 and "refused the takeover" in refused.stderr, refused.stderr
+        assert history(database, task_c).count("transfer_staged") == 0
+        assert not remote_task_removed(task_c)
+        if local_db(machine2_client).exists():
+            with sqlite3.connect(local_db(machine2_client)) as db:
+                assert db.execute("select count(*) from tasks").fetchone()[0] == 0
+        # The second task is intact and can still be taken over with a fresh id.
+        taken_c = invoke(
+            ["remote", "takeover", task_c, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert taken_c.returncode == 0, taken_c.stderr[-1000:]
+        receipt_c = json.loads(taken_c.stdout)
+        transfer_c = receipt_c["transfer_id"]
+        assert transfer_c != transfer_a and receipt_c["task_id"] != local_a
+        assert remote_task_removed(task_c)
+        assert local_task_for(cli_client, transfer_c, task_c) == [receipt_c["task_id"]]
+        check_local_landing(cli_client, receipt_c["task_id"], transfer_c, task_c)
+        assert capsule_path_from_local(cli_client, local_a).read_bytes() == capsule_a_before
+        assert local_task_binding(cli_client, local_a)[1] == local_a_names_before
+        print("same transfer id on a second remote task was refused; first local task stayed intact",
+              flush=True)
+
+        # All stage retries lost after the coordinator staged: the pending identity
+        # survives the failed CLI process and the next invocation recovers it.
+        task_d, _ = prepare_worker_task("Produce a checkpoint for stage-loss recovery.",
+                                        "takeover-d")
+        outage["/operator/takeover"] = True
+        dropped.clear()
+        failed_d = invoke(
+            ["remote", "takeover", task_d, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert failed_d.returncode != 0, failed_d.stdout
+        assert "pending takeover" in failed_d.stderr and "retry this takeover" in failed_d.stderr, failed_d.stderr
+        pending_d = pending_for(cli_client, task_d)
+        assert len(pending_d) == 1, pending_d
+        record_d = pending_d[0][1]
+        transfer_d = record_d["transfer_id"]
+        assert record_d["coordinator"] == coordinator_id and record_d["owner"] == operator_id
+        assert transfer_d == remote_staged_transfer(task_d)
+        assert transfer_d in failed_d.stderr
+        assert history(database, task_d).count("transfer_staged") == 1
+        assert not remote_task_removed(task_d)
+        assert local_task_for(cli_client, transfer_d, task_d) == []
+        outage.clear()
+        recovered_d = invoke(
+            ["remote", "takeover", task_d, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert recovered_d.returncode == 0, recovered_d.stderr[-1000:]
+        receipt_d = json.loads(recovered_d.stdout)
+        assert receipt_d["transfer_id"] == transfer_d, (receipt_d, transfer_d)
+        assert pending_for(cli_client, task_d) == []
+        assert remote_task_removed(task_d)
+        assert local_task_for(cli_client, transfer_d, task_d) == [receipt_d["task_id"]]
+        check_local_landing(cli_client, receipt_d["task_id"], transfer_d, task_d)
+        print("pending transfer identity recovered a lost stage acknowledgement after restart",
+              flush=True)
+
+        # All confirm retries lost after local landing: the local task is fenced as
+        # a transfer, not runnable, and a restart finishes the same landing without
+        # retaining the UUID.
+        task_e, _ = prepare_worker_task("Produce a checkpoint for confirm-loss recovery.",
+                                        "takeover-e")
+        outage["/operator/takeover_confirm"] = True
+        dropped.clear()
+        failed_e = invoke(
+            ["remote", "takeover", task_e, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert failed_e.returncode != 0, failed_e.stdout
+        assert "pending takeover" in failed_e.stderr, failed_e.stderr
+        pending_e = pending_for(cli_client, task_e)
+        assert len(pending_e) == 1, pending_e
+        transfer_e = pending_e[0][1]["transfer_id"]
+        assert transfer_e == remote_staged_transfer(task_e)
+        assert remote_task_removed(task_e)
+        assert history(database, task_e).count("transfer_committed") == 1
+        local_e = local_task_for(cli_client, transfer_e, task_e)
+        assert len(local_e) == 1, local_e
+        local_e = local_e[0]
+        binding_e, names_e, pause_e = local_task_binding(cli_client, local_e)
+        assert binding_e["remote_task_id"] == task_e and binding_e["owner"] == operator_id
+        assert names_e.count("transfer_arriving") == 1
+        assert names_e.count("capsule_saved") == 1
+        assert names_e.count("transfer_landed") == 0
+        assert pause_e == "transfer", pause_e
+        assert capsule_path_from_local(cli_client, local_e).is_file()
+        outage.clear()
+        recovered_e = invoke(
+            ["remote", "takeover", task_e, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert recovered_e.returncode == 0, recovered_e.stderr[-1000:]
+        receipt_e = json.loads(recovered_e.stdout)
+        assert receipt_e["transfer_id"] == transfer_e, (receipt_e, transfer_e)
+        assert receipt_e["task_id"] == local_e, receipt_e
+        assert pending_for(cli_client, task_e) == []
+        assert local_task_for(cli_client, transfer_e, task_e) == [local_e]
+        check_local_landing(cli_client, local_e, transfer_e, task_e)
+        print("pending transfer identity recovered a lost confirm without duplicating the landing",
+              flush=True)
+
         # Task B: a real worker checkpoint for the TUI HTTPS takeover path.
         task_b, _ = prepare_worker_task("Produce a checkpoint for TUI takeover.",
                                         "takeover-b")
@@ -671,22 +874,68 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
             tui.wait_for(MARKER, timeout=30)
             assert MARKER in tui.text(), tui.text()
         stage_b = [row for row in operations
-                   if row[0] == "/operator/takeover" and row[1] and row[2] == "task_takeover"]
-        assert len(stage_b) >= 4, stage_b
-        b_transfer = [row[1] for row in stage_b if row[1] != transfer_a]
-        assert b_transfer and len(set(b_transfer)) == 1, b_transfer
-        transfer_b = b_transfer[0]
-        assert len([row for row in stage_b if row[1] == transfer_b]) == 2, stage_b
+                   if row[0] == "/operator/takeover" and row[1] and row[2] == "task_takeover"
+                   and row[4] == task_b]
+        assert len(stage_b) == 2, stage_b
+        transfer_b = stage_b[0][1]
+        assert len(set(row[1] for row in stage_b)) == 1, stage_b
         assert history(database, task_b).count("transfer_staged") == 1
         assert history(database, task_b).count("transfer_committed") == 1
-        with sqlite3.connect(database) as db:
-            removed_b = db.execute("select removed_at_ms from tasks where id=?",
-                                   (task_b,)).fetchone()[0]
-        assert removed_b is not None
-        local_b = local_task_for(tui_client, transfer_b)
+        assert remote_task_removed(task_b)
+        local_b = local_task_for(tui_client, transfer_b, task_b)
         assert len(local_b) == 1, local_b
-        check_local_landing(tui_client, local_b[0], transfer_b)
+        check_local_landing(tui_client, local_b[0], transfer_b, task_b)
         print("TUI took over the HTTPS task with lost-ack retries and restored its checkpoint", flush=True)
+
+        # A TUI restart recovers the same pending transfer id after all stage retries
+        # were lost, without the operator retaining the UUID.
+        task_f, _ = prepare_worker_task("Produce a checkpoint for TUI restart recovery.",
+                                        "takeover-f")
+        (tui_recovery_client / "home").mkdir(exist_ok=True)
+        remote_f_name = task_f.split("_", 1)[1] if "_" in task_f else task_f
+        outage["/operator/takeover"] = True
+        dropped.clear()
+        with Tui(binary, str(tui_recovery_client), rows=44, cols=140,
+                 environment={**tui_recovery_env, "HOME": str(tui_recovery_client / "home"),
+                              "ALTITUDE_ISOLATION": "testbed",
+                              "ALTITUDE_TESTBED_DISPOSABLE_HOME": "1"}) as tui:
+            tui.wait_for(remote_f_name, timeout=30)
+            tui.key("ctrl-enter")
+            tui.wait_for("speak directly", timeout=10)
+            tui.key("enter")
+            tui.wait_for("pending takeover", timeout=40)
+        pending_f = pending_for(tui_recovery_client, task_f)
+        assert len(pending_f) == 1, pending_f
+        transfer_f = pending_f[0][1]["transfer_id"]
+        assert transfer_f == remote_staged_transfer(task_f)
+        assert not remote_task_removed(task_f)
+        if local_db(tui_recovery_client).exists():
+            with sqlite3.connect(local_db(tui_recovery_client)) as db:
+                assert db.execute("select count(*) from tasks").fetchone()[0] == 0
+        outage.clear()
+        with Tui(binary, str(tui_recovery_client), rows=44, cols=140,
+                 environment={**tui_recovery_env, "HOME": str(tui_recovery_client / "home"),
+                              "ALTITUDE_ISOLATION": "testbed",
+                              "ALTITUDE_TESTBED_DISPOSABLE_HOME": "1"}) as tui:
+            tui.wait_for(remote_f_name, timeout=30)
+            tui.key("ctrl-enter")
+            tui.wait_for("speak directly", timeout=10)
+            tui.key("enter")
+            tui.wait_for("Pi - ", timeout=90)
+            tui.send("cat /tmp/takeover-proof.txt\r")
+            tui.wait_for(MARKER, timeout=30)
+        ops_f = [row for row in operations
+                 if row[0] == "/operator/takeover" and row[4] == task_f]
+        assert len(ops_f) >= 5, ops_f
+        assert all(row[1] == transfer_f for row in ops_f), ops_f
+        assert pending_for(tui_recovery_client, task_f) == []
+        assert remote_task_removed(task_f)
+        assert history(database, task_f).count("transfer_staged") == 1
+        assert history(database, task_f).count("transfer_committed") == 1
+        local_f = local_task_for(tui_recovery_client, transfer_f, task_f)
+        assert len(local_f) == 1, local_f
+        check_local_landing(tui_recovery_client, local_f[0], transfer_f, task_f)
+        print("TUI restart recovered the same pending transfer id and landed once", flush=True)
 
         # No archive travelled through the coordinator body, and no credential leaked.
         assert takeover_responses, "no takeover response was observed"

@@ -136,12 +136,11 @@ impl App {
             .ok_or_else(|| format!("{address} is not an HTTPS remote"))?;
         let client = OperatorClient::load(config, &remote).map_err(|error| error.to_string())?;
         let owner = config.identity().map_err(|error| error.to_string())?.id;
-        let transfer_id = uuid::Uuid::new_v4().to_string();
         let outcome = bring_https_home(
             config,
             &client,
             task_id,
-            &transfer_id,
+            None,
             &owner,
             runner,
             Some(transfer),

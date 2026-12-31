@@ -15,8 +15,8 @@ use crate::{
     remote::{
         Compatibility, Handover, HandoverRecord, LinkClient, OperatorClient, OperatorError,
         RecordedEvent, RemoteKeyStatus, RemoteKeys, TRANSCRIPT_FILE, TaskSummary, Transfer,
-        TransferPart, WORK_FILE, WORK_PLAIN_FILE, archive, meet, operator_client::TakeoverOutcome,
-        operator_proof::TakeoverCheckpoint, protocol,
+        TransferPart, WORK_FILE, WORK_PLAIN_FILE, acting::pending_takeover, archive, meet,
+        operator_client::TakeoverOutcome, operator_proof::TakeoverCheckpoint, protocol,
     },
     task::{
         Task, TaskArrival, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus,
@@ -228,6 +228,8 @@ where
             transfer_id: handover.transfer_id.clone(),
             peer: peer.id.to_string(),
             execution_mode: TaskExecutionMode::Operator,
+            remote_task_id: None,
+            owner: None,
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -351,28 +353,81 @@ fn refusal_founder(events: &[RecordedEvent], owner: &str) -> Result<(), String> 
     }
 }
 
-async fn local_transfer<E>(
-    runner: &TaskRunner<E>,
-    transfer_id: &str,
-    source: &str,
-) -> Result<Option<Task>, String>
+#[derive(Clone)]
+struct LocalTransferBinding {
+    task: Task,
+    source: String,
+    remote_task_id: Option<String>,
+    owner: Option<String>,
+    transfer_id: String,
+}
+
+async fn local_transfers<E>(runner: &TaskRunner<E>) -> Result<Vec<LocalTransferBinding>, String>
 where
     E: IsolationEngine + Clone + 'static,
 {
+    let mut found = Vec::new();
     for task in runner.list().await.map_err(|error| error.to_string())? {
         let history = runner
             .events(&task.id)
             .await
             .map_err(|error| error.to_string())?;
-        if history.iter().any(|(_, event)| {
-            matches!(event,
-                TaskHistoryEvent::TransferArriving { transfer_id: id, source: from, .. }
-                    if id == transfer_id && from == source)
-        }) {
-            return Ok(Some(task));
+        for (_, event) in history {
+            if let TaskHistoryEvent::TransferArriving {
+                transfer_id,
+                source,
+                remote_task_id,
+                owner,
+                ..
+            } = event
+            {
+                found.push(LocalTransferBinding {
+                    task: task.clone(),
+                    source,
+                    remote_task_id,
+                    owner,
+                    transfer_id,
+                });
+            }
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+fn same_remote_binding(
+    binding: &LocalTransferBinding,
+    coordinator: &str,
+    owner: &str,
+    remote_task_id: &str,
+) -> bool {
+    binding.source == coordinator
+        && binding.owner.as_deref() == Some(owner)
+        && binding.remote_task_id.as_deref() == Some(remote_task_id)
+}
+
+async fn exact_local_task<E>(
+    runner: &TaskRunner<E>,
+    coordinator: &str,
+    owner: &str,
+    remote_task_id: &str,
+    transfer_id: &str,
+) -> Result<Option<Task>, String>
+where
+    E: IsolationEngine + Clone + 'static,
+{
+    let matches = local_transfers(runner)
+        .await?
+        .into_iter()
+        .filter(|binding| {
+            same_remote_binding(binding, coordinator, owner, remote_task_id)
+                && binding.transfer_id == transfer_id
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.task.clone())),
+        _ => Err("more than one local task claims this takeover".into()),
+    }
 }
 
 async fn download_checkpoint(
@@ -391,48 +446,77 @@ async fn download_checkpoint(
     .map_err(|error| error.to_string())
 }
 
-async fn record_landing<E>(
+async fn record_capsule_saved<E>(
     runner: &TaskRunner<E>,
-    task: &Task,
-    transfer_id: &str,
+    task_id: &str,
     checkpoint_path: &Path,
-    landed: bool,
-    capsule_recorded: bool,
 ) -> Result<(), String>
 where
     E: IsolationEngine + Clone + 'static,
 {
-    let mut events = Vec::new();
-    if !capsule_recorded {
-        events.push(TaskHistoryEvent::CapsuleSaved {
-            has_sandbox: false,
-            has_capsule: true,
-            capsule_path: checkpoint_path.to_string_lossy().into_owned(),
-        });
-    }
-    if !landed {
-        events.push(TaskHistoryEvent::TransferLanded {
-            transfer_id: transfer_id.to_owned(),
-            execution_status: TaskExecutionStatus::Paused,
-            execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
-        });
-    }
-    if events.is_empty() {
+    let path = checkpoint_path.to_string_lossy().into_owned();
+    let history = runner
+        .events(task_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let recorded = history.iter().any(|(_, event)| {
+        matches!(event,
+            TaskHistoryEvent::CapsuleSaved { has_capsule: true, capsule_path, .. }
+                if capsule_path == &path)
+    });
+    if recorded {
         return Ok(());
     }
     runner
         .recorder()
-        .record(&task.id, &events)
+        .record(
+            task_id,
+            &[TaskHistoryEvent::CapsuleSaved {
+                has_sandbox: false,
+                has_capsule: true,
+                capsule_path: path,
+            }],
+        )
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-/// Complete a take-over initiated by an HTTPS operator: stage a fenced handoff on
-/// the coordinator, fetch the portable checkpoint directly from its object store
-/// through the signed capability, land it locally, and only then confirm ownership
-/// moved. Retrying the same transfer id is safe on both sides.
-pub async fn bring_https_home<E>(
+async fn record_confirmed_landing<E>(
+    runner: &TaskRunner<E>,
+    task_id: &str,
+    transfer_id: &str,
+) -> Result<(), String>
+where
+    E: IsolationEngine + Clone + 'static,
+{
+    let history = runner
+        .events(task_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let landed = history.iter().any(|(_, event)| {
+        matches!(event,
+            TaskHistoryEvent::TransferLanded { transfer_id: id, .. } if id == transfer_id)
+    });
+    if landed {
+        return Ok(());
+    }
+    runner
+        .recorder()
+        .record(
+            task_id,
+            &[TaskHistoryEvent::TransferLanded {
+                transfer_id: transfer_id.to_owned(),
+                execution_status: TaskExecutionStatus::Paused,
+                execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
+            }],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn bring_https_home_staged<E>(
     config: &Config,
     client: &OperatorClient,
     remote_task_id: &str,
@@ -444,21 +528,36 @@ pub async fn bring_https_home<E>(
 where
     E: IsolationEngine + Clone + 'static,
 {
-    if local_owner != client.operator_id() {
-        return Err("this machine's operator identity does not match the request".into());
-    }
+    let source = client.coordinator_id();
     let receipt =
         match retry_operator(|| async { client.takeover(remote_task_id, transfer_id).await })
             .await?
         {
             TakeoverOutcome::Staged(receipt) => *receipt,
             TakeoverOutcome::Committed => {
-                let source = client.coordinator_id();
-                let Some(task) = local_transfer(runner, transfer_id, &source).await? else {
+                let Some(task) =
+                    exact_local_task(runner, &source, local_owner, remote_task_id, transfer_id)
+                        .await?
+                else {
                     return Err(
-                        "the coordinator committed this takeover without a local task".into(),
+                        "the coordinator committed this takeover without a local task for it"
+                            .into(),
                     );
                 };
+                let has_checkpoint = task
+                    .facts
+                    .capsule_path
+                    .as_deref()
+                    .filter(|_| task.facts.has_capsule)
+                    .map(Path::new)
+                    .is_some_and(Path::is_file);
+                if !has_checkpoint {
+                    return Err(
+                    "the coordinator committed this takeover, but the local checkpoint is missing"
+                        .into(),
+                );
+                }
+                record_confirmed_landing(runner, &task.id, transfer_id).await?;
                 return Ok(HttpsTakeover {
                     task_id: task.id,
                     transfer_id: transfer_id.to_owned(),
@@ -471,18 +570,10 @@ where
         transfer.waiting("fetching the checkpoint…");
     }
     let http = download_client()?;
-    let source = client.coordinator_id();
     let capsules = config.capsules_dir();
-    let existing = local_transfer(runner, transfer_id, &source).await?;
+    let existing =
+        exact_local_task(runner, &source, local_owner, remote_task_id, transfer_id).await?;
     let local_task_id = if let Some(task) = existing {
-        let history = runner
-            .events(&task.id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let landed = history.iter().any(|(_, event)| {
-            matches!(event,
-                TaskHistoryEvent::TransferLanded { transfer_id: id, .. } if id == transfer_id)
-        });
         let recorded_path = task
             .facts
             .capsule_path
@@ -491,22 +582,11 @@ where
             .map(PathBuf::from)
             .filter(|path| path.parent() == Some(capsules.as_path()));
         let has_file = recorded_path.as_ref().is_some_and(|path| path.is_file());
-        if !landed || !has_file {
+        if !has_file {
             let destination =
                 recorded_path.unwrap_or_else(|| capsules.join(capsule_name(&task.id)));
             download_checkpoint(&http, &receipt.checkpoint, &destination).await?;
-            let capsule_recorded = task.facts.has_capsule
-                && task.facts.capsule_path.as_deref()
-                    == Some(destination.to_string_lossy().as_ref());
-            record_landing(
-                runner,
-                &task,
-                transfer_id,
-                &destination,
-                landed,
-                capsule_recorded,
-            )
-            .await?;
+            record_capsule_saved(runner, &task.id, &destination).await?;
         }
         task.id
     } else {
@@ -533,6 +613,8 @@ where
                 transfer_id: transfer_id.to_owned(),
                 peer: source,
                 execution_mode: receipt.execution_mode,
+                remote_task_id: Some(remote_task_id.to_owned()),
+                owner: Some(local_owner.to_owned()),
             })
             .await
         {
@@ -550,7 +632,7 @@ where
             let _ = fs::remove_file(&temporary);
             return Err(format!("could not place the task's checkpoint: {error}"));
         }
-        record_landing(runner, &task, transfer_id, &destination, false, false).await?;
+        record_capsule_saved(runner, &task.id, &destination).await?;
         task.id
     };
     if let Some(transfer) = transfer {
@@ -559,9 +641,113 @@ where
     let commit =
         retry_operator(|| async { client.confirm_takeover(remote_task_id, transfer_id).await })
             .await?;
+    record_confirmed_landing(runner, &local_task_id, transfer_id).await?;
     Ok(HttpsTakeover {
         task_id: local_task_id,
         transfer_id: commit.transfer_id,
         created: receipt.created,
     })
+}
+
+/// Complete a take-over initiated by an HTTPS operator: persist the private
+/// transfer identity before any network call, stage a fenced handoff, fetch the
+/// portable checkpoint directly from its store through the signed capability,
+/// land it locally paused as a transfer, and only after confirmation mark it
+/// ready for the operator. Retrying the same task recovers the same transfer id.
+pub async fn bring_https_home<E>(
+    config: &Config,
+    client: &OperatorClient,
+    remote_task_id: &str,
+    requested_transfer_id: Option<&str>,
+    local_owner: &str,
+    runner: &TaskRunner<E>,
+    transfer: Option<&Transfer>,
+) -> Result<HttpsTakeover, String>
+where
+    E: IsolationEngine + Clone + 'static,
+{
+    if local_owner != client.operator_id() {
+        return Err("this machine's operator identity does not match the request".into());
+    }
+    let source = client.coordinator_id();
+    let bindings = local_transfers(runner).await?;
+    let for_task = bindings
+        .iter()
+        .filter(|binding| same_remote_binding(binding, &source, local_owner, remote_task_id))
+        .collect::<Vec<_>>();
+    let existing_transfer_id = match for_task.as_slice() {
+        [] => None,
+        [first, rest @ ..] => {
+            for other in rest {
+                if other.transfer_id != first.transfer_id {
+                    return Err(
+                        "this remote task is already bound locally to different transfer ids"
+                            .into(),
+                    );
+                }
+            }
+            Some(first.transfer_id.clone())
+        }
+    };
+    if let (Some(requested), Some(existing)) =
+        (requested_transfer_id, existing_transfer_id.as_deref())
+        && requested != existing
+    {
+        return Err(format!(
+            "this remote task is already bound locally to transfer id {existing}; retry with that id"
+        ));
+    }
+    let preferred = requested_transfer_id.or(existing_transfer_id.as_deref());
+    if let Some(preferred) = preferred
+        && let Some(other) = bindings.iter().find(|binding| {
+            binding.transfer_id == preferred
+                && !same_remote_binding(binding, &source, local_owner, remote_task_id)
+        })
+    {
+        return Err(format!(
+            "transfer id {preferred} is already bound locally to task {}; use a new transfer id",
+            other.task.id
+        ));
+    }
+    let pending = pending_takeover::bind(config, &source, local_owner, remote_task_id, preferred)?;
+    let transfer_id = pending.transfer_id().to_owned();
+    if let Some(other) = bindings.iter().find(|binding| {
+        binding.transfer_id == transfer_id
+            && !same_remote_binding(binding, &source, local_owner, remote_task_id)
+    }) {
+        if pending.created() {
+            let _ = pending.clear();
+        }
+        return Err(format!(
+            "transfer id {transfer_id} is already bound locally to task {}; use a new transfer id",
+            other.task.id
+        ));
+    }
+    let outcome = bring_https_home_staged(
+        config,
+        client,
+        remote_task_id,
+        &transfer_id,
+        local_owner,
+        runner,
+        transfer,
+    )
+    .await;
+    match outcome {
+        Ok(outcome) => {
+            pending.clear()?;
+            Ok(outcome)
+        }
+        Err(error) => {
+            let refused_before_staging = error.starts_with("coordinator refused the takeover:")
+                || error.starts_with("coordinator has no such task for this operator");
+            if pending.created() && refused_before_staging {
+                let _ = pending.clear();
+                return Err(error);
+            }
+            Err(format!(
+                "{error}; pending takeover {transfer_id} is saved, retry this takeover to resume it"
+            ))
+        }
+    }
 }

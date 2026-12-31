@@ -731,6 +731,21 @@ impl PostgresState {
         self.read_task(task_id).await
     }
 
+    pub(super) async fn transfer_task_ids(
+        &self,
+        transfer_id: &str,
+    ) -> Result<Vec<String>, TaskError> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT task_id FROM task_event_logs \
+             WHERE event_type IN ('transfer_staged', 'transfer_committed') \
+               AND payload #>> '{data,transfer_id}' = $1 ORDER BY task_id",
+        )
+        .bind(transfer_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)
+    }
+
     pub(super) async fn operator_status(
         &self,
         task_id: &str,

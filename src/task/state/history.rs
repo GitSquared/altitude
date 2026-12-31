@@ -186,6 +186,12 @@ pub enum TaskHistoryEvent {
     TransferArriving {
         transfer_id: String,
         source: String,
+        // Bound for an HTTPS takeover: the exact remote task and owner this local
+        // landing was staged for, so a reused transfer id cannot alias another task.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
         execution_status: TaskExecutionStatus,
         execution_pause_reason: TaskExecutionPauseReason,
         execution_mode: TaskExecutionMode,

@@ -195,6 +195,8 @@ where
                 transfer_id: transfer_id.clone(),
                 peer: metadata.peer.clone(),
                 execution_mode: TaskExecutionMode::Operator,
+                remote_task_id: None,
+                owner: None,
             })
             .await
             .map_err(message)?;

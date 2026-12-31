@@ -296,6 +296,8 @@ where
             transfer_id,
             peer,
             execution_mode,
+            remote_task_id,
+            owner,
         } = arrival;
         let project_id = project.id.clone();
         let task = self
@@ -307,6 +309,8 @@ where
                 &[TaskHistoryEvent::TransferArriving {
                     transfer_id: transfer_id.to_owned(),
                     source: peer.to_owned(),
+                    remote_task_id,
+                    owner,
                     execution_status: TaskExecutionStatus::Paused,
                     execution_pause_reason: TaskExecutionPauseReason::Transfer,
                     execution_mode,

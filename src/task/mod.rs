@@ -69,6 +69,8 @@ pub struct TaskArrival {
     pub transfer_id: String,
     pub peer: String,
     pub execution_mode: TaskExecutionMode,
+    pub remote_task_id: Option<String>,
+    pub owner: Option<String>,
 }
 
 #[derive(Clone)]

@@ -78,6 +78,21 @@ fn founder(events: &[(i64, TaskHistoryEvent)]) -> Option<&str> {
 }
 
 impl TaskState {
+    async fn transfer_task_ids(&self, transfer_id: &str) -> Result<Vec<String>, TaskError> {
+        match self {
+            Self::Sqlite(store) => sqlx::query_scalar(
+                "SELECT DISTINCT task_id FROM task_event_logs \
+                 WHERE event_type IN ('transfer_staged', 'transfer_committed') \
+                   AND json_extract(payload, '$.data.transfer_id') = ?1 ORDER BY task_id",
+            )
+            .bind(transfer_id)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(TaskError::Database),
+            Self::Postgres(state) => state.transfer_task_ids(transfer_id).await,
+        }
+    }
+
     pub(crate) async fn inspect_handoff(
         &self,
         owner: &str,
@@ -110,6 +125,10 @@ impl TaskState {
         }
         if facts.accepted {
             return Ok(HandoffInspection::NotPaused);
+        }
+        let other_tasks = self.transfer_task_ids(transfer_id).await?;
+        if other_tasks.iter().any(|id| id != task_id) {
+            return Ok(HandoffInspection::Conflict);
         }
         if facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
             return Ok(match transfer {
@@ -237,6 +256,10 @@ impl TaskState {
                     if staged == transfer_id && destination == owner
             );
             if !staged {
+                return Ok(HandoffCommit::Conflict);
+            }
+            let other_tasks = self.transfer_task_ids(transfer_id).await?;
+            if other_tasks.iter().any(|id| id != task_id) {
                 return Ok(HandoffCommit::Conflict);
             }
             let event = TaskHistoryEvent::TransferCommitted {
