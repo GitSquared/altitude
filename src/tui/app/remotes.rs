@@ -8,7 +8,7 @@ use tokio::time::sleep;
 
 use crate::{
     agent::{Activity, AgentKind},
-    config::DEFAULT_PORT,
+    config::{DEFAULT_PORT, HttpsRemote},
     isolation::IsolationEngine,
     remote::{
         Compatibility, LOCAL_VERSION, LinkClient, Phase, RemoteKeyStatus, RemoteKeys, RemoteState,
@@ -28,6 +28,9 @@ use super::{
 
 impl App {
     pub(in crate::tui) fn remote_name(&self, address: &str) -> String {
+        if let Some(remote) = HttpsRemote::from_address(address) {
+            return remote.origin().to_owned();
+        }
         self.remembered_keys
             .iter()
             .find(|key| key.address.eq_ignore_ascii_case(address))
@@ -77,6 +80,31 @@ impl App {
 
     pub(in crate::tui) fn watch_remote(&mut self, address: &str) {
         if self.watched.contains_key(address) {
+            return;
+        }
+        if Self::is_https_remote(address) {
+            let address = address.to_owned();
+            self.remote_status
+                .insert(address.clone(), RemoteStatus::Asking);
+            let config = self.config.clone();
+            let events = self.watch_events.clone();
+            let watching = address.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let result = Self::https_tasks(&config, &watching).await;
+                    if events
+                        .send(WatchedTasks::Https {
+                            address: watching.clone(),
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    sleep(super::https::HTTPS_POLL).await;
+                }
+            });
+            self.watched.insert(address, handle);
             return;
         }
         let address = address.to_owned();
@@ -207,6 +235,7 @@ impl App {
             | WatchedTasks::Tasks { address, .. }
             | WatchedTasks::Changed { address, .. }
             | WatchedTasks::Removed { address, .. }
+            | WatchedTasks::Https { address, .. }
             | WatchedTasks::Ended { address, .. } => address.clone(),
         };
         // A machine that is no longer configured keeps a watch alive but not a
@@ -308,6 +337,17 @@ impl App {
             // They stay on screen anyway: a machine that restarts still holds the
             // work it was running, and a card that vanishes and comes back reads as
             // a task that ended. The machine's own row is what says it is silent.
+            WatchedTasks::Https { address, result } => match result {
+                Ok(summaries) => {
+                    self.remote_status
+                        .insert(address.clone(), RemoteStatus::Reached);
+                    self.holding(address, summaries);
+                }
+                Err(reason) => {
+                    self.remote_status
+                        .insert(address, RemoteStatus::Silent(reason));
+                }
+            },
             WatchedTasks::Ended { address, reason } => {
                 self.clear_remote_trackers(&address);
                 self.remote_synced.remove(&address);
@@ -503,6 +543,31 @@ impl App {
         agent: AgentKind,
         replies: &mpsc::Sender<RemoteTaskCreated>,
     ) {
+        if Self::is_https_remote(address) {
+            let TaskOrigin::Intent(intent) = origin else {
+                self.say(
+                    "Linked issues are not available over HTTPS; create the task with an intent \
+                     in this project instead",
+                );
+                return;
+            };
+            let address = address.to_owned();
+            let project_id = project_id.to_owned();
+            let config = self.config.clone();
+            let label = origin_label(&TaskOrigin::Intent(intent.clone()));
+            self.pending_tasks.push(PendingTask {
+                label,
+                address: Some(self.remote_name(&address)),
+                started: Instant::now(),
+            });
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let result =
+                    Self::https_submit_task(&config, &address, &project_id, &intent, agent).await;
+                let _ = replies.send(RemoteTaskCreated { address, result }).await;
+            });
+            return;
+        }
         let identity = match self.config.identity() {
             Ok(identity) => identity,
             Err(error) => {
@@ -622,6 +687,9 @@ impl App {
         keys: &RemoteKeys,
         client: &LinkClient,
     ) -> Result<(), String> {
+        if Self::is_https_remote(address) {
+            return Err("deleting an HTTPS task is not available in this client".into());
+        }
         let peer = Self::remote_peer(address, keys).await?;
         client
             .remove_task(peer, task_id)
@@ -650,6 +718,10 @@ impl App {
     ) where
         E: IsolationEngine + Clone + 'static,
     {
+        if Self::is_https_remote(&address) {
+            self.say("Handing an existing task to an HTTPS remote is unavailable");
+            return;
+        }
         self.alert = None;
         let transfer = self.begin_transfer(
             &format!("Handing back to {}", self.remote_name(&address)),

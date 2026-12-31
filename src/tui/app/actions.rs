@@ -338,6 +338,14 @@ impl App {
             .find(|held| held.summary.id == id)
             .cloned()
         {
+            if Self::is_https_remote(&held.address) {
+                self.problem(
+                    "Taking over an HTTPS task is unavailable: its worker is not resident and \
+                     its sandbox exists only during a bounded turn. Reply, review, or accept it \
+                     here instead.",
+                );
+                return;
+            }
             self.ask_for_task(&held, runner, landings, true);
             return;
         }

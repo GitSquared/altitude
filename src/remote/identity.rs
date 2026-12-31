@@ -11,6 +11,7 @@ use super::LinkResult;
 
 // ------------------------------------------------------------------ identity
 
+#[derive(Clone)]
 pub struct InstallationKey {
     secret_key: SecretKey,
 }

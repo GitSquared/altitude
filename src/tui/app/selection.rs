@@ -10,8 +10,9 @@ impl App {
         else {
             return false;
         };
-        task.project()
-            .is_some_and(|project| matches!(self.project_machine(project), Ok(Some(_))))
+        task.project().is_some_and(|project| {
+            matches!(self.project_machine(project), Ok(Some(address)) if !Self::is_https_remote(&address))
+        })
     }
 
     pub(super) fn project_machine(&self, project: &Project) -> Result<Option<String>, String> {

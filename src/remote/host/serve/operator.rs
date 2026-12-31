@@ -15,7 +15,8 @@ use crate::{
 };
 
 use super::{
-    operator_accept, operator_reply, operator_submit, operator_task, settings::ServeSettings,
+    operator_accept, operator_list, operator_reply, operator_submit, operator_task,
+    operator_threads, settings::ServeSettings,
 };
 
 // The authenticated operator surface. Two proof families: the v1 status proof, kept
@@ -52,7 +53,11 @@ pub(super) async fn execute_action(
     proof: &ActionProof,
 ) -> Result<(Value, bool), Box<dyn Error>> {
     match proof.payload() {
+        Payload::List => operator_list::execute(config, settings, owner).await,
         Payload::Task(task) => operator_task::execute(config, settings, owner, &task.task_id).await,
+        Payload::Threads(task) => {
+            operator_threads::execute(config, settings, owner, &task.task_id).await
+        }
         Payload::Submit(submit) => operator_submit::execute(config, settings, owner, submit).await,
         Payload::Reply(reply) => operator_reply::execute(config, settings, owner, reply).await,
         Payload::Accept(accept) => operator_accept::execute(config, settings, owner, accept).await,
@@ -137,7 +142,9 @@ mod tests {
     use super::tests_support::*;
     use super::*;
     use crate::remote::InstallationKey;
-    use crate::remote::operator_proof::{Accept, Action, Reply as ReplyPayload, Submit};
+    use crate::remote::operator_proof::{
+        Accept, Action, Reply as ReplyPayload, Submit, Task as TaskPayload,
+    };
     use crate::task::{TaskState, ThreadKind};
     use iroh::SecretKey;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -347,6 +354,66 @@ mod tests {
         .unwrap();
         assert_eq!(
             run(&config, &settings, absent).await,
+            (json!({"status": "not_found"}), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn list_and_threads_only_show_the_owners_tasks_and_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serve_config(dir.path());
+        let coordinator = InstallationKey::load_or_create(config.data_dir().join("identity.key"))
+            .unwrap()
+            .id();
+        let settings = ServeSettings::load_or_create(&config.serve_settings_path()).unwrap();
+        let owner = SecretKey::generate();
+        let stranger = SecretKey::generate();
+        let state = TaskState::open(&config, None).await.unwrap();
+        let task = create_owned_task(&state, &owner.public().to_string(), "demo").await;
+        let review = pause_with_review(&state, &task.id, ThreadKind::ReadyForReview).await;
+        let other = create_owned_task(&state, &stranger.public().to_string(), "demo").await;
+
+        let list = ActionProof::sign(&owner, coordinator, Payload::List, now()).unwrap();
+        let (listed, ok) = run(&config, &settings, list).await;
+        assert!(ok, "{listed}");
+        assert_eq!(listed["status"], "task_list");
+        let tasks = listed["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], task.id);
+        assert_eq!(tasks[0]["leading_thread"]["kind"], "ready_for_review");
+
+        let threads = |key: &SecretKey, task_id: &str| {
+            ActionProof::sign(
+                key,
+                coordinator,
+                Payload::Threads(TaskPayload {
+                    task_id: task_id.into(),
+                }),
+                now(),
+            )
+            .unwrap()
+        };
+        let (read, ok) = run(&config, &settings, threads(&owner, &task.id)).await;
+        assert!(ok, "{read}");
+        assert_eq!(read["status"], "thread_list");
+        assert_eq!(read["task_id"], task.id);
+        assert_eq!(read["threads"][0]["id"], review);
+        assert_eq!(read["threads"][0]["kind"], "ready_for_review");
+
+        let stranger_list =
+            ActionProof::sign(&stranger, coordinator, Payload::List, now()).unwrap();
+        let (listed, ok) = run(&config, &settings, stranger_list).await;
+        assert!(ok, "{listed}");
+        let tasks = listed["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], other.id);
+
+        let (foreign, ok) = run(&config, &settings, threads(&stranger, &task.id)).await;
+        assert!(ok, "{foreign}");
+        assert_eq!(foreign, json!({"status": "not_found"}));
+        let missing = threads(&owner, "task-absent");
+        assert_eq!(
+            run(&config, &settings, missing).await,
             (json!({"status": "not_found"}), true)
         );
     }

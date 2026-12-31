@@ -1,3 +1,4 @@
+use crate::config::HttpsRemote;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -263,22 +264,24 @@ fn detail(panel: &Panel, view: &View, tick: Option<usize>) -> Paragraph<'static>
         } => {
             let mut lines = remote_connector(label, address, remembered.as_ref(), status, *sync)
                 .lines(heading, tick);
-            lines.push(Line::from(""));
-            lines.push(section_heading("Task tracker"));
-            lines.push(tracker_summary(trackers.as_deref(), tick));
-            // Everything this machine gives the remote's tracker work, named: the
-            // remote holds the app, this side holds the credential and the teams. The
-            // values are the accent because they are what is being pointed at;
-            // nothing here is a choice of this client's, since the app belongs to
-            // the machine that runs it.
-            if let Some(binding) = binding {
-                lines.extend(tracker_setting_lines(binding));
-            }
-            if !tracker_is_set_up(trackers.as_deref()) {
-                lines.push(Line::styled(
-                    "Press t for the set up guide.",
-                    palette::accent(),
-                ));
+            if !HttpsRemote::is_https(address) {
+                lines.push(Line::from(""));
+                lines.push(section_heading("Task tracker"));
+                lines.push(tracker_summary(trackers.as_deref(), tick));
+                // Everything this machine gives the remote's tracker work, named: the
+                // remote holds the app, this side holds the credential and the teams. The
+                // values are the accent because they are what is being pointed at;
+                // nothing here is a choice of this client's, since the app belongs to
+                // the machine that runs it.
+                if let Some(binding) = binding {
+                    lines.extend(tracker_setting_lines(binding));
+                }
+                if !tracker_is_set_up(trackers.as_deref()) {
+                    lines.push(Line::styled(
+                        "Press t for the set up guide.",
+                        palette::accent(),
+                    ));
+                }
             }
             lines
         }

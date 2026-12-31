@@ -7,7 +7,9 @@ const WORKER = 3_560_792;
 const OUTPUT = 4 * 1024 * 1024;
 const operators = new Map([
   ['/operator/status', ['operator_status', 'task_status', CONTROL]],
+  ['/operator/list', ['operator_list', 'task_list', CONTROL]],
   ['/operator/task', ['operator_task', 'task_status', CONTROL]],
+  ['/operator/threads', ['operator_threads', 'thread_list', CONTROL]],
   ['/operator/submit', ['operator_submit', 'task_submitted', OPERATOR]],
   ['/operator/reply', ['operator_reply', 'task_replied', OPERATOR]],
   ['/operator/accept', ['operator_accept', 'task_accepted', OPERATOR]],

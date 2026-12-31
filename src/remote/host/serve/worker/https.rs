@@ -118,6 +118,18 @@ struct ClientAdmission<'a> {
 
 impl ClientAdmission<'_> {
     async fn request(&self, request: &Request) -> io::Result<Message> {
+        self.request_with_refusal(request, false).await
+    }
+
+    async fn request_accepting_refusal(&self, request: &Request) -> io::Result<Message> {
+        self.request_with_refusal(request, true).await
+    }
+
+    async fn request_with_refusal(
+        &self,
+        request: &Request,
+        accept_refusal: bool,
+    ) -> io::Result<Message> {
         let mut response = self
             .client
             .post(self.endpoint.clone())
@@ -126,7 +138,9 @@ impl ClientAdmission<'_> {
             .send()
             .await
             .map_err(io::Error::other)?;
-        if !response.status().is_success() {
+        if !response.status().is_success()
+            && !(accept_refusal && response.status() == reqwest::StatusCode::FORBIDDEN)
+        {
             return Err(io::Error::other(format!(
                 "worker request refused ({})",
                 response.status()
@@ -267,7 +281,7 @@ impl ClientAdmission<'_> {
             .key
             .sign(&claim.signing_bytes(id, coordinator, self.worker, key)?);
         let reply = self
-            .request(&Request::Transfer {
+            .request_accepting_refusal(&Request::Transfer {
                 worker: self.worker.into(),
                 id,
                 key,
@@ -1723,11 +1737,14 @@ mod tests {
                 }))
                 .into_response()
             }
-            "transfer" => Json(serde_json::json!({
-                "version": 1,
-                "status": "worker_refused",
-            }))
-            .into_response(),
+            "transfer" => (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "version": 1,
+                    "status": "worker_refused",
+                })),
+            )
+                .into_response(),
             "profile" => (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({

@@ -1,3 +1,4 @@
+use super::HttpsRemote;
 use crate::{
     agent::AgentKind,
     credentials::{Credential, Service, Slot, agent_of},
@@ -364,6 +365,11 @@ fn validate_remote_address(address: &str) -> Result<(), SettingsError> {
     }
     if trimmed.chars().any(char::is_whitespace) {
         return invalid("contains whitespace");
+    }
+    match HttpsRemote::parse(trimmed) {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(why) => return invalid(why),
     }
     if trimmed.contains('/') {
         return invalid(

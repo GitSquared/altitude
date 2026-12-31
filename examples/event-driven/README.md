@@ -79,6 +79,51 @@ on the binary to verify the caller's signed proofs. Layer infrastructure access
 controls on top as needed. A private platform login does **not** substitute for
 native operator authorization. See `altitude remote --help` for optional HTTPS
 transport authentication.
+
+## Operate from the TUI without a resident Iroh peer
+
+The existing altitude TUI can use an event-driven HTTPS coordinator directly.
+Add the coordinator as `https://host[:port]#<coordinator-id>` in Settings →
+Remotes, or choose it as a project's host. The part after `#` is the coordinator
+installation's public `EndpointId` (`serve/identity.key` derives it); it pins the
+signed proof audience and is not a password. The endpoint must be an HTTPS origin
+with no path, query, credentials, or other fragment. The TUI and
+`altitude remote` both use the same authenticated operator proofs; TLS validates
+the endpoint, and `ALTITUDE_REMOTE_HEADER` can add one private gateway header
+(`Authorization:` or `X-*:`).
+
+Enroll the operator's public key and the same project IDs on the coordinator
+(`serve/operators/<operator-id>/config.toml`). Unlike an Iroh remote, an HTTPS
+remote does not receive projects or credentials from the TUI; the deployment
+enrolls and restores them with the coordinator.
+
+The TUI lists the operator's own tasks, submits new intent tasks with a durable
+delivery ID, reads and replies to threads with a durable reply ID, and accepts a
+review. Transport errors and retryable `unavailable` responses replay the same
+delivery or reply ID, so a lost response does not create a second task, reply or
+worker turn. It refreshes by polling the authenticated `list` operation; there is
+no resident Iroh watch or peer.
+
+Takeover is deliberately unavailable for an HTTPS remote task: an event-driven
+worker exists only while its bounded turn is provisioned, and no resident shell
+or Iroh peer is exposed. Pressing take over shows that reason and leaves the task,
+sandbox and ownership on the coordinator; no local copy is created. Use reply,
+review and accept in the TUI instead. Deleting, resolving or reopening a thread,
+linking an issue directly, sending a plain agent message, and handing an existing
+local task to an HTTPS remote are also not offered; the CLI covers the supported
+operator actions:
+
+```sh
+altitude remote list --endpoint https://host --coordinator <id>
+altitude remote threads TASK --endpoint https://host --coordinator <id>
+altitude remote task TASK --endpoint https://host --coordinator <id>
+altitude remote submit --endpoint https://host --coordinator <id> \
+  --project PROJECT --intent TEXT --delivery-id ID
+altitude remote reply --endpoint https://host --coordinator <id> \
+  --task-id TASK --thread-id THREAD --body TEXT --reply-id ID
+altitude remote accept --endpoint https://host --coordinator <id> \
+  --task-id TASK --thread-id THREAD
+```
 ## Idempotency and recovery
 
 A Linear webhook is delivered at least once, and altitude does not claim exactly

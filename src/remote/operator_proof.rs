@@ -82,7 +82,9 @@ fn status_bytes(
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
+    List,
     Task,
+    Threads,
     Submit,
     Reply,
     Accept,
@@ -91,7 +93,9 @@ pub(crate) enum Action {
 impl Action {
     fn tag(self) -> &'static str {
         match self {
+            Self::List => "list",
             Self::Task => "task",
+            Self::Threads => "threads",
             Self::Submit => "submit",
             Self::Reply => "reply",
             Self::Accept => "accept",
@@ -134,7 +138,9 @@ pub(crate) struct Accept {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Payload {
+    List,
     Task(Task),
+    Threads(Task),
     Submit(Submit),
     Reply(Reply),
     Accept(Accept),
@@ -143,7 +149,9 @@ pub(crate) enum Payload {
 impl Payload {
     pub(crate) fn action(&self) -> Action {
         match self {
+            Self::List => Action::List,
             Self::Task(_) => Action::Task,
+            Self::Threads(_) => Action::Threads,
             Self::Submit(_) => Action::Submit,
             Self::Reply(_) => Action::Reply,
             Self::Accept(_) => Action::Accept,
@@ -152,7 +160,8 @@ impl Payload {
 
     fn valid(&self) -> bool {
         match self {
-            Self::Task(task) => valid_id(&task.task_id),
+            Self::List => true,
+            Self::Task(task) | Self::Threads(task) => valid_id(&task.task_id),
             Self::Submit(submit) => {
                 valid_id(&submit.project)
                     && submit.agent.as_deref().is_none_or(valid_id)
@@ -248,7 +257,8 @@ fn action_bytes(
     )
     .into_bytes();
     match payload {
-        Payload::Task(task) => push_field(&mut bytes, &task.task_id),
+        Payload::List => {}
+        Payload::Task(task) | Payload::Threads(task) => push_field(&mut bytes, &task.task_id),
         Payload::Submit(submit) => {
             push_field(&mut bytes, &submit.project);
             push_field(&mut bytes, &submit.intent);
@@ -343,6 +353,49 @@ mod tests {
         let json = serde_json::to_value(&proof).unwrap();
         assert_eq!(json["task_id"], "task-1");
         assert!(json.get("payload").is_none());
+    }
+
+    #[test]
+    fn list_and_threads_payloads_are_bound_to_their_actions_and_ids() {
+        let key = SecretKey::generate();
+        let audience = coordinator().public();
+        let list = ActionProof::sign(&key, audience, Payload::List, now()).unwrap();
+        assert_eq!(list.payload().action(), Action::List);
+        assert_eq!(list.authenticate(audience, now()), Some(key.public()));
+        let threads = ActionProof::sign(
+            &key,
+            audience,
+            Payload::Threads(Task {
+                task_id: "task-1".into(),
+            }),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(threads.payload().action(), Action::Threads);
+        let changed = Payload::Threads(Task {
+            task_id: "task-2".into(),
+        });
+        assert_ne!(
+            action_bytes(audience, key.public(), threads.expires_at, &changed),
+            action_bytes(
+                audience,
+                key.public(),
+                threads.expires_at,
+                threads.payload()
+            )
+        );
+        assert!(ActionProof::sign(&key, audience, Payload::List, now()).is_some());
+        assert!(
+            ActionProof::sign(
+                &key,
+                audience,
+                Payload::Threads(Task {
+                    task_id: String::new()
+                }),
+                now()
+            )
+            .is_none()
+        );
     }
 
     #[test]

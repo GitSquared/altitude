@@ -2,7 +2,7 @@ use iroh::EndpointAddr;
 use tokio::sync::mpsc;
 
 use crate::{
-    config::DEFAULT_PORT,
+    config::{Config, DEFAULT_PORT, HttpsRemote},
     remote::{LinkClient, RemoteKeyStatus, RemoteKeys, meet},
     task::Thread,
     tui::screens,
@@ -69,9 +69,13 @@ impl App {
     pub(super) async fn read_remote_threads(
         address: &str,
         task_id: &str,
+        config: &Config,
         keys: &RemoteKeys,
         client: &LinkClient,
     ) -> Result<Vec<Thread>, String> {
+        if HttpsRemote::is_https(address) {
+            return Self::https_threads(config, address, task_id).await;
+        }
         let peer = Self::remote_peer(address, keys).await?;
         client
             .threads(peer, task_id)
@@ -89,14 +93,21 @@ impl App {
         let keys = self.remote_keys.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
-            let result = async {
-                let peer = Self::remote_peer(&remote.address, &keys).await?;
-                client
-                    .express_input(peer, &remote.task_id, &body)
-                    .await
-                    .map_err(|error| error.to_string())
-            }
-            .await;
+            let result = if HttpsRemote::is_https(&remote.address) {
+                Err(
+                    "Plain agent messages are not available over HTTPS; reply in a thread instead."
+                        .to_owned(),
+                )
+            } else {
+                async {
+                    let peer = Self::remote_peer(&remote.address, &keys).await?;
+                    client
+                        .express_input(peer, &remote.task_id, &body)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+                .await
+            };
             let _ = replies
                 .send(RemoteThreadsReply::Sent { remote, result })
                 .await;
@@ -115,6 +126,7 @@ impl App {
         };
         let client = self.link.clone();
         let keys = self.remote_keys.clone();
+        let config = self.config.clone();
         let replies = replies.clone();
         tokio::spawn(async move {
             let result = Self::send_remote_thread_action(
@@ -122,6 +134,7 @@ impl App {
                 &thread_id,
                 action,
                 answer.as_deref(),
+                &config,
                 &keys,
                 &client,
             )
@@ -137,14 +150,37 @@ impl App {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn send_remote_thread_action(
         remote: &RemoteThreads,
         thread_id: &str,
         action: RemoteThreadAction,
         answer: Option<&str>,
+        config: &Config,
         keys: &RemoteKeys,
         client: &LinkClient,
     ) -> Result<(), String> {
+        if HttpsRemote::is_https(&remote.address) {
+            return match action {
+                RemoteThreadAction::Reply => {
+                    Self::https_reply(
+                        config,
+                        &remote.address,
+                        &remote.task_id,
+                        thread_id,
+                        answer.unwrap_or_default(),
+                    )
+                    .await
+                }
+                RemoteThreadAction::Accept => {
+                    Self::https_accept(config, &remote.address, &remote.task_id, thread_id).await
+                }
+                RemoteThreadAction::Resolve | RemoteThreadAction::Reopen => Err(
+                    "Resolving or reopening a thread is not available over HTTPS; reply or accept instead."
+                        .to_owned(),
+                ),
+            };
+        }
         let peer = Self::remote_peer(&remote.address, keys).await?;
         match action {
             RemoteThreadAction::Reply => client
@@ -264,12 +300,21 @@ impl App {
         self.foreground = Foreground::Threads;
         let client = self.link.clone();
         let keys = self.remote_keys.clone();
+        let config = self.config.clone();
         let replies = replies.clone();
         let pictures = self.config.attachments_dir();
         tokio::spawn(async move {
-            let threads =
-                Self::read_remote_threads(&remote.address, &remote.task_id, &keys, &client).await;
-            if let Ok(threads) = &threads {
+            let threads = Self::read_remote_threads(
+                &remote.address,
+                &remote.task_id,
+                &config,
+                &keys,
+                &client,
+            )
+            .await;
+            if let Ok(threads) = &threads
+                && !HttpsRemote::is_https(&remote.address)
+            {
                 // The pictures a remote raised are named by digest; the ones this
                 // machine does not hold are fetched before the conversation is shown,
                 // so a screen never draws a placeholder it could have had.
