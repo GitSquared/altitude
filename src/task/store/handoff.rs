@@ -20,12 +20,14 @@ pub(crate) enum HandoffInspection {
     NotPaused,
     NoCheckpoint,
     Conflict,
+    Collision,
 }
 
 pub(crate) enum HandoffStage {
     Staged { created: bool },
     AlreadyStaged,
     Contended,
+    Collision,
 }
 
 pub(crate) enum HandoffCommit {
@@ -128,7 +130,7 @@ impl TaskState {
         }
         let other_tasks = self.transfer_task_ids(transfer_id).await?;
         if other_tasks.iter().any(|id| id != task_id) {
-            return Ok(HandoffInspection::Conflict);
+            return Ok(HandoffInspection::Collision);
         }
         if facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
             return Ok(match transfer {
@@ -212,9 +214,8 @@ impl TaskState {
         .await?
         {
             HandoffStageClaim::Staged => Ok(HandoffStage::Staged { created: true }),
-            HandoffStageClaim::Contended | HandoffStageClaim::TransferInUse => {
-                Ok(HandoffStage::Contended)
-            }
+            HandoffStageClaim::Contended => Ok(HandoffStage::Contended),
+            HandoffStageClaim::TransferInUse => Ok(HandoffStage::Collision),
         }
     }
 

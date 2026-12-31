@@ -159,10 +159,15 @@ Prerequisites and limits:
   which resumes the saved pending identity, completes the transfer once and
   clears the record. Pending identities are kept on every ambiguous error,
   including a refusal after a retry may have staged, and are never abandoned
-  automatically while a local landing may exist.
+  automatically while a local landing may exist. The only exception is a typed
+  definitive collision response: that pending UUID can never stage this task, so
+  it is cleared for an explicit retry with a fresh id, or rebound once to a fresh
+  UUID when the colliding id came from local recovery.
 - The transfer binding claim is made inside the stage transaction (SQLite write
-  transaction, Postgres transaction-scoped advisory lock keyed by transfer id),
-  so concurrent cold invocations cannot stage two tasks under the same UUID.
+  transaction, Postgres transaction-scoped advisory lock keyed by transfer id
+  plus a locked task-row revision check), so concurrent cold invocations cannot
+  stage two tasks under the same UUID or overwrite a concurrent guarded change to
+  one task.
 - No resident worker, remote shell, Iroh peer or second runtime is exposed. Local
   execution uses the operator machine's own configured isolation provider after
   takeover; the original Iroh/local handoff behavior is unchanged.

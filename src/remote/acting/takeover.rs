@@ -311,7 +311,7 @@ pub struct HttpsTakeover {
 const HTTPS_TAKEOVER_ATTEMPTS: usize = 4;
 const HTTPS_TAKEOVER_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-async fn retry_operator<T, F, Fut>(mut operation: F) -> Result<T, String>
+async fn retry_operator<T, F, Fut>(mut operation: F) -> Result<T, OperatorError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, OperatorError>>,
@@ -324,8 +324,25 @@ where
             Err(error) if error.is_retryable() && attempt < HTTPS_TAKEOVER_ATTEMPTS => {
                 sleep(HTTPS_TAKEOVER_RETRY_DELAY * attempt as u32).await;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error),
         }
+    }
+}
+
+enum HttpsTakeoverError {
+    Collision(String),
+    Other(String),
+}
+
+impl From<String> for HttpsTakeoverError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl From<&str> for HttpsTakeoverError {
+    fn from(value: &str) -> Self {
+        Self::Other(value.to_owned())
     }
 }
 
@@ -524,15 +541,18 @@ async fn bring_https_home_staged<E>(
     local_owner: &str,
     runner: &TaskRunner<E>,
     transfer: Option<&Transfer>,
-) -> Result<HttpsTakeover, String>
+) -> Result<HttpsTakeover, HttpsTakeoverError>
 where
     E: IsolationEngine + Clone + 'static,
 {
     let source = client.coordinator_id();
     let receipt =
         match retry_operator(|| async { client.takeover(remote_task_id, transfer_id).await })
-            .await?
-        {
+            .await
+            .map_err(|error| match error {
+                OperatorError::Collision(message) => HttpsTakeoverError::Collision(message),
+                other => HttpsTakeoverError::Other(other.to_string()),
+            })? {
             TakeoverOutcome::Staged(receipt) => *receipt,
             TakeoverOutcome::Committed => {
                 let Some(task) =
@@ -593,7 +613,7 @@ where
         let temporary = capsules.join(format!(".tmp-takeover-{transfer_id}.capsule"));
         if let Err(error) = download_checkpoint(&http, &receipt.checkpoint, &temporary).await {
             let _ = fs::remove_file(&temporary);
-            return Err(error);
+            return Err(error.into());
         }
         let history = receipt
             .handover
@@ -621,7 +641,7 @@ where
             Ok(task) => task,
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
         };
         if let Some(transfer) = transfer {
@@ -630,7 +650,7 @@ where
         let destination = capsules.join(capsule_name(&task.id));
         if let Err(error) = fs::rename(&temporary, &destination) {
             let _ = fs::remove_file(&temporary);
-            return Err(format!("could not place the task's checkpoint: {error}"));
+            return Err(format!("could not place the task's checkpoint: {error}").into());
         }
         record_capsule_saved(runner, &task.id, &destination).await?;
         task.id
@@ -640,7 +660,8 @@ where
     }
     let commit =
         retry_operator(|| async { client.confirm_takeover(remote_task_id, transfer_id).await })
-            .await?;
+            .await
+            .map_err(|error| HttpsTakeoverError::Other(error.to_string()))?;
     record_confirmed_landing(runner, &local_task_id, transfer_id).await?;
     Ok(HttpsTakeover {
         task_id: local_task_id,
@@ -709,37 +730,64 @@ where
             other.task.id
         ));
     }
-    let pending = pending_takeover::bind(config, &source, local_owner, remote_task_id, preferred)?;
-    let transfer_id = pending.transfer_id().to_owned();
-    if let Some(other) = bindings.iter().find(|binding| {
-        binding.transfer_id == transfer_id
-            && !same_remote_binding(binding, &source, local_owner, remote_task_id)
-    }) {
-        if pending.created() {
-            let _ = pending.clear();
+    let mut requested = requested_transfer_id;
+    let mut rebinds = 0;
+    loop {
+        let pending =
+            pending_takeover::bind(config, &source, local_owner, remote_task_id, requested)?;
+        let transfer_id = pending.transfer_id().to_owned();
+        if let Some(other) = bindings.iter().find(|binding| {
+            binding.transfer_id == transfer_id
+                && !same_remote_binding(binding, &source, local_owner, remote_task_id)
+        }) {
+            if pending.created() {
+                let _ = pending.clear();
+            }
+            return Err(format!(
+                "transfer id {transfer_id} is already bound locally to task {}; use a new transfer id",
+                other.task.id
+            ));
         }
-        return Err(format!(
-            "transfer id {transfer_id} is already bound locally to task {}; use a new transfer id",
-            other.task.id
-        ));
-    }
-    let outcome = bring_https_home_staged(
-        config,
-        client,
-        remote_task_id,
-        &transfer_id,
-        local_owner,
-        runner,
-        transfer,
-    )
-    .await;
-    match outcome {
-        Ok(outcome) => {
-            pending.clear()?;
-            Ok(outcome)
+        let outcome = bring_https_home_staged(
+            config,
+            client,
+            remote_task_id,
+            &transfer_id,
+            local_owner,
+            runner,
+            transfer,
+        )
+        .await;
+        match outcome {
+            Ok(outcome) => {
+                pending.clear()?;
+                return Ok(outcome);
+            }
+            Err(HttpsTakeoverError::Collision(error)) => {
+                let no_local =
+                    exact_local_task(runner, &source, local_owner, remote_task_id, &transfer_id)
+                        .await?
+                        .is_none();
+                if no_local && rebinds == 0 {
+                    pending.clear()?;
+                    if requested.is_some() {
+                        return Err(format!(
+                            "{error}; cleared the collided pending transfer, retry with a fresh transfer id"
+                        ));
+                    }
+                    requested = None;
+                    rebinds += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "{error}; pending takeover {transfer_id} is saved, retry this takeover to resume it"
+                ));
+            }
+            Err(HttpsTakeoverError::Other(error)) => {
+                return Err(format!(
+                    "{error}; pending takeover {transfer_id} is saved, retry this takeover to resume it"
+                ));
+            }
         }
-        Err(error) => Err(format!(
-            "{error}; pending takeover {transfer_id} is saved, retry this takeover to resume it"
-        )),
     }
 }

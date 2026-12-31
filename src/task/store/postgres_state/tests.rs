@@ -1,6 +1,7 @@
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::env;
+use std::{env, time::Duration};
+use tokio::time::sleep;
 
 use crate::config::Config;
 use crate::project::Project;
@@ -1507,7 +1508,7 @@ async fn handoff_stage_and_commit_fence_cold_replay_on_postgres() {
         cold.inspect_handoff("operator-1", &second, transfer_one)
             .await
             .expect("collision inspect"),
-        HandoffInspection::Conflict
+        HandoffInspection::Collision
     ));
 
     assert!(matches!(
@@ -1678,6 +1679,139 @@ async fn handoff_stage_and_commit_fence_cold_replay_on_postgres() {
         .expect("stage loser fresh id"),
         HandoffStage::Staged { created: true }
     ));
+
+    // Two different transfer ids racing on the same paused task: the row lock and
+    // revision CAS let only one stage, and the winner still commits cleanly.
+    let same_task = postgres
+        .create(draft("same task race"), None, &[])
+        .await
+        .expect("same-task race task")
+        .id;
+    postgres
+        .append_events(&same_task, &[paused("s3:same#blake3=0&length=1")])
+        .await
+        .expect("same-task pause");
+    let transfer_one_side = "55555555-6666-4777-8888-9999aaaabbbb";
+    let transfer_two_side = "66666666-7777-4888-8999-aaaabbbbcccc";
+    let one_candidate = match postgres
+        .inspect_handoff("operator-1", &same_task, transfer_one_side)
+        .await
+        .expect("inspect same-task one")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("same-task one not ready"),
+    };
+    let two_candidate = match cold
+        .inspect_handoff("operator-1", &same_task, transfer_two_side)
+        .await
+        .expect("inspect same-task two")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("same-task two not ready"),
+    };
+    let (one, two) = tokio::join!(
+        postgres.stage_handoff(&one_candidate, "operator-1", transfer_one_side),
+        cold.stage_handoff(&two_candidate, "operator-1", transfer_two_side),
+    );
+    let (one, two) = (
+        one.expect("same-task stage one"),
+        two.expect("same-task stage two"),
+    );
+    assert_ne!(
+        matches!(one, HandoffStage::Staged { created: true }),
+        matches!(two, HandoffStage::Staged { created: true })
+    );
+    let staged_events = postgres
+        .events(&same_task)
+        .await
+        .expect("same-task events")
+        .iter()
+        .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+        .count();
+    assert_eq!(staged_events, 1);
+    let winning_transfer = if matches!(one, HandoffStage::Staged { created: true }) {
+        transfer_one_side
+    } else {
+        transfer_two_side
+    };
+    assert!(matches!(
+        postgres
+            .commit_handoff("operator-1", &same_task, winning_transfer)
+            .await
+            .expect("commit same-task winner"),
+        HandoffCommit::Committed { created: true }
+    ));
+
+    // A competing guarded event holds the task row lock and advances the revision
+    // before the stage writes: the stale candidate must lose without writing.
+    let competing = postgres
+        .create(draft("competing event"), None, &[])
+        .await
+        .expect("competing task")
+        .id;
+    postgres
+        .append_events(&competing, &[paused("s3:competing#blake3=0&length=1")])
+        .await
+        .expect("competing pause");
+    let competing_transfer = "77777777-8888-4999-8aaa-bbbbccccdddd";
+    let candidate = match postgres
+        .inspect_handoff("operator-1", &competing, competing_transfer)
+        .await
+        .expect("inspect competing")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("competing task not ready"),
+    };
+    let TaskState::Postgres(cold_state) = &cold else {
+        panic!("cold postgres state");
+    };
+    let mut tx = cold_state
+        .pool
+        .begin()
+        .await
+        .expect("competing transaction");
+    let _: i64 = sqlx::query_scalar("SELECT revision FROM tasks WHERE id = $1 FOR UPDATE")
+        .bind(&competing)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("lock task row");
+    let staging_state = postgres.clone();
+    let staging_transfer = competing_transfer.to_owned();
+    let staging = tokio::spawn(async move {
+        staging_state
+            .stage_handoff(&candidate, "operator-1", &staging_transfer)
+            .await
+    });
+    sleep(Duration::from_millis(50)).await;
+    let reply = TaskHistoryEvent::ExecutionQueued {
+        execution_status: TaskExecutionStatus::Pending,
+        opening: Some("operator reply".into()),
+    };
+    sqlx::query(
+        "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
+         VALUES ($1, $2, $3, $4::jsonb)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&competing)
+    .bind(now_ms())
+    .bind(serde_json::to_string(&reply).expect("reply payload"))
+    .execute(&mut *tx)
+    .await
+    .expect("competing event");
+    tx.commit().await.expect("commit competing event");
+    let outcome = staging.await.expect("staging task").expect("stage result");
+    assert!(matches!(outcome, HandoffStage::Contended));
+    assert_eq!(
+        postgres
+            .events(&competing)
+            .await
+            .expect("competing events")
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+            .count(),
+        0
+    );
+    assert!(postgres.is_kept(&competing).await.expect("competing kept"));
 
     cold_pool.close().await;
     drop_schema(&admin, &schema).await;

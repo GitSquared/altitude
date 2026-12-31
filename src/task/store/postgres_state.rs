@@ -396,12 +396,13 @@ impl JourneyBackend for PostgresState {
             .execute(&mut *transaction)
             .await
             .map_err(TaskError::Database)?;
-        let task: Option<(bool, i64)> =
-            sqlx::query_as("SELECT removed_at_ms IS NULL, revision FROM tasks WHERE id = $1")
-                .bind(task_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(TaskError::Database)?;
+        let task: Option<(bool, i64)> = sqlx::query_as(
+            "SELECT removed_at_ms IS NULL, revision FROM tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
         let Some((kept, revision)) = task else {
             transaction.rollback().await.map_err(TaskError::Database)?;
             return Ok(HandoffStageClaim::Contended);

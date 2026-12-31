@@ -779,23 +779,28 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
             ["remote", "takeover", task_c, "--endpoint", origin,
              "--coordinator", coordinator_id, "--transfer-id", transfer_a],
             extra_env=machine2_env, wait=45)
-        assert refused.returncode != 0 and "refused the takeover" in refused.stderr, refused.stderr
+        assert refused.returncode != 0, refused.stdout
+        assert "already bound to another task" in refused.stderr, refused.stderr
+        assert "cleared the collided pending transfer" in refused.stderr, refused.stderr
         assert history(database, task_c).count("transfer_staged") == 0
         assert not remote_task_removed(task_c)
+        assert pending_for(machine2_client, task_c) == []
         if local_db(machine2_client).exists():
             with sqlite3.connect(local_db(machine2_client)) as db:
                 assert db.execute("select count(*) from tasks").fetchone()[0] == 0
-        # The second task is intact and can still be taken over with a fresh id.
+        # The collision only clears that task's definitive bad pending id; a normal
+        # retry without editing private files or retaining a UUID succeeds fresh.
         taken_c = invoke(
             ["remote", "takeover", task_c, "--endpoint", origin,
-             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+             "--coordinator", coordinator_id], extra_env=machine2_env, wait=60)
         assert taken_c.returncode == 0, taken_c.stderr[-1000:]
         receipt_c = json.loads(taken_c.stdout)
         transfer_c = receipt_c["transfer_id"]
         assert transfer_c != transfer_a and receipt_c["task_id"] != local_a
         assert remote_task_removed(task_c)
-        assert local_task_for(cli_client, transfer_c, task_c) == [receipt_c["task_id"]]
-        check_local_landing(cli_client, receipt_c["task_id"], transfer_c, task_c)
+        assert pending_for(machine2_client, task_c) == []
+        assert local_task_for(machine2_client, transfer_c, task_c) == [receipt_c["task_id"]]
+        check_local_landing(machine2_client, receipt_c["task_id"], transfer_c, task_c)
         assert capsule_path_from_local(cli_client, local_a).read_bytes() == capsule_a_before
         assert local_task_binding(cli_client, local_a)[1] == local_a_names_before
         print("same transfer id on a second remote task was refused; first local task stayed intact",

@@ -88,6 +88,7 @@ pub(super) async fn execute(
         HandoffInspection::NotPaused => return Ok(refused("not_paused")),
         HandoffInspection::NoCheckpoint => return Ok(refused("no_portable_checkpoint")),
         HandoffInspection::Conflict => return Ok(refused("conflict")),
+        HandoffInspection::Collision => return Ok(refused("transfer_id_in_use")),
         HandoffInspection::Committed => {
             return Ok((
                 json!({
@@ -139,6 +140,7 @@ pub(super) async fn execute(
             HandoffStage::Staged { created } => created,
             HandoffStage::AlreadyStaged => false,
             HandoffStage::Contended => return Ok(refused("conflict")),
+            HandoffStage::Collision => return Ok(refused("transfer_id_in_use")),
         }
     };
     Ok((

@@ -35,6 +35,7 @@ const MAX_TAKEOVER_RESPONSE: usize = 2 * 1024 * 1024;
 pub(crate) enum OperatorError {
     Message(String),
     Retryable(String),
+    Collision(String),
 }
 
 impl OperatorError {
@@ -46,7 +47,9 @@ impl OperatorError {
 impl fmt::Display for OperatorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Message(message) | Self::Retryable(message) => formatter.write_str(message),
+            Self::Message(message) | Self::Retryable(message) | Self::Collision(message) => {
+                formatter.write_str(message)
+            }
         }
     }
 }
@@ -131,6 +134,7 @@ enum Refusal {
     NotPaused,
     NoPortableCheckpoint,
     TooLarge,
+    TransferIdInUse,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -568,6 +572,7 @@ fn refusal_text(reason: &Refusal) -> &'static str {
         Refusal::NotPaused => "the task is not paused with no resident worker",
         Refusal::NoPortableCheckpoint => "the task has no usable portable checkpoint",
         Refusal::TooLarge => "the task history is too large to take over",
+        Refusal::TransferIdInUse => "the transfer id is already bound to another task",
     }
 }
 
@@ -601,10 +606,11 @@ fn decode_takeover(
             Err(message("coordinator has no such task for this operator"))
         }
         (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, Reply::InputRefused { reason, .. }) => {
-            Err(message(format!(
-                "coordinator refused the takeover: {}",
-                refusal_text(reason)
-            )))
+            let text = format!("coordinator refused the takeover: {}", refusal_text(reason));
+            match reason {
+                Refusal::TransferIdInUse => Err(OperatorError::Collision(text)),
+                _ => Err(message(text)),
+            }
         }
         (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
             Err(retryable("coordinator takeover is unavailable"))
