@@ -56,31 +56,6 @@ pub(super) async fn transfer_committed(
     }))
 }
 
-fn is_machine_local_event(event: &TaskHistoryEvent) -> bool {
-    matches!(
-        event,
-        TaskHistoryEvent::CapsuleSaved { .. }
-            | TaskHistoryEvent::TrackerSynced { .. }
-            | TaskHistoryEvent::ExecutionRecovered { .. }
-            | TaskHistoryEvent::ExecutionPaused { .. }
-            | TaskHistoryEvent::TransferStaged { .. }
-            | TaskHistoryEvent::TransferArriving { .. }
-            | TaskHistoryEvent::TransferCommitted { .. }
-            | TaskHistoryEvent::TransferLanded { .. }
-            | TaskHistoryEvent::TransferAbandoned { .. }
-            | TaskHistoryEvent::SandboxProvisioned { .. }
-            | TaskHistoryEvent::SandboxProvisioning { .. }
-            | TaskHistoryEvent::SandboxRemoved { .. }
-            | TaskHistoryEvent::SandboxReleasing { .. }
-            | TaskHistoryEvent::SandboxReleased { .. }
-            | TaskHistoryEvent::CapsuleRemoved { .. }
-            // Facts about the desk this copy was at, which the machine receiving the
-            // task is not: the arrival describes itself with its own landing.
-            | TaskHistoryEvent::TaskArrivedFrom { .. }
-            | TaskHistoryEvent::TaskHandedBack
-    )
-}
-
 async fn bundle_task_files<E>(
     runner: &TaskRunner<E>,
     task: &Task,
@@ -262,7 +237,7 @@ where
             .await
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|(_, event)| !is_machine_local_event(event))
+            .filter(|(_, event)| !event.is_machine_local())
             .map(|(recorded_at_ms, event)| RecordedEvent {
                 recorded_at_ms,
                 event,

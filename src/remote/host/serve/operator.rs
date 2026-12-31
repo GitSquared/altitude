@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    operator_accept, operator_list, operator_reply, operator_submit, operator_task,
-    operator_threads, settings::ServeSettings,
+    operator_accept, operator_list, operator_reply, operator_submit, operator_takeover,
+    operator_takeover_confirm, operator_task, operator_threads, settings::ServeSettings,
 };
 
 // The authenticated operator surface. Two proof families: the v1 status proof, kept
@@ -61,6 +61,12 @@ pub(super) async fn execute_action(
         Payload::Submit(submit) => operator_submit::execute(config, settings, owner, submit).await,
         Payload::Reply(reply) => operator_reply::execute(config, settings, owner, reply).await,
         Payload::Accept(accept) => operator_accept::execute(config, settings, owner, accept).await,
+        Payload::Takeover(takeover) => {
+            operator_takeover::execute(config, settings, owner, takeover).await
+        }
+        Payload::TakeoverConfirm(confirm) => {
+            operator_takeover_confirm::execute(config, settings, owner, confirm).await
+        }
     }
 }
 

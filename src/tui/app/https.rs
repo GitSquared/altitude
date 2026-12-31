@@ -5,8 +5,9 @@ use tokio::time::sleep;
 use crate::{
     agent::AgentKind,
     config::{Config, HttpsRemote},
-    remote::{OperatorClient, OperatorError, TaskSummary},
-    task::Thread,
+    isolation::IsolationEngine,
+    remote::{OperatorClient, OperatorError, TaskSummary, Transfer, bring_https_home},
+    task::{TaskHistoryEvent, TaskRunner, Thread},
 };
 
 use super::*;
@@ -118,5 +119,102 @@ impl App {
             "accepted an HTTPS review"
         );
         Ok(())
+    }
+
+    pub(in crate::tui) async fn recover_https_takeover<E>(
+        config: &Config,
+        local_task_id: &str,
+        addresses: &[String],
+        runner: &TaskRunner<E>,
+        transfer: &Transfer,
+    ) -> Result<String, String>
+    where
+        E: IsolationEngine + Clone + 'static,
+    {
+        let history = runner
+            .events(local_task_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let binding = history.iter().find_map(|(_, event)| match event {
+            TaskHistoryEvent::TransferArriving {
+                transfer_id,
+                source,
+                remote_task_id: Some(remote_task_id),
+                owner: Some(owner),
+                ..
+            } => Some((
+                transfer_id.clone(),
+                source.clone(),
+                remote_task_id.clone(),
+                owner.clone(),
+            )),
+            _ => None,
+        });
+        let Some((transfer_id, source, remote_task_id, owner)) = binding else {
+            return Err("This task is being moved".into());
+        };
+        let Some((address, remote)) = addresses.iter().find_map(|address| {
+            let remote = HttpsRemote::from_address(address)?;
+            (remote.coordinator().to_string() == source).then(|| (address.clone(), remote))
+        }) else {
+            return Err(format!(
+                "Could not recover the HTTPS takeover: add coordinator {source} in Settings → Remotes"
+            ));
+        };
+        let local_owner = config.identity().map_err(|error| error.to_string())?.id;
+        if local_owner != owner {
+            return Err("This pending takeover belongs to another operator identity".into());
+        }
+        let client = OperatorClient::load(config, &remote).map_err(|error| error.to_string())?;
+        let outcome = bring_https_home(
+            config,
+            &client,
+            &remote_task_id,
+            Some(&transfer_id),
+            &owner,
+            runner,
+            Some(transfer),
+        )
+        .await?;
+        tracing::debug!(
+            task = %outcome.task_id,
+            transfer = %outcome.transfer_id,
+            address = %address,
+            "recovered an HTTPS takeover"
+        );
+        Ok(outcome.task_id)
+    }
+
+    pub(in crate::tui) async fn https_takeover<E>(
+        config: &Config,
+        address: &str,
+        task_id: &str,
+        runner: &TaskRunner<E>,
+        transfer: &Transfer,
+    ) -> Result<String, String>
+    where
+        E: IsolationEngine + Clone + 'static,
+    {
+        let remote = HttpsRemote::parse(address)
+            .map_err(str::to_owned)?
+            .ok_or_else(|| format!("{address} is not an HTTPS remote"))?;
+        let client = OperatorClient::load(config, &remote).map_err(|error| error.to_string())?;
+        let owner = config.identity().map_err(|error| error.to_string())?.id;
+        let outcome = bring_https_home(
+            config,
+            &client,
+            task_id,
+            None,
+            &owner,
+            runner,
+            Some(transfer),
+        )
+        .await?;
+        tracing::debug!(
+            task = %outcome.task_id,
+            transfer = %outcome.transfer_id,
+            "took over an HTTPS task"
+        );
+        Ok(outcome.task_id)
     }
 }

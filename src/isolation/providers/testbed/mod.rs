@@ -76,7 +76,17 @@ impl TestbedIsolation {
                 .unwrap_or_else(|| PathBuf::from("/root")),
             host_pressure: Arc::new(Mutex::new(HostPressure::new(&config.isolation_data_dir()))),
             layer_build: Arc::new(LayerBuild::new(())),
-            is_worker_host: false,
+            // Local fixtures can opt into a disposable workspace home in debug/testkit builds.
+            is_worker_host: {
+                #[cfg(any(test, debug_assertions, feature = "testkit"))]
+                {
+                    env::var_os("ALTITUDE_TESTBED_DISPOSABLE_HOME").is_some()
+                }
+                #[cfg(not(any(test, debug_assertions, feature = "testkit")))]
+                {
+                    false
+                }
+            },
         }
     }
 

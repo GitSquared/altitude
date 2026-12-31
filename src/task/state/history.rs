@@ -186,6 +186,12 @@ pub enum TaskHistoryEvent {
     TransferArriving {
         transfer_id: String,
         source: String,
+        // Bound for an HTTPS takeover: the exact remote task and owner this local
+        // landing was staged for, so a reused transfer id cannot alias another task.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
         execution_status: TaskExecutionStatus,
         execution_pause_reason: TaskExecutionPauseReason,
         execution_mode: TaskExecutionMode,
@@ -269,6 +275,29 @@ impl From<&AgentUsage> for TaskHistoryEvent {
 }
 
 impl TaskHistoryEvent {
+    pub(crate) fn is_machine_local(&self) -> bool {
+        matches!(
+            self,
+            Self::CapsuleSaved { .. }
+                | Self::TrackerSynced { .. }
+                | Self::ExecutionRecovered { .. }
+                | Self::ExecutionPaused { .. }
+                | Self::TransferStaged { .. }
+                | Self::TransferArriving { .. }
+                | Self::TransferCommitted { .. }
+                | Self::TransferLanded { .. }
+                | Self::TransferAbandoned { .. }
+                | Self::SandboxProvisioned { .. }
+                | Self::SandboxProvisioning { .. }
+                | Self::SandboxRemoved { .. }
+                | Self::SandboxReleasing { .. }
+                | Self::SandboxReleased { .. }
+                | Self::CapsuleRemoved { .. }
+                | Self::TaskArrivedFrom { .. }
+                | Self::TaskHandedBack
+        )
+    }
+
     pub(crate) fn steer_or_wake(
         is_awake: bool,
         cue: Cue,

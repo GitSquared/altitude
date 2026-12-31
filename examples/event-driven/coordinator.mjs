@@ -13,6 +13,8 @@ const operators = new Map([
   ['/operator/submit', ['operator_submit', 'task_submitted', OPERATOR]],
   ['/operator/reply', ['operator_reply', 'task_replied', OPERATOR]],
   ['/operator/accept', ['operator_accept', 'task_accepted', OPERATOR]],
+  ['/operator/takeover', ['operator_takeover', ['task_takeover', 'takeover_committed'], OPERATOR]],
+  ['/operator/takeover_confirm', ['operator_takeover_confirm', 'takeover_committed', OPERATOR]],
 ]);
 const workerReceipts = new Set([
   'worker_challenge', 'worker_admitted', 'worker_turn_started', 'worker_turn_declined',
@@ -116,10 +118,10 @@ export function coordinator({ invoke, wake }) {
     let input, allowed, limit;
     try {
       if (route) {
-        const [type, status, bound] = route;
+        const [type, statuses, bound] = route;
         limit = bound;
         input = envelope({ type, proof: await object(request, bound) });
-        allowed = new Set([status]);
+        allowed = new Set(Array.isArray(statuses) ? statuses : [statuses]);
       } else if (path === '/worker') {
         const grant = /^Bearer ([a-f0-9]{64})$/i.exec(request.headers.get('authorization') ?? '')?.[1];
         if (!grant) return refused(403);

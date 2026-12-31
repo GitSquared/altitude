@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::claim::{ClaimBackend, ClaimOutcome, ClaimRead, TaskRevision};
 use super::events::RunStart;
 use super::journey::{
-    JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft, StartOutcome, StartRead,
-    record_settle, record_start,
+    HandoffStageClaim, JourneyBackend, KeptRead, SettleOutcome, SettleRead, StartDraft,
+    StartOutcome, StartRead, record_settle, record_start,
 };
 use super::owner::{PostgresInvocation, StoreOwner};
 use super::postgres::{PostgresClaim, PostgresReply};
@@ -381,6 +381,99 @@ impl JourneyBackend for PostgresState {
         )
         .await
     }
+
+    async fn claim_handoff_stage(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        transfer_id: &str,
+        event: &TaskHistoryEvent,
+    ) -> Result<HandoffStageClaim, TaskError> {
+        let mut transaction = self.pool.begin().await.map_err(TaskError::Database)?;
+        let lock_key = handoff_lock_key(transfer_id);
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *transaction)
+            .await
+            .map_err(TaskError::Database)?;
+        let task: Option<(bool, i64)> = sqlx::query_as(
+            "SELECT removed_at_ms IS NULL, revision FROM tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        let Some((kept, revision)) = task else {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Ok(HandoffStageClaim::Contended);
+        };
+        if !kept || revision != expected.0 {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Ok(HandoffStageClaim::Contended);
+        }
+        let other: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM task_event_logs WHERE task_id <> $1 \
+             AND event_type IN ('transfer_staged', 'transfer_committed') \
+             AND payload #>> '{data,transfer_id}' = $2 LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(transfer_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        if other.is_some() {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Ok(HandoffStageClaim::TransferInUse);
+        }
+        let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
+        sqlx::query(
+            "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
+             VALUES ($1, $2, $3, $4::jsonb)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(task_id)
+        .bind(now_ms())
+        .bind(payload)
+        .execute(&mut *transaction)
+        .await
+        .map_err(TaskError::Database)?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(HandoffStageClaim::Staged)
+    }
+
+    async fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> Result<bool, TaskError> {
+        let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
+        let (written,): (bool,) = sqlx::query_as(
+            r#"
+            WITH won AS (
+                UPDATE tasks SET removed_at_ms = $3, revision = revision
+                WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
+                  AND tasks.revision = $2
+                RETURNING tasks.id
+            ),
+            appended AS (
+                INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload)
+                SELECT $4, won.id, $5, $6::jsonb FROM won RETURNING 1
+            )
+            SELECT EXISTS (SELECT 1 FROM appended)
+            "#,
+        )
+        .bind(task_id)
+        .bind(expected.0)
+        .bind(now_ms())
+        .bind(Uuid::new_v4().to_string())
+        .bind(now_ms())
+        .bind(payload)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(written)
+    }
 }
 
 impl PostgresState {
@@ -695,6 +788,21 @@ impl PostgresState {
 
     pub(super) async fn get(&self, task_id: &str) -> Result<Option<Task>, TaskError> {
         self.read_task(task_id).await
+    }
+
+    pub(super) async fn transfer_task_ids(
+        &self,
+        transfer_id: &str,
+    ) -> Result<Vec<String>, TaskError> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT task_id FROM task_event_logs \
+             WHERE event_type IN ('transfer_staged', 'transfer_committed') \
+               AND payload #>> '{data,transfer_id}' = $1 ORDER BY task_id",
+        )
+        .bind(transfer_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(TaskError::Database)
     }
 
     pub(super) async fn operator_status(
@@ -2107,6 +2215,16 @@ fn leading_thread(threads: &[Thread]) -> Option<LeadingThread> {
             title: thread.title.clone(),
             wants_a_person: thread.waits_on_operator(),
         })
+}
+
+fn handoff_lock_key(transfer_id: &str) -> i64 {
+    let hash =
+        blake3::hash(format!("altitude https handoff transfer v1\n{transfer_id}").as_bytes());
+    i64::from_le_bytes(
+        hash.as_bytes()[..8]
+            .try_into()
+            .expect("a fixed-length digest"),
+    )
 }
 
 fn allow_removed(events: &[TaskHistoryEvent]) -> bool {

@@ -34,16 +34,6 @@ impl App {
         // machine is reached over the link rather than called directly. Taking one
         // over has to move it here first, and its question says so.
         if is_secondary(key) {
-            if let Some(held) = self.selected_held()
-                && Self::is_https_remote(&held.address)
-            {
-                self.problem(
-                    "Taking over an HTTPS task is unavailable: its worker is not resident and \
-                     its sandbox exists only during a bounded turn. Reply, review, or accept it \
-                     here instead.",
-                );
-                return Ok(false);
-            }
             let asked = self.selected_held().map(|held| {
                 let agent = held
                     .summary

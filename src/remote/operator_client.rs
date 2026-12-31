@@ -16,21 +16,26 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cli::RemoteCommand,
     config::{Config, HttpsRemote},
+    instance::Instance,
+    isolation::{IsolationBackend, IsolationEngine, MicrosandboxIsolation, TestbedIsolation},
     remote::operator_proof::{
-        Accept, ActionProof, Payload, Reply as ReplyPayload, StatusProof, Submit, Task,
+        Accept, ActionProof, Payload, Reply as ReplyPayload, StatusProof, Submit, Takeover,
+        TakeoverCheckpoint, TakeoverConfirm, Task,
     },
-    task::{OperatorStatus, Thread},
+    task::{OperatorStatus, TaskExecutionMode, TaskRecorder, TaskRunner, TaskState, Thread},
 };
 
-use super::{InstallationKey, TaskSummary};
+use super::{HandoverRecord, HttpsTakeover, InstallationKey, TaskSummary, bring_https_home};
 
 const MAX_RESPONSE: usize = 4096;
 const MAX_READ_RESPONSE: usize = 1024 * 1024;
+const MAX_TAKEOVER_RESPONSE: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum OperatorError {
     Message(String),
     Retryable(String),
+    Collision(String),
 }
 
 impl OperatorError {
@@ -42,7 +47,9 @@ impl OperatorError {
 impl fmt::Display for OperatorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Message(message) | Self::Retryable(message) => formatter.write_str(message),
+            Self::Message(message) | Self::Retryable(message) | Self::Collision(message) => {
+                formatter.write_str(message)
+            }
         }
     }
 }
@@ -90,6 +97,21 @@ enum Reply {
         task_id: String,
         created: bool,
     },
+    TaskTakeover {
+        version: u32,
+        task_id: String,
+        transfer_id: String,
+        created: bool,
+        execution_mode: TaskExecutionMode,
+        handover: Box<HandoverRecord>,
+        checkpoint: Box<TakeoverCheckpoint>,
+    },
+    TakeoverCommitted {
+        version: u32,
+        task_id: String,
+        transfer_id: String,
+        created: bool,
+    },
     NotFound {
         version: u32,
     },
@@ -109,6 +131,10 @@ enum Refusal {
     Forbidden,
     InvalidDelivery,
     Conflict,
+    NotPaused,
+    NoPortableCheckpoint,
+    TooLarge,
+    TransferIdInUse,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -145,6 +171,25 @@ pub(crate) struct ReplyReceipt {
 pub(crate) struct AcceptReceipt {
     pub task_id: String,
     pub created: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TakeoverReceipt {
+    pub created: bool,
+    pub execution_mode: TaskExecutionMode,
+    pub handover: Box<HandoverRecord>,
+    pub checkpoint: Box<TakeoverCheckpoint>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TakeoverOutcome {
+    Staged(Box<TakeoverReceipt>),
+    Committed,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TakeoverCommitReceipt {
+    pub transfer_id: String,
 }
 
 #[derive(Clone)]
@@ -291,6 +336,72 @@ impl OperatorClient {
             } => Ok(AcceptReceipt { task_id, created }),
             _ => Err(bad_reply("task-accept")),
         }
+    }
+
+    pub(crate) async fn takeover(
+        &self,
+        task_id: &str,
+        transfer_id: &str,
+    ) -> OperatorResult<TakeoverOutcome> {
+        let (status, body) = self
+            .action(
+                "/operator/takeover",
+                Payload::Takeover(Takeover {
+                    task_id: task_id.to_owned(),
+                    transfer_id: transfer_id.to_owned(),
+                }),
+                MAX_TAKEOVER_RESPONSE,
+            )
+            .await?;
+        let reply = decode_takeover(status, &body, task_id, transfer_id)?;
+        match reply {
+            Reply::TaskTakeover {
+                created,
+                execution_mode,
+                handover,
+                checkpoint,
+                ..
+            } => Ok(TakeoverOutcome::Staged(Box::new(TakeoverReceipt {
+                created,
+                execution_mode,
+                handover,
+                checkpoint,
+            }))),
+            Reply::TakeoverCommitted { .. } => Ok(TakeoverOutcome::Committed),
+            _ => Err(bad_reply("task-takeover")),
+        }
+    }
+
+    pub(crate) async fn confirm_takeover(
+        &self,
+        task_id: &str,
+        transfer_id: &str,
+    ) -> OperatorResult<TakeoverCommitReceipt> {
+        let (status, body) = self
+            .action(
+                "/operator/takeover_confirm",
+                Payload::TakeoverConfirm(TakeoverConfirm {
+                    task_id: task_id.to_owned(),
+                    transfer_id: transfer_id.to_owned(),
+                }),
+                MAX_RESPONSE,
+            )
+            .await?;
+        let reply = decode_takeover_confirm(status, &body, task_id, transfer_id)?;
+        match reply {
+            Reply::TakeoverCommitted { transfer_id, .. } => {
+                Ok(TakeoverCommitReceipt { transfer_id })
+            }
+            _ => Err(bad_reply("takeover-commit")),
+        }
+    }
+
+    pub(crate) fn coordinator_id(&self) -> String {
+        self.coordinator.to_string()
+    }
+
+    pub(crate) fn operator_id(&self) -> String {
+        self.key.id().to_string()
     }
 }
 
@@ -449,6 +560,95 @@ fn decode_accept(status: StatusCode, body: &[u8], task_id: &str) -> OperatorResu
             Err(retryable("coordinator acceptance is unavailable"))
         }
         _ => Err(bad_reply("task-accept")),
+    }
+}
+
+fn refusal_text(reason: &Refusal) -> &'static str {
+    match reason {
+        Refusal::InvalidProof => "invalid proof",
+        Refusal::Forbidden => "forbidden",
+        Refusal::InvalidDelivery => "invalid delivery",
+        Refusal::Conflict => "the task changed or another handover is staged",
+        Refusal::NotPaused => "the task is not paused with no resident worker",
+        Refusal::NoPortableCheckpoint => "the task has no usable portable checkpoint",
+        Refusal::TooLarge => "the task history is too large to take over",
+        Refusal::TransferIdInUse => "the transfer id is already bound to another task",
+    }
+}
+
+fn decode_takeover(
+    status: StatusCode,
+    body: &[u8],
+    sent_task_id: &str,
+    sent_transfer_id: &str,
+) -> OperatorResult<Reply> {
+    let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-takeover"))?;
+    match (status, &reply) {
+        (
+            StatusCode::OK,
+            Reply::TaskTakeover {
+                version: 1,
+                task_id,
+                transfer_id,
+                ..
+            },
+        ) if task_id == sent_task_id && transfer_id == sent_transfer_id => Ok(reply),
+        (
+            StatusCode::OK,
+            Reply::TakeoverCommitted {
+                version: 1,
+                task_id,
+                transfer_id,
+                ..
+            },
+        ) if task_id == sent_task_id && transfer_id == sent_transfer_id => Ok(reply),
+        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => {
+            Err(message("coordinator has no such task for this operator"))
+        }
+        (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, Reply::InputRefused { reason, .. }) => {
+            let text = format!("coordinator refused the takeover: {}", refusal_text(reason));
+            match reason {
+                Refusal::TransferIdInUse => Err(OperatorError::Collision(text)),
+                _ => Err(message(text)),
+            }
+        }
+        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+            Err(retryable("coordinator takeover is unavailable"))
+        }
+        _ => Err(bad_reply("task-takeover")),
+    }
+}
+
+fn decode_takeover_confirm(
+    status: StatusCode,
+    body: &[u8],
+    sent_task_id: &str,
+    sent_transfer_id: &str,
+) -> OperatorResult<Reply> {
+    let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("takeover-commit"))?;
+    match (status, &reply) {
+        (
+            StatusCode::OK,
+            Reply::TakeoverCommitted {
+                version: 1,
+                task_id,
+                transfer_id,
+                ..
+            },
+        ) if task_id == sent_task_id && transfer_id == sent_transfer_id => Ok(reply),
+        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => {
+            Err(message("coordinator has no such task for this operator"))
+        }
+        (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, Reply::InputRefused { reason, .. }) => {
+            Err(message(format!(
+                "coordinator refused the takeover confirmation: {}",
+                refusal_text(reason)
+            )))
+        }
+        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => Err(retryable(
+            "coordinator takeover confirmation is unavailable",
+        )),
+        _ => Err(bad_reply("takeover-commit")),
     }
 }
 
@@ -719,8 +919,82 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
             let reply = decode_accept(status, &body, &task_id)?;
             println!("{}", serde_json::to_string(&reply)?);
         }
+        RemoteCommand::Takeover {
+            task_id,
+            endpoint: origin,
+            coordinator,
+            transfer_id,
+        } => {
+            let operator = OperatorClient::new(&origin, coordinator, key.clone())?;
+            let outcome = match IsolationBackend::from_env_var() {
+                IsolationBackend::Microsandbox => {
+                    take_over_here(
+                        &config,
+                        &operator,
+                        &task_id,
+                        transfer_id.as_deref(),
+                        MicrosandboxIsolation::new(&config),
+                    )
+                    .await?
+                }
+                IsolationBackend::Testbed => {
+                    take_over_here(
+                        &config,
+                        &operator,
+                        &task_id,
+                        transfer_id.as_deref(),
+                        TestbedIsolation::new(&config),
+                    )
+                    .await?
+                }
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "task_taken_over",
+                    "task_id": outcome.task_id,
+                    "remote_task_id": task_id,
+                    "transfer_id": outcome.transfer_id,
+                    "created": outcome.created,
+                })
+            );
+        }
     }
     Ok(())
+}
+
+async fn take_over_here<E>(
+    config: &Config,
+    operator: &OperatorClient,
+    task_id: &str,
+    transfer_id: Option<&str>,
+    isolation: E,
+) -> Result<HttpsTakeover, Box<dyn Error>>
+where
+    E: IsolationEngine + Clone + 'static,
+{
+    let _instance = Instance::claim(&config.database_path())?;
+    let owner = config.identity()?.id;
+    let state = TaskState::open(config, None).await?;
+    let recorder = TaskRecorder::new(
+        state,
+        isolation,
+        config.clone(),
+        crate::agent_engines(),
+        config.identity()?,
+    );
+    let (runner, _updates) = TaskRunner::new(recorder);
+    bring_https_home(
+        config,
+        operator,
+        task_id,
+        transfer_id,
+        &owner,
+        &runner,
+        None,
+    )
+    .await
+    .map_err(|error| error.into())
 }
 
 #[cfg(test)]

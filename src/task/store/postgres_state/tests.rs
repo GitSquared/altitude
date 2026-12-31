@@ -1,6 +1,7 @@
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::env;
+use std::{env, time::Duration};
+use tokio::time::sleep;
 
 use crate::config::Config;
 use crate::project::Project;
@@ -1404,6 +1405,415 @@ async fn concurrent_operator_inputs_wake_once_on_postgres() {
             "round {round}: both messages kept"
         );
     }
+    drop_schema(&admin, &schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_stage_and_commit_fence_cold_replay_on_postgres() {
+    use crate::task::store::{HandoffCommit, HandoffInspection, HandoffStage};
+
+    let Some((admin, schema, postgres)) = isolated_postgres().await else {
+        return;
+    };
+    let url = env::var("ALTITUDE_TEST_POSTGRES").expect("the postgres fixture DSN");
+    let options: PgConnectOptions = url.parse().expect("a postgres DSN");
+    let search_path = schema.clone();
+    let cold_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SET search_path TO {search_path}"
+                )))
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .expect("a cold pool for the fixture schema");
+    let cold = TaskState::Postgres(PostgresState {
+        pool: cold_pool.clone(),
+    });
+    let project = Project::new("alt122");
+    let draft = |intent: &str| TaskDraft {
+        intent: intent.to_owned(),
+        project: project.clone(),
+        operator_id: "operator-1".to_owned(),
+        operator_label: "Operator".to_owned(),
+        host: "alt122-host".to_owned(),
+        agent_kind: None,
+        agent_conversation_id: None,
+    };
+    let paused = |capsule: &str| TaskHistoryEvent::ExecutionPaused {
+        execution_status: TaskExecutionStatus::Paused,
+        has_sandbox: false,
+        has_capsule: true,
+        execution_pause_reason: TaskExecutionPauseReason::AwaitingOperator,
+        capsule_path: capsule.to_owned(),
+    };
+    let first = postgres
+        .create(draft("first"), None, &[])
+        .await
+        .expect("first task")
+        .id;
+    postgres
+        .append_events(&first, &[paused("s3:first#blake3=0&length=1")])
+        .await
+        .expect("first pause");
+    let second = postgres
+        .create(draft("second"), None, &[])
+        .await
+        .expect("second task")
+        .id;
+    postgres
+        .append_events(&second, &[paused("s3:second#blake3=0&length=1")])
+        .await
+        .expect("second pause");
+
+    let transfer_one = "11111111-2222-4333-8444-555566667777";
+    let candidate = match postgres
+        .inspect_handoff("operator-1", &first, transfer_one)
+        .await
+        .expect("inspect first")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("the paused task was not ready for handoff"),
+    };
+    assert!(matches!(
+        postgres
+            .stage_handoff(&candidate, "operator-1", transfer_one)
+            .await
+            .expect("stage first"),
+        HandoffStage::Staged { created: true }
+    ));
+    // A second process with the same snapshot cannot stage over the first CAS.
+    assert!(matches!(
+        cold.stage_handoff(&candidate, "operator-1", transfer_one)
+            .await
+            .expect("stale stage"),
+        HandoffStage::Contended
+    ));
+    match cold
+        .inspect_handoff("operator-1", &first, transfer_one)
+        .await
+        .expect("cold inspect staged")
+    {
+        HandoffInspection::Candidate(candidate) => assert!(candidate.already_staged),
+        _ => panic!("cold replay did not see the staged handoff"),
+    }
+    assert!(matches!(
+        cold.inspect_handoff("operator-1", &second, transfer_one)
+            .await
+            .expect("collision inspect"),
+        HandoffInspection::Collision
+    ));
+
+    assert!(matches!(
+        cold.commit_handoff("operator-1", &first, transfer_one)
+            .await
+            .expect("cold commit"),
+        HandoffCommit::Committed { created: true }
+    ));
+    assert!(matches!(
+        postgres
+            .commit_handoff("operator-1", &first, transfer_one)
+            .await
+            .expect("replayed commit"),
+        HandoffCommit::Committed { created: false }
+    ));
+    let committed = postgres.events(&first).await.expect("first events");
+    assert_eq!(
+        committed
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferCommitted { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        cold.inspect_handoff("operator-1", &first, transfer_one)
+            .await
+            .expect("cold inspect committed"),
+        HandoffInspection::Committed
+    ));
+    assert!(!cold.is_kept(&first).await.expect("first removed"));
+    assert!(cold.is_kept(&second).await.expect("second kept"));
+    assert_eq!(
+        cold.events(&second)
+            .await
+            .expect("second events")
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+            .count(),
+        0
+    );
+    let transfer_two = "22222222-3333-4444-8555-666677778888";
+    let candidate = match cold
+        .inspect_handoff("operator-1", &second, transfer_two)
+        .await
+        .expect("inspect second")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("the second task was not ready"),
+    };
+    assert!(matches!(
+        cold.stage_handoff(&candidate, "operator-1", transfer_two)
+            .await
+            .expect("stage second"),
+        HandoffStage::Staged { created: true }
+    ));
+    let (one, two) = tokio::join!(
+        postgres.commit_handoff("operator-1", &second, transfer_two),
+        cold.commit_handoff("operator-1", &second, transfer_two),
+    );
+    let (one, two) = (one.expect("commit one"), two.expect("commit two"));
+    assert_ne!(
+        matches!(one, HandoffCommit::Committed { created: true }),
+        matches!(two, HandoffCommit::Committed { created: true })
+    );
+    assert_eq!(
+        postgres
+            .events(&second)
+            .await
+            .expect("second events")
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferCommitted { .. }))
+            .count(),
+        1
+    );
+    // Two cold invocations staging different tasks with the same UUID serialize on
+    // the transfer binding: exactly one wins, the other is refused cleanly before
+    // any event is written, and the loser remains recoverable with a fresh id.
+    let race_one = postgres
+        .create(draft("race one"), None, &[])
+        .await
+        .expect("race one task")
+        .id;
+    postgres
+        .append_events(&race_one, &[paused("s3:race-one#blake3=0&length=1")])
+        .await
+        .expect("race one pause");
+    let race_two = postgres
+        .create(draft("race two"), None, &[])
+        .await
+        .expect("race two task")
+        .id;
+    postgres
+        .append_events(&race_two, &[paused("s3:race-two#blake3=0&length=1")])
+        .await
+        .expect("race two pause");
+    let race_transfer = "33333333-4444-4555-8666-777788889999";
+    let one_candidate = match postgres
+        .inspect_handoff("operator-1", &race_one, race_transfer)
+        .await
+        .expect("inspect race one")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("race one was not ready"),
+    };
+    let two_candidate = match cold
+        .inspect_handoff("operator-1", &race_two, race_transfer)
+        .await
+        .expect("inspect race two")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("race two was not ready"),
+    };
+    let (first_stage, second_stage) = tokio::join!(
+        postgres.stage_handoff(&one_candidate, "operator-1", race_transfer),
+        cold.stage_handoff(&two_candidate, "operator-1", race_transfer),
+    );
+    let first_stage = first_stage.expect("first concurrent stage");
+    let second_stage = second_stage.expect("second concurrent stage");
+    assert_ne!(
+        matches!(first_stage, HandoffStage::Staged { created: true }),
+        matches!(second_stage, HandoffStage::Staged { created: true })
+    );
+    let (winner, loser) = if matches!(first_stage, HandoffStage::Staged { created: true }) {
+        (&race_one, &race_two)
+    } else {
+        (&race_two, &race_one)
+    };
+    let loser_staged = postgres
+        .events(loser)
+        .await
+        .expect("loser events")
+        .iter()
+        .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+        .count();
+    assert_eq!(loser_staged, 0, "the losing task wrote no staged event");
+    assert!(postgres.is_kept(loser).await.expect("loser kept"));
+    assert!(
+        matches!(
+            postgres
+                .commit_handoff("operator-1", winner, race_transfer)
+                .await
+                .expect("commit race winner"),
+            HandoffCommit::Committed { created: true }
+        ),
+        "the winner's handoff completes"
+    );
+    assert!(matches!(
+        cold.inspect_handoff("operator-1", winner, race_transfer)
+            .await
+            .expect("recover race winner"),
+        HandoffInspection::Committed
+    ));
+    let loser_candidate = match cold
+        .inspect_handoff("operator-1", loser, "44444444-5555-4666-8777-88889999aaaa")
+        .await
+        .expect("inspect loser fresh id")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("the losing task is not stranded"),
+    };
+    assert!(matches!(
+        cold.stage_handoff(
+            &loser_candidate,
+            "operator-1",
+            "44444444-5555-4666-8777-88889999aaaa"
+        )
+        .await
+        .expect("stage loser fresh id"),
+        HandoffStage::Staged { created: true }
+    ));
+
+    // Two different transfer ids racing on the same paused task: the row lock and
+    // revision CAS let only one stage, and the winner still commits cleanly.
+    let same_task = postgres
+        .create(draft("same task race"), None, &[])
+        .await
+        .expect("same-task race task")
+        .id;
+    postgres
+        .append_events(&same_task, &[paused("s3:same#blake3=0&length=1")])
+        .await
+        .expect("same-task pause");
+    let transfer_one_side = "55555555-6666-4777-8888-9999aaaabbbb";
+    let transfer_two_side = "66666666-7777-4888-8999-aaaabbbbcccc";
+    let one_candidate = match postgres
+        .inspect_handoff("operator-1", &same_task, transfer_one_side)
+        .await
+        .expect("inspect same-task one")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("same-task one not ready"),
+    };
+    let two_candidate = match cold
+        .inspect_handoff("operator-1", &same_task, transfer_two_side)
+        .await
+        .expect("inspect same-task two")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("same-task two not ready"),
+    };
+    let (one, two) = tokio::join!(
+        postgres.stage_handoff(&one_candidate, "operator-1", transfer_one_side),
+        cold.stage_handoff(&two_candidate, "operator-1", transfer_two_side),
+    );
+    let (one, two) = (
+        one.expect("same-task stage one"),
+        two.expect("same-task stage two"),
+    );
+    assert_ne!(
+        matches!(one, HandoffStage::Staged { created: true }),
+        matches!(two, HandoffStage::Staged { created: true })
+    );
+    let staged_events = postgres
+        .events(&same_task)
+        .await
+        .expect("same-task events")
+        .iter()
+        .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+        .count();
+    assert_eq!(staged_events, 1);
+    let winning_transfer = if matches!(one, HandoffStage::Staged { created: true }) {
+        transfer_one_side
+    } else {
+        transfer_two_side
+    };
+    assert!(matches!(
+        postgres
+            .commit_handoff("operator-1", &same_task, winning_transfer)
+            .await
+            .expect("commit same-task winner"),
+        HandoffCommit::Committed { created: true }
+    ));
+
+    // A competing guarded event holds the task row lock and advances the revision
+    // before the stage writes: the stale candidate must lose without writing.
+    let competing = postgres
+        .create(draft("competing event"), None, &[])
+        .await
+        .expect("competing task")
+        .id;
+    postgres
+        .append_events(&competing, &[paused("s3:competing#blake3=0&length=1")])
+        .await
+        .expect("competing pause");
+    let competing_transfer = "77777777-8888-4999-8aaa-bbbbccccdddd";
+    let candidate = match postgres
+        .inspect_handoff("operator-1", &competing, competing_transfer)
+        .await
+        .expect("inspect competing")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("competing task not ready"),
+    };
+    let TaskState::Postgres(cold_state) = &cold else {
+        panic!("cold postgres state");
+    };
+    let mut tx = cold_state
+        .pool
+        .begin()
+        .await
+        .expect("competing transaction");
+    let _: i64 = sqlx::query_scalar("SELECT revision FROM tasks WHERE id = $1 FOR UPDATE")
+        .bind(&competing)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("lock task row");
+    let staging_state = postgres.clone();
+    let staging_transfer = competing_transfer.to_owned();
+    let staging = tokio::spawn(async move {
+        staging_state
+            .stage_handoff(&candidate, "operator-1", &staging_transfer)
+            .await
+    });
+    sleep(Duration::from_millis(50)).await;
+    let reply = TaskHistoryEvent::ExecutionQueued {
+        execution_status: TaskExecutionStatus::Pending,
+        opening: Some("operator reply".into()),
+    };
+    sqlx::query(
+        "INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload) \
+         VALUES ($1, $2, $3, $4::jsonb)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&competing)
+    .bind(now_ms())
+    .bind(serde_json::to_string(&reply).expect("reply payload"))
+    .execute(&mut *tx)
+    .await
+    .expect("competing event");
+    tx.commit().await.expect("commit competing event");
+    let outcome = staging.await.expect("staging task").expect("stage result");
+    assert!(matches!(outcome, HandoffStage::Contended));
+    assert_eq!(
+        postgres
+            .events(&competing)
+            .await
+            .expect("competing events")
+            .iter()
+            .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+            .count(),
+        0
+    );
+    assert!(postgres.is_kept(&competing).await.expect("competing kept"));
+
+    cold_pool.close().await;
     drop_schema(&admin, &schema).await;
 }
 

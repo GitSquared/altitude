@@ -115,6 +115,12 @@ pub enum SettleOutcome {
     Contended,
 }
 
+pub(super) enum HandoffStageClaim {
+    Staged,
+    Contended,
+    TransferInUse,
+}
+
 pub struct KeptRead {
     pub kept: bool,
     pub revision: TaskRevision,
@@ -159,6 +165,21 @@ pub(super) trait JourneyBackend: ClaimBackend + ReplyBackend {
         expected: TaskRevision,
         events: &[TaskHistoryEvent],
     ) -> impl Future<Output = Result<bool, TaskError>> + Send;
+
+    fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> impl Future<Output = Result<bool, TaskError>> + Send;
+
+    fn claim_handoff_stage(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        transfer_id: &str,
+        event: &TaskHistoryEvent,
+    ) -> impl Future<Output = Result<HandoffStageClaim, TaskError>> + Send;
 }
 
 const JOURNEY_ATTEMPTS: usize = 4;
@@ -658,6 +679,39 @@ impl JourneyBackend for TaskState {
         match self {
             Self::Sqlite(store) => store.append_guarded(task_id, expected, events).await,
             Self::Postgres(state) => state.append_guarded(task_id, expected, events).await,
+        }
+    }
+
+    async fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> Result<bool, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.append_handoff(task_id, expected, event).await,
+            Self::Postgres(state) => state.append_handoff(task_id, expected, event).await,
+        }
+    }
+
+    async fn claim_handoff_stage(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        transfer_id: &str,
+        event: &TaskHistoryEvent,
+    ) -> Result<HandoffStageClaim, TaskError> {
+        match self {
+            Self::Sqlite(store) => {
+                store
+                    .claim_handoff_stage(task_id, expected, transfer_id, event)
+                    .await
+            }
+            Self::Postgres(state) => {
+                state
+                    .claim_handoff_stage(task_id, expected, transfer_id, event)
+                    .await
+            }
         }
     }
 }

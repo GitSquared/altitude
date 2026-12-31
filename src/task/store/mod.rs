@@ -19,6 +19,7 @@ mod claim;
 mod commit;
 mod dispatch;
 mod events;
+mod handoff;
 mod intake;
 mod journey;
 mod memory;
@@ -40,6 +41,7 @@ mod worker_probe;
 pub(crate) use worker_admission::WorkerAdmission;
 pub(crate) use worker_probe::Scope as WorkerProbeScope;
 
+pub(crate) use handoff::{HandoffCommit, HandoffInspection, HandoffStage};
 pub use intake::{Delivery, IntakeCommit, IntakeReceipt};
 pub(crate) use journey::{
     AcceptOutcome, SettleOutcome, init_store,

@@ -17,7 +17,7 @@ use crate::{
         WORK_PLAIN_FILE, archive,
         protocol::{MAX_BLOB_BYTES, TRANSFER_PIECE_BYTES},
     },
-    task::{Task, TaskArrival, TaskHistoryEvent, TaskRunner},
+    task::{Task, TaskArrival, TaskExecutionMode, TaskHistoryEvent, TaskRunner},
 };
 
 use super::{
@@ -194,6 +194,9 @@ where
                 files,
                 transfer_id: transfer_id.clone(),
                 peer: metadata.peer.clone(),
+                execution_mode: TaskExecutionMode::Operator,
+                remote_task_id: None,
+                owner: None,
             })
             .await
             .map_err(message)?;
