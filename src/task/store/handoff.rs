@@ -1,5 +1,5 @@
 use super::claim::TaskRevision;
-use super::journey::JourneyBackend;
+use super::journey::{HandoffStageClaim, JourneyBackend};
 use super::*;
 
 const HANDOFF_ATTEMPTS: usize = 4;
@@ -202,12 +202,19 @@ impl TaskState {
             has_capsule: facts.has_capsule,
             capsule_path: Some(candidate.checkpoint_path.clone()),
         };
-        if JourneyBackend::append_guarded(self, &candidate.task.id, candidate.revision, &[event])
-            .await?
+        match JourneyBackend::claim_handoff_stage(
+            self,
+            &candidate.task.id,
+            candidate.revision,
+            transfer_id,
+            &event,
+        )
+        .await?
         {
-            Ok(HandoffStage::Staged { created: true })
-        } else {
-            Ok(HandoffStage::Contended)
+            HandoffStageClaim::Staged => Ok(HandoffStage::Staged { created: true }),
+            HandoffStageClaim::Contended | HandoffStageClaim::TransferInUse => {
+                Ok(HandoffStage::Contended)
+            }
         }
     }
 

@@ -153,9 +153,16 @@ Prerequisites and limits:
   local task is untouched.
 - The local task lands paused as a transfer and is not runnable until the
   coordinator confirms the handoff; only then does it become paused for the
-  operator. If confirmation is lost, retrying recovers the same local task,
-  completes the transfer once and clears the pending identity. Confirmation is
-  never abandoned automatically while a local landing may exist.
+  operator. If confirmation is lost after the coordinator has removed the task,
+  press take over again on the local paused transfer card in the TUI (or run
+  `altitude remote takeover REMOTE_TASK_ID --endpoint ... --coordinator ...`),
+  which resumes the saved pending identity, completes the transfer once and
+  clears the record. Pending identities are kept on every ambiguous error,
+  including a refusal after a retry may have staged, and are never abandoned
+  automatically while a local landing may exist.
+- The transfer binding claim is made inside the stage transaction (SQLite write
+  transaction, Postgres transaction-scoped advisory lock keyed by transfer id),
+  so concurrent cold invocations cannot stage two tasks under the same UUID.
 - No resident worker, remote shell, Iroh peer or second runtime is exposed. Local
   execution uses the operator machine's own configured isolation provider after
   takeover; the original Iroh/local handoff behavior is unchanged.

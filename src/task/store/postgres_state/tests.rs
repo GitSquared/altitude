@@ -1582,6 +1582,103 @@ async fn handoff_stage_and_commit_fence_cold_replay_on_postgres() {
             .count(),
         1
     );
+    // Two cold invocations staging different tasks with the same UUID serialize on
+    // the transfer binding: exactly one wins, the other is refused cleanly before
+    // any event is written, and the loser remains recoverable with a fresh id.
+    let race_one = postgres
+        .create(draft("race one"), None, &[])
+        .await
+        .expect("race one task")
+        .id;
+    postgres
+        .append_events(&race_one, &[paused("s3:race-one#blake3=0&length=1")])
+        .await
+        .expect("race one pause");
+    let race_two = postgres
+        .create(draft("race two"), None, &[])
+        .await
+        .expect("race two task")
+        .id;
+    postgres
+        .append_events(&race_two, &[paused("s3:race-two#blake3=0&length=1")])
+        .await
+        .expect("race two pause");
+    let race_transfer = "33333333-4444-4555-8666-777788889999";
+    let one_candidate = match postgres
+        .inspect_handoff("operator-1", &race_one, race_transfer)
+        .await
+        .expect("inspect race one")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("race one was not ready"),
+    };
+    let two_candidate = match cold
+        .inspect_handoff("operator-1", &race_two, race_transfer)
+        .await
+        .expect("inspect race two")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("race two was not ready"),
+    };
+    let (first_stage, second_stage) = tokio::join!(
+        postgres.stage_handoff(&one_candidate, "operator-1", race_transfer),
+        cold.stage_handoff(&two_candidate, "operator-1", race_transfer),
+    );
+    let first_stage = first_stage.expect("first concurrent stage");
+    let second_stage = second_stage.expect("second concurrent stage");
+    assert_ne!(
+        matches!(first_stage, HandoffStage::Staged { created: true }),
+        matches!(second_stage, HandoffStage::Staged { created: true })
+    );
+    let (winner, loser) = if matches!(first_stage, HandoffStage::Staged { created: true }) {
+        (&race_one, &race_two)
+    } else {
+        (&race_two, &race_one)
+    };
+    let loser_staged = postgres
+        .events(loser)
+        .await
+        .expect("loser events")
+        .iter()
+        .filter(|(_, event)| matches!(event, TaskHistoryEvent::TransferStaged { .. }))
+        .count();
+    assert_eq!(loser_staged, 0, "the losing task wrote no staged event");
+    assert!(postgres.is_kept(loser).await.expect("loser kept"));
+    assert!(
+        matches!(
+            postgres
+                .commit_handoff("operator-1", winner, race_transfer)
+                .await
+                .expect("commit race winner"),
+            HandoffCommit::Committed { created: true }
+        ),
+        "the winner's handoff completes"
+    );
+    assert!(matches!(
+        cold.inspect_handoff("operator-1", winner, race_transfer)
+            .await
+            .expect("recover race winner"),
+        HandoffInspection::Committed
+    ));
+    let loser_candidate = match cold
+        .inspect_handoff("operator-1", loser, "44444444-5555-4666-8777-88889999aaaa")
+        .await
+        .expect("inspect loser fresh id")
+    {
+        HandoffInspection::Candidate(candidate) => candidate,
+        _ => panic!("the losing task is not stranded"),
+    };
+    assert!(matches!(
+        cold.stage_handoff(
+            &loser_candidate,
+            "operator-1",
+            "44444444-5555-4666-8777-88889999aaaa"
+        )
+        .await
+        .expect("stage loser fresh id"),
+        HandoffStage::Staged { created: true }
+    ));
+
     cold_pool.close().await;
     drop_schema(&admin, &schema).await;
 }

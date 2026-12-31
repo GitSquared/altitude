@@ -738,16 +738,8 @@ where
             pending.clear()?;
             Ok(outcome)
         }
-        Err(error) => {
-            let refused_before_staging = error.starts_with("coordinator refused the takeover:")
-                || error.starts_with("coordinator has no such task for this operator");
-            if pending.created() && refused_before_staging {
-                let _ = pending.clear();
-                return Err(error);
-            }
-            Err(format!(
-                "{error}; pending takeover {transfer_id} is saved, retry this takeover to resume it"
-            ))
-        }
+        Err(error) => Err(format!(
+            "{error}; pending takeover {transfer_id} is saved, retry this takeover to resume it"
+        )),
     }
 }

@@ -349,7 +349,7 @@ impl App {
             return;
         };
         if task.facts.execution_pause_reason == Some(TaskExecutionPauseReason::Transfer) {
-            self.say("This task is being moved");
+            self.recover_local_takeover(&task, runner, landings, true);
             return;
         }
         if matches!(

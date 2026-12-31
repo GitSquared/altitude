@@ -494,6 +494,11 @@ where
                         app.settle_take(false);
                         app.transfer = None;
                     }
+                    Err(error) if error == "This task is being moved" => {
+                        app.settle_take(false);
+                        app.transfer = None;
+                        app.say(error);
+                    }
                     Err(error) => {
                         app.settle_take(false);
                         app.transfer = None;

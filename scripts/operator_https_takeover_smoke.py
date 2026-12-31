@@ -47,11 +47,12 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     wrong_client = work / "wrong-client"
     machine2_client = work / "machine2-client"
     tui_recovery_client = work / "tui2"
+    tui_removed_client = work / "tui3"
     worker_home = work / "worker-home"
     home = work / "home"
     for path in (
         coordinator, cli_client, tui_client, wrong_client, machine2_client,
-        tui_recovery_client, worker_home, home,
+        tui_recovery_client, tui_removed_client, worker_home, home,
     ):
         path.mkdir()
     cfg = coordinator / "serve.toml"
@@ -104,6 +105,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     write_identity(tui_client / "data" / "identity.key", operator_seed)
     write_identity(machine2_client / "data" / "identity.key", operator_seed)
     write_identity(tui_recovery_client / "data" / "identity.key", operator_seed)
+    write_identity(tui_removed_client / "data" / "identity.key", operator_seed)
     wrong_seed, wrong_id = keypair("wrong-operator")
     write_identity(wrong_client / "data" / "identity.key", wrong_seed)
 
@@ -135,6 +137,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     store_objects = {}
     store_requests = []
     store_failures = []
+    store_unavailable = {"on": False}
 
     class StoreFixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -174,6 +177,9 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
 
         def do_HEAD(self):
             self._record("HEAD")
+            if store_unavailable["on"]:
+                self.send_error(503)
+                return
             path = self._path()
             if path not in store_objects:
                 self.send_error(404)
@@ -206,6 +212,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     operations = []
     dropped = {}
     outage = {}
+    lose_stage_then_unavailable = set()
     takeover_responses = []
 
     def once(request):
@@ -264,6 +271,20 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
                 if self.path == "/operator/takeover" and doc.get("status") == "task_takeover":
                     text = json.dumps(doc).encode()
                     takeover_responses.append((payload.get("task_id"), text))
+                if (
+                    self.path == "/operator/takeover"
+                    and doc.get("status") == "task_takeover"
+                    and requested_task in lose_stage_then_unavailable
+                ):
+                    lose_stage_then_unavailable.remove(requested_task)
+                    store_unavailable["on"] = True
+                    text = json.dumps({"version": 1, "status": "unavailable"}).encode()
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text)
+                    return
                 drop_this = (
                     self.path in ("/operator/takeover", "/operator/takeover_confirm")
                     and doc.get("status") in {"task_takeover", "takeover_committed"}
@@ -373,12 +394,14 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
     write_client_config(wrong_client)
     write_client_config(machine2_client)
     write_client_config(tui_recovery_client)
+    write_client_config(tui_removed_client)
 
     cli_env = client_env(cli_client, header=True)
     tui_env = client_env(tui_client, header=True)
     wrong_env = client_env(wrong_client)
     machine2_env = client_env(machine2_client, header=True)
     tui_recovery_env = client_env(tui_recovery_client, header=True)
+    tui_removed_env = client_env(tui_removed_client, header=True)
 
     def remote_json(environment, *args):
         result = invoke(["remote", *args], extra_env=environment, wait=45)
@@ -736,7 +759,8 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         capsule_a_before = capsule_path_from_local(cli_client, local_a).read_bytes()
         local_a_names_before = local_task_binding(cli_client, local_a)[1]
         local_count_before = len(local_task_for(cli_client, transfer_a, task_a))
-        assert pending_records(cli_client) == []
+        assert pending_for(cli_client, task_c) == []
+        assert pending_for(cli_client, task_a) == []
         refused = invoke(
             ["remote", "takeover", task_c, "--endpoint", origin,
              "--coordinator", coordinator_id, "--transfer-id", transfer_a],
@@ -744,7 +768,7 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert refused.returncode != 0 and "already bound locally" in refused.stderr, refused.stderr
         assert history(database, task_c).count("transfer_staged") == 0
         assert not remote_task_removed(task_c)
-        assert pending_records(cli_client) == []
+        assert pending_for(cli_client, task_c) == []
         assert local_task_for(cli_client, transfer_a, task_a) == [local_a]
         assert len(local_task_for(cli_client, transfer_a, task_a)) == local_count_before
         assert capsule_path_from_local(cli_client, local_a).read_bytes() == capsule_a_before
@@ -854,6 +878,41 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         print("pending transfer identity recovered a lost confirm without duplicating the landing",
               flush=True)
 
+        # A lost stage response followed by an unavailable capability refusal
+        # must keep the pending identity: the server may already have staged the
+        # task, and retrying the same saved id recovers it once the object is back.
+        task_h, _ = prepare_worker_task("Produce a checkpoint for capability-loss recovery.",
+                                        "takeover-h")
+        lose_stage_then_unavailable.add(task_h)
+        dropped.clear()
+        failed_h = invoke(
+            ["remote", "takeover", task_h, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert failed_h.returncode != 0, failed_h.stdout
+        assert "portable checkpoint" in failed_h.stderr, failed_h.stderr
+        assert "pending takeover" in failed_h.stderr, failed_h.stderr
+        pending_h = pending_for(cli_client, task_h)
+        assert len(pending_h) == 1, pending_h
+        transfer_h = pending_h[0][1]["transfer_id"]
+        assert transfer_h == remote_staged_transfer(task_h)
+        assert history(database, task_h).count("transfer_staged") == 1
+        assert history(database, task_h).count("transfer_committed") == 0
+        assert not remote_task_removed(task_h)
+        assert local_task_for(cli_client, transfer_h, task_h) == []
+        store_unavailable["on"] = False
+        recovered_h = invoke(
+            ["remote", "takeover", task_h, "--endpoint", origin,
+             "--coordinator", coordinator_id], extra_env=cli_env, wait=60)
+        assert recovered_h.returncode == 0, recovered_h.stderr[-1000:]
+        receipt_h = json.loads(recovered_h.stdout)
+        assert receipt_h["transfer_id"] == transfer_h, (receipt_h, transfer_h)
+        assert pending_for(cli_client, task_h) == []
+        assert remote_task_removed(task_h)
+        assert local_task_for(cli_client, transfer_h, task_h) == [receipt_h["task_id"]]
+        check_local_landing(cli_client, receipt_h["task_id"], transfer_h, task_h)
+        print("pending identity survived a lost stage ack plus capability refusal and recovered once",
+              flush=True)
+
         # Task B: a real worker checkpoint for the TUI HTTPS takeover path.
         task_b, _ = prepare_worker_task("Produce a checkpoint for TUI takeover.",
                                         "takeover-b")
@@ -936,6 +995,54 @@ with tempfile.TemporaryDirectory(prefix="altitude-https-takeover-smoke-") as dir
         assert len(local_f) == 1, local_f
         check_local_landing(tui_recovery_client, local_f[0], transfer_f, task_f)
         print("TUI restart recovered the same pending transfer id and landed once", flush=True)
+
+        # TUI recovery after remote removal on a lost confirm: the local task is
+        # not runnable while paused as transfer, and taking it over in the TUI
+        # resumes the same pending transfer id to confirmed AwaitingOperator.
+        task_g, _ = prepare_worker_task("Produce a checkpoint for TUI removed recovery.",
+                                        "takeover-g")
+        (tui_removed_client / "home").mkdir(exist_ok=True)
+        remote_g_name = task_g.split("_", 1)[1] if "_" in task_g else task_g
+        outage["/operator/takeover_confirm"] = True
+        dropped.clear()
+        with Tui(binary, str(tui_removed_client), rows=44, cols=140,
+                 environment={**tui_removed_env, "HOME": str(tui_removed_client / "home"),
+                              "ALTITUDE_ISOLATION": "testbed",
+                              "ALTITUDE_TESTBED_DISPOSABLE_HOME": "1"}) as tui:
+            tui.wait_for(remote_g_name, timeout=30)
+            tui.key("ctrl-enter")
+            tui.wait_for("speak directly", timeout=10)
+            tui.key("enter")
+            tui.wait_for("pending takeover", timeout=40)
+        pending_g = pending_for(tui_removed_client, task_g)
+        assert len(pending_g) == 1, pending_g
+        transfer_g = pending_g[0][1]["transfer_id"]
+        assert transfer_g == remote_staged_transfer(task_g)
+        assert remote_task_removed(task_g)
+        assert history(database, task_g).count("transfer_committed") == 1
+        local_g = local_task_for(tui_removed_client, transfer_g, task_g)
+        assert len(local_g) == 1, local_g
+        local_g = local_g[0]
+        _, names_g, pause_g = local_task_binding(tui_removed_client, local_g)
+        assert names_g.count("transfer_landed") == 0
+        assert pause_g == "transfer", pause_g
+        outage.clear()
+        local_g_name = local_g.split("_", 1)[1] if "_" in local_g else local_g
+        with Tui(binary, str(tui_removed_client), rows=44, cols=140,
+                 environment={**tui_removed_env, "HOME": str(tui_removed_client / "home"),
+                              "ALTITUDE_ISOLATION": "testbed",
+                              "ALTITUDE_TESTBED_DISPOSABLE_HOME": "1"}) as tui:
+            tui.wait_for(local_g_name, timeout=30)
+            tui.key("ctrl-enter")
+            tui.wait_for("speak directly", timeout=10)
+            tui.key("enter")
+            tui.wait_for("Pi - ", timeout=90)
+            tui.send("cat /tmp/takeover-proof.txt\r")
+            tui.wait_for(MARKER, timeout=30)
+        assert pending_for(tui_removed_client, task_g) == []
+        assert local_task_for(tui_removed_client, transfer_g, task_g) == [local_g]
+        check_local_landing(tui_removed_client, local_g, transfer_g, task_g)
+        print("TUI recovered a lost confirm after remote removal into a runnable local task", flush=True)
 
         # No archive travelled through the coordinator body, and no credential leaked.
         assert takeover_responses, "no takeover response was observed"
