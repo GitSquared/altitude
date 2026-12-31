@@ -60,6 +60,12 @@ enum Request {
     OperatorAccept {
         proof: ActionProof,
     },
+    OperatorTakeover {
+        proof: ActionProof,
+    },
+    OperatorTakeoverConfirm {
+        proof: ActionProof,
+    },
     Tick {},
     Worker {
         grant: String,
@@ -166,6 +172,24 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
             }
             Ok(Command::Operator {
                 expected: Action::Accept,
+                proof,
+            })
+        }
+        Request::OperatorTakeover { proof } => {
+            if buffer.len() > MAX_OPERATOR_BYTES {
+                return Err("operator envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::Takeover,
+                proof,
+            })
+        }
+        Request::OperatorTakeoverConfirm { proof } => {
+            if buffer.len() > MAX_OPERATOR_BYTES {
+                return Err("operator envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::TakeoverConfirm,
                 proof,
             })
         }

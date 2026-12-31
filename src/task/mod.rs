@@ -68,6 +68,7 @@ pub struct TaskArrival {
     pub files: Option<PathBuf>,
     pub transfer_id: String,
     pub peer: String,
+    pub execution_mode: TaskExecutionMode,
 }
 
 #[derive(Clone)]
@@ -109,7 +110,7 @@ fn failure_events(error: String) -> [TaskHistoryEvent; 1] {
     }]
 }
 
-fn capsule_name(task_id: &str) -> String {
+pub(crate) fn capsule_name(task_id: &str) -> String {
     format!("task-{task_id}-{}", Uuid::new_v4())
 }
 

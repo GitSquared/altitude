@@ -16,7 +16,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
 };
 
-use crate::isolation::capacity::available_bytes;
+use crate::{
+    isolation::{capacity::available_bytes, private_directory},
+    vcs::now_ms,
+};
 
 mod gcs;
 mod gcs_sign;
@@ -818,6 +821,190 @@ fn store_fingerprint(endpoint: &str, bucket: &str) -> Result<String, CheckpointS
 fn raw_checkpoint_path(stored: &Path) -> Option<PathBuf> {
     let name = stored.file_name()?.to_str()?;
     Some(stored.with_file_name(format!(".tmp-{name}.raw")))
+}
+
+/// Validate a durable checkpoint reference as one a remote operator may fetch
+/// through a signed, single-object capability. Only a blob reference carrying a
+/// provider checksum and a well-formed codec manifest qualifies; a local path,
+/// an inline manifest, or a malformed reference is refused.
+pub(crate) fn portable_checkpoint_manifest(
+    reference: &str,
+) -> Result<(CheckpointRef, CheckpointChecksum, ProviderChecksum), CheckpointStoreError> {
+    let parsed = CheckpointRef::parse(reference);
+    let CheckpointRef::Blob {
+        checksum: Some(checksum),
+        ..
+    } = &parsed
+    else {
+        return Err(CheckpointStoreError::new(
+            "the task's checkpoint is not a portable blob reference",
+        ));
+    };
+    if checksum.length == 0 {
+        return Err(CheckpointStoreError::new(
+            "the task's checkpoint names an empty object",
+        ));
+    }
+    match checksum.codec {
+        CapsuleCodec::Raw => {
+            if checksum.expanded_length.is_some() {
+                return Err(CheckpointStoreError::new(
+                    "the task's checkpoint is uncompressed but names an expanded length",
+                ));
+            }
+        }
+        CapsuleCodec::Zstd => {
+            let Some(expanded) = checksum.expanded_length else {
+                return Err(CheckpointStoreError::new(
+                    "the task's checkpoint is compressed but names no expanded length",
+                ));
+            };
+            if expanded <= checksum.length {
+                return Err(CheckpointStoreError::new(
+                    "the task's checkpoint has an invalid expanded length",
+                ));
+            }
+        }
+    }
+    let provider = checksum.provider_checksum().ok_or_else(|| {
+        CheckpointStoreError::new("the task's checkpoint names no provider checksum")
+    })?;
+    let checksum = checksum.clone();
+    Ok((parsed, checksum, provider))
+}
+
+/// Fetch one portable checkpoint directly from the deployment's object store
+/// through a signed capability, verify its provider checksum, length and durable
+/// BLAKE3 identity, expand an opt-in zstd object under its bound, and atomically
+/// place the raw archive at `destination`. A failure leaves no partial behind and
+/// never includes the capability URL in an error.
+pub(crate) async fn download_portable_checkpoint(
+    client: &reqwest::Client,
+    reference: &str,
+    transfer: &CheckpointTransfer,
+    destination: &Path,
+    max_expanded: Option<u64>,
+) -> Result<(), CheckpointStoreError> {
+    let (_, checksum, provider) = portable_checkpoint_manifest(reference)?;
+    if transfer.method != TransferMethod::Get
+        || transfer.length != checksum.length
+        || transfer.checksum != provider.value
+        || transfer.algorithm != provider.algorithm
+    {
+        return Err(CheckpointStoreError::new(
+            "the checkpoint capability does not match the task's durable checkpoint",
+        ));
+    }
+    if transfer.expires_at_ms <= now_ms() {
+        return Err(CheckpointStoreError::new(
+            "the checkpoint capability has expired",
+        ));
+    }
+    let expanded = match checksum.codec {
+        CapsuleCodec::Raw => None,
+        CapsuleCodec::Zstd => {
+            let Some(expanded) = checksum.expanded_length else {
+                return Err(CheckpointStoreError::new(
+                    "the checkpoint is compressed but names no expanded length",
+                ));
+            };
+            let Some(limit) = max_expanded else {
+                return Err(CheckpointStoreError::new(
+                    "no bound is available to expand the compressed checkpoint",
+                ));
+            };
+            if expanded == 0 || expanded > limit || expanded <= checksum.length {
+                return Err(CheckpointStoreError::new(
+                    "the checkpoint's expanded length is outside its bound",
+                ));
+            }
+            Some((expanded, limit))
+        }
+    };
+    let parent = destination.parent().ok_or_else(|| {
+        CheckpointStoreError::new("the checkpoint destination has no parent directory")
+    })?;
+    private_directory(parent).map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+    let stored = tempfile::Builder::new()
+        .prefix(".tmp-takeover-")
+        .tempfile_in(parent)
+        .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+    let mut request = client.get(&transfer.url);
+    for (name, value) in &transfer.headers {
+        request = request.header(name, value);
+    }
+    let mut response = request.send().await.map_err(|error| {
+        CheckpointStoreError::new(format!(
+            "could not download the checkpoint: {}",
+            error.without_url()
+        ))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(CheckpointStoreError::new(format!(
+            "the checkpoint store refused the download with {status}"
+        )));
+    }
+    let mut file = File::create(stored.path())
+        .await
+        .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+    let mut sha256 = Sha256::new();
+    let mut md5 = Md5::new();
+    let mut blake3 = blake3::Hasher::new();
+    let mut length = 0u64;
+    let mut overlong = false;
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        CheckpointStoreError::new(format!(
+            "the checkpoint download was interrupted: {}",
+            error.without_url()
+        ))
+    })? {
+        length += chunk.len() as u64;
+        if length > checksum.length {
+            overlong = true;
+            break;
+        }
+        match transfer.algorithm {
+            ChecksumAlgorithm::Sha256 => sha256.update(&chunk),
+            ChecksumAlgorithm::Md5 => md5.update(&chunk),
+        }
+        blake3.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+    }
+    file.flush()
+        .await
+        .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+    drop(file);
+    let computed = match transfer.algorithm {
+        ChecksumAlgorithm::Sha256 => STANDARD.encode(sha256.finalize()),
+        ChecksumAlgorithm::Md5 => STANDARD.encode(md5.finalize()),
+    };
+    if overlong
+        || length != checksum.length
+        || computed != provider.value
+        || blake3.finalize().to_hex().to_string() != checksum.blake3
+    {
+        return Err(CheckpointStoreError::new(
+            "the downloaded checkpoint did not match its durable manifest",
+        ));
+    }
+    let Some((expanded_length, max_expanded)) = expanded else {
+        stored.persist(destination).map_err(|error| {
+            CheckpointStoreError::new(format!("could not place the checkpoint: {}", error.error))
+        })?;
+        return Ok(());
+    };
+    let raw = tempfile::Builder::new()
+        .prefix(".tmp-takeover-raw-")
+        .tempfile_in(parent)
+        .map_err(|error| CheckpointStoreError::new(error.to_string()))?;
+    decompress_checkpoint(stored.path(), raw.path(), expanded_length, max_expanded).await?;
+    raw.persist(destination).map_err(|error| {
+        CheckpointStoreError::new(format!("could not place the checkpoint: {}", error.error))
+    })?;
+    Ok(())
 }
 
 pub(crate) struct Checkpoints {

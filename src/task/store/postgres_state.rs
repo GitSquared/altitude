@@ -381,6 +381,40 @@ impl JourneyBackend for PostgresState {
         )
         .await
     }
+
+    async fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> Result<bool, TaskError> {
+        let payload = serde_json::to_string(event).map_err(TaskError::HistoryData)?;
+        let (written,): (bool,) = sqlx::query_as(
+            r#"
+            WITH won AS (
+                UPDATE tasks SET removed_at_ms = $3, revision = revision
+                WHERE tasks.id = $1 AND tasks.removed_at_ms IS NULL
+                  AND tasks.revision = $2
+                RETURNING tasks.id
+            ),
+            appended AS (
+                INSERT INTO task_event_logs (id, task_id, recorded_at_ms, payload)
+                SELECT $4, won.id, $5, $6::jsonb FROM won RETURNING 1
+            )
+            SELECT EXISTS (SELECT 1 FROM appended)
+            "#,
+        )
+        .bind(task_id)
+        .bind(expected.0)
+        .bind(now_ms())
+        .bind(Uuid::new_v4().to_string())
+        .bind(now_ms())
+        .bind(payload)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(TaskError::Database)?;
+        Ok(written)
+    }
 }
 
 impl PostgresState {

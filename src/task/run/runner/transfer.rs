@@ -10,8 +10,8 @@ use crate::{
     },
     project::Project,
     task::{
-        Task, TaskExecutionMode, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent,
-        TaskRecorderError, TransferStaging,
+        Task, TaskExecutionPauseReason, TaskExecutionStatus, TaskHistoryEvent, TaskRecorderError,
+        TransferStaging,
     },
 };
 
@@ -295,6 +295,7 @@ where
             files,
             transfer_id,
             peer,
+            execution_mode,
         } = arrival;
         let project_id = project.id.clone();
         let task = self
@@ -308,7 +309,7 @@ where
                     source: peer.to_owned(),
                     execution_status: TaskExecutionStatus::Paused,
                     execution_pause_reason: TaskExecutionPauseReason::Transfer,
-                    execution_mode: TaskExecutionMode::Operator,
+                    execution_mode,
                     has_sandbox: false,
                     has_capsule: false,
                     capsule_path: None,

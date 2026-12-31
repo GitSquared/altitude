@@ -22,7 +22,7 @@ use std::error::Error;
 
 pub use {
     acting::keys::{RemoteKey, RemoteKeys},
-    acting::takeover::bring_home,
+    acting::takeover::{HttpsTakeover, bring_home, bring_https_home},
     announce::{Announcement, Phase, RemoteState, TrackerConnection, TrackerReadiness},
     bundle::ConfigBundle,
     client::LinkClient,

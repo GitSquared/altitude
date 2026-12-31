@@ -5,8 +5,9 @@ use tokio::time::sleep;
 use crate::{
     agent::AgentKind,
     config::{Config, HttpsRemote},
-    remote::{OperatorClient, OperatorError, TaskSummary},
-    task::Thread,
+    isolation::IsolationEngine,
+    remote::{OperatorClient, OperatorError, TaskSummary, Transfer, bring_https_home},
+    task::{TaskRunner, Thread},
 };
 
 use super::*;
@@ -118,5 +119,39 @@ impl App {
             "accepted an HTTPS review"
         );
         Ok(())
+    }
+
+    pub(in crate::tui) async fn https_takeover<E>(
+        config: &Config,
+        address: &str,
+        task_id: &str,
+        runner: &TaskRunner<E>,
+        transfer: &Transfer,
+    ) -> Result<String, String>
+    where
+        E: IsolationEngine + Clone + 'static,
+    {
+        let remote = HttpsRemote::parse(address)
+            .map_err(str::to_owned)?
+            .ok_or_else(|| format!("{address} is not an HTTPS remote"))?;
+        let client = OperatorClient::load(config, &remote).map_err(|error| error.to_string())?;
+        let owner = config.identity().map_err(|error| error.to_string())?.id;
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let outcome = bring_https_home(
+            config,
+            &client,
+            task_id,
+            &transfer_id,
+            &owner,
+            runner,
+            Some(transfer),
+        )
+        .await?;
+        tracing::debug!(
+            task = %outcome.task_id,
+            transfer = %outcome.transfer_id,
+            "took over an HTTPS task"
+        );
+        Ok(outcome.task_id)
     }
 }

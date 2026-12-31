@@ -269,6 +269,29 @@ impl From<&AgentUsage> for TaskHistoryEvent {
 }
 
 impl TaskHistoryEvent {
+    pub(crate) fn is_machine_local(&self) -> bool {
+        matches!(
+            self,
+            Self::CapsuleSaved { .. }
+                | Self::TrackerSynced { .. }
+                | Self::ExecutionRecovered { .. }
+                | Self::ExecutionPaused { .. }
+                | Self::TransferStaged { .. }
+                | Self::TransferArriving { .. }
+                | Self::TransferCommitted { .. }
+                | Self::TransferLanded { .. }
+                | Self::TransferAbandoned { .. }
+                | Self::SandboxProvisioned { .. }
+                | Self::SandboxProvisioning { .. }
+                | Self::SandboxRemoved { .. }
+                | Self::SandboxReleasing { .. }
+                | Self::SandboxReleased { .. }
+                | Self::CapsuleRemoved { .. }
+                | Self::TaskArrivedFrom { .. }
+                | Self::TaskHandedBack
+        )
+    }
+
     pub(crate) fn steer_or_wake(
         is_awake: bool,
         cue: Cue,

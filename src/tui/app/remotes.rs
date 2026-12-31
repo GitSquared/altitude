@@ -415,6 +415,40 @@ impl App {
         self.foreground = Foreground::Confirm(PendingConfirm::taking_over(id.to_owned(), question));
     }
 
+    pub(in crate::tui) fn take_over_https<E>(
+        &mut self,
+        held: &HeldTask,
+        runner: &TaskRunner<E>,
+        landings: &mpsc::UnboundedSender<Result<String, String>>,
+        opens_terminal: bool,
+    ) where
+        E: IsolationEngine + Clone + 'static,
+    {
+        let address = held.address.clone();
+        let task_id = held.summary.id.clone();
+        let title = held.summary.title.clone();
+        let runner = runner.clone();
+        let landings = landings.clone();
+        let config = self.config.clone();
+        self.pending_take = Some((address.clone(), task_id.clone()));
+        self.alert = None;
+        let transfer = self.begin_transfer(
+            &format!("Taking over: {title}"),
+            &self.remote_name(&address),
+            "fetching the checkpoint…",
+            opens_terminal,
+        );
+        tokio::spawn(async move {
+            let outcome =
+                App::https_takeover(&config, &address, &task_id, &runner, &transfer).await;
+            match &outcome {
+                Ok(id) => tracing::info!(task = %id, address, "took over an HTTPS task"),
+                Err(error) => tracing::warn!(%error, address, "could not take over an HTTPS task"),
+            }
+            let _ = landings.send(outcome);
+        });
+    }
+
     pub(in crate::tui) fn ask_for_task<E>(
         &mut self,
         held: &HeldTask,

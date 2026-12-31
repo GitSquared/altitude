@@ -339,11 +339,7 @@ impl App {
             .cloned()
         {
             if Self::is_https_remote(&held.address) {
-                self.problem(
-                    "Taking over an HTTPS task is unavailable: its worker is not resident and \
-                     its sandbox exists only during a bounded turn. Reply, review, or accept it \
-                     here instead.",
-                );
+                self.take_over_https(&held, runner, landings, true);
                 return;
             }
             self.ask_for_task(&held, runner, landings, true);

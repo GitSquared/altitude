@@ -3,6 +3,7 @@
 // `super`; this owns the projection and the guarded write only.
 
 use sqlx::Sqlite;
+use std::slice;
 
 use super::super::TaskStore;
 use super::super::claim::TaskRevision;
@@ -130,6 +131,34 @@ impl TaskStore {
             return Ok(false);
         }
         Self::write_events(&mut transaction, task_id, events).await?;
+        transaction.commit().await.map_err(TaskError::Database)?;
+        Ok(true)
+    }
+
+    pub(super) async fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> Result<bool, TaskError> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(TaskError::Database)?;
+        let kept = sqlite_is_kept(&mut *transaction, task_id).await?;
+        let revision = sqlite_revision(&mut *transaction, task_id).await?;
+        if !kept || revision != Some(expected.0) {
+            transaction.rollback().await.map_err(TaskError::Database)?;
+            return Ok(false);
+        }
+        Self::write_events(&mut transaction, task_id, slice::from_ref(event)).await?;
+        sqlx::query("UPDATE tasks SET removed_at_ms = ? WHERE id = ?")
+            .bind(super::super::now_ms())
+            .bind(task_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(TaskError::Database)?;
         transaction.commit().await.map_err(TaskError::Database)?;
         Ok(true)
     }

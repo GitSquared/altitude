@@ -159,6 +159,13 @@ pub(super) trait JourneyBackend: ClaimBackend + ReplyBackend {
         expected: TaskRevision,
         events: &[TaskHistoryEvent],
     ) -> impl Future<Output = Result<bool, TaskError>> + Send;
+
+    fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> impl Future<Output = Result<bool, TaskError>> + Send;
 }
 
 const JOURNEY_ATTEMPTS: usize = 4;
@@ -658,6 +665,18 @@ impl JourneyBackend for TaskState {
         match self {
             Self::Sqlite(store) => store.append_guarded(task_id, expected, events).await,
             Self::Postgres(state) => state.append_guarded(task_id, expected, events).await,
+        }
+    }
+
+    async fn append_handoff(
+        &self,
+        task_id: &str,
+        expected: TaskRevision,
+        event: &TaskHistoryEvent,
+    ) -> Result<bool, TaskError> {
+        match self {
+            Self::Sqlite(store) => store.append_handoff(task_id, expected, event).await,
+            Self::Postgres(state) => state.append_handoff(task_id, expected, event).await,
         }
     }
 }

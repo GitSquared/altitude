@@ -4,10 +4,10 @@
 Drives the real TUI against an HTTPS shim that forwards each request into a real
 cold `altitude serve once --json` invocation. The task is submitted by the TUI,
 runs a real scripted HTTPS worker turn, is inspected and replied to in the TUI,
-resumes on a second worker from its checkpoint, refuses the unavailable HTTPS
-takeover without creating a local copy, and accepts the review. Responses are
-dropped after commit to prove the TUI reuses durable delivery/reply ids and does
-not duplicate a task, reply event or worker turn.
+resumes on a second worker from its checkpoint, and accepts the review. Responses
+are dropped after commit to prove the TUI reuses durable delivery/reply ids and
+does not duplicate a task, reply event or worker turn. HTTPS takeover is exercised
+by operator_https_takeover_smoke.py.
 """
 import argparse
 import base64
@@ -388,17 +388,6 @@ with tempfile.TemporaryDirectory(prefix="altitude-tui-https-smoke-") as director
             tui.wait_for("Ready for review", timeout=15)
             print("TUI saw the review thread after a real worker turn", flush=True)
 
-            # Taking over an HTTPS task is explicitly unavailable and creates no
-            # local copy; the task stays owned by the coordinator.
-            tui.key("ctrl-enter")
-            tui.wait_for("Taking over an HTTPS task is unavailable", timeout=10)
-            tui.key("enter")
-            with sqlite3.connect(client / "data" / "altitude.db") as db:
-                local_tasks = db.execute("select count(*) from tasks").fetchone()[0]
-            assert local_tasks == 0, local_tasks
-            assert history(task_id).count("transfer_staged") == 0, history(task_id)
-            print("takeover refused clearly with no local copy or handover", flush=True)
-
             tui.key("enter")
             tui.wait_for("Look at the work", timeout=10)
             tui.key("ctrl-enter")
@@ -458,8 +447,8 @@ with tempfile.TemporaryDirectory(prefix="altitude-tui-https-smoke-") as director
 
         assert not failures, f"shim failures: {failures}"
         print(
-            "PASS: TUI submit, list, review, reply, real worker continuation, clear "
-            "takeover unavailability and accept worked over authenticated HTTPS",
+            "PASS: TUI submit, list, review, reply, real worker continuation and accept "
+            "worked over authenticated HTTPS",
             flush=True,
         )
     finally:

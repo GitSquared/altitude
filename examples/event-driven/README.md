@@ -104,14 +104,56 @@ delivery or reply ID, so a lost response does not create a second task, reply or
 worker turn. It refreshes by polling the authenticated `list` operation; there is
 no resident Iroh watch or peer.
 
-Takeover is deliberately unavailable for an HTTPS remote task: an event-driven
-worker exists only while its bounded turn is provisioned, and no resident shell
-or Iroh peer is exposed. Pressing take over shows that reason and leaves the task,
-sandbox and ownership on the coordinator; no local copy is created. Use reply,
-review and accept in the TUI instead. Deleting, resolving or reopening a thread,
-linking an issue directly, sending a plain agent message, and handing an existing
-local task to an HTTPS remote are also not offered; the CLI covers the supported
-operator actions:
+### Take over a paused task with a portable checkpoint
+
+The TUI's take-over action and `altitude remote takeover` can move a paused
+HTTPS task to this machine when its worker is gone and its checkpoint is in a
+configured portable bucket. The coordinator does not copy an archive into the
+operator response: it returns the task record plus a short-lived, single-object,
+read-only capability signed for the configured checkpoint store (`[checkpoints]`
+with a reachable S3-compatible or GCS store and `out_of_band = true`). The
+operator machine downloads the checkpoint straight from that store, verifies the
+provider checksum, length and durable BLAKE3 identity before placing it locally,
+creates the task paused for operator takeover, and only then confirms the
+handoff. Confirmation records the fenced transfer and removes the task from the
+coordinator in one write.
+
+Prerequisites and limits:
+
+- The task must be paused, owned by the authenticated operator, have no active
+  worker, sandbox or start claim, and have no outstanding worker release. An
+  actively running, pending, starting or releasing task is refused; finish its
+  turn or let a tick release the old worker first.
+- Its checkpoint must be a portable blob reference with a provider checksum,
+  recorded by an out-of-band checkpoint store. A local-only, inline, malformed or
+  missing checkpoint is refused. The coordinator's checkpoint object must still
+  match the durable manifest.
+- The operator's local installation needs the same project ID and enough local
+  configuration and credentials for that project to run. The local machine does
+  not need the bucket credentials: only the scoped capability is used, and it is
+  sent to the store without the HTTPS gateway's transport header or any other
+  credential.
+- The coordinator's task history record is bounded (1 MiB); larger histories are
+  refused rather than sent inline. Checkpoint capability lifetime and size are
+  the deployment's `[checkpoints]` `transfer_lifetime_secs` and
+  `max_checkpoint_bytes`.
+- Staging fences the remote task as a transfer, so replies cannot queue another
+  remote turn and a tick cannot dispatch it. Retrying the same `transfer_id`
+  after a lost response is idempotent on both sides; the CLI accepts
+  `--transfer-id <uuid>` for a retry across invocations. Confirmation is
+  idempotent and only removes the remote task after the local task has landed.
+- No resident worker, remote shell, Iroh peer or second runtime is exposed. Local
+  execution uses the operator machine's own configured isolation provider after
+  takeover; the original Iroh/local handoff behavior is unchanged.
+
+```sh
+altitude remote takeover TASK --endpoint https://host --coordinator <id> \
+  --transfer-id OPTIONAL-DURABLE-UUID
+```
+
+Deleting, resolving or reopening a thread, linking an issue directly, sending a
+plain agent message, and handing an existing local task to an HTTPS remote are
+also not offered; the CLI covers the supported operator actions:
 
 ```sh
 altitude remote list --endpoint https://host --coordinator <id>
@@ -123,6 +165,8 @@ altitude remote reply --endpoint https://host --coordinator <id> \
   --task-id TASK --thread-id THREAD --body TEXT --reply-id ID
 altitude remote accept --endpoint https://host --coordinator <id> \
   --task-id TASK --thread-id THREAD
+altitude remote takeover TASK --endpoint https://host --coordinator <id> \
+  --transfer-id OPTIONAL-DURABLE-UUID
 ```
 ## Idempotency and recovery
 

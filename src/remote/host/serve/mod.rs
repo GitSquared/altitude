@@ -38,6 +38,8 @@ mod operator_list;
 mod operator_reply;
 mod operator_status;
 mod operator_submit;
+mod operator_takeover;
+mod operator_takeover_confirm;
 mod operator_task;
 mod operator_threads;
 mod ownership;

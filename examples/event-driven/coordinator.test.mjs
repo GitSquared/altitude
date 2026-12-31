@@ -93,6 +93,25 @@ test('operator list and threads routes keep their own action and wake nobody', a
   assert.deepEqual(requests.map(input => input.request.type), ['operator_list', 'operator_threads']);
 });
 
+test('takeover routes unwrap and acknowledge without waking a worker', async () => {
+  const requests = [];
+  const adapter = coordinator({ invoke: async input => {
+    requests.push(input);
+    const type = input.request.type;
+    const document = type === 'operator_takeover'
+      ? { version: 1, status: 'task_takeover' }
+      : { version: 1, status: 'takeover_committed' };
+    return { code: 0, document };
+  }, wake: () => { throw Error('a takeover handoff must not wake a worker'); } });
+  const takeover = await adapter.fetch(post('/operator/takeover', { action: 'takeover' }));
+  assert.equal(takeover.status, 200);
+  assert.equal((await takeover.json()).status, 'task_takeover');
+  const confirm = await adapter.fetch(post('/operator/takeover_confirm', { action: 'takeover_confirm' }));
+  assert.equal(confirm.status, 200);
+  assert.equal((await confirm.json()).status, 'takeover_committed');
+  assert.deepEqual(requests.map(input => input.request.type), ['operator_takeover', 'operator_takeover_confirm']);
+});
+
 test('retain the exact signed Linear body; refuse oversized or malformed input', async () => {
   const requests = [];
   const adapter = coordinator({ invoke: async input => {

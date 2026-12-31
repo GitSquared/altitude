@@ -53,7 +53,7 @@ pub enum Command {
     Poster,
     #[command(long_about = PROBE_MODE)]
     Probe(ProbeArgs),
-    /// Talk to an HTTPS operator surface: list, task, threads, submit, reply or accept.
+    /// Talk to an HTTPS operator surface: list, task, threads, submit, reply, accept or take over.
     #[command(
         after_help = "To use an HTTPS remote from the TUI, add 'https://host[:port]#<coordinator-id>' in Settings → Remotes or as a project's host. The coordinator id is the coordinator installation's EndpointId; it pins the proof audience and is not a password. For an HTTPS gateway that requires additional authentication, set ALTITUDE_REMOTE_HEADER to 'Authorization: value' or 'X-Name: value'. The header is sent only to the selected HTTPS origin; the native operator proof is still required."
     )]
@@ -160,6 +160,20 @@ pub enum RemoteCommand {
         /// The review thread to accept; the task status names it.
         #[arg(long)]
         thread_id: String,
+    },
+    /// Take over a paused task with a portable checkpoint into this machine.
+    Takeover {
+        /// The task to take over.
+        task_id: String,
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+        /// Your durable ID for this handoff, for retrying after a lost reply.
+        #[arg(long)]
+        transfer_id: Option<String>,
     },
 }
 

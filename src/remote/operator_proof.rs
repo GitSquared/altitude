@@ -1,6 +1,8 @@
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
+use crate::task::checkpoint::CheckpointTransfer;
+
 const MAX_PROOF_LIFETIME_SECONDS: u64 = 30;
 const MAX_ID_BYTES: usize = 128;
 const MAX_DELIVERY_ID_BYTES: usize = 256;
@@ -88,6 +90,8 @@ pub(crate) enum Action {
     Submit,
     Reply,
     Accept,
+    Takeover,
+    TakeoverConfirm,
 }
 
 impl Action {
@@ -99,6 +103,8 @@ impl Action {
             Self::Submit => "submit",
             Self::Reply => "reply",
             Self::Accept => "accept",
+            Self::Takeover => "takeover",
+            Self::TakeoverConfirm => "takeover_confirm",
         }
     }
 }
@@ -136,6 +142,28 @@ pub(crate) struct Accept {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Takeover {
+    pub task_id: String,
+    pub transfer_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TakeoverConfirm {
+    pub task_id: String,
+    pub transfer_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TakeoverCheckpoint {
+    pub reference: String,
+    pub max_expanded_bytes: u64,
+    pub transfer: CheckpointTransfer,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Payload {
     List,
@@ -144,6 +172,8 @@ pub(crate) enum Payload {
     Submit(Submit),
     Reply(Reply),
     Accept(Accept),
+    Takeover(Takeover),
+    TakeoverConfirm(TakeoverConfirm),
 }
 
 impl Payload {
@@ -155,6 +185,8 @@ impl Payload {
             Self::Submit(_) => Action::Submit,
             Self::Reply(_) => Action::Reply,
             Self::Accept(_) => Action::Accept,
+            Self::Takeover(_) => Action::Takeover,
+            Self::TakeoverConfirm(_) => Action::TakeoverConfirm,
         }
     }
 
@@ -175,6 +207,12 @@ impl Payload {
                     && valid_text(&reply.body)
             }
             Self::Accept(accept) => valid_id(&accept.task_id) && valid_id(&accept.thread_id),
+            Self::Takeover(takeover) => {
+                valid_id(&takeover.task_id) && valid_transfer_id(&takeover.transfer_id)
+            }
+            Self::TakeoverConfirm(confirm) => {
+                valid_id(&confirm.task_id) && valid_transfer_id(&confirm.transfer_id)
+            }
         }
     }
 }
@@ -281,6 +319,14 @@ fn action_bytes(
             push_field(&mut bytes, &accept.task_id);
             push_field(&mut bytes, &accept.thread_id);
         }
+        Payload::Takeover(takeover) => {
+            push_field(&mut bytes, &takeover.task_id);
+            push_field(&mut bytes, &takeover.transfer_id);
+        }
+        Payload::TakeoverConfirm(confirm) => {
+            push_field(&mut bytes, &confirm.task_id);
+            push_field(&mut bytes, &confirm.transfer_id);
+        }
     }
     bytes
 }
@@ -289,6 +335,10 @@ fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_ID_BYTES
         && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn valid_transfer_id(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
 }
 
 fn valid_delivery_id(value: &str) -> bool {
