@@ -559,19 +559,23 @@ altitude serve --config <old-serve.toml> --data-dir <OLD> state
 altitude serve --config <old-serve.toml> --data-dir <OLD> state --due
 ```
 
-Wait until `state --due` is empty and every kept task is finished (`completed`
-or `failed`), or every paused task has been answered/accepted or deliberately
-moved somewhere else. A paused task awaiting a reply or review is not drained:
-reply/accept it in the TUI, or leave the old installation restorable and treat
-the task as archive-only. A task that still needs to run can be taken over from
-the operator machine's TUI to a separate local installation (the Iroh take-over
-action; it suspends the remote task and transfers its files/history to the
-operator machine, removing it from the resident store once confirmed).
-`altitude remote takeover` is **not** a resident migration tool: it only
-handles paused HTTPS tasks with a portable out-of-band checkpoint. Do not copy
-a task row or local snapshot by hand.
+`state --due` is only a quick check for kept tasks ready to start: it prints
+tasks whose `execution_status` is `pending` and that are not borrowed
+(`arrived_from` absent). It does **not** list running, paused, review or
+release-owing tasks, so an empty result is not proof the drain is complete. Use
+plain `state` (all kept tasks) and wait until every kept task is finished
+(`completed` or `failed`), or every paused task has been answered/accepted or
+deliberately moved somewhere else. A paused task awaiting a reply or review is
+not drained: reply/accept it in the TUI, or leave the old installation
+restorable and treat the task as archive-only. A task that still needs to run
+can be taken over from the operator machine's TUI to a separate local
+installation (the Iroh take-over action; it suspends the remote task and
+transfers its files/history to the operator machine, removing it from the
+resident store once confirmed). `altitude remote takeover` is **not** a
+resident migration tool: it only handles paused HTTPS tasks with a portable
+out-of-band checkpoint. Do not copy a task row or local snapshot by hand.
 
-Verify no task still owes work: in the `state` JSON every kept task has no
+Verify no task still owes work: in the full `state` JSON every kept task has no
 `start_claim`, `has_sandbox` is false, and `launching_sandbox_id` and
 `releasing_sandbox_id` are absent/null, with no queued `pending_inputs` or
 `pending_replies`. Then stop the resident with SIGTERM/SIGINT and wait for
@@ -674,27 +678,40 @@ Use separate storage and separate secrets from the old resident:
    rotated sign-ins in Postgres `credential_profile`; running the old resident's
    renewer and the new coordinator on one sign-in risks spending a single-use
    refresh token.
-5. Configure Linear with `client_id`, `public_url`, and the secret environment
-   variable names (`client_secret_env` / `webhook_secret_env`) rather than
-   inline secrets when using the recipe. With the old resident stopped and its
-   Linear refresh loop gone, either install fresh with
-   `altitude serve connect linear` (complete the OAuth flow against the new
-   coordinator's public callback route), or copy the old
-   `serve/trackers/linear/oauth.json` into the new data directory and run the
-   same command with the new Postgres config: with no durable row it imports the
-   local file into `linear_installation` instead of signing in again. Remove the
-   local `oauth.json` from the runtime/deployment after import. Do not copy the
-   old `deliveries.json` cursor; the new Postgres ledger starts empty. Only one
-   coordinator may hold/refresh a Linear token pair or receive the app's
-   webhooks.
-6. Initialize the Postgres schema once with the new config and `DATABASE_URL`:
+5. Initialize the Postgres schema **before** installing or importing Linear.
+   Run this from a machine that can reach the new Postgres database, with
+   `DATABASE_URL` (or the configured `url_env`) pointing at it and the same
+   fresh `<new-serve.toml>` and `<NEW>` data directory every later `serve`
+   command uses:
 
    ```sh
    altitude serve --config <new-serve.toml> --data-dir <NEW> store init
    ```
 
-   Repeating this is safe and does not import SQLite. Check that the new
-   coordinator starts from an empty store with a tick:
+   Repeating this is safe and does not import SQLite. The schema must exist
+   before `serve connect linear` writes the durable installation row; do not
+   assume `connect linear` initializes it.
+6. Configure Linear with `client_id`, `public_url`, and the secret environment
+   variable names (`client_secret_env` / `webhook_secret_env`) rather than
+   inline secrets when using the recipe. With the old resident stopped and its
+   Linear refresh loop gone, either install fresh with `serve connect linear`
+   (complete the OAuth flow against the new coordinator's public callback
+   route), or copy the old `serve/trackers/linear/oauth.json` into
+   `<NEW>/serve/trackers/linear/oauth.json` and run the command from a machine
+   that reaches the new database, again with the same config and data
+   directory:
+
+   ```sh
+   altitude serve --config <new-serve.toml> --data-dir <NEW> connect linear
+   ```
+
+   With no durable row it imports that local file into `linear_installation`
+   instead of signing in again. Remove the local `oauth.json` from the
+   runtime/deployment after import. Do not copy the old `deliveries.json`
+   cursor; the new Postgres ledger starts empty. Only one coordinator may
+   hold/refresh a Linear token pair or receive the app's webhooks.
+7. Check that the new coordinator starts from an empty store with a tick
+   (after Linear is installed, if `[linear]` is configured):
 
    ```sh
    printf '%s\n' '{"version":1,"request":{"type":"tick"}}' \
@@ -758,6 +775,12 @@ harmless marker file (or a throwaway schema/prefix) rather than a real project:
   once with the same task ID before enabling the production Linear webhook.
 - Remove the synthetic task/objects or leave them only in the throwaway
   database/prefix; never use real credentials or corporate data in the smoke.
+- Synthetic validation is not credential-neutral if it uses real imported
+  material: a tick can refresh an imported Linear token or renew/rotate an
+  operator sign-in, which spends the old refresh token even before production
+  traffic arrives. Prefer disposable test credentials/seeds for the smoke; if
+  an actual imported credential was refreshed, treat it as rotated and do not
+  restore the old archived copy during rollback.
 
 ### 5. Switch traffic, or roll back without dual admissions
 
@@ -773,35 +796,43 @@ both would found two tasks.
 
 Rollback rules:
 
-- **Before any real traffic or token use:** if validation fails, keep old
-  stopped, leave the old archive untouched, disable the new deployment's routes
-  and queue, and restart the old resident from its unchanged archive. No token
-  rotation or dual admission occurred.
-- **After traffic has reached the new coordinator:** first stop the new
-  coordinator's HTTP/queue routes and processes, and verify no new invocation
-  can admit tasks, provision workers or refresh Linear/Claude credentials.
-  Only then re-enable the old route; never point the Linear webhook back while
-  new can still answer it.
-- Tasks admitted only to the new Postgres store are **not** in the old SQLite
-  store. Finish/accept them on the new coordinator before reverting, take over a
-  paused portable HTTPS task with `altitude remote takeover` if appropriate, or
-  keep the new deployment/task records available separately. Do not assume a
-  rollback transfers them or silently replay them into both stores.
-- Restore the old installation from the archived SQLite, config, profiles,
+- **Before any real production traffic or credential rotation:** if validation
+  fails before production traffic and without refreshing an actual imported
+  credential (synthetic validation may have rotated one; see above), keep old
+  stopped, leave the old archive untouched, disable the new deployment's public
+  routes and queue, and restart the old resident from its unchanged archive.
+  No dual admission or unaccounted token rotation occurred.
+- **After traffic has reached the new coordinator:** first freeze new
+  admissions (disable the new Linear webhook and public operator-submit route
+  at the ingress, and stop queue wakes that would dispatch new work) while
+  keeping controlled operator, tick and worker access available. Use that
+  access to finish or accept tasks admitted only to the new Postgres store,
+  take over paused portable HTTPS tasks with `altitude remote takeover` if
+  appropriate, or archive the new Postgres/object-store state and record the
+  task IDs. New tasks are **not** in the old SQLite store; do not revert until
+  they are finished, safely moved or archived, and do not replay them into both
+  stores.
+- Only after new tasks are finished/moved/archived, disable the new
+  coordinator's routes, processes and credential renewers completely and
+  verify no new invocation can admit tasks, provision workers or refresh
+  Linear/Claude credentials. Never point the Linear webhook back while new can
+  still answer it.
+- Then restore the old installation from the archived SQLite, config, profiles,
   snapshots and old identity/worker secret into its old data directory, start
   it only after new is stopped, and restore its ingress/webhook. Old task state
   is frozen at the pre-cutover archive, so re-check `serve state` before
   accepting new work.
 - **Token rotation conflicts:** Linear OAuth and Claude refresh tokens rotate
   on use. If the new coordinator imported or installed the pair and refreshed
-  it, the old archived pair may be spent or revoked; do not start the old
-  resident's refresh loop with it. With both coordinators stopped, reinstall
-  Linear on old with `altitude serve connect linear` (or use a fresh install on
-  whichever coordinator remains), and sign in again / seed a strictly newer
-  sign-in for rotated operator credentials. If the new coordinator never used
-  the pair, restoring the old archive is safe, but verify no new process
-  touched or will touch it. Only one coordinator may hold and refresh a given
-  token pair at a time.
+  it (including during synthetic validation or while finishing new tasks), the
+  old archived pair may be spent or revoked; do not start the old resident's
+  refresh loop with it. With both coordinators stopped, reinstall Linear on old
+  with `altitude serve connect linear` (or use a fresh install on whichever
+  coordinator remains), and sign in again / seed a strictly newer sign-in for
+  rotated operator credentials. If the new coordinator never used the pair,
+  restoring the old archive is safe, but verify no new process touched or will
+  touch it. Only one coordinator may hold and refresh a given token pair at a
+  time.
 
 Safe operator must verify: old tasks drained and workers gone; archive
 encrypted, checksummed, restorable and never in the new object store; new
