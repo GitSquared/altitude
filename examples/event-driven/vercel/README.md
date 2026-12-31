@@ -450,3 +450,16 @@ fixture proves only scoped wake hints are accepted and failed ticks retry.
 For a runnable hosted deployment, supply the worker image and framework
 entry points; the real Postgres/Blob/Sandbox acceptance journey remains a
 separate test of your configuration.
+
+## Migrating from a resident SQLite remote
+
+A resident `altitude serve` remote cannot be converted into this deployment by
+pointing the recipe at its database. Prepare a fresh Postgres database, fresh
+object-store store/prefix, fresh coordinator `serve/identity.key` and
+`serve/workers.secret`, then drain and archive the old resident, enroll its
+operators and (only with the old process stopped) its Linear installation or
+fresh sign-in, and validate with a synthetic task before moving traffic. The
+drain, archive, validation and contention-free rollback runbook is
+[Migrate from a resident SQLite remote](../README.md#migrate-from-a-resident-sqlite-remote).
+Do not import `altitude.db`, copy old local `snapshots/` into the Blob prefix,
+or run both coordinators against the same Linear webhook or refresh token.
