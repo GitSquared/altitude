@@ -74,6 +74,25 @@ test('native intake, replay after lost wake, and protected routes', { skip: !pro
   }
 });
 
+test('operator list and threads routes keep their own action and wake nobody', async () => {
+  const requests = [];
+  const adapter = coordinator({ invoke: async input => {
+    requests.push(input);
+    const type = input.request.type;
+    const document = type === 'operator_list'
+      ? { version: 1, status: 'task_list', tasks: [] }
+      : { version: 1, status: 'thread_list', task_id: 't1', threads: [] };
+    return { code: 0, document };
+  }, wake: () => { throw Error('a read must not wake'); } });
+  const list = await adapter.fetch(post('/operator/list', { action: 'list' }));
+  assert.equal(list.status, 200);
+  assert.equal((await list.json()).status, 'task_list');
+  const threads = await adapter.fetch(post('/operator/threads', { action: 'threads', task_id: 't1' }));
+  assert.equal(threads.status, 200);
+  assert.equal((await threads.json()).status, 'thread_list');
+  assert.deepEqual(requests.map(input => input.request.type), ['operator_list', 'operator_threads']);
+});
+
 test('retain the exact signed Linear body; refuse oversized or malformed input', async () => {
   const requests = [];
   const adapter = coordinator({ invoke: async input => {

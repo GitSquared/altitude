@@ -1,3 +1,4 @@
+use crate::config::HttpsRemote;
 use crate::{
     credentials::{Credential as NamedCredential, Service, Slot, host},
     project::GitIdentity,
@@ -282,28 +283,41 @@ impl App {
             kind: RowKind::Credential(installation),
         }];
         rows.extend(self.configured_remotes().into_iter().map(|address| {
-            let remembered = self
-                .remembered_keys
-                .iter()
-                .find(|key| key.address.eq_ignore_ascii_case(&address))
-                .cloned();
+            let https = HttpsRemote::from_address(&address);
+            let remembered = if https.is_some() {
+                None
+            } else {
+                self.remembered_keys
+                    .iter()
+                    .find(|key| key.address.eq_ignore_ascii_case(&address))
+                    .cloned()
+            };
             let status = self
                 .remote_status
                 .get(&address)
                 .cloned()
                 .unwrap_or(RemoteStatus::Unknown);
-            let trackers = self.remote_trackers.get(&address).cloned();
+            let trackers = if https.is_some() {
+                None
+            } else {
+                self.remote_trackers.get(&address).cloned()
+            };
             // What this machine gives the remote's tracker work: the credential that
             // travels with the projects running there, and the team each project
             // claims. The remote holds the app; these are the other half of the
             // answer, and they are this machine's to know.
-            let binding = self.tracker_binding(&address);
+            let binding = if https.is_some() {
+                None
+            } else {
+                self.tracker_binding(&address)
+            };
             Row {
                 // A name is what the remote called itself, so an address
                 // that has never answered shows itself instead.
-                label: match &remembered {
-                    Some(key) => key.label.clone(),
-                    None => address.clone(),
+                label: match (&https, &remembered) {
+                    (Some(remote), _) => remote.origin().to_owned(),
+                    (None, Some(key)) => key.label.clone(),
+                    (None, None) => address.clone(),
                 },
                 detail: Some(address.clone()),
                 kind: RowKind::Remote {

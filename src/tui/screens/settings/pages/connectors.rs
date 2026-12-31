@@ -2,6 +2,7 @@ use super::*;
 
 use std::path::Path;
 
+use crate::config::HttpsRemote;
 use crate::{
     remote::{Phase, RemoteKey},
     tracker::TrackerKind,
@@ -243,7 +244,10 @@ pub(crate) fn remote_connector(
     status: &RemoteStatus,
     sync: Sync,
 ) -> Connector {
+    let https = HttpsRemote::from_address(address);
+    let is_https = https.is_some();
     let (reach, word, note, action) = match status {
+        RemoteStatus::Reached if is_https => (Reach::On, "connected", None, None),
         // Nothing of this machine's runs there, so nothing will ever be sent: a
         // word saying it is on its way is a wait that never ends.
         RemoteStatus::Reached if sync == Sync::NoProjects => (
@@ -338,13 +342,20 @@ pub(crate) fn remote_connector(
     // remembers: neither is an account of ours, so the status line says nothing
     // "as".
     let mut fields = vec![("address", address.to_owned())];
-    match remembered {
-        Some(key) => {
-            fields.push(("key", short_key(&key.key)));
-            fields.push(("version", key.version.clone()));
-            fields.push(("met", met_ago(key.seen_at_ms)));
+    if let Some(https) = https {
+        fields = vec![
+            ("endpoint", https.origin().to_owned()),
+            ("coordinator", short_key(&https.coordinator().to_string())),
+        ];
+    } else {
+        match remembered {
+            Some(key) => {
+                fields.push(("key", short_key(&key.key)));
+                fields.push(("version", key.version.clone()));
+                fields.push(("met", met_ago(key.seen_at_ms)));
+            }
+            None => fields.push(("key", "never met".to_owned())),
         }
-        None => fields.push(("key", "never met".to_owned())),
     }
     Connector {
         title,

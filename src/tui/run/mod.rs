@@ -409,6 +409,7 @@ where
                 let addresses: Vec<String> = app
                     .configured_remotes()
                     .into_iter()
+                    .filter(|address| !App::is_https_remote(address))
                     .filter(|address| {
                         app.remote_runs_projects(address) || app.remote_was_given_config(address)
                     })

@@ -42,7 +42,11 @@ impl App {
     }
 
     pub(in crate::tui) fn refresh_remotes(&self) {
-        let addresses = self.remotes_to_refresh();
+        let addresses: Vec<String> = self
+            .remotes_to_refresh()
+            .into_iter()
+            .filter(|address| !Self::is_https_remote(address))
+            .collect();
         if addresses.is_empty() {
             return;
         }
@@ -70,6 +74,9 @@ impl App {
     }
 
     pub(in crate::tui) fn sync_for(&self, address: &str) -> Sync {
+        if Self::is_https_remote(address) {
+            return Sync::Nothing;
+        }
         if !self.remote_needs_config(address) {
             return Sync::Nothing;
         }
@@ -88,6 +95,9 @@ impl App {
     }
 
     pub(in crate::tui) fn remote_needs_config(&self, address: &str) -> bool {
+        if Self::is_https_remote(address) {
+            return false;
+        }
         // An account someone chose to leave alone, or one being decided about, is
         // not something to keep pushing at.
         let waiting = self.conflict_declined.contains(address)

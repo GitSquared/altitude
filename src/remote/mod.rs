@@ -16,6 +16,7 @@ pub(crate) use host::console;
 pub use host::serve;
 pub(crate) use host::start::{StartFuture, StartRefusal};
 pub(crate) use link::{announce, client, compat, discovery, known, protocol, server};
+pub(crate) use operator_client::{OperatorClient, OperatorError};
 
 use std::error::Error;
 

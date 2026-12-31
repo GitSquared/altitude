@@ -34,6 +34,16 @@ impl App {
         // machine is reached over the link rather than called directly. Taking one
         // over has to move it here first, and its question says so.
         if is_secondary(key) {
+            if let Some(held) = self.selected_held()
+                && Self::is_https_remote(&held.address)
+            {
+                self.problem(
+                    "Taking over an HTTPS task is unavailable: its worker is not resident and \
+                     its sandbox exists only during a bounded turn. Reply, review, or accept it \
+                     here instead.",
+                );
+                return Ok(false);
+            }
             let asked = self.selected_held().map(|held| {
                 let agent = held
                     .summary
@@ -141,6 +151,10 @@ impl App {
                 // A remote's task is removed the same way. Which machine holds it
                 // is where the act happens, not what the act is.
                 if let Some(held) = self.selected_held() {
+                    if Self::is_https_remote(&held.address) {
+                        self.say("Deleting an HTTPS task is not available in this client");
+                        return Ok(false);
+                    }
                     let question = format!(
                         "Delete task \"{}\" from {}?",
                         held.summary.title,
@@ -191,6 +205,13 @@ impl App {
                     return Ok(false);
                 };
                 let hosts = match self.project_machine(&project) {
+                    Ok(Some(address)) if Self::is_https_remote(&address) => {
+                        self.say(
+                            "Handing an existing task to an HTTPS remote is unavailable; create \
+                             a new task there instead",
+                        );
+                        return Ok(false);
+                    }
                     Ok(Some(address)) => self
                         .task_hosts()
                         .into_iter()

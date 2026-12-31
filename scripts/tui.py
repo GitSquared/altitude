@@ -43,6 +43,8 @@ import unicodedata
 KEYS = {
     "enter": b"\r",
     "return": b"\r",
+    "ctrl-enter": b"\x1b[13;5u",
+    "shift-enter": b"\x1b[13;2u",
     "tab": b"\t",
     "esc": b"\x1b",
     "escape": b"\x1b",
@@ -269,6 +271,7 @@ class Tui:
         self.environment = environment or {}
         self.screen = Screen(rows, cols)
         self.raw = bytearray()
+        self._answered_query = False
         self.master = None
         self.child = None
         self._reader = None
@@ -325,6 +328,19 @@ class Tui:
             with self._lock:
                 self.raw.extend(chunk)
                 self.screen.feed(chunk.decode("utf-8", "replace"))
+            self._answer_terminal_query(chunk)
+
+    def _answer_terminal_query(self, chunk):
+        # Pictures::detect asks the terminal for capabilities through stdin/stdout.
+        # A bare pty has no emulator to answer, and the unanswered reader would
+        # consume later keys, so answer as a plain non-graphics terminal would.
+        if self._answered_query or b"\x1b[5n" not in chunk:
+            return
+        self._answered_query = True
+        os.write(
+            self.master,
+            b"\x1b[?62;c\x1b[8;17;8t\x1b]11;rgb:0000/0000/0000\x07\x1b[0n",
+        )
 
     def send(self, text):
         os.write(self.master, text.encode("utf-8"))

@@ -36,6 +36,7 @@ impl App {
     pub(super) fn remotes_to_refresh(&self) -> Vec<String> {
         self.configured_remotes()
             .into_iter()
+            .filter(|address| !App::is_https_remote(address))
             .filter(|address| match self.remote_status.get(address) {
                 Some(RemoteStatus::Asking | RemoteStatus::Preparing(_) | RemoteStatus::Syncing) => {
                     true

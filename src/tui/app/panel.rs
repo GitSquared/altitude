@@ -7,6 +7,7 @@ use super::{
     App, CredentialShellEvent, Foreground, RemoteStatus, TrackerConnectReply, is_dismiss,
     is_remove, mem,
 };
+use crate::config::HttpsRemote;
 use crate::remote::{Compatibility, LOCAL_VERSION};
 use crate::tui::popups::confirm::PendingConfirm;
 use crate::tui::popups::setup::{Setup, SetupKind};
@@ -104,6 +105,13 @@ impl App {
                 if let Some(RowKind::Remote { address, .. }) =
                     self.selected_row().map(|row| row.kind)
                 {
+                    if HttpsRemote::is_https(&address) {
+                        self.say(
+                            "Project settings and tracker credentials stay on the HTTPS \
+                             coordinator; enroll them there instead of in this remote's guide",
+                        );
+                        return;
+                    }
                     self.foreground = Foreground::Setup(Setup::tracker_list(address));
                 }
             }

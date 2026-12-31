@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::config::HttpsRemote;
 use crate::isolation::ProfileSummary;
 use crate::{
     credentials::{Credential as NamedCredential, host::HostCredential},
@@ -152,8 +153,17 @@ impl Row {
                 ],
             },
             RowKind::Remote {
-                status, trackers, ..
+                address,
+                status,
+                trackers,
+                ..
             } => {
+                if HttpsRemote::is_https(address) {
+                    return vec![
+                        chrome::Hint::new("↩", "refresh"),
+                        chrome::Hint::new("e", "edit"),
+                    ];
+                }
                 let enter_action = match status {
                     RemoteStatus::Changed => "trust new key",
                     RemoteStatus::Incompatible { .. } => "check again",

@@ -14,8 +14,10 @@ use crate::{
     remote::InstallationKey,
 };
 
+mod https_remote;
 mod serve;
 mod settings;
+pub use https_remote::HttpsRemote;
 pub use serve::DEFAULT_PORT;
 pub use settings::{Settings, SettingsError, SettingsFile};
 

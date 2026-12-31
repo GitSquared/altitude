@@ -141,7 +141,9 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
                 self.send_error(401)
                 return
             route = {"/operator/status": "operator_status",
+                     "/operator/list": "operator_list",
                      "/operator/task": "operator_task",
+                     "/operator/threads": "operator_threads",
                      "/operator/submit": "operator_submit",
                      "/operator/reply": "operator_reply",
                      "/operator/accept": "operator_accept"}.get(self.path)
@@ -156,8 +158,8 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
                 proof = json.loads(self.rfile.read(length))
                 doc = once({"type": route, "proof": proof})
                 codes = {
-                    "task_status": 200, "task_submitted": 200, "task_replied": 200,
-                    "task_accepted": 200,
+                    "task_status": 200, "task_list": 200, "thread_list": 200,
+                    "task_submitted": 200, "task_replied": 200, "task_accepted": 200,
                     "not_found": 404, "input_refused": 403, "unavailable": 503,
                 }
                 status = codes.get(doc.get("status"), 500)
@@ -252,6 +254,16 @@ with tempfile.TemporaryDirectory(prefix="altitude-operator-smoke-") as directory
         assert legacy["task"]["execution_status"] == "paused", legacy
         assert "thread_id" not in legacy["task"], legacy
         print("v1 status kept its old response shape", flush=True)
+
+        listed = remote_json("list", "--endpoint", endpoint, "--coordinator", coordinator_id)
+        assert listed["status"] == "task_list", listed
+        assert [entry["id"] for entry in listed["tasks"]] == [task_id], listed
+        threads = remote_json(
+            "threads", task_id, "--endpoint", endpoint, "--coordinator", coordinator_id
+        )
+        assert threads["status"] == "thread_list" and threads["task_id"] == task_id, threads
+        assert threads["threads"][0]["id"] == "t1", threads
+        print("list and threads returned the owner's task and review", flush=True)
 
         task = remote_json(
             "task", task_id, "--endpoint", endpoint, "--coordinator", coordinator_id

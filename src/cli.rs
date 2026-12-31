@@ -53,9 +53,9 @@ pub enum Command {
     Poster,
     #[command(long_about = PROBE_MODE)]
     Probe(ProbeArgs),
-    /// Talk to an HTTPS operator surface: status, submit or reply.
+    /// Talk to an HTTPS operator surface: list, task, threads, submit, reply or accept.
     #[command(
-        after_help = "For an HTTPS gateway that requires additional authentication, set ALTITUDE_REMOTE_HEADER to 'Authorization: value' or 'X-Name: value'. The header is sent only to the selected HTTPS origin; the native operator proof is still required."
+        after_help = "To use an HTTPS remote from the TUI, add 'https://host[:port]#<coordinator-id>' in Settings → Remotes or as a project's host. The coordinator id is the coordinator installation's EndpointId; it pins the proof audience and is not a password. For an HTTPS gateway that requires additional authentication, set ALTITUDE_REMOTE_HEADER to 'Authorization: value' or 'X-Name: value'. The header is sent only to the selected HTTPS origin; the native operator proof is still required."
     )]
     Remote {
         #[command(subcommand)]
@@ -75,8 +75,27 @@ pub enum RemoteCommand {
         #[arg(long)]
         coordinator: iroh::EndpointId,
     },
+    /// List your own tasks as JSON.
+    List {
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+    },
     /// Read one owned task and the thread it is waiting on, as JSON.
     Task {
+        task_id: String,
+        /// HTTPS origin of the operator adapter.
+        #[arg(long)]
+        endpoint: String,
+        /// Expected coordinator installation ID.
+        #[arg(long)]
+        coordinator: iroh::EndpointId,
+    },
+    /// Read one owned task's threads as JSON.
+    Threads {
         task_id: String,
         /// HTTPS origin of the operator adapter.
         #[arg(long)]

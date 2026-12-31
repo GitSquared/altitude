@@ -42,7 +42,13 @@ enum Request {
         proof: StatusProof,
     },
     // The v2 operator actions, each on its own route with an action-bound proof.
+    OperatorList {
+        proof: ActionProof,
+    },
     OperatorTask {
+        proof: ActionProof,
+    },
+    OperatorThreads {
         proof: ActionProof,
     },
     OperatorSubmit {
@@ -109,12 +115,30 @@ fn read(input: impl Read) -> Result<Command, &'static str> {
             }
             Ok(Command::OperatorStatus { proof })
         }
+        Request::OperatorList { proof } => {
+            if buffer.len() > 4096 {
+                return Err("operator list envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::List,
+                proof,
+            })
+        }
         Request::OperatorTask { proof } => {
             if buffer.len() > 4096 {
                 return Err("operator task envelope is too large");
             }
             Ok(Command::Operator {
                 expected: Action::Task,
+                proof,
+            })
+        }
+        Request::OperatorThreads { proof } => {
+            if buffer.len() > 4096 {
+                return Err("operator threads envelope is too large");
+            }
+            Ok(Command::Operator {
+                expected: Action::Threads,
                 proof,
             })
         }

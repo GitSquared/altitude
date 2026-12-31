@@ -389,6 +389,10 @@ pub enum WatchedTasks {
         address: String,
         id: String,
     },
+    Https {
+        address: String,
+        result: Result<Vec<TaskSummary>, String>,
+    },
     Ended {
         address: String,
         reason: String,
@@ -480,6 +484,7 @@ mod boot;
 mod chrome;
 mod credentials;
 mod git_identity;
+mod https;
 mod input;
 mod naming;
 mod projects;

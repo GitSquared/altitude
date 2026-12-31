@@ -2,7 +2,7 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    io,
+    fmt, io,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,16 +15,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cli::RemoteCommand,
-    config::Config,
+    config::{Config, HttpsRemote},
     remote::operator_proof::{
         Accept, ActionProof, Payload, Reply as ReplyPayload, StatusProof, Submit, Task,
     },
-    task::OperatorStatus,
+    task::{OperatorStatus, Thread},
 };
 
-use super::InstallationKey;
+use super::{InstallationKey, TaskSummary};
 
 const MAX_RESPONSE: usize = 4096;
+const MAX_READ_RESPONSE: usize = 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum OperatorError {
+    Message(String),
+    Retryable(String),
+}
+
+impl OperatorError {
+    pub(crate) fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
+}
+
+impl fmt::Display for OperatorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(message) | Self::Retryable(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl Error for OperatorError {}
+
+type OperatorResult<T> = Result<T, OperatorError>;
+
+fn message(what: impl Into<String>) -> OperatorError {
+    OperatorError::Message(what.into())
+}
+
+fn retryable(what: impl Into<String>) -> OperatorError {
+    OperatorError::Retryable(what.into())
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -32,6 +65,15 @@ enum Reply {
     TaskStatus {
         version: u32,
         task: OperatorStatus,
+    },
+    TaskList {
+        version: u32,
+        tasks: Vec<TaskSummary>,
+    },
+    ThreadList {
+        version: u32,
+        task_id: String,
+        threads: Vec<Thread>,
     },
     TaskSubmitted {
         version: u32,
@@ -69,7 +111,7 @@ enum Refusal {
     Conflict,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Continuation {
     Queued,
@@ -77,11 +119,184 @@ enum Continuation {
     Recorded,
 }
 
-fn endpoint(origin: &str, route: &str) -> io::Result<Url> {
+impl Continuation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Steered => "steered",
+            Self::Recorded => "recorded",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SubmitReceipt {
+    pub task_id: String,
+    pub created: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReplyReceipt {
+    pub reply_id: String,
+    pub continuation: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AcceptReceipt {
+    pub task_id: String,
+    pub created: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct OperatorClient {
+    origin: String,
+    coordinator: iroh::EndpointId,
+    key: InstallationKey,
+    http: Client,
+}
+
+impl OperatorClient {
+    pub(crate) fn new(
+        origin: &str,
+        coordinator: iroh::EndpointId,
+        key: InstallationKey,
+    ) -> OperatorResult<Self> {
+        endpoint(origin, "/")?;
+        Ok(Self {
+            origin: origin.to_owned(),
+            coordinator,
+            key,
+            http: client()?,
+        })
+    }
+
+    pub(crate) fn load(config: &Config, remote: &HttpsRemote) -> OperatorResult<Self> {
+        let key = InstallationKey::load_existing(&config.data_dir().join("identity.key"))
+            .map_err(|_| message("could not read the existing altitude installation identity"))?;
+        Self::new(remote.origin(), remote.coordinator(), key)
+    }
+
+    fn url(&self, route: &str) -> OperatorResult<Url> {
+        endpoint(&self.origin, route)
+    }
+
+    async fn action(
+        &self,
+        route: &str,
+        payload: Payload,
+        bound: usize,
+    ) -> OperatorResult<(StatusCode, Vec<u8>)> {
+        let proof = ActionProof::sign(self.key.secret_key(), self.coordinator, payload, now()?)
+            .ok_or_else(|| message("invalid operator request"))?;
+        post(&self.http, self.url(route)?, &proof, bound).await
+    }
+
+    pub(crate) async fn list(&self) -> OperatorResult<Vec<TaskSummary>> {
+        let (status, body) = self
+            .action("/operator/list", Payload::List, MAX_READ_RESPONSE)
+            .await?;
+        decode_list(status, &body)
+    }
+
+    pub(crate) async fn threads(&self, task_id: &str) -> OperatorResult<Vec<Thread>> {
+        let (status, body) = self
+            .action(
+                "/operator/threads",
+                Payload::Threads(Task {
+                    task_id: task_id.to_owned(),
+                }),
+                MAX_READ_RESPONSE,
+            )
+            .await?;
+        decode_threads(status, &body, task_id)
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        project: &str,
+        intent: &str,
+        agent: Option<String>,
+        delivery_id: &str,
+    ) -> OperatorResult<SubmitReceipt> {
+        let (status, body) = self
+            .action(
+                "/operator/submit",
+                Payload::Submit(Submit {
+                    project: project.to_owned(),
+                    intent: intent.to_owned(),
+                    agent,
+                    delivery_id: delivery_id.to_owned(),
+                }),
+                MAX_RESPONSE,
+            )
+            .await?;
+        match decode_submit(status, &body)? {
+            Reply::TaskSubmitted {
+                task_id, created, ..
+            } => Ok(SubmitReceipt { task_id, created }),
+            _ => Err(bad_reply("task-submit")),
+        }
+    }
+
+    pub(crate) async fn reply(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        reply_id: &str,
+        body: &str,
+    ) -> OperatorResult<ReplyReceipt> {
+        let (status, body) = self
+            .action(
+                "/operator/reply",
+                Payload::Reply(ReplyPayload {
+                    task_id: task_id.to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    reply_id: reply_id.to_owned(),
+                    body: body.to_owned(),
+                }),
+                MAX_RESPONSE,
+            )
+            .await?;
+        match decode_reply(status, &body, reply_id)? {
+            Reply::TaskReplied {
+                reply_id,
+                continuation,
+                ..
+            } => Ok(ReplyReceipt {
+                reply_id,
+                continuation: continuation.label(),
+            }),
+            _ => Err(bad_reply("task-reply")),
+        }
+    }
+
+    pub(crate) async fn accept(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+    ) -> OperatorResult<AcceptReceipt> {
+        let (status, body) = self
+            .action(
+                "/operator/accept",
+                Payload::Accept(Accept {
+                    task_id: task_id.to_owned(),
+                    thread_id: thread_id.to_owned(),
+                }),
+                MAX_RESPONSE,
+            )
+            .await?;
+        match decode_accept(status, &body, task_id)? {
+            Reply::TaskAccepted {
+                task_id, created, ..
+            } => Ok(AcceptReceipt { task_id, created }),
+            _ => Err(bad_reply("task-accept")),
+        }
+    }
+}
+
+fn endpoint(origin: &str, route: &str) -> OperatorResult<Url> {
     let bad_origin = || {
-        io::Error::other(
-            "endpoint must be an HTTPS origin without a path, credentials, query, or fragment",
-        )
+        message("endpoint must be an HTTPS origin without a path, credentials, query, or fragment")
     };
     let mut url = Url::parse(origin).map_err(|_| bad_origin())?;
     if url.scheme() != "https"
@@ -98,8 +313,8 @@ fn endpoint(origin: &str, route: &str) -> io::Result<Url> {
     Ok(url)
 }
 
-fn bad_reply(what: &str) -> io::Error {
-    io::Error::other(format!("coordinator returned an invalid {what} response"))
+fn bad_reply(what: &str) -> OperatorError {
+    message(format!("coordinator returned an invalid {what} response"))
 }
 
 fn refusal(reply: &Reply) -> Option<&Refusal> {
@@ -109,24 +324,66 @@ fn refusal(reply: &Reply) -> Option<&Refusal> {
     }
 }
 
-fn decode_status(status: StatusCode, body: &[u8], task_id: &str) -> io::Result<Reply> {
+fn decode_status(status: StatusCode, body: &[u8], task_id: &str) -> OperatorResult<Reply> {
     let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-status"))?;
     match (status, &reply) {
         (StatusCode::OK, Reply::TaskStatus { version: 1, task }) if task.task_id() == task_id => {
             Ok(reply)
         }
         (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => Ok(reply),
-        (StatusCode::FORBIDDEN, _) if refusal(&reply).is_some() => Err(io::Error::other(
-            "coordinator refused the task-status proof",
-        )),
+        (StatusCode::FORBIDDEN, _) if refusal(&reply).is_some() => {
+            Err(message("coordinator refused the task-status proof"))
+        }
         (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
-            Err(io::Error::other("coordinator task status is unavailable"))
+            Err(retryable("coordinator task status is unavailable"))
         }
         _ => Err(bad_reply("task-status")),
     }
 }
 
-fn decode_submit(status: StatusCode, body: &[u8]) -> io::Result<Reply> {
+fn decode_list(status: StatusCode, body: &[u8]) -> OperatorResult<Vec<TaskSummary>> {
+    let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-list"))?;
+    match (status, reply) {
+        (StatusCode::OK, Reply::TaskList { version: 1, tasks }) => Ok(tasks),
+        (StatusCode::FORBIDDEN, reply) if refusal(&reply).is_some() => {
+            Err(message("coordinator refused the task-list proof"))
+        }
+        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+            Err(retryable("coordinator task list is unavailable"))
+        }
+        _ => Err(bad_reply("task-list")),
+    }
+}
+
+fn decode_threads(
+    status: StatusCode,
+    body: &[u8],
+    sent_task_id: &str,
+) -> OperatorResult<Vec<Thread>> {
+    let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("thread-list"))?;
+    match (status, reply) {
+        (
+            StatusCode::OK,
+            Reply::ThreadList {
+                version: 1,
+                task_id,
+                threads,
+            },
+        ) if task_id == sent_task_id => Ok(threads),
+        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => {
+            Err(message("coordinator has no such task for this operator"))
+        }
+        (StatusCode::FORBIDDEN, reply) if refusal(&reply).is_some() => {
+            Err(message("coordinator refused the thread-list proof"))
+        }
+        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+            Err(retryable("coordinator thread list is unavailable"))
+        }
+        _ => Err(bad_reply("thread-list")),
+    }
+}
+
+fn decode_submit(status: StatusCode, body: &[u8]) -> OperatorResult<Reply> {
     let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-submit"))?;
     match (status, &reply) {
         (
@@ -138,16 +395,16 @@ fn decode_submit(status: StatusCode, body: &[u8]) -> io::Result<Reply> {
             },
         ) if !task_id.is_empty() => Ok(reply),
         (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, _) if refusal(&reply).is_some() => {
-            Err(io::Error::other("coordinator refused the task submission"))
+            Err(message("coordinator refused the task submission"))
         }
-        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => Err(
-            io::Error::other("coordinator task submission is unavailable"),
-        ),
+        (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+            Err(retryable("coordinator task submission is unavailable"))
+        }
         _ => Err(bad_reply("task-submit")),
     }
 }
 
-fn decode_reply(status: StatusCode, body: &[u8], sent_reply_id: &str) -> io::Result<Reply> {
+fn decode_reply(status: StatusCode, body: &[u8], sent_reply_id: &str) -> OperatorResult<Reply> {
     let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-reply"))?;
     match (status, &reply) {
         (
@@ -158,20 +415,20 @@ fn decode_reply(status: StatusCode, body: &[u8], sent_reply_id: &str) -> io::Res
                 ..
             },
         ) if reply_id == sent_reply_id => Ok(reply),
-        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => Err(io::Error::other(
-            "coordinator has no such task for this operator",
-        )),
+        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => {
+            Err(message("coordinator has no such task for this operator"))
+        }
         (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, _) if refusal(&reply).is_some() => {
-            Err(io::Error::other("coordinator refused the reply"))
+            Err(message("coordinator refused the reply"))
         }
         (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
-            Err(io::Error::other("coordinator reply is unavailable"))
+            Err(retryable("coordinator reply is unavailable"))
         }
         _ => Err(bad_reply("task-reply")),
     }
 }
 
-fn decode_accept(status: StatusCode, body: &[u8], task_id: &str) -> io::Result<Reply> {
+fn decode_accept(status: StatusCode, body: &[u8], task_id: &str) -> OperatorResult<Reply> {
     let reply: Reply = serde_json::from_slice(body).map_err(|_| bad_reply("task-accept"))?;
     match (status, &reply) {
         (
@@ -182,14 +439,14 @@ fn decode_accept(status: StatusCode, body: &[u8], task_id: &str) -> io::Result<R
                 ..
             },
         ) if accepted == task_id => Ok(reply),
-        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => Err(io::Error::other(
+        (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => Err(message(
             "coordinator has no such task or review for this operator",
         )),
         (StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST, _) if refusal(&reply).is_some() => {
-            Err(io::Error::other("coordinator refused the acceptance"))
+            Err(message("coordinator refused the acceptance"))
         }
         (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
-            Err(io::Error::other("coordinator acceptance is unavailable"))
+            Err(retryable("coordinator acceptance is unavailable"))
         }
         _ => Err(bad_reply("task-accept")),
     }
@@ -199,7 +456,8 @@ async fn post<T: Serialize>(
     client: &Client,
     url: Url,
     body: &T,
-) -> io::Result<(StatusCode, Vec<u8>)> {
+    bound: usize,
+) -> OperatorResult<(StatusCode, Vec<u8>)> {
     // Don't retain the underlying HTTP error, which may contain request context.
     let mut response = client
         .post(url)
@@ -207,7 +465,7 @@ async fn post<T: Serialize>(
         .json(body)
         .send()
         .await
-        .map_err(|_| io::Error::other("could not contact the HTTPS coordinator"))?;
+        .map_err(|_| retryable("could not contact the HTTPS coordinator"))?;
     let status = response.status();
     if !matches!(
         status,
@@ -221,7 +479,7 @@ async fn post<T: Serialize>(
     }
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE as u64)
+        .is_some_and(|len| len > bound as u64)
     {
         return Err(bad_reply("coordinator"));
     }
@@ -229,9 +487,9 @@ async fn post<T: Serialize>(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| bad_reply("coordinator"))?
+        .map_err(|_| retryable("the HTTPS coordinator response was interrupted"))?
     {
-        if chunk.len() > MAX_RESPONSE.saturating_sub(body.len()) {
+        if chunk.len() > bound.saturating_sub(body.len()) {
             return Err(bad_reply("coordinator"));
         }
         body.extend_from_slice(&chunk);
@@ -239,14 +497,11 @@ async fn post<T: Serialize>(
     Ok((status, body))
 }
 
-fn transport_headers(raw: Option<OsString>) -> io::Result<HeaderMap> {
+fn transport_headers(raw: Option<OsString>) -> OperatorResult<HeaderMap> {
     let mut headers = HeaderMap::new();
     let Some(raw) = raw else { return Ok(headers) };
-    let invalid = || {
-        io::Error::other(
-            "invalid ALTITUDE_REMOTE_HEADER (expected Authorization or X-* header: value)",
-        )
-    };
+    let invalid =
+        || message("invalid ALTITUDE_REMOTE_HEADER (expected Authorization or X-* header: value)");
     let (name, value) = raw
         .to_str()
         .and_then(|s| s.split_once(':'))
@@ -267,39 +522,39 @@ fn transport_headers(raw: Option<OsString>) -> io::Result<HeaderMap> {
     Ok(headers)
 }
 
-fn client() -> io::Result<Client> {
+fn client() -> OperatorResult<Client> {
     Client::builder()
         .https_only(true)
         .redirect(Policy::none())
         .default_headers(transport_headers(env::var_os("ALTITUDE_REMOTE_HEADER"))?)
         .timeout(Duration::from_secs(8))
         .build()
-        .map_err(io::Error::other)
+        .map_err(|error| message(error.to_string()))
 }
 
-fn now() -> io::Result<u64> {
+fn now() -> OperatorResult<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .map_err(|error| io::Error::other(error.to_string()))
+        .map_err(|error| message(error.to_string()))
 }
 
 fn sign_status(
     key: &InstallationKey,
     coordinator: iroh::EndpointId,
     task_id: &str,
-) -> io::Result<StatusProof> {
+) -> OperatorResult<StatusProof> {
     StatusProof::sign(key.secret_key(), coordinator, task_id, now()?)
-        .ok_or_else(|| io::Error::other("invalid operator request"))
+        .ok_or_else(|| message("invalid operator request"))
 }
 
 fn sign(
     key: &InstallationKey,
     coordinator: iroh::EndpointId,
     payload: Payload,
-) -> io::Result<ActionProof> {
+) -> OperatorResult<ActionProof> {
     ActionProof::sign(key.secret_key(), coordinator, payload, now()?)
-        .ok_or_else(|| io::Error::other("invalid operator request"))
+        .ok_or_else(|| message("invalid operator request"))
 }
 
 pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
@@ -317,8 +572,30 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
         } => {
             let url = endpoint(&origin, "/operator/status")?;
             let proof = sign_status(&key, coordinator, &task_id)?;
-            let (status, body) = post(&client, url, &proof).await?;
+            let (status, body) = post(&client, url, &proof, MAX_RESPONSE).await?;
             let reply = decode_status(status, &body, &task_id)?;
+            println!("{}", serde_json::to_string(&reply)?);
+        }
+        RemoteCommand::List {
+            endpoint: origin,
+            coordinator,
+        } => {
+            let url = endpoint(&origin, "/operator/list")?;
+            let proof = sign(&key, coordinator, Payload::List)?;
+            let (status, body) = post(&client, url, &proof, MAX_READ_RESPONSE).await?;
+            let reply: Reply = serde_json::from_slice(&body)
+                .map_err(|_| bad_reply("task-list"))
+                .map_err(io::Error::other)?;
+            match (status, &reply) {
+                (StatusCode::OK, Reply::TaskList { version: 1, .. }) => {}
+                (StatusCode::FORBIDDEN, _) if refusal(&reply).is_some() => {
+                    return Err("coordinator refused the task-list proof".into());
+                }
+                (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+                    return Err("coordinator task list is unavailable".into());
+                }
+                _ => return Err(bad_reply("task-list").into()),
+            }
             println!("{}", serde_json::to_string(&reply)?);
         }
         RemoteCommand::Task {
@@ -334,8 +611,47 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                     task_id: task_id.clone(),
                 }),
             )?;
-            let (status, body) = post(&client, url, &proof).await?;
+            let (status, body) = post(&client, url, &proof, MAX_RESPONSE).await?;
             let reply = decode_status(status, &body, &task_id)?;
+            println!("{}", serde_json::to_string(&reply)?);
+        }
+        RemoteCommand::Threads {
+            task_id,
+            endpoint: origin,
+            coordinator,
+        } => {
+            let url = endpoint(&origin, "/operator/threads")?;
+            let proof = sign(
+                &key,
+                coordinator,
+                Payload::Threads(Task {
+                    task_id: task_id.clone(),
+                }),
+            )?;
+            let (status, body) = post(&client, url, &proof, MAX_READ_RESPONSE).await?;
+            let reply: Reply = serde_json::from_slice(&body)
+                .map_err(|_| bad_reply("thread-list"))
+                .map_err(io::Error::other)?;
+            match (status, &reply) {
+                (
+                    StatusCode::OK,
+                    Reply::ThreadList {
+                        version: 1,
+                        task_id: answered,
+                        ..
+                    },
+                ) if answered == &task_id => {}
+                (StatusCode::NOT_FOUND, Reply::NotFound { version: 1 }) => {
+                    return Err("coordinator has no such task for this operator".into());
+                }
+                (StatusCode::FORBIDDEN, _) if refusal(&reply).is_some() => {
+                    return Err("coordinator refused the thread-list proof".into());
+                }
+                (StatusCode::SERVICE_UNAVAILABLE, Reply::Unavailable { version: 1 }) => {
+                    return Err("coordinator thread list is unavailable".into());
+                }
+                _ => return Err(bad_reply("thread-list").into()),
+            }
             println!("{}", serde_json::to_string(&reply)?);
         }
         RemoteCommand::Submit {
@@ -357,7 +673,7 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                     delivery_id,
                 }),
             )?;
-            let (status, body) = post(&client, url, &proof).await?;
+            let (status, body) = post(&client, url, &proof, MAX_RESPONSE).await?;
             let reply = decode_submit(status, &body)?;
             println!("{}", serde_json::to_string(&reply)?);
         }
@@ -380,7 +696,7 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                     body,
                 }),
             )?;
-            let (status, body) = post(&client, url, &proof).await?;
+            let (status, body) = post(&client, url, &proof, MAX_RESPONSE).await?;
             let reply = decode_reply(status, &body, &reply_id)?;
             println!("{}", serde_json::to_string(&reply)?);
         }
@@ -399,7 +715,7 @@ pub(crate) async fn run(command: RemoteCommand) -> Result<(), Box<dyn Error>> {
                     thread_id,
                 }),
             )?;
-            let (status, body) = post(&client, url, &proof).await?;
+            let (status, body) = post(&client, url, &proof, MAX_RESPONSE).await?;
             let reply = decode_accept(status, &body, &task_id)?;
             println!("{}", serde_json::to_string(&reply)?);
         }
