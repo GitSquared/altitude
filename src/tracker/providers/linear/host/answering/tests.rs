@@ -138,13 +138,13 @@ impl DelegatedWork for FakeHost {
         unimplemented!()
     }
     fn is_kept(&self, _task_id: String) -> DelegatedWorkFuture<'_, bool> {
-        unimplemented!()
+        Box::pin(async { Ok(true) })
     }
     fn bound_tasks(&self) -> DelegatedWorkFuture<'_, Vec<BoundTask>> {
         unimplemented!()
     }
     fn delegation_of(&self, _task_id: String) -> DelegatedWorkFuture<'_, Option<String>> {
-        unimplemented!()
+        Box::pin(async { Ok(Some(SESSION.to_owned())) })
     }
     fn work_for_issue(
         &self,
@@ -184,6 +184,14 @@ async fn store(root: &Path) -> TaskStore {
 
 async fn tracker(root: &Path, task_id: &str) -> Arc<RemoteTracker> {
     let automation = LinearAutomation::new("token", "workspace", "app-user").expect("automation");
+    tracker_with_automation(root, task_id, automation).await
+}
+
+async fn tracker_with_automation(
+    root: &Path,
+    task_id: &str,
+    automation: LinearAutomation,
+) -> Arc<RemoteTracker> {
     let tracker = RemoteTracker::open(RemoteTrackerConfig {
         automation: Arc::new(automation),
         webhook_secret: b"secret".to_vec(),
@@ -448,4 +456,110 @@ async fn a_restarted_store_recognises_the_delivery() {
     let after = events(&store, &task_id).await;
     assert_eq!(input_deliveries(&after), vec![delivery]);
     assert_eq!(queued(&after), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_wakes_coalesce_delegation_reads_and_retry_a_refusal_without_hammering() {
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::time::Instant;
+    use tokio::net::TcpListener;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicU8::new(0));
+    let endpoint = Router::new().route("/graphql", post(
+        |State((calls, mode)): State<(Arc<AtomicUsize>, Arc<AtomicU8>)>, Json(body): Json<Value>| async move {
+            assert!(body["query"].as_str().unwrap().contains("IssueDelegation"));
+            calls.fetch_add(1, Ordering::SeqCst);
+            if mode.load(Ordering::SeqCst) == 1 {
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({"errors": [{"message": "Rate limit exceeded"}]})))
+            } else {
+                (StatusCode::OK, Json(json!({"data": {"issue": {
+                    "id": ISSUE, "delegate": if mode.load(Ordering::SeqCst) == 2 { Value::Null } else { json!({"id":"app-user"}) },
+                    "state": {"id": "state-1", "name": "In Progress", "type": "started"},
+                    "team": {"id": "team-1", "organization": {"id": "workspace"}}
+                }}})))
+            }
+        },
+    )).with_state((calls.clone(), mode.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture");
+    let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let root = tempfile::tempdir().expect("tempdir");
+    let store = store(root.path()).await;
+    let task = store.create(draft(), None, &[]).await.expect("create");
+    let host = FakeHost {
+        store: store.clone(),
+    };
+    let automation = || {
+        LinearAutomation::new("token", "workspace", "app-user")
+            .expect("automation")
+            .at_fixture_endpoint(url.clone())
+    };
+    let tracker = tracker_with_automation(root.path(), &task.id, automation()).await;
+    let event_count = store.events(&task.id).await.unwrap().len();
+    tracker.advance_cursor(&task.id, event_count).unwrap();
+    for _ in 0..120 {
+        assert!(tracker.poll_reports(&host).await.is_none());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // A cold coordinator must re-read, never trust the resident's cache. The
+    // provider's 429 is not withdrawal and must not drop or advance the report.
+    mode.store(1, Ordering::SeqCst);
+    let fresh = tracker_with_automation(root.path(), &task.id, automation()).await;
+    fresh.advance_cursor(&task.id, event_count).unwrap();
+    let retry = fresh.poll_reports(&host).await.expect("retry refused read");
+    for _ in 0..120 {
+        assert_eq!(fresh.poll_reports(&host).await, Some(retry));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let report = fresh.report_for_task(&task.id).unwrap();
+    assert!(!report.finished);
+    assert_eq!(report.unhooked_at, None);
+    assert_eq!(report.reported_events, event_count);
+    let expire = || {
+        fresh
+            .delegation_polls
+            .lock()
+            .unwrap()
+            .get_mut(&task.id)
+            .unwrap()
+            .retry_at = Instant::now()
+    };
+    mode.store(0, Ordering::SeqCst);
+    expire();
+    assert!(fresh.poll_reports(&host).await.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    mode.store(2, Ordering::SeqCst);
+    expire();
+    let retry = fresh
+        .poll_reports(&host)
+        .await
+        .expect("confirm withdrawal later");
+    for _ in 0..120 {
+        assert_eq!(fresh.poll_reports(&host).await, Some(retry));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(
+        fresh
+            .report_for_task(&task.id)
+            .unwrap()
+            .unhooked_at
+            .is_some()
+    );
+    mode.store(0, Ordering::SeqCst);
+    expire();
+    assert!(fresh.poll_reports(&host).await.is_none());
+    assert!(
+        fresh
+            .report_for_task(&task.id)
+            .unwrap()
+            .unhooked_at
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
 }

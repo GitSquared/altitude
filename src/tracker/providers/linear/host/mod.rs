@@ -58,6 +58,7 @@ const NEXT_UP_NOTICE_INTERVAL: Duration = Duration::from_secs(30);
 const EVENT_ATTEMPTS: usize = 3;
 
 const UNHOOK_GRACE_MS: i64 = 60_000;
+const DELEGATION_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const RETRY: Duration = Duration::from_secs(10);
 
@@ -103,6 +104,7 @@ use reporting::QueueNotice;
 pub struct RemoteTracker {
     config: RemoteTrackerConfig,
     queue_notices: Mutex<HashMap<String, QueueNotice>>,
+    delegation_polls: Mutex<HashMap<String, delivery::DelegationPoll>>,
     ledger: Mutex<Ledger>,
     // The revision the in-memory ledger was read or last written at, and whether it
     // holds a change the durable store has not been told about. A file backend
@@ -299,6 +301,7 @@ impl RemoteTracker {
         Ok(Arc::new(Self {
             config,
             queue_notices: Mutex::new(HashMap::new()),
+            delegation_polls: Mutex::new(HashMap::new()),
             ledger: Mutex::new(ledger),
             ledger_revision: AtomicI64::new(revision),
             ledger_dirty: AtomicBool::new(false),
@@ -385,19 +388,13 @@ impl RemoteTracker {
         self.adopt_bound_tasks(host).await;
         let notice = self.report_queue_place(host).await;
         self.report_activity(host).await;
-        let reports_failed = self.poll_reports(host).await;
-        // A report the provider refused is a reason to come back: a cold pass has no
-        // next tick of its own, so the deadline is the caller's. The wait is the
-        // delivery retry's, bounded by the same ceiling.
-        let retry = if reports_failed {
-            let at = Instant::now() + RETRY;
-            Some(retry.map_or(at, |held: Instant| held.min(at)))
-        } else {
-            retry
-        };
+        let report_retry = self.poll_reports(host).await;
         // Last, so whatever the passes above wrote counts as the session not being quiet.
         let keepalive = self.keep_sessions_working(host).await;
-        [retry, notice, keepalive].into_iter().flatten().min()
+        [retry, notice, keepalive, report_retry]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// One bounded pass over the durable ledger, for a coordinator that is not
