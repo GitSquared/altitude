@@ -11,6 +11,20 @@ use std::time::Instant;
 
 use super::*;
 
+// A resident wakes for every task's progress, not just for changes to its own
+// issue. Cache only the polling result; explicit operator actions still verify
+// live delegation, and a cold boot always reads the provider itself.
+pub(super) struct DelegationPoll {
+    issue_id: String,
+    report_created_at_ms: i64,
+    pub(super) retry_at: Instant,
+    allows_report: bool,
+}
+
+fn earlier(current: &mut Option<Instant>, at: Instant) {
+    *current = Some(current.map_or(at, |held| held.min(at)));
+}
+
 impl RemoteTracker {
     pub(super) fn enqueue(&self, key: String, event: StoredEvent) -> Result<bool, String> {
         let now = now_ms();
@@ -652,9 +666,80 @@ impl RemoteTracker {
         }
     }
 
-    pub(super) async fn poll_reports(&self, host: &dyn DelegatedWork) -> bool {
-        let mut failed = false;
-        for report in self.cursors().into_iter().filter(|report| !report.finished) {
+    async fn poll_delegation(
+        &self,
+        host: &dyn DelegatedWork,
+        report: &Cursor,
+        issue_id: &str,
+    ) -> (bool, Instant) {
+        let now = Instant::now();
+        if let Some(cached) = self.delegation_polls.lock().ok().and_then(|polls| {
+            polls
+                .get(&report.task_id)
+                .filter(|poll| {
+                    poll.issue_id == issue_id
+                        && poll.report_created_at_ms == report.created_at_ms
+                        && poll.retry_at > now
+                })
+                .map(|poll| (poll.allows_report, poll.retry_at))
+        }) {
+            return cached;
+        }
+        let allows_report = match self.config.automation.issue_delegation(issue_id).await {
+            Ok(delegation)
+                if delegation.delegate_id.as_deref()
+                    == Some(self.config.automation.app_user_id()) =>
+            {
+                match self.clear_unhook(report) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(task = %report.task_id, %error, "could not clear a lapsed delegation");
+                        false
+                    }
+                }
+            }
+            Ok(_) => {
+                // Only a fresh provider observation can confirm a withdrawal.
+                match self.unhook_held(report) {
+                    Ok(true) => self.unhook(host, report).await,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(task = %report.task_id, %error, "could not record a lapsed delegation")
+                    }
+                }
+                false
+            }
+            Err(error) => {
+                tracing::warn!(issue = %issue_id, %error, "could not read the issue's delegation");
+                false
+            }
+        };
+        let retry_at = Instant::now() + DELEGATION_POLL_INTERVAL;
+        if let Ok(mut polls) = self.delegation_polls.lock() {
+            polls.insert(
+                report.task_id.clone(),
+                DelegationPoll {
+                    issue_id: issue_id.to_owned(),
+                    report_created_at_ms: report.created_at_ms,
+                    retry_at,
+                    allows_report,
+                },
+            );
+        }
+        (allows_report, retry_at)
+    }
+
+    pub(super) async fn poll_reports(&self, host: &dyn DelegatedWork) -> Option<Instant> {
+        let mut retry = None;
+        let reports: Vec<_> = self
+            .cursors()
+            .into_iter()
+            .filter(|report| !report.finished)
+            .collect();
+        if let Ok(mut polls) = self.delegation_polls.lock() {
+            polls.retain(|task, _| reports.iter().any(|report| &report.task_id == task));
+        }
+        for report in reports {
             // A task the operator removed is no longer work: stop writing about
             // it rather than reporting a history that will never advance. A task
             // that left because it moved elsewhere still gets one goodbye, and
@@ -707,39 +792,23 @@ impl RemoteTracker {
                 }
             }
             if delegated && let Some(issue_id) = report.issue_id.as_deref() {
-                let delegation = match self.config.automation.issue_delegation(issue_id).await {
-                    Ok(delegation) => delegation,
-                    Err(error) => {
-                        tracing::warn!(issue = %issue_id, %error, "could not read the issue's delegation");
-                        continue;
+                let (allowed, retry_at) = self.poll_delegation(host, &report, issue_id).await;
+                if !allowed {
+                    if self
+                        .report_for_task(&report.task_id)
+                        .is_some_and(|held| !held.finished)
+                    {
+                        earlier(&mut retry, retry_at);
                     }
-                };
-                if delegation.delegate_id.as_deref() != Some(self.config.automation.app_user_id()) {
-                    // Un-delegating and delegating again says the operator changed
-                    // their mind, not that the work stopped. Waiting before acting
-                    // keeps a flap from ending a task and starting a second one.
-                    match self.unhook_held(&report) {
-                        Ok(true) => {
-                            self.unhook(host, &report).await;
-                            continue;
-                        }
-                        Ok(false) => continue,
-                        Err(error) => {
-                            tracing::warn!(task = %report.task_id, %error, "could not record a lapsed delegation");
-                            continue;
-                        }
-                    }
-                }
-                if let Err(error) = self.clear_unhook(&report) {
-                    tracing::warn!(task = %report.task_id, %error, "could not clear a lapsed delegation");
+                    continue;
                 }
             }
             if let Err(error) = self.sync_report(host, &report).await {
                 tracing::warn!(task = %report.task_id, %error, "task updates remain queued");
-                failed = true;
+                earlier(&mut retry, Instant::now() + RETRY);
             }
         }
-        failed
+        retry
     }
 }
 

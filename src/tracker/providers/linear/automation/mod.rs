@@ -71,6 +71,12 @@ impl LinearAutomation {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn at_fixture_endpoint(mut self, endpoint: String) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
     pub async fn verify(&self) -> Result<(), TrackerError> {
         let data = self.graphql(VIEWER_QUERY, json!({})).await?;
         let viewer = data
